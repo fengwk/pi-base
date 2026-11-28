@@ -1,6 +1,6 @@
 import { existsSync, readFileSync } from "node:fs";
-import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
+import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import type { LspDiscoveryConfig, LspServerEntry, LspWorkspaceDataConfig, LspWorkspaceDataMode } from "./lsp/discovery.js";
 import { expandHomePath, isHomeShortcutPath } from "./path-utils.js";
 
@@ -95,7 +95,7 @@ export interface LoadedPiBaseSettings {
 
 function defaultGlobalSettingsPath(): string {
   if (process.env.PI_BASE_GLOBAL_SETTINGS_PATH) return resolve(expandHomePath(process.env.PI_BASE_GLOBAL_SETTINGS_PATH));
-  return join(homedir(), ".pi", "agent", "pi-base.json");
+  return resolve(getAgentDir(), "pi-base.json");
 }
 
 function defaultProjectSettingsPath(cwd: string): string {

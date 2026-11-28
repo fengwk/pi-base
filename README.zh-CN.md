@@ -54,7 +54,7 @@ pi install git:github.com/fengwk/pi-base -l
 
 | 作用域 | 路径 |
 |--------|------|
-| 全局 | `~/.pi/agent/pi-base.json` |
+| 全局 | Pi 配置目录下的 `pi-base.json`，默认为 `~/.pi/agent/pi-base.json` |
 | 当前项目 | `<repo>/.pi/pi-base.json` |
 
 可直接复制的全局配置和 Agent 示例见 [`examples`](examples/)；全部字段、默认值和合并规则见[配置参考](docs/configuration.zh-CN.md)。修改配置后执行 `/reload`。

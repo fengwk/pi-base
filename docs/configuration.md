@@ -10,10 +10,10 @@ See [`examples/pi-base.json`](../examples/pi-base.json) for a complete example.
 
 | Scope | Path |
 |-------|------|
-| Global | `~/.pi/agent/pi-base.json` |
+| Global | `pi-base.json` in Pi's configuration directory, `~/.pi/agent/pi-base.json` by default |
 | Project | Nearest `<repo>/.pi/pi-base.json` found by searching upward from cwd |
 
-The `PI_BASE_GLOBAL_SETTINGS_PATH` environment variable overrides the global configuration path.
+The global path follows Pi's `--agent-dir` (Pi 1.7+) or `PI_CODING_AGENT_DIR`. If your custom directory previously relied on `~/.pi/agent/pi-base.json`, copy the file into that directory or set `PI_BASE_GLOBAL_SETTINGS_PATH` to keep sharing the original. For terminal session resume, prefer placing the file in the custom directory: the resume command preserves `--agent-dir` but does not replay temporary environment variables.
 
 Configuration is cached in-process per cwd. Run `/reload` after modifying it.
 

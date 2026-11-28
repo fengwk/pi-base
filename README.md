@@ -54,7 +54,7 @@ The configuration file supports two scopes: global and project.
 
 | Scope | Path |
 |--------|------|
-| Global | `~/.pi/agent/pi-base.json` |
+| Global | `pi-base.json` in Pi's configuration directory, `~/.pi/agent/pi-base.json` by default |
 | Current project | `<repo>/.pi/pi-base.json` |
 
 Ready-to-copy global configuration and Agent examples are in [`examples`](examples/); see the [Configuration Reference](docs/configuration.md) for all fields, default values, and merge rules. Run `/reload` after modifying the configuration.

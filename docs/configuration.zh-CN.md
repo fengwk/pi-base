@@ -10,10 +10,10 @@
 
 | 作用域 | 路径 |
 |--------|------|
-| 全局 | `~/.pi/agent/pi-base.json` |
+| 全局 | Pi 配置目录下的 `pi-base.json`，默认为 `~/.pi/agent/pi-base.json` |
 | 项目 | 从 cwd 向上查找最近的 `<repo>/.pi/pi-base.json` |
 
-环境变量 `PI_BASE_GLOBAL_SETTINGS_PATH` 可覆盖全局配置路径。
+全局路径跟随 Pi 的 `--agent-dir`（Pi 1.7 起）或 `PI_CODING_AGENT_DIR`。若自定义目录以前依赖 `~/.pi/agent/pi-base.json`，请将该文件复制到自定义目录，或设置 `PI_BASE_GLOBAL_SETTINGS_PATH` 显式共享原文件。使用终端自动恢复时，优先将文件放在自定义目录中：恢复命令会保留 `--agent-dir`，但不会重放临时环境变量。
 
 配置按 cwd 缓存在进程内。修改后执行 `/reload`。
 
