@@ -115,7 +115,7 @@ async function run() {
   process.env.USERPROFILE = home;
   // The SDK's agentDir deliberately differs from the process default.
   process.env.PI_CODING_AGENT_DIR = processAgentDir;
-  process.env.PI_BASE_GLOBAL_SETTINGS_PATH = join(agentDir, "pi-base.json");
+  delete process.env.PI_BASE_GLOBAL_SETTINGS_PATH;
   await writeFile(globalRules, "\uFEFFGlobal delegation instructions.\n");
   await writeFile(legacyRules, "Legacy global instructions.\n");
   await writeFile(projectRules, "Project delegation instructions.\n");
@@ -125,8 +125,10 @@ async function run() {
     extensions: [extensionPath], packages: [],
     retry: { enabled: false }, compaction: { enabled: false },
   }));
-  await writeFile(join(agentDir, "pi-base.json"), JSON.stringify({
-    defaultAgent: "parent", yolo: false,
+  // Context selection follows the SDK profile; other pi-base settings still use the process profile.
+  await writeFile(join(agentDir, "pi-base.json"), JSON.stringify({ globalAgentsFile: globalRules }));
+  await writeFile(join(processAgentDir, "pi-base.json"), JSON.stringify({
+    globalAgentsFile: null, defaultAgent: "parent", yolo: false,
     notify: { agentEnd: false, permissionAsked: false },
   }));
   await writeFile(join(agentDir, "agents", "parent.md"),

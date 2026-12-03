@@ -15,7 +15,7 @@ See [`examples/pi-base.json`](../examples/pi-base.json) for a complete example.
 
 The global path follows Pi's `--agent-dir` (Pi 1.7+) or `PI_CODING_AGENT_DIR`. If your custom directory previously relied on `~/.pi/agent/pi-base.json`, copy the file into that directory or set `PI_BASE_GLOBAL_SETTINGS_PATH` to keep sharing the original. For terminal session resume, prefer placing the file in the custom directory: the resume command preserves `--agent-dir` but does not replay temporary environment variables.
 
-Configuration is cached in-process per cwd. Run `/reload` after modifying it. The `globalAgentsFile` setting and its contents are read separately at the start of each run.
+Runtime configuration is cached in-process per cwd. Run `/reload` after modifying it. An SDK session's resource loader can use a different agent directory without changing the process-wide runtime settings path. The `globalAgentsFile` setting and its contents are read separately at the start of each run.
 
 Project `pi-base.json` is treated as trusted runtime configuration and is not gated by Pi's project-trust state. It can define executable LSP commands, so use project configuration only in repositories you trust. (MCP servers are configured separately in `.pi/mcp.json` or `~/.pi/agent/mcp.json` under Pi's native project-trust model).
 
@@ -61,9 +61,9 @@ Project configuration and global configuration are merged field by field:
 
 ## `globalAgentsFile`
 
-By default, pi-base adds `~/.agents/AGENTS.md` as the global file in `<project_context>` for both the main session and subagents. It replaces the context file from Pi's agent directory; Pi still discovers project and ancestor context files as before. If the default file is missing, no global file is added. There is no fallback to `~/.pi/agent/AGENTS.md`.
+By default, pi-base adds `~/.agents/AGENTS.md` as the global file in `<project_context>` for both the main session and subagents. It replaces the context file from the session's agent directory, even when that directory is also an ancestor of the working directory. Other project and ancestor files keep their original order. If the default file is missing, no global file is added. There is no fallback to `~/.pi/agent/AGENTS.md`.
 
-To choose another file, set it in the active profile's global `pi-base.json`:
+To choose another file, set `globalAgentsFile` in the settings file pointed to by `PI_BASE_GLOBAL_SETTINGS_PATH`, or in the session's `agentDir/pi-base.json` if the variable is unset. Without a session directory, the settings reader uses the process default.
 
 ```json
 {
@@ -71,7 +71,7 @@ To choose another file, set it in the active profile's global `pi-base.json`:
 }
 ```
 
-Use an absolute path or a path starting with `~/`, `$HOME/`, or `${HOME}/`. Use `null` to skip global instructions without disabling project instructions. The CLI's `--no-context-files` and the SDK's `DefaultResourceLoader({ noContextFiles: true })` both skip global and project instructions, including in subagents. pi-base uses the session's actual agent directory to identify the original global file. An SDK host with a custom resource loader can pass `contextFilePolicy: { agentDir, noContextFiles }` as a pi-base extension option. Without that policy, pi-base leaves the custom loader's context unchanged.
+Use an absolute path or a path starting with `~/`, `$HOME/`, or `${HOME}/`. Use `null` to skip global instructions without disabling project instructions. The CLI's `--no-context-files` and the SDK's `DefaultResourceLoader({ noContextFiles: true })` both skip global and project instructions, including in subagents. An SDK host with a custom resource loader can pass `contextFilePolicy: { agentDir, noContextFiles }` as a pi-base extension option. An explicit `noContextFiles: true` clears only the context files present when pi-base runs its hook; other prompt sections are unchanged. Without a policy, pi-base leaves the custom loader's context unchanged.
 
 ## `toolModels`
 

@@ -95,9 +95,9 @@ export interface LoadedPiBaseSettings {
   projectPath: string;
 }
 
-function defaultGlobalSettingsPath(): string {
+function defaultGlobalSettingsPath(agentDir?: string): string {
   if (process.env.PI_BASE_GLOBAL_SETTINGS_PATH) return resolve(expandHomePath(process.env.PI_BASE_GLOBAL_SETTINGS_PATH));
-  return resolve(getAgentDir(), "pi-base.json");
+  return resolve(agentDir ?? getAgentDir(), "pi-base.json");
 }
 
 function defaultProjectSettingsPath(cwd: string): string {
@@ -747,9 +747,9 @@ function mergeContextCompression(
 }
 
 /** Read the user-only instruction setting without touching project configuration. */
-export function loadGlobalAgentsFileSetting(): PiBaseSettings["globalAgentsFile"] {
+export function loadGlobalAgentsFileSetting(agentDir?: string): PiBaseSettings["globalAgentsFile"] {
   // Session startup reports ignored render options; the instruction reader must not repeat them.
-  return readSettingsFile(defaultGlobalSettingsPath(), "global", () => undefined).globalAgentsFile;
+  return readSettingsFile(defaultGlobalSettingsPath(agentDir), "global", () => undefined).globalAgentsFile;
 }
 
 export function loadPiBaseSettings(cwd: string = process.cwd()): LoadedPiBaseSettings {

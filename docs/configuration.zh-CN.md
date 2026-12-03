@@ -15,7 +15,7 @@
 
 全局路径跟随 Pi 的 `--agent-dir`（Pi 1.7 起）或 `PI_CODING_AGENT_DIR`。若自定义目录以前依赖 `~/.pi/agent/pi-base.json`，请将该文件复制到自定义目录，或设置 `PI_BASE_GLOBAL_SETTINGS_PATH` 显式共享原文件。使用终端自动恢复时，优先将文件放在自定义目录中：恢复命令会保留 `--agent-dir`，但不会重放临时环境变量。
 
-配置按 cwd 缓存在进程内。修改后执行 `/reload`。`globalAgentsFile` 设置和对应的文件内容在每轮用户请求开始时单独读取。
+运行时配置按 cwd 缓存在进程内。修改后执行 `/reload`。SDK 会话的 resource loader 可以使用不同的 Agent 目录，不影响进程级运行时配置的路径。`globalAgentsFile` 设置和对应的文件内容在每轮用户请求开始时单独读取。
 
 项目 `pi-base.json` 被视为可信运行时配置，不受 Pi project trust 状态限制。它可以定义可执行的 LSP 命令，因此只应在可信仓库中使用项目配置。（MCP server 改在 `.pi/mcp.json` 或 `~/.pi/agent/mcp.json` 中配置，遵循 Pi 原生可信项目安全模型）。
 
@@ -61,9 +61,9 @@
 
 ## `globalAgentsFile`
 
-pi-base 默认在主会话和子 Agent 的 `<project_context>` 中加入 `~/.agents/AGENTS.md`，替代 Pi 从 Agent 配置目录加载的全局规则。项目及其上级目录的上下文文件仍由 Pi 按原规则查找。默认文件不存在时跳过全局规则，不回退到 `~/.pi/agent/AGENTS.md`。
+pi-base 默认在主会话和子 Agent 的 `<project_context>` 中加入 `~/.agents/AGENTS.md`，替代 Pi 从会话 Agent 目录加载的全局规则，即使该目录同时是工作目录的上级目录。其他项目及上级目录的规则文件保留原有顺序。默认文件不存在时跳过全局规则，不回退到 `~/.pi/agent/AGENTS.md`。
 
-要改用其他文件，在当前 Pi profile 的全局 `pi-base.json` 中配置：
+要改用其他文件，在 `PI_BASE_GLOBAL_SETTINGS_PATH` 指定的配置中设置 `globalAgentsFile`；未设置环境变量时，使用会话的 `agentDir/pi-base.json`。没有会话目录时，配置读取器使用进程默认路径：
 
 ```json
 {
@@ -71,7 +71,7 @@ pi-base 默认在主会话和子 Agent 的 `<project_context>` 中加入 `~/.age
 }
 ```
 
-支持绝对路径和 `~/`、`$HOME/` 或 `${HOME}/` 开头的路径。设为 `null` 只禁用全局规则，不影响项目规则。命令行 `--no-context-files` 和 SDK 的 `DefaultResourceLoader({ noContextFiles: true })` 都会跳过全局和项目规则，子 Agent 也遵循该设置。pi-base 按当前会话实际使用的 Agent 目录识别旧全局文件。使用自定义 resource loader 的 SDK 宿主可以通过 pi-base 扩展选项传入 `contextFilePolicy: { agentDir, noContextFiles }`；未提供时，pi-base 保留该 loader 的上下文，不自行注入全局规则。
+支持绝对路径和 `~/`、`$HOME/` 或 `${HOME}/` 开头的路径。设为 `null` 只禁用全局规则，不影响项目规则。命令行 `--no-context-files` 和 SDK 的 `DefaultResourceLoader({ noContextFiles: true })` 都会跳过全局和项目规则，子 Agent 也遵循该设置。使用自定义 resource loader 的 SDK 宿主可以通过 pi-base 扩展选项传入 `contextFilePolicy: { agentDir, noContextFiles }`。显式设置 `noContextFiles: true` 只清空 pi-base 钩子执行时已有的上下文文件，不影响提示词的其他部分。未提供 policy 时，pi-base 保留该 loader 的上下文，不自行注入全局规则。
 
 ## `toolModels`
 

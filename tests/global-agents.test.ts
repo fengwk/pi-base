@@ -3,6 +3,8 @@ import { mkdir, rm, symlink, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import piBaseExtension from "../index.js";
+import { registerGlobalAgentsFile } from "../src/global-agents.js";
+import type { ContextFilePolicy } from "../src/pi-session.js";
 import { loadRuntimePiBaseSettings, reloadRuntimePiBaseSettings } from "../src/runtime-settings.js";
 import { createTempWorkspace, createToolRegistry } from "./helpers.js";
 
@@ -55,13 +57,61 @@ describe("global agent instructions", () => {
     const chosenPath = join(dirname(cwd), "AGENTS.md");
     await writeFixture(defaultPath, "Default global rule.");
     await writeFixture(chosenPath, "Chosen global rule.");
-    await writeFixture(configPath, JSON.stringify({ globalAgentsFile: "~/workspace/AGENTS.md" }));
+    // A conflicting session profile must not override the explicit settings path.
+    const overridePath = join(root, "override.json");
+    vi.stubEnv("PI_BASE_GLOBAL_SETTINGS_PATH", overridePath);
+    await writeFixture(configPath, JSON.stringify({ globalAgentsFile: null }));
+    await writeFixture(overridePath, JSON.stringify({ globalAgentsFile: "~/workspace/AGENTS.md" }));
 
     const result = await start().prompt();
     expect(result.systemPromptOptions.contextFiles).toEqual([
       { path: chosenPath, content: "Chosen global rule." },
       { path: projectPath, content: "Project rule." },
     ]);
+  });
+
+  it("replaces the old global file even when the agent directory is a project ancestor", async () => {
+    // Pi discovers the profile file once, in the global slot, ahead of the other ancestors.
+    cwd = join(agentDir, "workspace", "project");
+    projectPath = join(cwd, "AGENTS.md");
+    const ancestorPath = join(dirname(cwd), "AGENTS.md");
+    const legacyPath = join(agentDir, "AGENTS.override.md");
+    await writeFixture(ancestorPath, "Ancestor rule.");
+    await writeFixture(projectPath, "Project rule.");
+    await writeFixture(defaultPath, "Default global rule.");
+    const { prompt } = start();
+    const expectedProject = [
+      { path: ancestorPath, content: "Ancestor rule." },
+      { path: projectPath, content: "Project rule." },
+    ];
+    expect((await prompt()).systemPromptOptions.contextFiles).toEqual([
+      { path: defaultPath, content: "Default global rule." }, ...expectedProject,
+    ]);
+    await writeFixture(configPath, JSON.stringify({ globalAgentsFile: legacyPath }));
+    expect((await prompt()).systemPromptOptions.contextFiles).toEqual([
+      { path: legacyPath, content: "Legacy global rule." }, ...expectedProject,
+    ]);
+  });
+
+  it("clears only contextFiles for an explicit opt-out and leaves unclassified context alone", async () => {
+    // Simulate a custom loader or earlier hook supplying context even when policy disables it.
+    const supplied = [{ path: projectPath, content: "Host rule." }];
+    const appendSystemPrompt = "Host append prompt.";
+    // Isolate the context hook from other runtime settings consumers; a read here would warn.
+    await writeFixture(configPath, "not JSON");
+    const emitWithPolicy = async (policy?: ContextFilePolicy) => {
+      const registry = createToolRegistry({ cwd });
+      registerGlobalAgentsFile(registry.pi as never, () => policy);
+      const result = await registry.emit("before_agent_start", {
+        systemPromptOptions: { cwd, contextFiles: supplied, appendSystemPrompt },
+      });
+      expect(registry.getNotifications()).toEqual([]);
+      return result.systemPromptOptions;
+    };
+    expect(await emitWithPolicy()).toMatchObject({ contextFiles: supplied, appendSystemPrompt });
+    expect(await emitWithPolicy({ agentDir, noContextFiles: true })).toMatchObject({
+      contextFiles: [], appendSystemPrompt,
+    });
   });
 
   it("omits the old global file if the new default does not exist", async () => {

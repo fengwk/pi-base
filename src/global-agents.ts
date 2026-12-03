@@ -1,6 +1,6 @@
 import { readFile, realpath, stat } from "node:fs/promises";
 import { homedir } from "node:os";
-import { isAbsolute, join, relative, resolve, sep } from "node:path";
+import { join, resolve } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { loadGlobalAgentsFileSetting } from "./config.js";
 import type { ContextFilePolicy } from "./pi-session.js";
@@ -25,15 +25,19 @@ export function registerGlobalAgentsFile(
   pi.on("before_agent_start", async (event, ctx) => {
     const policy = getPolicy(ctx);
     // A custom loader may supply its own context. Without provenance, don't replace or inject anything.
-    if (!policy || policy.noContextFiles) return;
+    if (!policy) return;
 
     const options = event.systemPromptOptions;
+    if (policy.noContextFiles) {
+      options.contextFiles = [];
+      return;
+    }
+
     const cwd = resolve(options.cwd);
     const agentDir = resolve(policy.agentDir);
-    const fromAgentDir = relative(agentDir, cwd);
-    const alsoProjectScope = !isAbsolute(fromAgentDir) && fromAgentDir !== ".." && !fromAgentDir.startsWith(`..${sep}`);
+    // The profile file is global even when Pi also searches the agent directory as an ancestor.
     const legacyPaths = new Set(NATIVE_CONTEXT_NAMES.map((name) => pathKey(join(agentDir, name))));
-    const projectFiles = alsoProjectScope ? options.contextFiles : options.contextFiles.filter(
+    const projectFiles = options.contextFiles.filter(
       (file) => !legacyPaths.has(pathKey(resolve(cwd, file.path))),
     );
     options.contextFiles = projectFiles;
@@ -41,7 +45,7 @@ export function registerGlobalAgentsFile(
     let path: string | undefined;
     let optional = false;
     try {
-      const configured = loadGlobalAgentsFileSetting();
+      const configured = loadGlobalAgentsFileSetting(agentDir);
       if (configured === null) return;
       optional = configured === undefined;
       path = configured ?? join(homedir(), ".agents", "AGENTS.md");
