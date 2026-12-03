@@ -1,4 +1,5 @@
 import { constants as osConstants } from "node:os";
+import { getShellConfig } from "@earendil-works/pi-coding-agent";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createGracefulBashOperations } from "../src/bash-operations.js";
 
@@ -13,7 +14,11 @@ vi.mock("@earendil-works/pi-coding-agent", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@earendil-works/pi-coding-agent")>();
   return {
     ...actual,
-    SHELL_COMMAND_ENV_VAR: commandEnvVar,
+    get SHELL_COMMAND_ENV_VAR() {
+      // The real Windows Bash runner reads Pi's key, not the probe's key.
+      if (shellConfigState.override?.commandTransport === "env") return commandEnvVar;
+      return "SHELL_COMMAND_ENV_VAR" in actual ? actual.SHELL_COMMAND_ENV_VAR : undefined;
+    },
     getShellConfig: (shellPath?: string) => shellConfigState.override ?? actual.getShellConfig(shellPath),
   };
 });
@@ -26,7 +31,7 @@ describe("createGracefulBashOperations", () => {
   it("captures stdout and stderr while returning the shell exit code", async () => {
     // Intent: bash rendering and permission layers depend on this adapter to
     // preserve both output streams from the actual shell process.
-    const operations = createGracefulBashOperations({ shellPath: "/bin/sh" });
+    const operations = createGracefulBashOperations();
     const chunks: Buffer[] = [];
 
     const result = await operations.exec(
@@ -62,7 +67,7 @@ describe("createGracefulBashOperations", () => {
   it("rejects with a timeout marker when the shell exceeds the requested timeout", async () => {
     // Intent: command timeout is user-facing behavior; callers convert this
     // marker into a clear bash tool error.
-    const operations = createGracefulBashOperations({ shellPath: "/bin/sh" });
+    const operations = createGracefulBashOperations();
 
     await expect(operations.exec("sleep 1", process.cwd(), {
       onData: () => undefined,
@@ -84,7 +89,7 @@ describe("createGracefulBashOperations", () => {
   it("rejects when the caller aborts a running shell command", async () => {
     // Intent: agent cancellation must stop the child process and surface an
     // aborted result instead of waiting for the command to finish naturally.
-    const operations = createGracefulBashOperations({ shellPath: "/bin/sh" });
+    const operations = createGracefulBashOperations();
     const controller = new AbortController();
     const pending = operations.exec("sleep 1", process.cwd(), {
       onData: () => undefined,
@@ -112,7 +117,7 @@ describe("createGracefulBashOperations", () => {
   it("writes commands to stdin when the shell configuration requires stdin transport", async () => {
     // Intent: legacy WSL bash uses `bash -s`; appending the command to argv silently executes
     // nothing, while Pi's public shell contract requires writing the command to stdin.
-    shellConfigState.override = { shell: "/bin/sh", args: ["-s"], commandTransport: "stdin" };
+    shellConfigState.override = { shell: getShellConfig().shell, args: ["-s"], commandTransport: "stdin" };
     const operations = createGracefulBashOperations();
     const chunks: Buffer[] = [];
 
