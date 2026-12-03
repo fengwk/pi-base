@@ -32,9 +32,17 @@ function getDefaultSessionDirPath(cwd: string, sessionsDir: string): string {
   return join(sessionsDir, safePath);
 }
 
-async function getProjectSessionDirs(sessionsDir: string): Promise<string[]> {
+async function isRealDirectory(path: string): Promise<boolean> {
   try {
-    if (!(await lstat(sessionsDir)).isDirectory()) return [];
+    return (await lstat(path)).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+async function getProjectSessionDirs(sessionsDir: string): Promise<string[]> {
+  if (!(await isRealDirectory(sessionsDir))) return [];
+  try {
     const entries = await readdir(sessionsDir, { withFileTypes: true });
     return entries
       .filter((entry) => entry.isDirectory() && entry.name.startsWith("--") && entry.name.endsWith("--"))
@@ -56,26 +64,27 @@ function createSessionLoaders(ctx: ExtensionCommandContext, agentDir?: string) {
   const root = agentDir ? resolve(agentDir) : defaultAgentDir;
   const sessionsDir = join(root, "sessions");
   const projectDir = getDefaultSessionDirPath(cwd, sessionsDir);
-  const sessionDir = storedDir ? resolve(storedDir) : projectDir;
+  const sessionDir = storedDir || projectDir;
+  const resolvedSessionDir = resolve(sessionDir);
   const listCurrent: SessionLoader = async (onProgress, signal) => {
-    if (!storedDir) {
-      // Passing an empty path to Pi would resolve against the process profile and create directories.
+    if (!storedDir && root !== defaultAgentDir) {
+      // Do not let a derived SDK path escape its profile through directory symlinks.
       signal?.throwIfAborted();
-      const dirs = await getProjectSessionDirs(sessionsDir);
+      const inProfile = await isRealDirectory(sessionsDir) && await isRealDirectory(sessionDir);
       signal?.throwIfAborted();
-      if (!dirs.includes(projectDir)) return [];
+      if (!inProfile) return [];
     }
-    return SessionManager.list(cwd, storedDir || projectDir, onProgress, signal);
+    return SessionManager.list(cwd, sessionDir, onProgress, signal);
   };
-  const listFlat: SessionLoader = (onProgress, signal) => SessionManager.listAll(sessionDir, onProgress, signal);
+  const listFlat: SessionLoader = (onProgress, signal) => SessionManager.listAll(resolvedSessionDir, onProgress, signal);
   const listAll: SessionLoader = async (onProgress, signal) => {
-    if (sessionDir !== projectDir) return listFlat(onProgress, signal);
-    if (storedDir && root === defaultAgentDir) return SessionManager.listAll(onProgress, signal);
+    if (resolvedSessionDir !== projectDir) return listFlat(onProgress, signal);
+    if (root === defaultAgentDir) return SessionManager.listAll(onProgress, signal);
 
     signal?.throwIfAborted();
     const dirs = await getProjectSessionDirs(sessionsDir);
     signal?.throwIfAborted();
-    if (storedDir && !dirs.includes(sessionDir)) return listFlat(onProgress, signal);
+    if (storedDir && !dirs.includes(resolvedSessionDir)) return listFlat(onProgress, signal);
 
     // Progress is measured in project directories; Pi still parses files and publishes partial lists.
     const sessions: SessionInfo[] = [];

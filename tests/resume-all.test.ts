@@ -149,11 +149,13 @@ describe("resume-all command", () => {
   });
 
   it("lists saved default-profile history from a real --no-session manager", async () => {
-    // A memory-only manager has no directory to pass to Pi's flat history lookup.
-    await withTempAgentDir(async () => {
+    // Native default-profile discovery also finds history in nonstandard subdirectories.
+    await withTempAgentDir(async (agentDir) => {
       const cwd = await createTempWorkspace();
       const otherCwd = await createTempWorkspace();
-      const saved = appendConversation(SessionManager.create(otherCwd), "Saved project", "saved history");
+      const historyDir = join(agentDir, "sessions", "archive");
+      await mkdir(historyDir, { recursive: true });
+      const saved = appendConversation(SessionManager.create(otherCwd, historyDir), "Saved project", "saved history");
       const sessionManager = SessionManager.inMemory(cwd);
       expect(sessionManager.getSessionDir()).toBe("");
       const registry = createToolRegistry({ hasUI: true, cwd });
@@ -181,10 +183,9 @@ describe("resume-all command", () => {
       const { session: other } = await createAgentSession({ cwd: otherCwd, agentDir });
       const otherFile = appendConversation(other.sessionManager, "SDK other", "other history");
       other.dispose();
-      let currentFile: string | undefined;
       if (hasCurrent) {
         const { session: current } = await createAgentSession({ cwd, agentDir });
-        currentFile = appendConversation(current.sessionManager, "SDK current", "current history");
+        appendConversation(current.sessionManager, "SDK current", "current history");
         current.dispose();
         const outside = appendConversation(SessionManager.create(cwd), "Process default", "outside profile");
         await symlink(dirname(outside), join(agentDir, "sessions", "--outside--"), "junction");
@@ -196,18 +197,26 @@ describe("resume-all command", () => {
       registry.setUI({ custom: async (factory) => {
         const selector = await factory(
           { requestRender() {} }, {}, { matches: () => false }, () => {},
-        ) as unknown as {
-          scope: string;
-          allSessions: { path: string }[] | null;
-          currentSessions: { path: string }[] | null;
-          toggleScope(): void;
+        ) as SessionSelectorComponent;
+        const renderLoaded = async (scope: string) => {
+          let lines: string[] = [];
+          await waitFor(() => {
+            lines = selector.render(160);
+            return lines.some((line) => line.includes(`Resume Session (${scope})`) && !line.includes("Loading"));
+          });
+          return lines.join("\n");
         };
-        await waitFor(() => selector.scope === "all" && selector.allSessions !== null);
-        const allPaths = selector.allSessions!.map(({ path }) => path).sort();
-        selector.toggleScope();
-        await waitFor(() => selector.currentSessions !== null);
-        expect.soft(selector.currentSessions!.map(({ path }) => path)).toEqual(currentFile ? [currentFile] : []);
-        expect.soft(allPaths).toEqual((currentFile ? [otherFile, currentFile] : [otherFile]).sort());
+        const all = await renderLoaded("All");
+        expect(all).toContain("SDK other");
+        expect(all.includes("SDK current")).toBe(hasCurrent);
+        expect(all).not.toContain("Process default");
+
+        selector.getSessionList().onToggleScope?.();
+        const current = await renderLoaded("Current Folder");
+        expect(current).toContain(hasCurrent ? "SDK current" : "No sessions in current folder");
+        expect(current).not.toContain("SDK other");
+        expect(current).not.toContain("Process default");
+        expect(current).not.toContain("Failed to load sessions");
         return undefined;
       } });
       piBaseExtension(registry.pi as any);
