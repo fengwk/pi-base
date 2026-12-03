@@ -199,7 +199,7 @@ describe("resume-all command", () => {
           { requestRender() {} }, {}, { matches: () => false }, () => {},
         ) as SessionSelectorComponent;
         const renderLoaded = async (scope: string) => {
-          let lines: string[] = [];
+          let lines: readonly string[] = [];
           await waitFor(() => {
             lines = selector.render(160);
             return lines.some((line) => line.includes(`Resume Session (${scope})`) && !line.includes("Loading"));
