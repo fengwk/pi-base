@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { readFileSync, readdirSync } from "node:fs";
-import { basename, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   buildSessionContext,
@@ -1115,7 +1115,7 @@ export function createRealSubagentFactory(options: RealSubagentFactoryOptions = 
       const contextFilePolicy = options.getContextFilePolicy?.(ctx);
       const path = findSubagentSessionPath(ctx.cwd, sessionId);
       if (!path) throw new Error(`subagent session "${sessionId}" not found`);
-      const sm = SessionManager.open(path);
+      const sm = SessionManager.open(path, dirname(path));
       const hasExistingMessages = sm.buildSessionContext().messages.length > 0;
       return build(sm, sm.getSessionId(), ctx, runtime, contextFilePolicy, () => {
         // Last agent-state/depth/model/thinking entries win when resuming in a new delegation layer.

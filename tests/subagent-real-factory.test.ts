@@ -492,7 +492,8 @@ describe("createRealSubagentFactory", () => {
     });
     const child = await factory.resume({ ctx, sessionId: "resumed-1", agentType: "reviewer", childDepth: 4 });
 
-    expect(mocked.sessionManagerOpen).toHaveBeenCalledWith(join(legacyDir, "agent_resumed-1.jsonl"));
+    // Pi 1.8 uses the main session directory for forks unless the actual (possibly legacy) child directory is explicit.
+    expect(mocked.sessionManagerOpen).toHaveBeenCalledWith(join(legacyDir, "agent_resumed-1.jsonl"), legacyDir);
     expect(manager.appendCustomEntry).toHaveBeenNthCalledWith(1, "pi-base-agent-state", { name: "reviewer" });
     expect(manager.appendCustomEntry).toHaveBeenNthCalledWith(2, DEPTH_ENTRY, { depth: 4 });
     expect(manager.appendModelChange).toHaveBeenCalledWith("target-provider", "target-model");
