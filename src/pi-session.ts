@@ -3,6 +3,16 @@ import { AgentSession, DefaultResourceLoader, type ContextWithSystemEvent, type 
 type Messages = ContextWithSystemEvent["messages"];
 type RequestProjection = (messages: Messages) => Messages;
 type SessionContext = Pick<ExtensionContext, "sessionManager">;
+type Runner = AgentSession["extensionRunner"];
+type ToolGuidelines = Readonly<Record<string, readonly string[]>>;
+
+interface StartDispatch {
+  toolGuidelines: ToolGuidelines;
+}
+
+interface RunnerObservation {
+  dispatch?: StartDispatch;
+}
 
 export interface ContextFilePolicy {
   agentDir: string;
@@ -11,6 +21,7 @@ export interface ContextFilePolicy {
 
 interface SessionBinding {
   session: AgentSession;
+  runner?: RunnerObservation;
   projectRequest?: RequestProjection;
   projectionInstalled?: boolean;
 }
@@ -36,10 +47,39 @@ export function observePiSessions(): void {
   const bind = prototype._bindExtensionCore;
   if (prototype[BINDINGS] || typeof bind !== "function") return;
   const bindings = new WeakMap<object, SessionBinding>();
+  const observations = new WeakMap<Runner, RunnerObservation>();
   Object.defineProperty(prototype, BINDINGS, { value: bindings });
   prototype._bindExtensionCore = function (...args) {
-    if (bindings.get(this.sessionManager)?.session !== this) {
-      bindings.set(this.sessionManager, { session: this });
+    let binding = bindings.get(this.sessionManager);
+    if (binding?.session !== this) {
+      binding = { session: this };
+      bindings.set(this.sessionManager, binding);
+    }
+    const runner = this.extensionRunner;
+    if (typeof runner?.emitBeforeAgentStart === "function") {
+      let observation = observations.get(runner);
+      if (!observation) {
+        const state: RunnerObservation = {};
+        const emit = runner.emitBeforeAgentStart;
+        // Pi clones the options before invoking hooks. Keep only the original guideline reference.
+        runner.emitBeforeAgentStart = function (trigger, options) {
+          const dispatch = { toolGuidelines: options.toolGuidelines ?? {} };
+          state.dispatch = dispatch;
+          const clear = () => {
+            if (state.dispatch === dispatch) state.dispatch = undefined;
+          };
+          try {
+            const result = emit.call(this, trigger, options);
+            void result.then(clear, clear);
+            return result;
+          } catch (error) {
+            clear();
+            throw error;
+          }
+        };
+        observations.set(runner, observation = state);
+      }
+      binding.runner = observation;
     }
     return bind.apply(this, args);
   };
@@ -47,6 +87,10 @@ export function observePiSessions(): void {
 
 function getBinding(ctx: SessionContext): SessionBinding | undefined {
   return sessionPrototype()[BINDINGS]?.get(ctx.sessionManager);
+}
+
+export function getStartToolGuidelines(ctx: SessionContext): ToolGuidelines | undefined {
+  return getBinding(ctx)?.runner?.dispatch?.toolGuidelines;
 }
 
 export function onRetryScheduled(ctx: SessionContext, listener: () => void): (() => void) | undefined {
