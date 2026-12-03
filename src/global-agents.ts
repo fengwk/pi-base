@@ -1,19 +1,19 @@
 import { readFile, realpath, stat } from "node:fs/promises";
 import { homedir } from "node:os";
-import { join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { loadGlobalAgentsFileSetting } from "./config.js";
 import type { ContextFilePolicy } from "./pi-session.js";
 import { reportRuntimeWarning } from "./runtime-diagnostics.js";
 
 // Match the names Pi tries in its agent directory; leave project discovery to Pi.
-const NATIVE_CONTEXT_NAMES = ["AGENTS.override.md", "AGENTS.md", "AGENTS.MD", "CLAUDE.md", "CLAUDE.MD"];
+const NATIVE_CONTEXT_NAMES = new Set(["AGENTS.override.md", "AGENTS.md", "AGENTS.MD", "CLAUDE.md", "CLAUDE.MD"].map(pathKey));
 
 function pathKey(path: string): string {
   return process.platform === "win32" ? path.toLowerCase() : path;
 }
 
-async function fileIdentity(path: string): Promise<string> {
+async function canonicalPathKey(path: string): Promise<string> {
   return pathKey(await realpath(path).catch(() => path));
 }
 
@@ -35,12 +35,17 @@ export function registerGlobalAgentsFile(
 
     const cwd = resolve(options.cwd);
     const agentDir = resolve(policy.agentDir);
-    // The profile file is global even when Pi also searches the agent directory as an ancestor.
-    const legacyPaths = new Set(NATIVE_CONTEXT_NAMES.map((name) => pathKey(join(agentDir, name))));
-    const projectFiles = options.contextFiles.filter(
-      (file) => !legacyPaths.has(pathKey(resolve(cwd, file.path))),
-    );
-    options.contextFiles = projectFiles;
+    if (options.contextFiles.length) {
+      const profile = await canonicalPathKey(agentDir);
+      // Compare directories, not file targets: a project may intentionally link its own AGENTS.md.
+      const files = await Promise.all(options.contextFiles.map(async (file) => {
+        const path = resolve(cwd, file.path);
+        if (NATIVE_CONTEXT_NAMES.has(pathKey(basename(path))) && await canonicalPathKey(dirname(path)) === profile) return undefined;
+        return file;
+      }));
+      options.contextFiles = files.filter((file) => file !== undefined);
+    }
+    const projectFiles = options.contextFiles;
 
     let path: string | undefined;
     let optional = false;
@@ -51,8 +56,8 @@ export function registerGlobalAgentsFile(
       path = configured ?? join(homedir(), ".agents", "AGENTS.md");
       if (!(await stat(path)).isFile()) throw new Error("expected a regular file");
       const content = (await readFile(path, "utf8")).replace(/^\uFEFF/, "");
-      const globalIdentity = await fileIdentity(path);
-      const projectIdentities = await Promise.all(projectFiles.map((file) => fileIdentity(resolve(cwd, file.path))));
+      const globalIdentity = await canonicalPathKey(path);
+      const projectIdentities = await Promise.all(projectFiles.map((file) => canonicalPathKey(resolve(cwd, file.path))));
       options.contextFiles = [{ path, content }, ...projectFiles.filter((_, index) => projectIdentities[index] !== globalIdentity)];
       lastWarning = undefined;
     } catch (error) {

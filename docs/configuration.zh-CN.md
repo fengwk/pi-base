@@ -63,7 +63,7 @@
 
 pi-base 默认在主会话和子 Agent 的 `<project_context>` 中加入 `~/.agents/AGENTS.md`，替代 Pi 从会话 Agent 目录加载的全局规则，即使该目录同时是工作目录的上级目录。其他项目及上级目录的规则文件保留原有顺序。默认文件不存在时跳过全局规则，不回退到 `~/.pi/agent/AGENTS.md`。
 
-要改用其他文件，在 `PI_BASE_GLOBAL_SETTINGS_PATH` 指定的配置中设置 `globalAgentsFile`；未设置环境变量时，使用会话的 `agentDir/pi-base.json`。没有会话目录时，配置读取器使用进程默认路径：
+在会话的 `agentDir/pi-base.json` 中配置 `globalAgentsFile`。若已设置 `PI_BASE_GLOBAL_SETTINGS_PATH`，则优先使用它指定的配置文件：
 
 ```json
 {

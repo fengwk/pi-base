@@ -607,18 +607,17 @@ export function registerAgentSupport(
       promptOptions.skills = skillsRenderableInPrompt(filterVisibleSkills(promptOptions.skills, activeAgent.skills));
     }
 
-    const startToolGuidelines = getStartToolGuidelines(ctx);
+    const startToolGuidelines = getStartToolGuidelines(ctx) ?? {};
     const renderRules = (names: readonly string[]) => {
       const registeredNow = new Map(pi.getAllTools().map(({ name, promptGuidelines }) =>
         [name, promptGuidelines] as const));
       return renderPromptGuidelines([
         ...names.flatMap((name) => {
           const requested = Object.hasOwn(promptOptions.toolGuidelines, name) ? promptOptions.toolGuidelines[name] : undefined;
-          const original = startToolGuidelines && Object.hasOwn(startToolGuidelines, name) ? startToolGuidelines[name] : undefined;
-          // A deletion, an explicit empty array or a changed value overrides the registration.
-          if (original && !requested) return [];
-          if (requested && (!original || requested.length === 0 || requested.length !== original.length
-            || requested.some((rule, index) => rule !== original[index]))) return requested;
+          const original = Object.hasOwn(startToolGuidelines, name) ? startToolGuidelines[name] : undefined;
+          // Absent is distinct from []: new tools inherit their guide; explicit edits still win.
+          if (requested?.length === 0 || requested?.length !== original?.length
+            || requested?.some((rule, index) => rule !== original?.[index])) return requested ?? [];
           return registeredNow.get(name) ?? [];
         }),
         ...promptOptions.promptGuidelines,

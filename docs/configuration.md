@@ -63,7 +63,7 @@ Project configuration and global configuration are merged field by field:
 
 By default, pi-base adds `~/.agents/AGENTS.md` as the global file in `<project_context>` for both the main session and subagents. It replaces the context file from the session's agent directory, even when that directory is also an ancestor of the working directory. Other project and ancestor files keep their original order. If the default file is missing, no global file is added. There is no fallback to `~/.pi/agent/AGENTS.md`.
 
-To choose another file, set `globalAgentsFile` in the settings file pointed to by `PI_BASE_GLOBAL_SETTINGS_PATH`, or in the session's `agentDir/pi-base.json` if the variable is unset. Without a session directory, the settings reader uses the process default.
+Set `globalAgentsFile` in the session's `agentDir/pi-base.json`. If `PI_BASE_GLOBAL_SETTINGS_PATH` is set, that file takes precedence:
 
 ```json
 {

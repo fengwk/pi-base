@@ -747,7 +747,7 @@ function mergeContextCompression(
 }
 
 /** Read the user-only instruction setting without touching project configuration. */
-export function loadGlobalAgentsFileSetting(agentDir?: string): PiBaseSettings["globalAgentsFile"] {
+export function loadGlobalAgentsFileSetting(agentDir: string): PiBaseSettings["globalAgentsFile"] {
   // Session startup reports ignored render options; the instruction reader must not repeat them.
   return readSettingsFile(defaultGlobalSettingsPath(agentDir), "global", () => undefined).globalAgentsFile;
 }

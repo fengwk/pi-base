@@ -71,8 +71,10 @@ describe("global agent instructions", () => {
   });
 
   it("replaces the old global file even when the agent directory is a project ancestor", async () => {
-    // Pi discovers the profile file once, in the global slot, ahead of the other ancestors.
-    cwd = join(agentDir, "workspace", "project");
+    // Pi can discover the same directory under both the profile path and a project ancestor alias.
+    const alias = join(root, "linked-profile");
+    await symlink(agentDir, alias, "junction");
+    cwd = join(alias, "workspace", "project");
     projectPath = join(cwd, "AGENTS.md");
     const ancestorPath = join(dirname(cwd), "AGENTS.md");
     const legacyPath = join(agentDir, "AGENTS.override.md");
@@ -87,6 +89,8 @@ describe("global agent instructions", () => {
     expect((await prompt()).systemPromptOptions.contextFiles).toEqual([
       { path: defaultPath, content: "Default global rule." }, ...expectedProject,
     ]);
+    await writeFixture(configPath, JSON.stringify({ globalAgentsFile: null }));
+    expect((await prompt()).systemPromptOptions.contextFiles).toEqual(expectedProject);
     await writeFixture(configPath, JSON.stringify({ globalAgentsFile: legacyPath }));
     expect((await prompt()).systemPromptOptions.contextFiles).toEqual([
       { path: legacyPath, content: "Legacy global rule." }, ...expectedProject,
