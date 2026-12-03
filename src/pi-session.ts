@@ -1,8 +1,12 @@
 import { AgentSession, DefaultResourceLoader, type ContextWithSystemEvent, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 
+import { PI_BASE_MODULE_INSTANCE_MARKER, TASK_TOOL_NAME } from "./subagent/constants.js";
+
 type Messages = ContextWithSystemEvent["messages"];
 type RequestProjection = (messages: Messages) => Messages;
 type SessionContext = Pick<ExtensionContext, "sessionManager">;
+type Runner = AgentSession["extensionRunner"];
+type ToolGuidelines = Readonly<Record<string, readonly string[]>>;
 
 export interface ContextFilePolicy {
   agentDir: string;
@@ -16,10 +20,12 @@ interface SessionBinding {
 }
 
 const BINDINGS = Symbol.for("pi-base.session-bindings");
+const START_TOOL_GUIDELINES = Symbol.for("pi-base.start-tool-guidelines");
 
 type SessionPrototype = {
   _bindExtensionCore?: (this: AgentSession, ...args: unknown[]) => void;
   [BINDINGS]?: WeakMap<object, SessionBinding>;
+  [START_TOOL_GUIDELINES]?: WeakMap<Runner, ToolGuidelines | undefined>;
 };
 
 function sessionPrototype(): SessionPrototype {
@@ -34,12 +40,30 @@ function sessionPrototype(): SessionPrototype {
 export function observePiSessions(): void {
   const prototype = sessionPrototype();
   const bind = prototype._bindExtensionCore;
-  if (prototype[BINDINGS] || typeof bind !== "function") return;
-  const bindings = new WeakMap<object, SessionBinding>();
-  Object.defineProperty(prototype, BINDINGS, { value: bindings });
+  if (prototype[START_TOOL_GUIDELINES] || typeof bind !== "function") return;
+  // Older pi-base instances may already own the binding hook and its live state.
+  const existingBindings = prototype[BINDINGS];
+  const bindings = existingBindings ?? new WeakMap<object, SessionBinding>();
+  const snapshots = new WeakMap<Runner, ToolGuidelines | undefined>();
+  if (!existingBindings) Object.defineProperty(prototype, BINDINGS, { value: bindings });
+  Object.defineProperty(prototype, START_TOOL_GUIDELINES, { value: snapshots });
   prototype._bindExtensionCore = function (...args) {
-    if (bindings.get(this.sessionManager)?.session !== this) {
+    if (!existingBindings && bindings.get(this.sessionManager)?.session !== this) {
       bindings.set(this.sessionManager, { session: this });
+    }
+    const runner = this.extensionRunner;
+    if (typeof runner?.emitBeforeAgentStart === "function" && !snapshots.has(runner)
+      && this.resourceLoader.getExtensions().extensions.some((extension) => {
+        const task = extension.tools.get(TASK_TOOL_NAME)?.definition;
+        return task && Object.hasOwn(task, PI_BASE_MODULE_INSTANCE_MARKER);
+      })) {
+      const emit = runner.emitBeforeAgentStart;
+      // Pi serializes runs and clones the options before the first hook. Keep only the guideline reference.
+      runner.emitBeforeAgentStart = function (trigger, options) {
+        snapshots.set(runner, options.toolGuidelines);
+        return emit.call(this, trigger, options);
+      };
+      snapshots.set(runner, undefined);
     }
     return bind.apply(this, args);
   };
@@ -47,6 +71,11 @@ export function observePiSessions(): void {
 
 function getBinding(ctx: SessionContext): SessionBinding | undefined {
   return sessionPrototype()[BINDINGS]?.get(ctx.sessionManager);
+}
+
+export function getStartToolGuidelines(ctx: SessionContext): ToolGuidelines | undefined {
+  const runner = getBinding(ctx)?.session.extensionRunner;
+  return runner && sessionPrototype()[START_TOOL_GUIDELINES]?.get(runner);
 }
 
 export function onRetryScheduled(ctx: SessionContext, listener: () => void): (() => void) | undefined {

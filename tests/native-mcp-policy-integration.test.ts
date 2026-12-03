@@ -83,12 +83,18 @@ afterEach(async () => {
   }
 });
 
+const loadoutModes = ["default", "override", "force", "replace", "early-override", "early-clear"] as const;
+
+function replacesToolBeforeStart(mode?: typeof loadoutModes[number]) {
+  return mode === "replace" || mode === "early-override" || mode === "early-clear";
+}
+
 async function setup(options: {
   initialAgent?: string;
   permissionDeny?: boolean;
   toolModels?: ToolModelsConfig;
   invalidProjectPermission?: boolean;
-  changeToolLoadout?: "default" | "override" | "force";
+  changeToolLoadout?: typeof loadoutModes[number];
 } = {}) {
   expect(VERSION).toBe(manifest.devDependencies["@earendil-works/pi-coding-agent"]);
   root = await mkdtemp(join(tmpdir(), "pi-native-mcp-policy-"));
@@ -136,10 +142,12 @@ async function setup(options: {
       promptGuidelines: [guideline],
       async execute() { return { content: [], details: undefined }; },
     });
-    const registerNestedTool = () => pi.registerTool({
+    const registerNestedTool = (replacement = false) => pi.registerTool({
       name: nestedTool, label: "Nested MCP fixture", description: "Call the native echo tool through ctx.executeTool.",
-      parameters: Type.Object({ text: Type.String() }),
-      ...(options.changeToolLoadout ? { promptGuidelines: ["Initial tool guideline."] } : {}),
+      parameters: Type.Object({ text: Type.String(replacement ? { minLength: 3 } : {}) }),
+      ...(options.changeToolLoadout ? {
+        promptGuidelines: [replacement ? "Updated same-name tool guideline." : "Initial tool guideline."],
+      } : {}),
       async execute(_id, args, _signal, _update, ctx) {
         if (options.changeToolLoadout) {
           // Keep read executable but hide its declaration, and replace the active custom tool.
@@ -154,9 +162,15 @@ async function setup(options: {
     });
     if (options.changeToolLoadout) {
       registerNextTool("Stale tool guideline.");
-      // This extension runs before pi-base, but after Pi snapshots toolGuidelines.
-      pi.on("before_agent_start", () => {
-        registerNestedTool();
+      const replace = replacesToolBeforeStart(options.changeToolLoadout);
+      if (replace) registerNestedTool();
+      // Pi snapshots guidelines before this hook adds or replaces the tool.
+      pi.on("before_agent_start", (event) => {
+        registerNestedTool(replace);
+        if (options.changeToolLoadout === "early-override") {
+          event.systemPromptOptions.toolGuidelines[nestedTool] = ["Explicit early guideline."];
+        }
+        if (options.changeToolLoadout === "early-clear") event.systemPromptOptions.toolGuidelines[nestedTool] = [];
         pi.setActiveTools(["read", nestedTool]);
       });
       return;
@@ -180,6 +194,10 @@ async function setup(options: {
       if (options.changeToolLoadout === "override") {
         event.systemPromptOptions.toolGuidelines[nestedTool] = [];
         event.systemPromptOptions.toolGuidelines.next_fixture = ["Explicit replacement guideline."];
+      }
+      if (options.changeToolLoadout === "early-clear") {
+        // Deleting a snapshotted key must still suppress its guide after the next tool takes over.
+        delete event.systemPromptOptions.toolGuidelines.next_fixture;
       }
       if (options.changeToolLoadout === "force") return { systemPrompt: "Forced fixture prompt." };
     });
@@ -303,13 +321,19 @@ describe("native MCP with the real pi-base agent and permission policy", () => {
     expect(await serverCalls()).toEqual([]);
   });
 
-  it.each(["default", "override", "force"] as const)("projects dynamic tool guidance through a loadout switch (%s)", async (mode) => {
+  it.each(loadoutModes)("projects dynamic tool guidance through a loadout switch (%s)", async (mode) => {
     // Inspect provider requests to cover the pre-hook snapshot and the updated registry on the next turn.
     const { requests, extensionErrors } = await setup({ initialAgent: "default", changeToolLoadout: mode });
     await session!.prompt("nested:switch");
     expect(requests).toHaveLength(2);
     expect(toolDeclarations(requests[0])).toEqual(expect.arrayContaining([
-      expect.objectContaining({ name: nestedTool, parameters: expect.objectContaining({ required: ["text"] }) }),
+      expect.objectContaining({
+        name: nestedTool,
+        parameters: expect.objectContaining({
+          required: ["text"],
+          properties: { text: replacesToolBeforeStart(mode) ? { type: "string", minLength: 3 } : { type: "string" } },
+        }),
+      }),
     ]));
     expect(toolDeclarations(requests[1]).map((tool) => tool.name)).toEqual(["next_fixture"]);
     const [first, second] = requests.map((request) => getCurrentSystemMessage(request.messages));
@@ -320,11 +344,18 @@ describe("native MCP with the real pi-base agent and permission policy", () => {
       }
     } else {
       expect(first?.sections?.tools).toContain("Use the `read` tool");
-      const initial = mode === "override" ? "" : "- Initial tool guideline.\n";
+      const initial = {
+        default: "- Initial tool guideline.\n",
+        override: "",
+        replace: "- Updated same-name tool guideline.\n",
+        "early-override": "- Explicit early guideline.\n",
+        "early-clear": "",
+      }[mode];
       expect(first?.sections?.rules).toBe(`<rules>\n${initial}- Late extension guideline.\n</rules>`);
       expect(second?.sections?.tools).toBeUndefined();
-      const replacement = mode === "override" ? "Explicit replacement guideline." : "Replacement tool guideline.";
-      expect(second?.sections?.rules).toBe(`<rules>\n- ${replacement}\n- Late extension guideline.\n</rules>`);
+      const replacement = mode === "override" ? "- Explicit replacement guideline.\n"
+        : mode === "early-clear" ? "" : "- Replacement tool guideline.\n";
+      expect(second?.sections?.rules).toBe(`<rules>\n${replacement}- Late extension guideline.\n</rules>`);
       expect(second?.sections?.fixture).toBe("<fixture>\nLate extension section.\n</fixture>");
     }
     expect(extensionErrors).toEqual([]);

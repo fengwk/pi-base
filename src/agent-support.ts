@@ -3,8 +3,8 @@ import { join } from "node:path";
 import type { Api, Model } from "@earendil-works/pi-ai";
 import { getAgentDir, parseFrontmatter, type ExtensionAPI, type ExtensionContext, type Skill } from "@earendil-works/pi-coding-agent";
 import { reportRuntimeError, reportRuntimeWarning } from "./runtime-diagnostics.js";
-import { setRequestPromptProjection } from "./pi-session.js";
-import { normalizePromptGuidelines, projectToolPromptSections, renderPromptGuidelines } from "./tool-prompt.js";
+import { getStartToolGuidelines, setRequestPromptProjection } from "./pi-session.js";
+import { projectToolPromptSections, renderPromptGuidelines } from "./tool-prompt.js";
 import { PI_BASE_AGENT_STATUS_KEY } from "./yolo-footer.js";
 import { escapeXml } from "./xml.js";
 import type { StartupCliOverrides } from "./cli-options.js";
@@ -607,30 +607,30 @@ export function registerAgentSupport(
       promptOptions.skills = skillsRenderableInPrompt(filterVisibleSkills(promptOptions.skills, activeAgent.skills));
     }
 
-    const getToolGuidelines = () => new Map(pi.getAllTools().map(({ name, promptGuidelines }) =>
-      [name, normalizePromptGuidelines(promptGuidelines)] as const));
-    const registeredAtStart = getToolGuidelines();
-    const guidelineKeysAtStart = new Set(Object.keys(promptOptions.toolGuidelines));
-    const renderRules = (names: readonly string[], registeredNow: typeof registeredAtStart) => renderPromptGuidelines([
-      ...names.flatMap((name) => {
-        // Pi snapshots the options before any start hook runs, so new tools may have no key.
-        if (!Object.hasOwn(promptOptions.toolGuidelines, name)) return registeredNow.get(name) ?? [];
-        const requested = normalizePromptGuidelines(promptOptions.toolGuidelines[name]);
-        // Explicit empties and keys added by later hooks are overrides, not registry defaults.
-        if (requested.length === 0 || !guidelineKeysAtStart.has(name)) return requested;
-        const registered = registeredAtStart.get(name) ?? [];
-        const overridden = requested.length !== registered.length || requested.some((rule, index) => rule !== registered[index]);
-        return overridden ? requested : registeredNow.get(name) ?? [];
-      }),
-      ...promptOptions.promptGuidelines,
-    ]);
+    const startToolGuidelines = getStartToolGuidelines(ctx);
+    const renderRules = (names: readonly string[]) => {
+      const registeredNow = new Map(pi.getAllTools().map(({ name, promptGuidelines }) =>
+        [name, promptGuidelines] as const));
+      return renderPromptGuidelines([
+        ...names.flatMap((name) => {
+          const requested = Object.hasOwn(promptOptions.toolGuidelines, name) ? promptOptions.toolGuidelines[name] : undefined;
+          const original = startToolGuidelines && Object.hasOwn(startToolGuidelines, name) ? startToolGuidelines[name] : undefined;
+          // A deletion, an explicit empty array or a changed value overrides the registration.
+          if (original && !requested) return [];
+          if (requested && (!original || requested.length === 0 || requested.length !== original.length
+            || requested.some((rule, index) => rule !== original[index]))) return requested;
+          return registeredNow.get(name) ?? [];
+        }),
+        ...promptOptions.promptGuidelines,
+      ]);
+    };
     const visibleTools = activeTools.filter((name) => !promptOptions.hiddenTools.includes(name));
     const renderSubagents = (names: readonly string[]) => activeAgent
       ? buildSubagentSection(activeAgent, names, promptOptions.cwd).trim()
       : "";
     const initialSections = {
       tools: options.baseToolGuide(visibleTools).trim(),
-      rules: renderRules(promptOptions.selectedTools.filter((name) => !promptOptions.hiddenTools.includes(name)), registeredAtStart),
+      rules: renderRules(promptOptions.selectedTools.filter((name) => !promptOptions.hiddenTools.includes(name))),
       subagents: renderSubagents(visibleTools),
     };
     const ownedSections = (Object.keys(initialSections) as Array<keyof typeof initialSections>)
@@ -643,7 +643,7 @@ export function registerAgentSupport(
       return projectToolPromptSections(messages, (names, current) => {
         const updatedSections = {
           tools: options.baseToolGuide(names).trim(),
-          rules: renderRules(names, getToolGuidelines()),
+          rules: renderRules(names),
           subagents: renderSubagents(names),
         };
         const changes: Record<string, string | null> = {};

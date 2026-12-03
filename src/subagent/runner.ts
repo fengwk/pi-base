@@ -26,12 +26,11 @@ import { AGENT_STATE_ENTRY, type AgentRuntimeConfig } from "../agent-support.js"
 import type { ContextFilePolicy } from "../pi-session.js";
 import { reportRuntimeWarning } from "../runtime-diagnostics.js";
 import { escapeXml } from "../xml.js";
-import { TASK_TOOL_NAME } from "./constants.js";
+import { PI_BASE_MODULE_INSTANCE_MARKER, TASK_TOOL_NAME } from "./constants.js";
 import { DEPTH_ENTRY, ROOT_SESSION_ENTRY, readRootSessionId, rootSessionEntryData } from "./depth.js";
 import { subagentRegistry, type SubagentStatus } from "./registry.js";
 
-/** Marks tools registered by this exact in-process pi-base module instance. */
-export const PI_BASE_MODULE_INSTANCE_MARKER = Symbol.for("pi-base.module-instance");
+export { PI_BASE_MODULE_INSTANCE_MARKER } from "./constants.js";
 export const PI_BASE_MODULE_INSTANCE_TOKEN = Object.freeze({});
 
 export interface RunResult {
