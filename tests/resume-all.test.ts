@@ -1,5 +1,5 @@
-import { mkdir, symlink, utimes } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { lstat, mkdir, readdir, symlink, utimes } from "node:fs/promises";
+import { basename, dirname, join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { createAgentSession, SessionManager, SessionSelectorComponent } from "@earendil-works/pi-coding-agent";
 import piBaseExtension from "../index.js";
@@ -145,6 +145,83 @@ describe("resume-all command", () => {
 
       expect(selectCalled).toBe(false);
       expect(switched).toEqual([sessionB]);
+    });
+  });
+
+  it("lists saved default-profile history from a real --no-session manager", async () => {
+    // A memory-only manager has no directory to pass to Pi's flat history lookup.
+    await withTempAgentDir(async () => {
+      const cwd = await createTempWorkspace();
+      const otherCwd = await createTempWorkspace();
+      const saved = appendConversation(SessionManager.create(otherCwd), "Saved project", "saved history");
+      const sessionManager = SessionManager.inMemory(cwd);
+      expect(sessionManager.getSessionDir()).toBe("");
+      const registry = createToolRegistry({ hasUI: true, cwd });
+      const labels: string[] = [];
+      registry.setUI({ select: async (_title, items) => {
+        labels.push(...items);
+        return undefined;
+      } });
+      piBaseExtension(registry.pi as any);
+
+      await registry.runCommand("resume-all", "", { mode: "rpc", sessionManager });
+
+      expect(labels).toEqual([`Saved project — ${otherCwd} — ${saved}`]);
+    });
+  });
+
+  it.each([true, false])("uses the SDK profile in both TUI scopes (has current history: %s)", async (hasCurrent) => {
+    // Bind a real SDK profile with a real in-memory manager. The command cwd is deliberately
+    // different, and the process-default profile must neither leak into the picker nor be created.
+    await withTempAgentDir(async (defaultAgentDir) => {
+      const agentDir = await createTempWorkspace();
+      const cwd = join(agentDir, "current");
+      const otherCwd = join(agentDir, "other");
+      await Promise.all([mkdir(cwd), mkdir(otherCwd)]);
+      const { session: other } = await createAgentSession({ cwd: otherCwd, agentDir });
+      const otherFile = appendConversation(other.sessionManager, "SDK other", "other history");
+      other.dispose();
+      let currentFile: string | undefined;
+      if (hasCurrent) {
+        const { session: current } = await createAgentSession({ cwd, agentDir });
+        currentFile = appendConversation(current.sessionManager, "SDK current", "current history");
+        current.dispose();
+        const outside = appendConversation(SessionManager.create(cwd), "Process default", "outside profile");
+        await symlink(dirname(outside), join(agentDir, "sessions", "--outside--"), "junction");
+      }
+
+      const sessionManager = SessionManager.inMemory(cwd);
+      expect(sessionManager.getSessionDir()).toBe("");
+      const registry = createToolRegistry({ hasUI: true, cwd: otherCwd });
+      registry.setUI({ custom: async (factory) => {
+        const selector = await factory(
+          { requestRender() {} }, {}, { matches: () => false }, () => {},
+        ) as unknown as {
+          scope: string;
+          allSessions: { path: string }[] | null;
+          currentSessions: { path: string }[] | null;
+          toggleScope(): void;
+        };
+        await waitFor(() => selector.scope === "all" && selector.allSessions !== null);
+        const allPaths = selector.allSessions!.map(({ path }) => path).sort();
+        selector.toggleScope();
+        await waitFor(() => selector.currentSessions !== null);
+        expect.soft(selector.currentSessions!.map(({ path }) => path)).toEqual(currentFile ? [currentFile] : []);
+        expect.soft(allPaths).toEqual((currentFile ? [otherFile, currentFile] : [otherFile]).sort());
+        return undefined;
+      } });
+      piBaseExtension(registry.pi as any);
+      const { session: sdk } = await createAgentSession({ cwd, agentDir, sessionManager });
+      try {
+        await sdk.bindExtensions({});
+        await registry.runCommand("resume-all", "", { mode: "tui", sessionManager });
+        if (!hasCurrent) {
+          await expect(lstat(join(defaultAgentDir, "sessions"))).rejects.toMatchObject({ code: "ENOENT" });
+          expect(await readdir(join(agentDir, "sessions"))).toEqual([basename(dirname(otherFile))]);
+        }
+      } finally {
+        sdk.dispose();
+      }
     });
   });
 
