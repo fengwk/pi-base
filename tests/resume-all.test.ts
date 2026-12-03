@@ -1,5 +1,7 @@
-import { lstat, mkdir, readdir, rmdir, symlink, utimes } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, readdir, rmdir, symlink, utimes, writeFile } from "node:fs/promises";
+import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   createAgentSession,
@@ -11,6 +13,7 @@ import {
   SessionManager,
   SessionSelectorComponent,
   type AgentSession,
+  type CreateAgentSessionRuntimeFactory,
   type ExtensionUIContext,
 } from "@earendil-works/pi-coding-agent";
 import piBaseExtension from "../index.js";
@@ -290,33 +293,34 @@ describe("resume-all command", () => {
   });
 
   it.each([
-    { mode: "in-memory", recovery: undefined },
-    { mode: "persisted", recovery: undefined },
-    { mode: "persisted", recovery: "continue" },
-    { mode: "persisted", recovery: "fork" },
-  ])("keeps SDK history and new writes after real $mode resume (missing-cwd choice: $recovery)", async ({ mode, recovery }) => {
+    { mode: "in-memory", recovery: undefined, format: undefined },
+    { mode: "persisted", recovery: undefined, format: undefined },
+    { mode: "persisted", recovery: "continue", format: undefined },
+    { mode: "persisted", recovery: "fork", format: undefined },
+    { mode: "persisted", recovery: undefined, format: "file URL" },
+    { mode: "persisted", recovery: undefined, format: "home shorthand" },
+  ])("keeps SDK history and new writes after $mode resume (recovery: $recovery, import: $format)", async ({ mode, recovery, format }) => {
     await withTempAgentDir(async (defaultAgentDir) => {
       const agentDir = await createTempWorkspace();
       const cwd = join(agentDir, "a");
-      const otherCwd = join(agentDir, "b");
-      await Promise.all([mkdir(cwd), mkdir(otherCwd)]);
+      const otherCwd = format === "home shorthand" ? await mkdtemp(join(homedir(), "sdk-resume-")) : join(agentDir, "project b");
+      await Promise.all([mkdir(cwd), mkdir(otherCwd, { recursive: true })]);
+      const rawCwd = format === "home shorthand" ? `~/${basename(otherCwd)}` : format ? pathToFileURL(otherCwd).href : otherCwd;
       const modelRuntime = await ModelRuntime.create({
         authPath: join(agentDir, "auth.json"), modelsPath: null, modelsStorePath: join(agentDir, "models-store.json"), allowModelNetwork: false,
       });
       const { session: sdkA } = await createAgentSession({ cwd, agentDir, modelRuntime });
       const { session: sdkB } = await createAgentSession({ cwd: otherCwd, agentDir, modelRuntime });
       const fileA = appendConversation(sdkA.sessionManager, "SDK A", "offline alpha");
-      const fileB = appendConversation(sdkB.sessionManager, "SDK B", "offline beta");
       const outgoing = mode === "in-memory" ? SessionManager.inMemory(cwd) : sdkA.sessionManager;
       const originalDir = outgoing.getCustomSessionDir();
       sdkA.dispose();
+      const target = sdkB.sessionManager;
       sdkB.dispose();
       const outside = appendConversation(SessionManager.create(otherCwd), "Default profile", "unrelated");
-      if (recovery) await rmdir(otherCwd);
-      const expectedDir = dirname(recovery ? fileA : fileB);
       const resumedDirs: string[] = [];
-      let rejectSwitch = true;
-      const runtime = await createAgentSessionRuntime(async ({ cwd, agentDir, sessionManager, sessionStartEvent }) => {
+      let rejectSwitch = false;
+      const createRuntime: CreateAgentSessionRuntimeFactory = async ({ cwd, agentDir, sessionManager, sessionStartEvent }) => {
         const services = await createAgentSessionServices({
           cwd, agentDir, modelRuntime,
           resourceLoaderOptions: { noExtensions: true, noSkills: true, noContextFiles: true, extensionFactories: [
@@ -331,7 +335,34 @@ describe("resume-all command", () => {
         });
         const result = await createAgentSessionFromServices({ services, sessionManager, sessionStartEvent });
         return { ...result, services, diagnostics: services.diagnostics };
-      }, { cwd, agentDir, sessionManager: outgoing });
+      };
+      let fileB: string;
+      if (!format) {
+        fileB = appendConversation(target, "SDK B", "offline beta");
+      } else {
+        // The actual importer accepts these cwd encodings and preserves them in the stored JSONL.
+        const portable = SessionManager.inMemory(otherCwd);
+        portable.appendMessage({ role: "user", content: [{ type: "text", text: "offline imported beta" }], timestamp: Date.now() });
+        portable.appendSessionInfo("SDK B");
+        const source = join(agentDir, "portable.jsonl");
+        const entries = [{ ...portable.getHeader(), cwd: rawCwd }, ...portable.getEntries()];
+        await writeFile(source, entries.map((entry) => JSON.stringify(entry)).join("\n") + "\n");
+        const importer = await createAgentSessionRuntime(createRuntime, { cwd: otherCwd, agentDir, sessionManager: target });
+        try {
+          expect(await importer.importFromJsonl(source)).toEqual({ cancelled: false });
+          expect(importer.cwd).toBe(otherCwd);
+          expect(importer.session.sessionManager.getHeader()?.cwd).toBe(rawCwd);
+          fileB = importer.session.sessionManager.getSessionFile()!;
+          expect(dirname(fileB)).toBe(target.getSessionDir());
+        } finally {
+          await importer.dispose();
+        }
+      }
+      if (recovery) await rmdir(otherCwd);
+      const expectedDir = dirname(recovery ? fileA : fileB);
+      rejectSwitch = true;
+      const runtime = await createAgentSessionRuntime(createRuntime, { cwd, agentDir, sessionManager: outgoing });
+      const useTui = Boolean(recovery || format === "file URL");
       const seen: string[][] = [];
       let choose = true;
       // Use Pi's actual recovery code; only the terminal rendering and user choice are supplied here.
@@ -376,7 +407,7 @@ describe("resume-all command", () => {
         })().catch(reject);
       });
       const bind = async (session: AgentSession) => session.bindExtensions({
-        mode: recovery ? "tui" : "rpc",
+        mode: useTui ? "tui" : "rpc",
         uiContext: { ...session.extensionRunner.getUIContext(), custom, select: async (_title, items) => {
           seen.push([...items]);
           return choose ? items.find((item) => item.startsWith("SDK B —")) : undefined;
@@ -425,14 +456,14 @@ describe("resume-all command", () => {
         choose = false;
         await resume();
         const history = seen[2].join("\n");
-        if (recovery) {
+        if (useTui) {
           expect(history).toContain("SDK A");
           expect(history).toContain("SDK B");
         } else {
           expect(seen[2]).toHaveLength(2);
           expect(seen[2]).toEqual(expect.arrayContaining([
             `SDK A — ${cwd} — ${fileA}`,
-            `SDK B — ${otherCwd} — ${fileB}`,
+            `SDK B — ${rawCwd} — ${fileB}`,
           ]));
         }
         expect(history).not.toContain("Default profile");

@@ -13,7 +13,7 @@ import { withSdkResumeDir } from "./pi-session.js";
 import { shortenHomePath } from "./render.js";
 
 type SessionLoader = ConstructorParameters<typeof SessionSelectorComponent>[1];
-type SessionSelection = Pick<SessionInfo, "path" | "cwd">;
+type SessionSelection = { path: string; cwd?: string };
 type ResolveAgentDir = (ctx: ExtensionCommandContext) => string | undefined;
 
 function truncateLabel(value: string, limit: number): string {
@@ -142,7 +142,7 @@ async function selectSessionWithSelector(ctx: ExtensionCommandContext, { listCur
     const selector = new SessionSelectorComponent(
       trackCwds(listCurrent),
       trackCwds(listAll),
-      (path) => done({ path, cwd: cwds.get(path) ?? "" }),
+      (path) => done({ path, cwd: cwds.get(path) }),
       () => done(undefined),
       () => done(undefined),
       () => tui.requestRender(),
@@ -166,13 +166,16 @@ async function selectSessionWithSelector(ctx: ExtensionCommandContext, { listCur
 function getSdkResumeDir(sessionsDir: string | undefined, session: SessionSelection, currentCwd: string): ((preview?: boolean) => string) | undefined {
   const selectedDir = dirname(resolve(session.path));
   if (!sessionsDir || dirname(selectedDir) !== sessionsDir) return undefined;
+  // Resolve imported cwd values exactly as SessionManager.open does, without opening or writing the file.
+  // An empty header cwd means the process cwd; undefined means the selector supplied no metadata.
+  const storedCwd = session.cwd === undefined ? undefined : SessionManager.inMemory(session.cwd).getCwd();
   let missingCwd = false;
   return (preview) => {
     // Once the native switch sees a missing cwd, its recovery uses the current cwd
     // even if the old directory returns while the prompt is open.
-    const useFallback = missingCwd || Boolean(session.cwd && !existsSync(session.cwd));
+    const useFallback = missingCwd || (storedCwd !== undefined && !existsSync(storedCwd));
     if (!preview) missingCwd = useFallback;
-    const cwd = useFallback ? currentCwd : session.cwd;
+    const cwd = useFallback ? currentCwd : storedCwd;
     const directory = cwd ? getDefaultSessionDirPath(cwd, sessionsDir) : selectedDir;
     // A synthesized project directory (not the one from the picker) must not redirect writes.
     if (directory !== selectedDir && lstatSync(directory, { throwIfNoEntry: false })?.isDirectory() === false) {
