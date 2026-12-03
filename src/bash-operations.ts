@@ -1,6 +1,6 @@
 import { spawn } from "node:child_process";
 import { constants as osConstants } from "node:os";
-import { getShellConfig } from "@earendil-works/pi-coding-agent";
+import * as piCodingAgent from "@earendil-works/pi-coding-agent";
 import { getShellEnv, waitForChildProcess } from "./internal/pi-coding-agent-utils.js";
 import { createGracefulTerminator } from "./process-termination.js";
 import { parseTimeoutSeconds } from "./timeout.js";
@@ -51,12 +51,23 @@ export function createGracefulBashOperations(options?: { shellPath?: string }): 
             return;
           }
         }
-        const shellConfig = getShellConfig(options?.shellPath);
-        const commandFromStdin = shellConfig.commandTransport === "stdin";
-        const child = spawn(shellConfig.shell, commandFromStdin ? shellConfig.args : [...shellConfig.args, command], {
+        const shellConfig = piCodingAgent.getShellConfig(options?.shellPath);
+        // Older Pi versions do not declare env transport or export its variable name.
+        const transport: string = shellConfig.commandTransport ?? "argv";
+        const commandFromStdin = transport === "stdin";
+        const commandFromEnv = transport === "env";
+        let shellEnv = env ?? getShellEnv();
+        if (commandFromEnv) {
+          if (!("SHELL_COMMAND_ENV_VAR" in piCodingAgent) || typeof piCodingAgent.SHELL_COMMAND_ENV_VAR !== "string") {
+            reject(new Error("Pi selected shell env transport without exporting SHELL_COMMAND_ENV_VAR"));
+            return;
+          }
+          shellEnv = { ...shellEnv, [piCodingAgent.SHELL_COMMAND_ENV_VAR]: command };
+        }
+        const child = spawn(shellConfig.shell, commandFromStdin || commandFromEnv ? shellConfig.args : [...shellConfig.args, command], {
           cwd,
           detached: process.platform !== "win32",
-          env: env ?? getShellEnv(),
+          env: shellEnv,
           stdio: [commandFromStdin ? "pipe" : "ignore", "pipe", "pipe"],
           windowsHide: true,
         });

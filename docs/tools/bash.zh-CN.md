@@ -52,7 +52,7 @@ Linux/macOS 下，当 `$SHELL` 是 Bash 或 Zsh 时，renderer 会构造 host sh
 
 Windows 使用平台默认 shell 配置。
 
-命令传递方式由 `getShellConfig` 返回的 shell 配置决定，可使用 argv 或 stdin transport；本地 operations 支持两种方式。
+本地 operations 遵循 `getShellConfig` 选择的命令传递方式：argv（默认）、stdin 或 env。Pi 1.8 对 Windows 原生 Bash 使用 env 方式：通过 Pi 指定的环境变量传递命令，不把命令追加到 shell 参数。
 
 ## 子进程
 
