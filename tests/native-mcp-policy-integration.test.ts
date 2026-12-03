@@ -195,6 +195,10 @@ async function setup(options: {
         event.systemPromptOptions.toolGuidelines[nestedTool] = [];
         event.systemPromptOptions.toolGuidelines.next_fixture = ["Explicit replacement guideline."];
       }
+      if (options.changeToolLoadout === "early-clear") {
+        // Deleting a snapshotted key must still suppress its guide after the next tool takes over.
+        delete event.systemPromptOptions.toolGuidelines.next_fixture;
+      }
       if (options.changeToolLoadout === "force") return { systemPrompt: "Forced fixture prompt." };
     });
   };
@@ -349,8 +353,9 @@ describe("native MCP with the real pi-base agent and permission policy", () => {
       }[mode];
       expect(first?.sections?.rules).toBe(`<rules>\n${initial}- Late extension guideline.\n</rules>`);
       expect(second?.sections?.tools).toBeUndefined();
-      const replacement = mode === "override" ? "Explicit replacement guideline." : "Replacement tool guideline.";
-      expect(second?.sections?.rules).toBe(`<rules>\n- ${replacement}\n- Late extension guideline.\n</rules>`);
+      const replacement = mode === "override" ? "- Explicit replacement guideline.\n"
+        : mode === "early-clear" ? "" : "- Replacement tool guideline.\n";
+      expect(second?.sections?.rules).toBe(`<rules>\n${replacement}- Late extension guideline.\n</rules>`);
       expect(second?.sections?.fixture).toBe("<fixture>\nLate extension section.\n</fixture>");
     }
     expect(extensionErrors).toEqual([]);

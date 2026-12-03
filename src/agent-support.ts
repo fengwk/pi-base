@@ -609,17 +609,17 @@ export function registerAgentSupport(
 
     const startToolGuidelines = getStartToolGuidelines(ctx);
     const renderRules = (names: readonly string[]) => {
-      const registeredNow = startToolGuidelines && new Map(pi.getAllTools().map(({ name, promptGuidelines }) =>
+      const registeredNow = new Map(pi.getAllTools().map(({ name, promptGuidelines }) =>
         [name, promptGuidelines] as const));
       return renderPromptGuidelines([
         ...names.flatMap((name) => {
           const requested = Object.hasOwn(promptOptions.toolGuidelines, name) ? promptOptions.toolGuidelines[name] : undefined;
-          if (!startToolGuidelines) return requested ?? [];
-          const original = Object.hasOwn(startToolGuidelines, name) ? startToolGuidelines[name] : undefined;
-          // Only edits to Pi's pre-hook snapshot override the current registration.
+          const original = startToolGuidelines && Object.hasOwn(startToolGuidelines, name) ? startToolGuidelines[name] : undefined;
+          // A deletion, an explicit empty array or a changed value overrides the registration.
+          if (original && !requested) return [];
           if (requested && (!original || requested.length === 0 || requested.length !== original.length
             || requested.some((rule, index) => rule !== original[index]))) return requested;
-          return registeredNow?.get(name) ?? [];
+          return registeredNow.get(name) ?? [];
         }),
         ...promptOptions.promptGuidelines,
       ]);
