@@ -1,4 +1,4 @@
-import { lstat, mkdir, readdir, symlink, utimes } from "node:fs/promises";
+import { lstat, mkdir, readdir, rmdir, symlink, utimes } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import {
@@ -6,10 +6,12 @@ import {
   createAgentSessionFromServices,
   createAgentSessionRuntime,
   createAgentSessionServices,
+  InteractiveMode,
   ModelRuntime,
   SessionManager,
   SessionSelectorComponent,
   type AgentSession,
+  type ExtensionUIContext,
 } from "@earendil-works/pi-coding-agent";
 import piBaseExtension from "../index.js";
 import { formatResumeAllChoice } from "../src/resume-all.js";
@@ -287,7 +289,12 @@ describe("resume-all command", () => {
     expect(switched).toEqual([sessionB]);
   });
 
-  it.each(["in-memory", "persisted"])("keeps SDK history and new writes in the profile after a real %s resume", async (mode) => {
+  it.each([
+    { mode: "in-memory", recovery: undefined },
+    { mode: "persisted", recovery: undefined },
+    { mode: "persisted", recovery: "continue" },
+    { mode: "persisted", recovery: "fork" },
+  ])("keeps SDK history and new writes after real $mode resume (missing-cwd choice: $recovery)", async ({ mode, recovery }) => {
     await withTempAgentDir(async (defaultAgentDir) => {
       const agentDir = await createTempWorkspace();
       const cwd = join(agentDir, "a");
@@ -305,6 +312,8 @@ describe("resume-all command", () => {
       sdkA.dispose();
       sdkB.dispose();
       const outside = appendConversation(SessionManager.create(otherCwd), "Default profile", "unrelated");
+      if (recovery) await rmdir(otherCwd);
+      const expectedDir = dirname(recovery ? fileA : fileB);
       const resumedDirs: string[] = [];
       let rejectSwitch = true;
       const runtime = await createAgentSessionRuntime(async ({ cwd, agentDir, sessionManager, sessionStartEvent }) => {
@@ -325,9 +334,50 @@ describe("resume-all command", () => {
       }, { cwd, agentDir, sessionManager: outgoing });
       const seen: string[][] = [];
       let choose = true;
+      // Use Pi's actual recovery code; only the terminal rendering and user choice are supplied here.
+      const interactive = InteractiveMode.prototype as unknown as {
+        handleResumeSession: typeof runtime.switchSession;
+        switchToForkedSession: unknown;
+      };
+      const recoveryChoices: string[] = [];
+      const interactiveHost = {
+        runtimeHost: runtime,
+        get sessionManager() { return runtime.session.sessionManager; },
+        clearStatusIndicator() {},
+        showStatus() {},
+        createProjectTrustContext() {},
+        handleFatalRuntimeError(_message: string, error: unknown) { throw error; },
+        async promptForMissingSessionCwd(error: { issue: { fallbackCwd: string } }) {
+          recoveryChoices.push(error.issue.fallbackCwd);
+          // The host already selected the fallback. Recreating B while the prompt is open
+          // must not change where its explicit continue-in-A retry writes.
+          if (recovery === "continue") await mkdir(otherCwd);
+          return recovery;
+        },
+        switchToForkedSession: interactive.switchToForkedSession,
+      };
+      const custom: ExtensionUIContext["custom"] = (factory) => new Promise((done, reject) => {
+        void (async () => {
+          const component = await factory({ requestRender() {} } as never, {} as never, { matches: () => false } as never, done);
+          expect(component).toBeInstanceOf(SessionSelectorComponent);
+          const selector = component as SessionSelectorComponent;
+          let lines: readonly string[] = [];
+          await waitFor(() => {
+            lines = selector.render(160);
+            return lines.some((line) => line.includes("Resume Session (All)") && !line.includes("Loading"));
+          });
+          seen.push([...lines]);
+          if (choose) {
+            expect(lines.join("\n")).toContain("SDK B");
+            selector.getSessionList().onSelect!(fileB);
+          } else {
+            selector.getSessionList().onCancel!();
+          }
+        })().catch(reject);
+      });
       const bind = async (session: AgentSession) => session.bindExtensions({
-        mode: "rpc",
-        uiContext: { ...session.extensionRunner.getUIContext(), select: async (_title, items) => {
+        mode: recovery ? "tui" : "rpc",
+        uiContext: { ...session.extensionRunner.getUIContext(), custom, select: async (_title, items) => {
           seen.push([...items]);
           return choose ? items.find((item) => item.startsWith("SDK B —")) : undefined;
         } },
@@ -336,7 +386,9 @@ describe("resume-all command", () => {
           newSession: (options) => runtime.newSession(options),
           fork: (entryId, options) => runtime.fork(entryId, options),
           navigateTree: (entryId, options) => session.navigateTree(entryId, options),
-          switchSession: (path, options) => runtime.switchSession(path, options),
+          switchSession: (path, options) => recovery
+            ? interactive.handleResumeSession.call(interactiveHost, path, options)
+            : runtime.switchSession(path, options),
           reload: () => session.reload(),
         },
       });
@@ -355,24 +407,41 @@ describe("resume-all command", () => {
 
         rejectSwitch = false;
         await resume();
-        expect(runtime.session.sessionManager.getSessionFile()).toBe(fileB);
+        expect(runtime.cwd).toBe(recovery ? cwd : otherCwd);
+        expect(recoveryChoices).toEqual(recovery ? [cwd] : []);
+        const resumedFile = runtime.session.sessionManager.getSessionFile()!;
+        if (recovery === "fork") {
+          expect(resumedFile).not.toBe(fileB);
+          expect(dirname(resumedFile)).toBe(expectedDir);
+          expect(runtime.session.sessionManager.getHeader()?.parentSession).toBe(fileB);
+        } else {
+          expect(resumedFile).toBe(fileB);
+        }
         expect(outgoing.getCustomSessionDir()).toBe(originalDir);
         expect(Object.hasOwn(outgoing, "getCustomSessionDir")).toBe(false);
-        expect(resumedDirs).toEqual([dirname(fileB)]);
-        expect(runtime.session.sessionManager.getCustomSessionDir()).toBe(dirname(fileB));
+        expect(resumedDirs).toEqual([expectedDir]);
+        expect(runtime.session.sessionManager.getCustomSessionDir()).toBe(expectedDir);
 
         choose = false;
         await resume();
-        expect(seen[2]).toHaveLength(2);
-        expect(seen[2]).toEqual(expect.arrayContaining([
-          `SDK A — ${cwd} — ${fileA}`,
-          `SDK B — ${otherCwd} — ${fileB}`,
-        ]));
-        expect(seen[2].join("\n")).not.toContain(defaultAgentDir);
+        const history = seen[2].join("\n");
+        if (recovery) {
+          expect(history).toContain("SDK A");
+          expect(history).toContain("SDK B");
+        } else {
+          expect(seen[2]).toHaveLength(2);
+          expect(seen[2]).toEqual(expect.arrayContaining([
+            `SDK A — ${cwd} — ${fileA}`,
+            `SDK B — ${otherCwd} — ${fileB}`,
+          ]));
+        }
+        expect(history).not.toContain("Default profile");
+        expect(history).not.toContain(defaultAgentDir);
 
         await runtime.newSession();
         const newFile = appendConversation(runtime.session.sessionManager, "SDK new", "offline new history");
-        expect(dirname(newFile)).toBe(dirname(fileB));
+        expect(dirname(newFile)).toBe(expectedDir);
+        if (recovery) expect(await readdir(dirname(fileB))).toEqual([basename(fileB)]);
         expect(await readdir(dirname(outside))).toEqual([basename(outside)]);
       } finally {
         await runtime.dispose();

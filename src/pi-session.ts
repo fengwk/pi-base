@@ -100,14 +100,15 @@ const switchingSdkSessions = new WeakSet<object>();
 /** Pi 1.8 reads the destination directory from the outgoing manager, not the SDK profile. */
 export async function withSdkResumeDir<T>(
   manager: SessionContext["sessionManager"],
-  directory: string | undefined,
+  resolveDirectory: ((preview?: boolean) => string) | undefined,
   resume: () => Promise<T>,
 ): Promise<T> {
   const getCustomDir = "getCustomSessionDir" in manager ? manager.getCustomSessionDir : undefined;
   // Older hosts already use the selected file's parent directory and do not have this accessor.
-  if (!directory || typeof getCustomDir !== "function") return resume();
+  if (!resolveDirectory || typeof getCustomDir !== "function") return resume();
   if (switchingSdkSessions.has(manager)) throw new Error("A session switch is already in progress");
-  if (getCustomDir.call(manager) === directory) return resume();
+  // Reject an unusable destination before handing control to Pi's fatal-error path.
+  resolveDirectory(true);
 
   const property = "getCustomSessionDir";
   const original = Object.getOwnPropertyDescriptor(manager, property);
@@ -116,7 +117,7 @@ export async function withSdkResumeDir<T>(
   // in the same process, keep their own directory. Do not change Pi's directory fields or env.
   Object.defineProperty(manager, property, {
     configurable: true,
-    value: () => sdkResumeScope.getStore() === scope ? directory : getCustomDir.call(manager),
+    value: () => sdkResumeScope.getStore() === scope ? resolveDirectory() : getCustomDir.call(manager),
   });
   switchingSdkSessions.add(manager);
   try {

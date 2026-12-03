@@ -6,12 +6,14 @@ import {
   type ExtensionCommandContext,
   type SessionInfo,
 } from "@earendil-works/pi-coding-agent";
+import { existsSync, lstatSync } from "node:fs";
 import { lstat, readdir } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { withSdkResumeDir } from "./pi-session.js";
 import { shortenHomePath } from "./render.js";
 
 type SessionLoader = ConstructorParameters<typeof SessionSelectorComponent>[1];
+type SessionSelection = Pick<SessionInfo, "path" | "cwd">;
 type ResolveAgentDir = (ctx: ExtensionCommandContext) => string | undefined;
 
 function truncateLabel(value: string, limit: number): string {
@@ -104,7 +106,7 @@ function createSessionLoaders(ctx: ExtensionCommandContext, agentDir?: string) {
   return { listCurrent, listAll, sdkSessionsDir };
 }
 
-async function selectSessionWithPicker(ctx: ExtensionCommandContext, listAllSessions: SessionLoader): Promise<string | undefined> {
+async function selectSessionWithPicker(ctx: ExtensionCommandContext, listAllSessions: SessionLoader): Promise<SessionSelection | undefined> {
   const sessions = await listAllSessions();
   if (sessions.length === 0) {
     ctx.ui.notify("No sessions found.", "info");
@@ -119,15 +121,28 @@ async function selectSessionWithPicker(ctx: ExtensionCommandContext, listAllSess
   });
 
   const selected = await ctx.ui.select("Resume session from any project", labels);
-  return selected ? choiceByLabel.get(selected)?.path : undefined;
+  return selected ? choiceByLabel.get(selected) : undefined;
 }
 
-async function selectSessionWithSelector(ctx: ExtensionCommandContext, { listCurrent, listAll }: ReturnType<typeof createSessionLoaders>): Promise<string | undefined> {
-  return ctx.ui.custom<string | undefined>((tui, _theme, keybindings, done) => {
+async function selectSessionWithSelector(ctx: ExtensionCommandContext, { listCurrent, listAll, sdkSessionsDir }: ReturnType<typeof createSessionLoaders>): Promise<SessionSelection | undefined> {
+  // Pi's selector returns only a path and can select a row from a partial result.
+  const cwds = new Map<string, string>();
+  const remember = (sessions?: readonly SessionInfo[]) => {
+    for (const { path, cwd } of sessions ?? []) cwds.set(path, cwd);
+  };
+  const trackCwds = (load: SessionLoader): SessionLoader => !sdkSessionsDir ? load : async (progress, signal) => {
+    const sessions = await load(progress && ((loaded, total, partial) => {
+      remember(partial);
+      progress(loaded, total, partial);
+    }), signal);
+    remember(sessions);
+    return sessions;
+  };
+  return ctx.ui.custom<SessionSelection | undefined>((tui, _theme, keybindings, done) => {
     const selector = new SessionSelectorComponent(
-      listCurrent,
-      listAll,
-      (sessionPath) => done(sessionPath),
+      trackCwds(listCurrent),
+      trackCwds(listAll),
+      (path) => done({ path, cwd: cwds.get(path) ?? "" }),
       () => done(undefined),
       () => done(undefined),
       () => tui.requestRender(),
@@ -146,6 +161,25 @@ async function selectSessionWithSelector(ctx: ExtensionCommandContext, { listCur
 
     return selector;
   });
+}
+
+function getSdkResumeDir(sessionsDir: string | undefined, session: SessionSelection, currentCwd: string): ((preview?: boolean) => string) | undefined {
+  const selectedDir = dirname(resolve(session.path));
+  if (!sessionsDir || dirname(selectedDir) !== sessionsDir) return undefined;
+  let missingCwd = false;
+  return (preview) => {
+    // Once the native switch sees a missing cwd, its recovery uses the current cwd
+    // even if the old directory returns while the prompt is open.
+    const useFallback = missingCwd || Boolean(session.cwd && !existsSync(session.cwd));
+    if (!preview) missingCwd = useFallback;
+    const cwd = useFallback ? currentCwd : session.cwd;
+    const directory = cwd ? getDefaultSessionDirPath(cwd, sessionsDir) : selectedDir;
+    // A synthesized project directory (not the one from the picker) must not redirect writes.
+    if (directory !== selectedDir && lstatSync(directory, { throwIfNoEntry: false })?.isDirectory() === false) {
+      throw new Error(`SDK session directory is not a real directory: ${directory}`);
+    }
+    return directory;
+  };
 }
 
 export function formatResumeAllChoice(session: SessionInfo): string {
@@ -167,14 +201,13 @@ export function registerResumeAllCommand(pi: Pick<ExtensionAPI, "registerCommand
 
       const mode = (ctx as ExtensionCommandContext & { mode?: string }).mode;
       const loaders = createSessionLoaders(ctx, resolveAgentDir?.(ctx));
-      const sessionPath = mode === "tui"
+      const selected = mode === "tui"
         ? await selectSessionWithSelector(ctx, loaders)
         : await selectSessionWithPicker(ctx, loaders.listAll);
-      if (!sessionPath) return;
+      if (!selected) return;
 
-      const targetDir = dirname(resolve(sessionPath));
-      const sdkResumeDir = dirname(targetDir) === loaders.sdkSessionsDir ? targetDir : undefined;
-      const result = await withSdkResumeDir(ctx.sessionManager, sdkResumeDir, () => ctx.switchSession(sessionPath, {
+      const sdkResumeDir = getSdkResumeDir(loaders.sdkSessionsDir, selected, ctx.cwd);
+      const result = await withSdkResumeDir(ctx.sessionManager, sdkResumeDir, () => ctx.switchSession(selected.path, {
         withSession: async (nextCtx) => {
           nextCtx.ui.notify("Resumed session", "info");
         },
