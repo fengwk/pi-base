@@ -1,7 +1,16 @@
 import { lstat, mkdir, readdir, symlink, utimes } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { createAgentSession, SessionManager, SessionSelectorComponent } from "@earendil-works/pi-coding-agent";
+import {
+  createAgentSession,
+  createAgentSessionFromServices,
+  createAgentSessionRuntime,
+  createAgentSessionServices,
+  ModelRuntime,
+  SessionManager,
+  SessionSelectorComponent,
+  type AgentSession,
+} from "@earendil-works/pi-coding-agent";
 import piBaseExtension from "../index.js";
 import { formatResumeAllChoice } from "../src/resume-all.js";
 import { createTempWorkspace, createToolRegistry } from "./helpers.js";
@@ -276,6 +285,99 @@ describe("resume-all command", () => {
       `SDK A — ${rootA} — ${fileA}`,
     ]);
     expect(switched).toEqual([sessionB]);
+  });
+
+  it.each(["in-memory", "persisted"])("keeps SDK history and new writes in the profile after a real %s resume", async (mode) => {
+    await withTempAgentDir(async (defaultAgentDir) => {
+      const agentDir = await createTempWorkspace();
+      const cwd = join(agentDir, "a");
+      const otherCwd = join(agentDir, "b");
+      await Promise.all([mkdir(cwd), mkdir(otherCwd)]);
+      const modelRuntime = await ModelRuntime.create({
+        authPath: join(agentDir, "auth.json"), modelsPath: null, modelsStorePath: join(agentDir, "models-store.json"), allowModelNetwork: false,
+      });
+      const { session: sdkA } = await createAgentSession({ cwd, agentDir, modelRuntime });
+      const { session: sdkB } = await createAgentSession({ cwd: otherCwd, agentDir, modelRuntime });
+      const fileA = appendConversation(sdkA.sessionManager, "SDK A", "offline alpha");
+      const fileB = appendConversation(sdkB.sessionManager, "SDK B", "offline beta");
+      const outgoing = mode === "in-memory" ? SessionManager.inMemory(cwd) : sdkA.sessionManager;
+      const originalDir = outgoing.getCustomSessionDir();
+      sdkA.dispose();
+      sdkB.dispose();
+      const outside = appendConversation(SessionManager.create(otherCwd), "Default profile", "unrelated");
+      const resumedDirs: string[] = [];
+      let rejectSwitch = true;
+      const runtime = await createAgentSessionRuntime(async ({ cwd, agentDir, sessionManager, sessionStartEvent }) => {
+        const services = await createAgentSessionServices({
+          cwd, agentDir, modelRuntime,
+          resourceLoaderOptions: { noExtensions: true, noSkills: true, noContextFiles: true, extensionFactories: [
+            piBaseExtension,
+            (pi) => {
+              pi.on("session_before_switch", (event) => ({ cancel: event.reason === "resume" && rejectSwitch }));
+              pi.on("session_start", (event, ctx) => {
+                if (event.reason === "resume") resumedDirs.push(ctx.sessionManager.getSessionDir());
+              });
+            },
+          ] },
+        });
+        const result = await createAgentSessionFromServices({ services, sessionManager, sessionStartEvent });
+        return { ...result, services, diagnostics: services.diagnostics };
+      }, { cwd, agentDir, sessionManager: outgoing });
+      const seen: string[][] = [];
+      let choose = true;
+      const bind = async (session: AgentSession) => session.bindExtensions({
+        mode: "rpc",
+        uiContext: { ...session.extensionRunner.getUIContext(), select: async (_title, items) => {
+          seen.push([...items]);
+          return choose ? items.find((item) => item.startsWith("SDK B —")) : undefined;
+        } },
+        commandContextActions: {
+          waitForIdle: () => session.waitForIdle(),
+          newSession: (options) => runtime.newSession(options),
+          fork: (entryId, options) => runtime.fork(entryId, options),
+          navigateTree: (entryId, options) => session.navigateTree(entryId, options),
+          switchSession: (path, options) => runtime.switchSession(path, options),
+          reload: () => session.reload(),
+        },
+      });
+      const resume = async () => {
+        const runner = runtime.session.extensionRunner;
+        await runner.getCommand("resume-all")!.handler("", runner.createCommandContext());
+      };
+      runtime.setRebindSession(bind);
+      try {
+        await bind(runtime.session);
+        // Cancellation must leave the outgoing storage policy untouched.
+        await resume();
+        expect(runtime.session.sessionManager).toBe(outgoing);
+        expect(outgoing.getCustomSessionDir()).toBe(originalDir);
+        expect(Object.hasOwn(outgoing, "getCustomSessionDir")).toBe(false);
+
+        rejectSwitch = false;
+        await resume();
+        expect(runtime.session.sessionManager.getSessionFile()).toBe(fileB);
+        expect(outgoing.getCustomSessionDir()).toBe(originalDir);
+        expect(Object.hasOwn(outgoing, "getCustomSessionDir")).toBe(false);
+        expect(resumedDirs).toEqual([dirname(fileB)]);
+        expect(runtime.session.sessionManager.getCustomSessionDir()).toBe(dirname(fileB));
+
+        choose = false;
+        await resume();
+        expect(seen[2]).toHaveLength(2);
+        expect(seen[2]).toEqual(expect.arrayContaining([
+          `SDK A — ${cwd} — ${fileA}`,
+          `SDK B — ${otherCwd} — ${fileB}`,
+        ]));
+        expect(seen[2].join("\n")).not.toContain(defaultAgentDir);
+
+        await runtime.newSession();
+        const newFile = appendConversation(runtime.session.sessionManager, "SDK new", "offline new history");
+        expect(dirname(newFile)).toBe(dirname(fileB));
+        expect(await readdir(dirname(outside))).toEqual([basename(outside)]);
+      } finally {
+        await runtime.dispose();
+      }
+    });
   });
 
   it.each([true, false])("keeps a flat directory isolated (known agentDir: %s)", async (knownAgentDir) => {

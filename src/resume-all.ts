@@ -7,7 +7,8 @@ import {
   type SessionInfo,
 } from "@earendil-works/pi-coding-agent";
 import { lstat, readdir } from "node:fs/promises";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
+import { withSdkResumeDir } from "./pi-session.js";
 import { shortenHomePath } from "./render.js";
 
 type SessionLoader = ConstructorParameters<typeof SessionSelectorComponent>[1];
@@ -66,6 +67,7 @@ function createSessionLoaders(ctx: ExtensionCommandContext, agentDir?: string) {
   const projectDir = getDefaultSessionDirPath(cwd, sessionsDir);
   const sessionDir = storedDir || projectDir;
   const resolvedSessionDir = resolve(sessionDir);
+  const sdkSessionsDir = root !== defaultAgentDir && resolvedSessionDir === projectDir ? sessionsDir : undefined;
   const listCurrent: SessionLoader = async (onProgress, signal) => {
     if (!storedDir && root !== defaultAgentDir) {
       // Do not let a derived SDK path escape its profile through directory symlinks.
@@ -99,7 +101,7 @@ function createSessionLoaders(ctx: ExtensionCommandContext, agentDir?: string) {
     }
     return sortByRecentActivity(sessions);
   };
-  return { listCurrent, listAll };
+  return { listCurrent, listAll, sdkSessionsDir };
 }
 
 async function selectSessionWithPicker(ctx: ExtensionCommandContext, listAllSessions: SessionLoader): Promise<string | undefined> {
@@ -170,11 +172,13 @@ export function registerResumeAllCommand(pi: Pick<ExtensionAPI, "registerCommand
         : await selectSessionWithPicker(ctx, loaders.listAll);
       if (!sessionPath) return;
 
-      const result = await ctx.switchSession(sessionPath, {
+      const targetDir = dirname(resolve(sessionPath));
+      const sdkResumeDir = dirname(targetDir) === loaders.sdkSessionsDir ? targetDir : undefined;
+      const result = await withSdkResumeDir(ctx.sessionManager, sdkResumeDir, () => ctx.switchSession(sessionPath, {
         withSession: async (nextCtx) => {
           nextCtx.ui.notify("Resumed session", "info");
         },
-      });
+      }));
       if (result.cancelled) {
         ctx.ui.notify("Resume cancelled.", "info");
       }
