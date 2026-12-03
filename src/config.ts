@@ -1,6 +1,6 @@
 import { existsSync, readFileSync } from "node:fs";
-import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
+import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import type { LspDiscoveryConfig, LspServerEntry, LspWorkspaceDataConfig, LspWorkspaceDataMode } from "./lsp/discovery.js";
 import { expandHomePath, isHomeShortcutPath } from "./path-utils.js";
 
@@ -12,6 +12,9 @@ export interface PermissionRuleEntry {
 }
 
 export type PermissionConfig = Record<string, PermissionRuleEntry[]>;
+
+/** Exact tool names mapped to the provider/model patterns that allow them. */
+export type ToolModelsConfig = Record<string, string[]>;
 
 export type CollapsedToolResultLinesConfig = number | Record<string, number>;
 export type CollapsedToolResultMaxCharsConfig = number | Record<string, number>;
@@ -70,6 +73,7 @@ export interface SubagentConfig {
 export interface PiBaseSettings {
   lsp?: LspDiscoveryConfig;
   permission?: PermissionConfig;
+  toolModels?: ToolModelsConfig;
   render?: RenderConfig;
   notify?: NotifyConfig;
   yolo?: YoloMode;
@@ -93,7 +97,7 @@ export interface LoadedPiBaseSettings {
 
 function defaultGlobalSettingsPath(): string {
   if (process.env.PI_BASE_GLOBAL_SETTINGS_PATH) return resolve(expandHomePath(process.env.PI_BASE_GLOBAL_SETTINGS_PATH));
-  return join(homedir(), ".pi", "agent", "pi-base.json");
+  return resolve(getAgentDir(), "pi-base.json");
 }
 
 function defaultProjectSettingsPath(cwd: string): string {
@@ -481,6 +485,27 @@ function sanitizeContextCompressionConfig(value: unknown): ContextCompressionCon
   }
   return output;
 }
+
+function sanitizeToolModelsConfig(value: unknown): ToolModelsConfig {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    throw new Error("toolModels must be an object keyed by exact tool name.");
+  }
+  return Object.fromEntries(Object.entries(value).map(([toolName, patterns]) => {
+    if (!/^[^\s*]+$/.test(toolName)) {
+      throw new Error(`toolModels key ${JSON.stringify(toolName)} must be an exact, non-empty tool name.`);
+    }
+    const path = `toolModels.${toolName}`;
+    const normalized = requireStringArray(patterns, path).map((entry, index) => {
+      const pattern = entry.trim();
+      if (!/^[^/\s]+\/\S+$/.test(pattern)) {
+        throw new Error(`${path}[${index}] must use "provider/model" format ("*" is allowed).`);
+      }
+      return pattern;
+    });
+    return [toolName, [...new Set(normalized)]];
+  }));
+}
+
 function sanitizeSettings(value: unknown, scope: "global" | "project", warnRender?: RenderWarningHandler): PiBaseSettings {
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("settings must be a JSON object.");
   const input = value as Record<string, unknown>;
@@ -493,6 +518,7 @@ function sanitizeSettings(value: unknown, scope: "global" | "project", warnRende
     [
       "lsp",
       "permission",
+      "toolModels",
       "render",
       "notify",
       "yolo",
@@ -522,6 +548,7 @@ function sanitizeSettings(value: unknown, scope: "global" | "project", warnRende
   return {
     lsp,
     permission,
+    toolModels: input.toolModels === undefined ? undefined : sanitizeToolModelsConfig(input.toolModels),
     render,
     notify: input.notify === undefined ? undefined : sanitizeNotifyConfig(input.notify),
     yolo: input.yolo === undefined ? undefined : sanitizeYoloMode(input.yolo),
@@ -579,6 +606,7 @@ function normalizeSettingsPaths(settings: PiBaseSettings): PiBaseSettings {
   return {
     ...(settings.lsp ? { lsp: normalizeLspConfigPaths(settings.lsp) } : {}),
     ...(settings.permission ? { permission: settings.permission } : {}),
+    ...(settings.toolModels ? { toolModels: settings.toolModels } : {}),
     ...(settings.render ? { render: settings.render } : {}),
     ...(settings.notify ? { notify: settings.notify } : {}),
     ...(settings.yolo !== undefined ? { yolo: settings.yolo } : {}),
@@ -738,12 +766,14 @@ function loadSettings(cwd: string, warnRender?: RenderWarningHandler): LoadedPiB
   const projectPath = defaultProjectSettingsPath(cwd);
   const globalSettings = readSettingsFile(globalPath, "global", warnRender);
   const projectSettings = readSettingsFile(projectPath, "project", warnRender);
+  const toolModels = { ...globalSettings.toolModels, ...projectSettings.toolModels };
   return {
     globalPath,
     projectPath,
     settings: {
       lsp: mergeLsp(globalSettings.lsp, projectSettings.lsp),
       permission: mergePermission(globalSettings.permission, projectSettings.permission),
+      toolModels: Object.keys(toolModels).length > 0 ? toolModels : undefined,
       render: mergeRender(globalSettings.render, projectSettings.render),
       notify: mergeNotify(globalSettings.notify, projectSettings.notify),
       yolo: mergeYolo(globalSettings.yolo, projectSettings.yolo),

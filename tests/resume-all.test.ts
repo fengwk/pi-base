@@ -104,12 +104,14 @@ describe("resume-all command", () => {
 
             const selector = component as SessionSelectorComponent;
             const selectorState = selector as unknown as { scope?: string; sortMode?: string };
+            // The session loader can publish either project first while scanning.
             await waitFor(() => {
               renderedLines = selector.render(160);
               return (
                 selectorState.scope === "all" &&
                 selectorState.sortMode === "recent" &&
                 renderedLines.some((line) => line.includes("Resume Session (All)")) &&
+                renderedLines.some((line) => line.includes("Current project")) &&
                 renderedLines.some((line) => line.includes("Other project"))
               );
             });

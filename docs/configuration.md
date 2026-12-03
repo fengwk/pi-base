@@ -10,10 +10,10 @@ See [`examples/pi-base.json`](../examples/pi-base.json) for a complete example.
 
 | Scope | Path |
 |-------|------|
-| Global | `~/.pi/agent/pi-base.json` |
+| Global | `pi-base.json` in Pi's configuration directory, `~/.pi/agent/pi-base.json` by default |
 | Project | Nearest `<repo>/.pi/pi-base.json` found by searching upward from cwd |
 
-The `PI_BASE_GLOBAL_SETTINGS_PATH` environment variable overrides the global configuration path.
+The global path follows Pi's `--agent-dir` (Pi 1.7+) or `PI_CODING_AGENT_DIR`. If your custom directory previously relied on `~/.pi/agent/pi-base.json`, copy the file into that directory or set `PI_BASE_GLOBAL_SETTINGS_PATH` to keep sharing the original. For terminal session resume, prefer placing the file in the custom directory: the resume command preserves `--agent-dir` but does not replay temporary environment variables.
 
 Configuration is cached in-process per cwd. Run `/reload` after modifying it. The `globalAgentsFile` setting and its contents are read separately at the start of each run.
 
@@ -25,6 +25,7 @@ Configuration must be a JSON object. Only the following top-level keys are allow
 
 - `lsp`
 - `permission`
+- `toolModels`
 - `render`
 - `notify`
 - `yolo`
@@ -45,6 +46,7 @@ Project configuration and global configuration are merged field by field:
 |-------|------|
 | `lsp.servers` | When the project declares `servers`, the global server map is replaced entirely |
 | `permission` | Rule arrays are merged per tool, with project rules appended after global rules |
+| `toolModels` | For each tool named in the project config, the project allowlist replaces the global allowlist |
 | `render` | Defaults and per-tool mappings are merged |
 | `notify` | Shallow merge; project fields override global fields |
 | `yolo` | Project value overrides |
@@ -61,7 +63,7 @@ Project configuration and global configuration are merged field by field:
 
 By default, pi-base adds `~/.agents/AGENTS.md` as the global file in `<project_context>` for both the main session and subagents. It replaces the context file from Pi's agent directory; Pi still discovers project and ancestor context files as before. If the default file is missing, no global file is added. There is no fallback to `~/.pi/agent/AGENTS.md`.
 
-To choose another file, add the following to the global `~/.pi/agent/pi-base.json`:
+To choose another file, set it in the active profile's global `pi-base.json`:
 
 ```json
 {
@@ -70,6 +72,23 @@ To choose another file, add the following to the global `~/.pi/agent/pi-base.jso
 ```
 
 Use an absolute path or a path starting with `~/`, `$HOME/`, or `${HOME}/`. Use `null` to skip global instructions without disabling project instructions. The CLI's `--no-context-files` and the SDK's `DefaultResourceLoader({ noContextFiles: true })` both skip global and project instructions, including in subagents. pi-base uses the session's actual agent directory to identify the original global file. An SDK host with a custom resource loader can pass `contextFilePolicy: { agentDir, noContextFiles }` as a pi-base extension option. Without that policy, pi-base leaves the custom loader's context unchanged.
+
+## `toolModels`
+
+```json
+{
+  "toolModels": {
+    "web_search": ["xai/grok-4.7", "google/gemini-4-*"],
+    "url_context": []
+  }
+}
+```
+
+Keys are exact names of tools registered with Pi. An omitted tool keeps its normal behavior. An empty list disables that tool for every model. Patterns match the active model's full `provider/model` identifier, case-sensitively; `*` matches zero or more characters.
+
+Pi-base adds matching registered `direct` and `model-only` tools without requiring them in Agent `tools:` lists. It hides them and blocks calls on nonmatching models even if an Agent lists them or YOLO mode is on. The policy also applies after `/model` and in subagent sessions.
+
+This does not install a tool, check provider capability, activate unloaded `codemode`/`deferred` tools, or bypass permission rules. Runtime-owned tools such as `task` and Goal tools can be restricted by the model rules, but still require their normal activation conditions.
 
 ## `lsp`
 

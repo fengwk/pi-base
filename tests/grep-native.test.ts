@@ -433,6 +433,16 @@ if (args.includes("--pcre2")) {
     expect(getText(terminal)).toBe("terminal.txt:2: last");
   });
 
+  it("matches explicit CR only when the searched text retains it", async () => {
+    // Grep passes the same pattern to rg for both files; only the mixed file needs newline normalization.
+    const root = await createTempWorkspace();
+    fakeToolState.rgPath = "rg";
+    await writeFile(join(root, "crlf.txt"), "one\r\ntwo\r\n");
+    await writeFile(join(root, "mixed.txt"), "one\r\ntwo\rthree\n");
+    const result = await executeGrep("grep-explicit-cr", { path: ".", pattern: "one\\r" }, undefined, undefined, { cwd: root });
+    expect(getText(result)).toBe("crlf.txt:1: one");
+  });
+
   it("returns matches when rg stops reading normalized text at its limit", async () => {
     // More decoded input than a pipe buffer remains when rg exits on the second match.
     const root = await createTempWorkspace();

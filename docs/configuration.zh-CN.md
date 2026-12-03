@@ -10,10 +10,10 @@
 
 | 作用域 | 路径 |
 |--------|------|
-| 全局 | `~/.pi/agent/pi-base.json` |
+| 全局 | Pi 配置目录下的 `pi-base.json`，默认为 `~/.pi/agent/pi-base.json` |
 | 项目 | 从 cwd 向上查找最近的 `<repo>/.pi/pi-base.json` |
 
-环境变量 `PI_BASE_GLOBAL_SETTINGS_PATH` 可覆盖全局配置路径。
+全局路径跟随 Pi 的 `--agent-dir`（Pi 1.7 起）或 `PI_CODING_AGENT_DIR`。若自定义目录以前依赖 `~/.pi/agent/pi-base.json`，请将该文件复制到自定义目录，或设置 `PI_BASE_GLOBAL_SETTINGS_PATH` 显式共享原文件。使用终端自动恢复时，优先将文件放在自定义目录中：恢复命令会保留 `--agent-dir`，但不会重放临时环境变量。
 
 配置按 cwd 缓存在进程内。修改后执行 `/reload`。`globalAgentsFile` 设置和对应的文件内容在每轮用户请求开始时单独读取。
 
@@ -25,6 +25,7 @@
 
 - `lsp`
 - `permission`
+- `toolModels`
 - `render`
 - `notify`
 - `yolo`
@@ -45,6 +46,7 @@
 |------|------|
 | `lsp.servers` | 项目声明 `servers` 时整体替换全局 server map |
 | `permission` | 按 tool 合并规则数组，项目规则追加在全局规则之后 |
+| `toolModels` | 对项目配置中列出的每个工具，项目白名单整体替换全局白名单 |
 | `render` | 合并默认值和逐工具映射 |
 | `notify` | 浅合并，项目字段覆盖全局字段 |
 | `yolo` | 项目值覆盖 |
@@ -61,7 +63,7 @@
 
 pi-base 默认在主会话和子 Agent 的 `<project_context>` 中加入 `~/.agents/AGENTS.md`，替代 Pi 从 Agent 配置目录加载的全局规则。项目及其上级目录的上下文文件仍由 Pi 按原规则查找。默认文件不存在时跳过全局规则，不回退到 `~/.pi/agent/AGENTS.md`。
 
-要改用其他文件，在全局 `~/.pi/agent/pi-base.json` 中配置：
+要改用其他文件，在当前 Pi profile 的全局 `pi-base.json` 中配置：
 
 ```json
 {
@@ -70,6 +72,23 @@ pi-base 默认在主会话和子 Agent 的 `<project_context>` 中加入 `~/.age
 ```
 
 支持绝对路径和 `~/`、`$HOME/` 或 `${HOME}/` 开头的路径。设为 `null` 只禁用全局规则，不影响项目规则。命令行 `--no-context-files` 和 SDK 的 `DefaultResourceLoader({ noContextFiles: true })` 都会跳过全局和项目规则，子 Agent 也遵循该设置。pi-base 按当前会话实际使用的 Agent 目录识别旧全局文件。使用自定义 resource loader 的 SDK 宿主可以通过 pi-base 扩展选项传入 `contextFilePolicy: { agentDir, noContextFiles }`；未提供时，pi-base 保留该 loader 的上下文，不自行注入全局规则。
+
+## `toolModels`
+
+```json
+{
+  "toolModels": {
+    "web_search": ["xai/grok-4.7", "google/gemini-4-*"],
+    "url_context": []
+  }
+}
+```
+
+键是 Pi 中注册的工具名，必须精确匹配。未列出的工具不受影响，空数组对所有模型禁用该工具。数组中的模式按大小写匹配当前模型的完整 `provider/model` 标识；`*` 匹配零个或多个字符。
+
+模型匹配时，pi-base 会直接添加已注册的 `direct` 和 `model-only` 工具，无需在 Agent 的 `tools:` 里重复填写。不匹配时，工具不会显示，且即使已列在 `tools:` 或开启 YOLO 模式也不能调用。切换模型和 Subagent 会话同样适用。
+
+这项配置不会安装工具、探测服务商是否支持、自动加载 `codemode` 或 `deferred` 工具，也不绕过权限规则。`task` 和 Goal 等由 runtime 管理的工具仍有自己的启用条件，模型规则只能进一步限制它们。
 
 ## `lsp`
 

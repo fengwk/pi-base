@@ -12,6 +12,7 @@ import { createAssistantMessageEventStream, getCurrentSystemMessage, type Assist
 import { Type } from "typebox";
 import piBaseExtension from "../index.js";
 import { AGENT_STATE_ENTRY } from "../src/agent-support.js";
+import type { ToolModelsConfig } from "../src/config.js";
 import { loadRuntimePiBaseSettings, reloadRuntimePiBaseSettings } from "../src/runtime-settings.js";
 import manifest from "../package.json";
 
@@ -85,6 +86,8 @@ afterEach(async () => {
 async function setup(options: {
   initialAgent?: string;
   permissionDeny?: boolean;
+  toolModels?: ToolModelsConfig;
+  invalidProjectPermission?: boolean;
   changeToolLoadout?: "default" | "override" | "force";
 } = {}) {
   expect(VERSION).toBe(manifest.devDependencies["@earendil-works/pi-coding-agent"]);
@@ -99,7 +102,12 @@ async function setup(options: {
     yolo: false,
     notify: { agentEnd: false, permissionAsked: false },
     ...(options.permissionDeny ? { permission: { [nativeTool]: "deny" } } : {}),
+    toolModels: options.toolModels,
   }));
+  if (options.invalidProjectPermission) {
+    await mkdir(join(cwd, ".pi"));
+    await writeFile(join(cwd, ".pi", "pi-base.json"), JSON.stringify({ permission: { [nativeTool]: "invalid" } }));
+  }
   for (const [name, tools] of [
     ["allowed", [nativeTool, nestedTool]],
     ["empty", []],
@@ -231,7 +239,7 @@ async function setup(options: {
   await resourceLoader.reload();
   expect(resourceLoader.getExtensions().errors).toEqual([]);
   const manager = SessionManager.inMemory(cwd);
-  manager.appendCustomEntry(AGENT_STATE_ENTRY, { name: options.initialAgent ?? "allowed" });
+  if (!options.invalidProjectPermission) manager.appendCustomEntry(AGENT_STATE_ENTRY, { name: options.initialAgent ?? "allowed" });
   const result = await createAgentSession({
     cwd, agentDir, settingsManager, resourceLoader, modelRuntime: runtime,
     model: runtime.getModel("policy-fixture", "fake")!, sessionManager: manager,
@@ -263,6 +271,36 @@ describe("native MCP with the real pi-base agent and permission policy", () => {
     }
     expect(await serverCalls()).toEqual(["first"]);
     expect(extensionErrors).toEqual([]);
+  });
+
+  it("uses the upstream model tool policy in the request with the bundled prompt", async () => {
+    // An empty Agent allowlist cannot explain the MCP declaration: only toolModels can add it.
+    const { requests, extensionErrors } = await setup({ initialAgent: "empty", toolModels: {
+      [nativeTool]: ["policy-fixture/fake"], [nestedTool]: ["other/*"],
+    } });
+    await session!.prompt("direct:allowed-by-model");
+    const first = requests[0];
+    expect(getCurrentSystemMessage(first.messages)?.sections?.preamble).toBe("Local policy integration agent.");
+    expect(toolDeclarations(first).map((tool) => tool.name)).toEqual([nativeTool]);
+    expect(latestToolResult().isError).toBe(false);
+    expect(await serverCalls()).toEqual(["allowed-by-model"]);
+    expect(extensionErrors).toEqual([]);
+  });
+
+  it("keeps the bundled preamble when strict settings validation blocks tool calls", async () => {
+    // The host catches start-hook errors and can still call the model. A broken project
+    // permission must neither allow the tool nor restore Pi's native prompt in that request.
+    const { requests, extensionErrors } = await setup({ invalidProjectPermission: true });
+    await session!.prompt("direct:invalid-permission");
+    const sections = getCurrentSystemMessage(requests[0].messages)?.sections;
+    expect(sections?.preamble).toBe("You are a coding assistant. Help the user work with code and verify the results.");
+    expect(sections).not.toHaveProperty("docs");
+    const permissionError = expect.stringContaining(`permission.${nativeTool}`);
+    expect(extensionErrors).toContainEqual(expect.objectContaining({ event: "before_agent_start", error: permissionError }));
+    expect(latestToolResult()).toMatchObject({
+      isError: true, content: [{ type: "text", text: permissionError }],
+    });
+    expect(await serverCalls()).toEqual([]);
   });
 
   it.each(["default", "override", "force"] as const)("projects dynamic tool guidance through a loadout switch (%s)", async (mode) => {
