@@ -2,14 +2,18 @@ import { constants as osConstants } from "node:os";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createGracefulBashOperations } from "../src/bash-operations.js";
 
-const shellConfigState = vi.hoisted(() => ({
-  override: undefined as { shell: string; args: string[]; commandTransport?: "stdin" } | undefined,
+const { shellConfigState, commandEnvVar } = vi.hoisted(() => ({
+  shellConfigState: {
+    override: undefined as { shell: string; args: string[]; commandTransport?: "stdin" | "env" } | undefined,
+  },
+  commandEnvVar: "PI_BASE_TEST_SHELL_COMMAND",
 }));
 
 vi.mock("@earendil-works/pi-coding-agent", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@earendil-works/pi-coding-agent")>();
   return {
     ...actual,
+    SHELL_COMMAND_ENV_VAR: commandEnvVar,
     getShellConfig: (shellPath?: string) => shellConfigState.override ?? actual.getShellConfig(shellPath),
   };
 });
@@ -119,5 +123,37 @@ describe("createGracefulBashOperations", () => {
 
     expect(result.exitCode).toBe(0);
     expect(Buffer.concat(chunks).toString("utf8")).toBe("stdin-transport");
+  });
+
+  it("passes commands only through the host-selected environment variable in env mode", async () => {
+    // Probe the actual child boundary without requiring a Windows Bash installation.
+    // The payload exceeds the native Windows Bash argv limit and must arrive literally.
+    const probe = `process.stdout.write(JSON.stringify({
+      argc: process.argv.length - 1,
+      firstArg: process.argv[1],
+      command: process.env[${JSON.stringify(commandEnvVar)}],
+      caller: process.env.PI_BASE_TEST_CALLER,
+    }))`;
+    shellConfigState.override = {
+      shell: process.execPath,
+      args: ["-e", probe, "--", "runner-arg"],
+      commandTransport: "env",
+    };
+    const command = "printf '%s\\n' \"$HOME\" 'literal `text`'\n".repeat(288);
+    const env = Object.freeze({ ...process.env, [commandEnvVar]: "stale", PI_BASE_TEST_CALLER: "preserved" });
+    const chunks: Buffer[] = [];
+
+    const result = await createGracefulBashOperations().exec(command, process.cwd(), {
+      onData: (chunk) => chunks.push(chunk),
+      timeout: 2,
+      env,
+    });
+
+    expect(result.exitCode).toBe(0);
+    const output = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+    expect(output.argc).toBe(1);
+    expect(output.firstArg).toBe("runner-arg");
+    expect(output.command).toBe(command);
+    expect(output.caller).toBe("preserved");
   });
 });

@@ -52,7 +52,7 @@ On Linux/macOS, when `$SHELL` is Bash or Zsh, the renderer builds host shell opt
 
 Windows uses the platform default shell configuration.
 
-How the command is passed is determined by the shell configuration returned by `getShellConfig`, which may use argv or stdin transport; the local operations support both.
+The local operations follow the command transport selected by `getShellConfig`: argv (the default), stdin, or env. Pi 1.8 uses env transport for native Windows Bash: the command is passed in Pi's designated environment variable rather than appended to the shell's arguments.
 
 ## Child processes
 
