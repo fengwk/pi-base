@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { mkdir, readFile, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import iconv from "iconv-lite";
@@ -401,6 +402,168 @@ setInterval(() => {}, 1000);
 
     expect(getText(directory)).toContain("bad-cr.txt:2: second");
     expect(getText(single)).toContain("bad-cr.txt:2: second");
+  });
+
+  it.each([false, true])("searches UTF-8 lone CR on read's line boundaries (fallback=%s)", async (fallback) => {
+    // Mixed endings and a terminal CR exercise anchors and multiline offsets without an encoding declaration.
+    const root = await createTempWorkspace();
+    fakeToolState.rgPath = "rg";
+    if (fallback) {
+      const wrapper = join(root, "rg");
+      await writeFile(wrapper, `#!/usr/bin/env node
+const args = process.argv.slice(2);
+if (args.includes("--pcre2")) {
+  console.error("PCRE2 is not available in this build of ripgrep");
+  process.exitCode = 2;
+} else {
+  process.exitCode = require("node:child_process").spawnSync("rg", args, { stdio: "inherit" }).status;
+}
+`, { mode: 0o755 });
+      fakeToolState.rgPath = wrapper;
+    }
+    await writeFile(join(root, "mixed.txt"), "first\r\nsecond\rthird\nfourth\r");
+    await writeFile(join(root, "terminal.txt"), "first\nlast\r");
+    for (const path of [".", "mixed.txt"]) {
+      const anchored = await executeGrep("grep-cr-anchors", { path, pattern: "^third$" }, undefined, undefined, { cwd: root });
+      expect(getText(anchored)).toBe("mixed.txt:3: third");
+      const multiline = await executeGrep("grep-cr-block", { path, pattern: "^second\\nthird$", multiline: true }, undefined, undefined, { cwd: root });
+      expect(getText(multiline)).toBe("mixed.txt:2: second\nmixed.txt:3: third");
+    }
+    const terminal = await executeGrep("grep-cr-terminal", { path: ".", pattern: "^last$" }, undefined, undefined, { cwd: root });
+    expect(getText(terminal)).toBe("terminal.txt:2: last");
+  });
+
+  it("returns matches when rg stops reading normalized text at its limit", async () => {
+    // More decoded input than a pipe buffer remains when rg exits on the second match.
+    const root = await createTempWorkspace();
+    fakeToolState.rgPath = "rg";
+    await writeFile(join(root, "large-cr.txt"), "alpha\rbeta\r".repeat(50_000));
+    const result = await executeGrep("grep-early-close", { path: "large-cr.txt", pattern: "^alpha$", limit: 1 }, undefined, undefined, { cwd: root });
+    expect(getText(result).split("\n")[0]).toBe("large-cr.txt:1: alpha");
+    expect(result.details?.matchLimitReached).toBe(1);
+  });
+
+  it.each([true, false])("honors .gitignore in matches and the encoding pre-pass (git=%s)", async (git) => {
+    // The ignored invalid declaration would otherwise leak via Not searched even if raw matches were filtered.
+    const root = await createTempWorkspace();
+    fakeToolState.rgPath = "rg";
+    if (git) execFileSync("git", ["init", "--quiet", root]);
+    await mkdir(join(root, "src", "nested"), { recursive: true });
+    await writeFile(join(root, ".gitignore"), "ignored.py\nignored-codec.py\n");
+    await writeFile(join(root, "src", "ignored.py"), "needle\n");
+    await writeFile(join(root, "src", "ignored-codec.py"), "# coding: x-unknown\n");
+    await writeFile(join(root, "src", "nested", "keep.py"), "needle\n");
+    await writeFile(join(root, "outside.py"), "needle\n");
+    for (const [include, expected] of [
+      ["*.py", ["outside.py:1: needle", "src/nested/keep.py:1: needle"]],
+      ["./src/**/*.py", ["src/nested/keep.py:1: needle"]],
+      ["!./src/**/*.py", ["outside.py:1: needle"]],
+    ] as const) {
+      const result = await executeGrep("grep-ignore", { path: ".", pattern: "needle", include }, undefined, undefined, { cwd: root });
+      expect(getText(result).split("\n").sort()).toEqual(expected);
+    }
+  });
+
+  it("does not inherit an external .gitignore across a nested Git root", async () => {
+    // Both the ignore-aware listing and the native walk must stop at the nested repository.
+    const root = await createTempWorkspace();
+    fakeToolState.rgPath = "rg";
+    const repo = join(root, "repo");
+    execFileSync("git", ["init", "--quiet", repo]);
+    await mkdir(join(repo, "src"));
+    await writeFile(join(root, ".gitignore"), "outer.txt\n");
+    await writeFile(join(repo, ".gitignore"), "inner.txt\n");
+    for (const name of ["outer.txt", "inner.txt"]) await writeFile(join(repo, "src", name), "needle\n");
+    for (const include of [undefined, "src/*.txt"]) {
+      const result = await executeGrep("grep-nested-repo", { path: ".", pattern: "needle", include }, undefined, undefined, { cwd: repo });
+      expect(getText(result)).toBe("src/outer.txt:1: needle");
+    }
+  });
+
+  it("passes only the selected files to either content scan for a path include", async () => {
+    // Simulate an unreadable file even when tests run as root, writing a log so an
+    // ignored pre-pass error or merely suppressing stderr cannot satisfy the test.
+    const root = await createTempWorkspace();
+    const wrapper = join(root, "rg");
+    const log = join(root, "calls.log");
+    await mkdir(join(root, "src"));
+    await writeFile(join(root, "src", "kept.txt"), "needle\n");
+    await writeFile(join(root, "blocked.txt"), "needle\n");
+    await writeFile(wrapper, `#!/usr/bin/env node
+const args = process.argv.slice(2);
+if (!args.includes("--files") && args.at(-1) !== "-") {
+  const files = args.slice(args.indexOf("--") + 2);
+  require("node:fs").appendFileSync(${JSON.stringify(log)}, JSON.stringify(files) + "\\n");
+  if (files.some((file) => file === "." || file.endsWith("blocked.txt"))) {
+    console.error("blocked.txt: Permission denied");
+    process.exit(2);
+  }
+}
+process.exitCode = require("node:child_process").spawnSync("rg", args, { stdio: "inherit" }).status;
+`, { mode: 0o755 });
+    fakeToolState.rgPath = wrapper;
+    const run = (include: string, pattern = "needle") => executeGrep("grep-narrow", { path: ".", pattern, include }, undefined, undefined, { cwd: root });
+    expect(getText(await run("src/*.txt"))).toBe("src/kept.txt:1: needle");
+    const calls = await readFile(log, "utf8");
+    expect(calls.trim().split("\n").map((line) => JSON.parse(line))).toEqual([
+      [join(root, "src", "kept.txt")], [join(root, "src", "kept.txt")],
+    ]);
+    expect(getText(await run("missing/*.txt"))).toBe("No matches found");
+    const invalid = await run("missing/*.txt", "[");
+    expect(invalid.isError).toBe(true);
+    expect(getText(invalid)).toContain("regex parse error");
+    expect(await readFile(log, "utf8")).toBe(calls);
+    const blocked = await run("./{blocked,missing}.txt");
+    expect(blocked.isError).toBe(true);
+    expect(getText(blocked)).toContain("Permission denied");
+  });
+
+  it.skipIf(process.platform !== "linux")("searches selected byte filenames that cannot be passed in rg arguments", async () => {
+    // A plain UTF-8 file with a non-UTF-8 name must not disappear from a path include.
+    const root = await createTempWorkspace();
+    fakeToolState.rgPath = "rg";
+    await mkdir(join(root, "src"));
+    const file = Buffer.concat([Buffer.from(join(root, "src", "byte-")), Buffer.from([0xff]), Buffer.from(".txt")]);
+    await writeFile(file, "first\nneedle\n");
+    const result = await executeGrep("grep-byte-path", { path: ".", pattern: "needle", include: "src/*.txt" }, undefined, undefined, { cwd: root });
+    expect(getText(result)).toBe("src/byte-�.txt:2: needle");
+  });
+
+  it.each(["x-unknown", "gbk"])("counts only final matches at a low limit (%s)", async (encoding) => {
+    // A deterministic raw prefix exhausts limit=1 before reaching the ordinary file.
+    // The first file is rejected or searched again on decoded text with no matching lines.
+    const root = await createTempWorkspace();
+    const rgPath = join(root, "rg");
+    // 0x81 0x40 is one GBK character; only the raw search sees the ASCII @.
+    await writeFile(join(root, "legacy.py"), Buffer.concat([
+      Buffer.from(`# coding: ${encoding}\n`), Buffer.from([0x81, 0x40, 10, 0x81, 0x40, 10]),
+    ]));
+    await writeFile(join(root, "ordinary.txt"), "needle\noverflow\n");
+    await writeFile(rgPath, `#!/usr/bin/env node
+const args = process.argv.slice(2);
+if (args.includes("--files-with-matches")) {
+  process.stdout.write("./legacy.py" + String.fromCharCode(0));
+} else if (args.at(-1) === ".") {
+  const emit = (file, line, text) => console.log(JSON.stringify({ type: "match", data: {
+    path: { text: file }, lines: { text: text + "\\n" }, line_number: line,
+  } }));
+  emit("./legacy.py", 2, "�@");
+  emit("./legacy.py", 3, "�@");
+  emit("./ordinary.txt", 1, "needle");
+  if (args.includes("@|needle|overflow")) emit("./ordinary.txt", 2, "overflow");
+} else {
+  process.exitCode = require("node:child_process").spawnSync("rg", args, { stdio: "inherit" }).status;
+}
+`, { mode: 0o755 });
+    fakeToolState.rgPath = rgPath;
+    for (const overflow of [false, true]) {
+      const result = await executeGrep("grep-final-limit", {
+        path: ".", pattern: overflow ? "@|needle|overflow" : "@|needle", limit: 1,
+      }, undefined, undefined, { cwd: root });
+      expect(getText(result).split("\n")[0]).toBe("ordinary.txt:1: needle");
+      expect(result.details?.matchLimitReached).toBe(overflow ? 1 : undefined);
+      expect(getText(result).includes("Not searched:")).toBe(encoding === "x-unknown");
+    }
   });
 
   it("matches UTF-8 and UTF-16 byte order mark files with read's line numbers", async () => {

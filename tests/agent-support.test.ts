@@ -22,6 +22,7 @@ const BASE_TOOL_NAMES = [
   "lsp_java_decompile",
 ] as const;
 const DEFAULT_AGENT_TOOL_NAMES = [...BASE_TOOL_NAMES, CREATE_GOAL_TOOL_NAME];
+const BUILT_IN_PREAMBLE = "You are a coding assistant. Help the user work with code and verify the results.";
 
 function makeSkill(name: string, description: string, options?: { disableModelInvocation?: boolean }): Skill {
   return {
@@ -225,7 +226,7 @@ You are the planner.
       expect(plannerPrompt.systemPrompt).toContain("<name>spec</name>");
       expect(plannerPrompt.systemPrompt).not.toContain("<name>other</name>");
       // Intent: a read-only agent sees its own tool guidance, not instructions for unavailable tools.
-      const plannerGuide = plannerPrompt.systemPromptOptions.sections.pi_base_tools;
+      const plannerGuide = buildSystemPromptSections(plannerPrompt.systemPromptOptions).tools;
       expect(plannerGuide).toContain("Use the `read` tool");
       expect(plannerGuide).toContain("Use the `grep` tool");
       expect(plannerGuide).not.toMatch(/`(?:find|edit|write)`/);
@@ -1010,7 +1011,7 @@ Locked prompt.
       expect(rebuiltPrompt.systemPrompt).not.toContain("<name>spec</name>");
       expect(rebuiltPrompt.systemPrompt).not.toContain("<name>other</name>");
       expect(rebuiltPrompt.systemPrompt).not.toContain("The following skills provide specialized instructions for specific tasks.");
-      expect(rebuiltPrompt.systemPrompt).not.toContain("<pi_base_tools>");
+      expect(rebuiltPrompt.systemPrompt).not.toContain("<tools>");
     } finally {
       if (previousAgentDir === undefined) {
         delete process.env.PI_CODING_AGENT_DIR;
@@ -1848,8 +1849,8 @@ skills:
     }
   });
 
-  it("filters native default prompt skills while retaining cwd with spaces exactly once", async () => {
-    // Intent: without a custom prompt, upstream builds the default preamble and skill section.
+  it("filters skills with the built-in preamble while retaining cwd with spaces exactly once", async () => {
+    // Intent: taking over the preamble must keep the filtered skill section and cwd.
     const root = await createTempWorkspace();
     const spacedCwd = join(root, "project with spaces");
     const agentDir = await createTempWorkspace();
@@ -1886,7 +1887,7 @@ skills:
         { cwd: spacedCwd },
       );
 
-      expect(buildSystemPromptSections(result.systemPromptOptions).preamble).toBe(buildSystemPromptSections(rawOptions).preamble);
+      expect(buildSystemPromptSections(result.systemPromptOptions).preamble).toBe(BUILT_IN_PREAMBLE);
       expect(result.systemPrompt).toContain("<name>spec</name>");
       expect(result.systemPrompt).not.toContain("<name>other</name>");
       expect((result.systemPrompt.match(/The following skills provide specialized instructions/g) ?? [])).toHaveLength(1);
@@ -1903,9 +1904,9 @@ skills:
     }
   });
 
-  it("filters native skills while retaining tool metadata, custom sections and addendum", async () => {
-    // Intent: options mutation lets upstream rebuild dependent sections without losing
-    // unrelated extension metadata or forcing a full prompt replacement.
+  it("keeps explicit guidelines but omits native tool summaries and generic rules", async () => {
+    // Intent: replacing the defaults must not drop contributed rules, expose hidden-tool rules,
+    // or discard unrelated sections.
     const root = await createTempWorkspace();
     const agentDir = await createTempWorkspace();
     const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
@@ -1929,11 +1930,12 @@ skills:
       const otherSkill = makeSkill("other", "Other workflow");
       const rawOptions = {
         cwd: root,
-        selectedTools: ["read"],
+        selectedTools: ["read", "bash"],
+        hiddenTools: ["bash"],
         skills: [specSkill, otherSkill],
         toolSnippets: { read: "Read a file" },
-        toolGuidelines: { read: ["Keep reads targeted."] },
-        promptGuidelines: ["Keep project conventions."],
+        toolGuidelines: { read: ["Keep reads targeted."], bash: ["Hidden command guidelines."] },
+        promptGuidelines: ["  Keep reads targeted.  ", " ", "Keep project conventions."],
         appendSystemPrompt: "Configured appendix.",
         sections: { project_rules: "Keep custom sections.", addendum: "Extension appendix." },
       };
@@ -1948,10 +1950,10 @@ skills:
       );
 
       const sections = buildSystemPromptSections(result.systemPromptOptions);
-      expect(sections.preamble).toBe(buildSystemPromptSections(rawOptions).preamble);
-      expect(sections.tools).toContain("- read: Read a file");
-      expect(sections.rules).toContain("- Keep reads targeted.");
-      expect(sections.rules).toContain("- Keep project conventions.");
+      expect(sections.preamble).toBe(BUILT_IN_PREAMBLE);
+      expect(sections.tools).toContain("Use the `read` tool");
+      expect(sections.tools).not.toContain("- read: Read a file");
+      expect(sections.rules).toBe("<rules>\n- Keep reads targeted.\n- Keep project conventions.\n</rules>");
       expect(sections.addendum).toBe("<addendum>\nExtension appendix.\n</addendum>");
       expect(result.systemPromptOptions.appendSystemPrompt).toBe("Configured appendix.");
       expect(result.systemPromptOptions.toolSnippets).toEqual(rawOptions.toolSnippets);
@@ -1998,7 +2000,7 @@ skills:
         { cwd: root },
       );
 
-      expect(buildSystemPromptSections(result.systemPromptOptions).preamble).toBe(buildSystemPromptSections(rawOptions).preamble);
+      expect(buildSystemPromptSections(result.systemPromptOptions).preamble).toBe(BUILT_IN_PREAMBLE);
       expect(result.systemPromptOptions.skills).toEqual([]);
       expect(result.systemPrompt).not.toContain("<skills>");
       expect(result.systemPrompt).not.toContain("<available_skills>");
@@ -2139,8 +2141,8 @@ skills:
   it.each(["default", "custom", "empty", "locked"])(
     "preserves preceding and following extension sections across %s agent turns",
     async (agentName) => {
-      // Intent: all Agent prompt modes share Pi's mutable options. Earlier and later extensions
-      // retain their sections (including env), and fresh turns must not retain a prior Agent's policy.
+      // Intent: each Agent mode replaces the default template without losing other extensions'
+      // sections or retaining the previous Agent's settings in a fresh run.
       const root = await createTempWorkspace();
       const agentDir = await createTempWorkspace();
       const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
@@ -2161,11 +2163,11 @@ skills:
           expect(event.systemPrompt).toBe(ctx.getSystemPrompt());
           expect(event.systemPrompt).toContain("<before_extension>\nEarlier extension.\n</before_extension>");
         });
-        registerAgentSupport(registry.pi as never, { baseToolGuide: () => "Pi-base tool guide." });
+        registerAgentSupport(registry.pi as never, { baseToolGuide: () => "Tool usage guide." });
         registry.pi.on("before_agent_start", (event: any, ctx: any) => {
           expect(event.systemPromptOptions).toBe(sharedOptions);
           expect(event.systemPromptOptions.forceSystemPrompt).toBeUndefined();
-          expect(event.systemPrompt).toContain("<pi_base_tools>\nPi-base tool guide.\n</pi_base_tools>");
+          expect(event.systemPrompt).toContain("<tools>\nTool usage guide.\n</tools>");
           expect(event.systemPrompt).toBe(ctx.getSystemPrompt());
           event.systemPromptOptions.sections.after_extension = "Later extension.";
           expect(event.systemPrompt).toContain("<after_extension>\nLater extension.\n</after_extension>");
@@ -2173,8 +2175,8 @@ skills:
 
         const spec = makeSkill("spec", "Visible spec");
         const other = makeSkill("other", "Other skill");
-        // Test both native default preamble and SYSTEM.md-style custom preamble inheritance.
-        for (const customPrompt of [undefined, "Pi-loaded preamble.", ""]) {
+        // Inherit a configured preamble when present; defaults and blank inputs use the bundled one.
+        for (const customPrompt of [undefined, "Configured preamble.", ""]) {
           const rawOptions = {
             cwd: root,
             customPrompt,
@@ -2193,9 +2195,10 @@ skills:
           });
           const finalOptions = result.systemPromptOptions;
           const sections = buildSystemPromptSections(finalOptions);
-          const expectedCustom = agentName === "custom" ? "Agent-owned preamble." : customPrompt;
+          const inheritedPrompt = customPrompt || BUILT_IN_PREAMBLE;
+          const expectedCustom = agentName === "custom" ? "Agent-owned preamble." : inheritedPrompt;
           expect(finalOptions.customPrompt).toBe(expectedCustom);
-          expect(sections.preamble).toBe(buildSystemPromptSections({ ...rawOptions, customPrompt: expectedCustom }).preamble);
+          expect(sections.preamble).toBe(expectedCustom);
           expect(finalOptions.selectedTools).toEqual(agentName === "locked" ? ["read"] : ["bash"]);
           expect(finalOptions.skills).toEqual(agentName === "locked" ? [spec] : [spec, other]);
           expect(sections.skills).toContain(agentName === "locked" ? "Use the read tool" : "Use bash");
@@ -2204,7 +2207,7 @@ skills:
             before_extension: "Earlier extension.",
             env: "Extension-owned environment.",
             after_extension: "Later extension.",
-            pi_base_tools: "Pi-base tool guide.",
+            tools: "Tool usage guide.",
             addendum: "Configured appendix.",
           })) expect(sections[key]).toBe(`<${key}>\n${value}\n</${key}>`);
           expect(finalOptions.forceSystemPrompt).toBeUndefined();
@@ -2214,19 +2217,16 @@ skills:
           expect(result.systemPrompt).not.toContain("Current date:");
           expect(sections.cwd).toBe(`<cwd>\n${root}\n</cwd>`);
           expect(sections.project_context).toContain("Use <safe> & stable.");
-          if (!expectedCustom) {
-            expect(sections.tools).toContain(agentName === "locked" ? "Read snippet." : "Bash snippet.");
-            expect(sections.tools).not.toContain(agentName === "locked" ? "Bash snippet." : "Read snippet.");
-            expect(sections.rules).toContain(agentName === "locked" ? "Read guideline." : "Bash guideline.");
-            expect(sections.rules).not.toContain(agentName === "locked" ? "Bash guideline." : "Read guideline.");
-          }
+          expect(sections.docs).toBeUndefined();
+          expect(result.systemPrompt).not.toMatch(/running inside pi|Additional tools may be available|<pi_base_tools>/);
+          expect(sections.rules).toBe(`<rules>\n- ${agentName === "locked" ? "Read guideline." : "Bash guideline."}\n</rules>`);
           // normalizeOptions clones caller collections; later turns start from raw, unescaped inputs.
           expect(rawOptions.sections).toEqual({ existing_extension: "Existing section." });
           expect(rawOptions.contextFiles[0].content).toBe("Use <safe> & stable.");
           expect(rawOptions.skills).toEqual([spec, other]);
           await registry.runCommand("agent", "default", { cwd: root });
           const restored = await registry.emit("before_agent_start", { systemPromptOptions: rawOptions });
-          expect(restored.systemPromptOptions.customPrompt).toBe(customPrompt);
+          expect(restored.systemPromptOptions.customPrompt).toBe(inheritedPrompt);
           expect(restored.systemPromptOptions.skills).toEqual([spec, other]);
           expect(restored.systemPromptOptions.selectedTools).toEqual(["bash"]);
           expect(restored.systemPrompt).not.toContain("Agent-owned preamble.");

@@ -1,4 +1,4 @@
-import { mkdir, writeFile } from "node:fs/promises";
+import { mkdir, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import {
@@ -31,6 +31,23 @@ async function writeProjectSettings(root: string, settings: unknown): Promise<vo
 }
 
 describe("runtime settings", () => {
+  it.each([
+    ["malformed JSON", "{", /Invalid pi-base settings/],
+    ["invalid render shape", '{"render":[]}', /render must be an object/],
+    ["unknown setting", '{"render":{"collapsedToolResultLines":-1},"extra":true}', /settings\.extra/],
+    ["unknown render option", '{"render":{"collapsedToolResultLines":-1,"extra":true}}', /render\.extra/],
+  ])("does not recover from %s", async (_name, contents, message) => {
+    // Only invalid values of recognized display options can use the fallback.
+    const root = await createTempWorkspace();
+    try {
+      await mkdir(join(root, ".pi"));
+      await writeFile(join(root, ".pi", "pi-base.json"), contents, "utf8");
+      expect(() => loadRuntimePiBaseSettings(root)).toThrow(message);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+
   it("keeps /yolo runtime-only until a scoped reload rereads project settings", async () => {
     // Intent: /yolo mutates the in-memory runtime snapshot; /reload for the
     // project must discard that override and return to file-backed settings.

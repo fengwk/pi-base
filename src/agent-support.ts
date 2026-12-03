@@ -3,11 +3,14 @@ import { join } from "node:path";
 import type { Api, Model } from "@earendil-works/pi-ai";
 import { getAgentDir, parseFrontmatter, type ExtensionAPI, type ExtensionContext, type Skill } from "@earendil-works/pi-coding-agent";
 import { reportRuntimeError, reportRuntimeWarning } from "./runtime-diagnostics.js";
+import { setRequestPromptProjection } from "./pi-session.js";
+import { normalizePromptGuidelines, projectToolPromptSections, renderPromptGuidelines } from "./tool-prompt.js";
 import { PI_BASE_AGENT_STATUS_KEY } from "./yolo-footer.js";
 import { escapeXml } from "./xml.js";
 import type { StartupCliOverrides } from "./cli-options.js";
 
 const DEFAULT_AGENT_NAME = "default";
+const DEFAULT_SYSTEM_PROMPT = readFileSync(new URL("../prompts/system.md", import.meta.url), "utf8").trim();
 const TASK_SYSTEM_PROMPT = readFileSync(new URL("../prompts/task-system.md", import.meta.url), "utf8").trim();
 /** Custom session entry naming the active agent; also written into subagent sessions at spawn. */
 export const AGENT_STATE_ENTRY = "pi-base-agent-state";
@@ -111,6 +114,7 @@ export function registerAgentSupport(
     subagentControls?: SubagentControls;
     getStartupAgentName?: () => string | undefined;
     getConfiguredDefaultAgentName?: (cwd: string) => string | undefined;
+    getSessionAgentDir?: (ctx: ExtensionContext) => string | undefined;
     getStartupCliOverrides?: (ctx: ExtensionContext) => StartupCliOverrides;
     /** Filters registered tool definitions that should not be offered to agents right now. */
     isToolActivatable?: (tool: RegisteredToolInfo) => boolean;
@@ -120,7 +124,8 @@ export function registerAgentSupport(
     getInjectedToolNames?: (hasExplicitToolPolicy: boolean) => readonly string[];
   },
 ): AgentSupportHandle {
-  let catalog = loadAgentCatalog();
+  let catalogAgentDir = getAgentDir();
+  let catalog = loadAgentCatalog(catalogAgentDir);
   let activeAgentName = DEFAULT_AGENT_NAME;
   const emittedAllowlistWarnings = new Set<string>();
   const subagentControls = options.subagentControls;
@@ -145,7 +150,7 @@ export function registerAgentSupport(
   // Mirrors opencode's <available_skills>/<available_references> pattern: a clear XML envelope
   // (`<available_subagents>` containing one `<subagent>` element per delegate) is much easier for
   // the model to parse than nested bullet lists, and matches the rest of pi-base's prompt XML.
-  const buildSubagentSection = (agent: AgentDefinition, activeTools: string[], cwd: string): string => {
+  const buildSubagentSection = (agent: AgentDefinition, activeTools: readonly string[], cwd: string): string => {
     if (!subagentControls || !activeTools.includes(subagentControls.taskToolName)) return "";
     const names = agent.subagents ?? [];
     if (names.length === 0) return "";
@@ -168,8 +173,9 @@ export function registerAgentSupport(
     ].join("\n");
   };
 
-  const refreshCatalog = (): AgentCatalog => {
-    catalog = loadAgentCatalog();
+  const refreshCatalog = (ctx?: ExtensionContext): AgentCatalog => {
+    if (ctx) catalogAgentDir = options.getSessionAgentDir?.(ctx) ?? getAgentDir();
+    catalog = loadAgentCatalog(catalogAgentDir);
     return catalog;
   };
 
@@ -460,7 +466,7 @@ export function registerAgentSupport(
       }));
     },
     handler: async (args, ctx) => {
-      const nextCatalog = refreshCatalog();
+      const nextCatalog = refreshCatalog(ctx);
       warnDiagnostics(ctx, nextCatalog.diagnostics);
 
       const requested = args.trim();
@@ -486,7 +492,7 @@ export function registerAgentSupport(
   });
 
   pi.on("session_start", async (_event, ctx) => {
-    const nextCatalog = refreshCatalog();
+    const nextCatalog = refreshCatalog(ctx);
     warnDiagnostics(ctx, nextCatalog.diagnostics);
     const requested = pickAgentFromEntries(ctx);
     if (!requested.persisted) {
@@ -557,25 +563,73 @@ export function registerAgentSupport(
       if (activeAgent.tools !== undefined) promptOptions.selectedTools = [...activeTools];
       warnUnknownAllowlistEntries(ctx, activeAgent, "skills", promptOptions.skills.map((skill) => skill.name));
       promptOptions.skills = skillsRenderableInPrompt(filterVisibleSkills(promptOptions.skills, activeAgent.skills));
-      promptOptions.customPrompt = activeAgent.prompt ?? promptOptions.customPrompt;
     }
 
-    // Mutate the shared Pi 1.0 options, not the rendered prompt. Returning systemPrompt would
-    // force an opaque replacement and hide sections contributed by other extensions.
-    promptOptions.sections.pi_base_tools = options.baseToolGuide(
-      activeTools.filter((name) => !promptOptions.hiddenTools.includes(name)),
-    ).trim();
-    promptOptions.sections.pi_base_subagents = activeAgent
-      ? buildSubagentSection(activeAgent, promptOptions.selectedTools, promptOptions.cwd).trim()
+    // Always supply a preamble to skip the host's default identity, tool summaries, rules and docs.
+    // Keep the structured options so later extensions can still contribute and Pi can diff sections.
+    const configuredPrompt = promptOptions.customPrompt;
+    promptOptions.customPrompt = activeAgent?.prompt
+      ?? (configuredPrompt?.trim() ? configuredPrompt : DEFAULT_SYSTEM_PROMPT);
+    const getToolGuidelines = () => new Map(pi.getAllTools().map(({ name, promptGuidelines }) =>
+      [name, normalizePromptGuidelines(promptGuidelines)] as const));
+    const registeredAtStart = getToolGuidelines();
+    const guidelineKeysAtStart = new Set(Object.keys(promptOptions.toolGuidelines));
+    const renderRules = (names: readonly string[], registeredNow: typeof registeredAtStart) => renderPromptGuidelines([
+      ...names.flatMap((name) => {
+        // Pi snapshots the options before any start hook runs, so new tools may have no key.
+        if (!Object.hasOwn(promptOptions.toolGuidelines, name)) return registeredNow.get(name) ?? [];
+        const requested = normalizePromptGuidelines(promptOptions.toolGuidelines[name]);
+        // Explicit empties and keys added by later hooks are overrides, not registry defaults.
+        if (requested.length === 0 || !guidelineKeysAtStart.has(name)) return requested;
+        const registered = registeredAtStart.get(name) ?? [];
+        const overridden = requested.length !== registered.length || requested.some((rule, index) => rule !== registered[index]);
+        return overridden ? requested : registeredNow.get(name) ?? [];
+      }),
+      ...promptOptions.promptGuidelines,
+    ]);
+    const visibleTools = activeTools.filter((name) => !promptOptions.hiddenTools.includes(name));
+    const renderSubagents = (names: readonly string[]) => activeAgent
+      ? buildSubagentSection(activeAgent, names, promptOptions.cwd).trim()
       : "";
+    const initialSections = {
+      tools: options.baseToolGuide(visibleTools).trim(),
+      rules: renderRules(promptOptions.selectedTools.filter((name) => !promptOptions.hiddenTools.includes(name)), registeredAtStart),
+      subagents: renderSubagents(visibleTools),
+    };
+    const ownedSections = (Object.keys(initialSections) as Array<keyof typeof initialSections>)
+      .filter((name) => promptOptions.sections[name] === undefined);
+    for (const name of ownedSections) promptOptions.sections[name] = initialSections[name];
     promptOptions.sections.cwd = escapeXml(promptOptions.cwd.replace(/\\/g, "/"));
-    // Keep contextFiles raw so later extensions can still inspect and modify native inputs.
-    // An existing forceSystemPrompt is an explicit upstream override: leave it untouched.
+
+    setRequestPromptProjection(ctx, (messages) => {
+      // Later start hooks can edit the shared options, including setting a forced prompt.
+      if (promptOptions.forceSystemPrompt !== undefined) return messages;
+      return projectToolPromptSections(messages, (names, current) => {
+        const updatedSections = {
+          tools: options.baseToolGuide(names).trim(),
+          rules: renderRules(names, getToolGuidelines()),
+          subagents: renderSubagents(names),
+        };
+        const changes: Record<string, string | null> = {};
+        for (const name of ownedSections) {
+          const initial = initialSections[name];
+          if (promptOptions.sections[name] !== initial) continue;
+          const wrap = (text: string) => text ? `<${name}>\n${text}\n</${name}>` : null;
+          const present = current?.[name] ?? null;
+          if (present !== wrap(initial)) continue;
+          const next = wrap(updatedSections[name]);
+          if (present !== next) changes[name] = next;
+        }
+        return changes;
+      });
+    });
   });
+  pi.on("agent_settled", (_event, ctx) => setRequestPromptProjection(ctx));
+  pi.on("session_shutdown", (_event, ctx) => setRequestPromptProjection(ctx));
 
   return {
     refreshAgentCatalog: (ctx: ExtensionContext) => {
-      const nextCatalog = refreshCatalog();
+      const nextCatalog = refreshCatalog(ctx);
       warnDiagnostics(ctx, nextCatalog.diagnostics);
     },
     getActiveAgentSubagents: () => resolveActiveAgent()?.subagents ?? [],
@@ -718,16 +772,16 @@ function skillsRenderableInPrompt(skills: Skill[]): Skill[] {
   return skills.filter((skill) => !skill.disableModelInvocation);
 }
 
-function loadAgentCatalog(): AgentCatalog {
+function loadAgentCatalog(agentDir = getAgentDir()): AgentCatalog {
   const diagnostics: string[] = [];
   const byName = new Map<string, AgentDefinition>();
   const agents: AgentDefinition[] = [];
 
-  const defaultAgent = createDefaultAgentDefinition();
+  const defaultAgent = createDefaultAgentDefinition(agentDir);
   byName.set(defaultAgent.name, defaultAgent);
   agents.push(defaultAgent);
 
-  const agentsDir = join(getAgentDir(), AGENTS_DIR);
+  const agentsDir = join(agentDir, AGENTS_DIR);
   const filePaths = listMarkdownFiles(agentsDir);
   for (const filePath of filePaths) {
     try {
@@ -775,11 +829,11 @@ function filterUnknownSubagents(byName: Map<string, AgentDefinition>, diagnostic
   }
 }
 
-function createDefaultAgentDefinition(): AgentDefinition {
+function createDefaultAgentDefinition(agentDir: string): AgentDefinition {
   return {
     name: DEFAULT_AGENT_NAME,
-    description: `Use ${SYSTEM_PROMPT_FILE} plus settings.json defaults.`,
-    filePath: join(getAgentDir(), SYSTEM_PROMPT_FILE),
+    description: "Use the configured or built-in prompt and settings.json defaults.",
+    filePath: join(agentDir, SYSTEM_PROMPT_FILE),
   };
 }
 

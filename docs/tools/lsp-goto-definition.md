@@ -48,7 +48,7 @@ resolve cwd/path
 1. Picks the server matched by suffix.
 2. Derives the workspace root.
 
-The workspace root is computed from `.git` boundaries, `rootMarkers`, and `firstMatchMarkers`. The client cache key contains the root, server id, and a server config fingerprint.
+The workspace root is computed from `.git` boundaries, `rootMarkers`, and `firstMatchMarkers`. The client cache key contains the root, server id, and a server config fingerprint. Before a lookup, the client compares the requested document's text with its cached copy, even when an external edit preserves its modification time. It checks other open documents by file identity, size, and timestamps.
 
 ## Capability
 

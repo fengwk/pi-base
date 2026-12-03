@@ -15,7 +15,7 @@
 
 环境变量 `PI_BASE_GLOBAL_SETTINGS_PATH` 可覆盖全局配置路径。
 
-配置按 cwd 缓存在进程内。修改后执行 `/reload`。
+配置按 cwd 缓存在进程内。修改后执行 `/reload`。`globalAgentsFile` 设置和对应的文件内容在每轮用户请求开始时单独读取。
 
 项目 `pi-base.json` 被视为可信运行时配置，不受 Pi project trust 状态限制。它可以定义可执行的 LSP 命令，因此只应在可信仓库中使用项目配置。（MCP server 改在 `.pi/mcp.json` 或 `~/.pi/agent/mcp.json` 中配置，遵循 Pi 原生可信项目安全模型）。
 
@@ -33,6 +33,7 @@
 - `contextCompression`
 - `subagent`
 - `defaultAgent`
+- `globalAgentsFile`（仅全局）
 
 未知字段会报错，不会静默忽略。
 
@@ -52,8 +53,23 @@
 | `contextCompression` | 标量逐项覆盖，数组整体替换 |
 | `subagent` | 各字段逐项覆盖 |
 | `defaultAgent` | 项目值覆盖 |
+| `globalAgentsFile` | 仅全局可设置，写入项目配置会报错 |
 
 > **注意**：MCP 已不再在 `pi-base.json` 中配置。Pi 原生 MCP 使用 `~/.pi/agent/mcp.json` 或 `.pi/mcp.json`（标准 `mcpServers` 格式）。已有配置迁移见 [MCP 迁移指南](mcp-migration.zh-CN.md)。
+
+## `globalAgentsFile`
+
+pi-base 默认在主会话和子 Agent 的 `<project_context>` 中加入 `~/.agents/AGENTS.md`，替代 Pi 从 Agent 配置目录加载的全局规则。项目及其上级目录的上下文文件仍由 Pi 按原规则查找。默认文件不存在时跳过全局规则，不回退到 `~/.pi/agent/AGENTS.md`。
+
+要改用其他文件，在全局 `~/.pi/agent/pi-base.json` 中配置：
+
+```json
+{
+  "globalAgentsFile": "~/dotfiles/AGENTS.md"
+}
+```
+
+支持绝对路径和 `~/`、`$HOME/` 或 `${HOME}/` 开头的路径。设为 `null` 只禁用全局规则，不影响项目规则。命令行 `--no-context-files` 和 SDK 的 `DefaultResourceLoader({ noContextFiles: true })` 都会跳过全局和项目规则，子 Agent 也遵循该设置。pi-base 按当前会话实际使用的 Agent 目录识别旧全局文件。使用自定义 resource loader 的 SDK 宿主可以通过 pi-base 扩展选项传入 `contextFilePolicy: { agentDir, noContextFiles }`；未提供时，pi-base 保留该 loader 的上下文，不自行注入全局规则。
 
 ## `lsp`
 
@@ -153,6 +169,8 @@ Permission 用于防误操作，不是安全沙箱。
 - 匹配优先级：精确名 > 通配符 > `*`。
 - 行数设为 0 会隐藏成功正文；错误仍保留有限诊断预览。
 
+已知展示选项的值无效时，Pi 会告警并忽略该文件的整个 `render` 段。项目会继承有效的全局展示设置；没有则使用内置默认值。同一文件中其他有效设置仍然生效。JSON 格式错误、`render` 不是对象、未知配置项和其他配置值无效仍会被拒绝。`loadPiBaseSettings` API 也仍会拒绝无效的展示选项值。
+
 ## `notify`
 
 ```json
@@ -168,7 +186,7 @@ Permission 用于防误操作，不是安全沙箱。
 | 字段 | 默认 | 说明 |
 |------|------|------|
 | `permissionAsked` | `false` | 权限确认前通知 |
-| `agentEnd` | `false` | Agent run settled 为 completed 或 non-retryable error 时通知；active Goal continuation 不发送 completed 通知 |
+| `agentEnd` | `false` | 会话完成或最终失败时通知一次。等待重试和取消运行时不通知；Goal 自动续跑时不发完成通知。 |
 | `suppressCompletedAfterRejectionMs` | `5000` | 拒绝权限后抑制 completed 通知 |
 
 桌面通知支持 Linux 和 WSL。tmux 跳转使用稳定 ID，按 session → window → pane 比较所选 client 的当前状态，只切换不同的层级。失败时停止，成功前核对同一个 client 实际显示的内容。tmux 的窗口和 pane 选择是共享的，同一个 session 或显示同一个链接窗口的其他 client 也可能看到变化，但不会被切换到另一个 session。

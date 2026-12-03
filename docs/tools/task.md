@@ -28,7 +28,7 @@ The injection logic lives in [`src/agent-support.ts`](../../src/agent-support.ts
 | `max_turns` | no | configured value, default 50 | Soft-stop turn budget for this invocation |
 | `session_id` | no | — | Resumes an existing Subagent session |
 
-The schema is built by [`src/subagent/schema.ts`](../../src/subagent/schema.ts) from the current workspace's configured default (`subagent.maxTurns`).
+Omitting `max_turns` uses `subagent.maxTurns` from the calling session's workspace. The static [tool schema](../../src/subagent/schema.ts) is registered without reading project settings.
 
 ## Execution chain
 

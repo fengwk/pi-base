@@ -20,7 +20,7 @@ Agent 示例见 [`examples/agents`](../examples/agents/)。
 
 目录会递归扫描 `.md` 文件。Agent catalog 在 session 启动、执行 `/agent`，以及每次 `task` 调用前重新加载。
 
-内置 `default` Agent 不来自该目录；它使用 `~/.pi/agent/SYSTEM.md` 和 Pi 的默认模型设置。自定义 Agent 不能使用保留名称 `default`。
+内置 `default` Agent 不来自该目录。它使用配置的提示词正文，未配置时使用 pi-base 内置正文；模型继承 Pi 的默认设置。自定义 Agent 不能使用保留名称 `default`。
 
 ## 最小示例
 
@@ -37,7 +37,7 @@ tools:
 You are a read-only code reviewer.
 ```
 
-Frontmatter 之后的 Markdown 正文作为该 Agent 的自定义 prompt。正文为空时继续使用默认 system prompt。
+Frontmatter 之后的 Markdown 正文作为 Agent 的开场提示。正文为空时，使用 `--system-prompt` 或 `SYSTEM.md` 配置的正文；都未配置时，使用内置 [`prompts/system.md`](../prompts/system.md)。工具指南、项目规则和 Skills 分开加入。
 
 ## Frontmatter 字段
 

@@ -198,6 +198,22 @@ describe("createRealSubagentFactory", () => {
     expect(session.dispose).toHaveBeenCalledTimes(1);
   });
 
+  it("disables native context discovery when the parent opts out", async () => {
+    // Intent: a child must not re-add project rules skipped by the parent.
+    const { createRealSubagentFactory } = await import("../src/subagent/runner.js");
+    mocked.createAgentSession.mockResolvedValue({ session: fakeSession(), extensionsResult: loadedExtensions() });
+    mocked.sessionManagerCreate.mockReturnValue(fakeManager());
+    const child = await createRealSubagentFactory({
+      getContextFilePolicy: () => ({ agentDir: "/sdk-agent-home", noContextFiles: true }),
+    }).spawn({
+      ctx: fakeCtx(), agentType: "worker", childDepth: 2,
+    });
+    expect(mocked.loaderOptions).toHaveBeenCalledWith(expect.objectContaining({
+      agentDir: "/sdk-agent-home", noContextFiles: true,
+    }));
+    await child.dispose();
+  });
+
   it("retains parallel tool results until source-ordered messages become visible", async () => {
     // Intent: a transcript panel opened between parallel tool completions needs the final result
     // even though Pi delays all source-ordered toolResult messages until every sibling finishes.

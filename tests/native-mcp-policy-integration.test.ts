@@ -8,7 +8,7 @@ import {
   SessionManager, SettingsManager, VERSION,
   type AgentSession, type ExtensionError, type ExtensionFactory,
 } from "@earendil-works/pi-coding-agent";
-import { createAssistantMessageEventStream, type AssistantMessage, type Tool, type TranscriptContext } from "@earendil-works/pi-ai";
+import { createAssistantMessageEventStream, getCurrentSystemMessage, type AssistantMessage, type Tool, type TranscriptContext } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
 import piBaseExtension from "../index.js";
 import { AGENT_STATE_ENTRY } from "../src/agent-support.js";
@@ -82,7 +82,11 @@ afterEach(async () => {
   }
 });
 
-async function setup(options: { initialAgent?: string; permissionDeny?: boolean } = {}) {
+async function setup(options: {
+  initialAgent?: string;
+  permissionDeny?: boolean;
+  changeToolLoadout?: "default" | "override" | "force";
+} = {}) {
   expect(VERSION).toBe(manifest.devDependencies["@earendil-works/pi-coding-agent"]);
   root = await mkdtemp(join(tmpdir(), "pi-native-mcp-policy-"));
   const cwd = join(root, "project");
@@ -117,15 +121,39 @@ async function setup(options: { initialAgent?: string; permissionDeny?: boolean 
   const nestedAttempts: string[] = [];
   const probe = { forceLoadout: false };
   const fixtureExtension: ExtensionFactory = (pi) => {
-    pi.registerTool({
+    const registerNextTool = (guideline: string) => pi.registerTool({
+      name: "next_fixture", label: "Next fixture", description: "Replacement fixture tool.",
+      parameters: Type.Object({}), defaultActive: false,
+      prepareLoadout: () => ({ hiddenDeclarations: ["read"] }),
+      promptGuidelines: [guideline],
+      async execute() { return { content: [], details: undefined }; },
+    });
+    const registerNestedTool = () => pi.registerTool({
       name: nestedTool, label: "Nested MCP fixture", description: "Call the native echo tool through ctx.executeTool.",
       parameters: Type.Object({ text: Type.String() }),
+      ...(options.changeToolLoadout ? { promptGuidelines: ["Initial tool guideline."] } : {}),
       async execute(_id, args, _signal, _update, ctx) {
+        if (options.changeToolLoadout) {
+          // Keep read executable but hide its declaration, and replace the active custom tool.
+          registerNextTool("Replacement tool guideline.");
+          pi.setActiveTools(["read", "next_fixture"]);
+          return { content: [{ type: "text", text: "Switched tools." }], details: undefined };
+        }
         nestedAttempts.push(args.text);
         const outcome = await ctx.executeTool(nativeTool, args);
         return { ...outcome.result, details: { nestedIsError: outcome.isError } };
       },
     });
+    if (options.changeToolLoadout) {
+      registerNextTool("Stale tool guideline.");
+      // This extension runs before pi-base, but after Pi snapshots toolGuidelines.
+      pi.on("before_agent_start", () => {
+        registerNestedTool();
+        pi.setActiveTools(["read", nestedTool]);
+      });
+      return;
+    }
+    registerNestedTool();
     // Deliberately re-activate disallowed tools through the public API, as another extension
     // could do. This makes refusal prove pi-base's execution guard, not "tool not found".
     // Register after pi-base so its allowlist projection has already run.
@@ -135,6 +163,17 @@ async function setup(options: { initialAgent?: string; permissionDeny?: boolean 
     });
     pi.on("turn_start", () => {
       if (probe.forceLoadout) pi.setActiveTools([nativeTool, nestedTool]);
+    });
+  };
+  const lateFixture: ExtensionFactory = (pi) => {
+    pi.on("before_agent_start", (event) => {
+      event.systemPromptOptions.promptGuidelines.push("Late extension guideline.");
+      event.systemPromptOptions.sections.fixture = "Late extension section.";
+      if (options.changeToolLoadout === "override") {
+        event.systemPromptOptions.toolGuidelines[nestedTool] = [];
+        event.systemPromptOptions.toolGuidelines.next_fixture = ["Explicit replacement guideline."];
+      }
+      if (options.changeToolLoadout === "force") return { systemPrompt: "Forced fixture prompt." };
     });
   };
   const runtime = await ModelRuntime.create({
@@ -182,8 +221,11 @@ async function setup(options: { initialAgent?: string; permissionDeny?: boolean 
     cwd, agentDir, settingsManager, noContextFiles: true, noSkills: true, noPromptTemplates: true,
     extensionFactories: [
       { name: "mcp", factory: createMcpExtension(), builtin: true, replaceable: true },
+      ...(options.changeToolLoadout ? [{ name: "loadout-fixture", factory: fixtureExtension }] : []),
       { name: "pi-base", factory: piBaseExtension },
-      { name: "policy-fixture", factory: fixtureExtension },
+      options.changeToolLoadout
+        ? { name: "late-fixture", factory: lateFixture }
+        : { name: "policy-fixture", factory: fixtureExtension },
     ],
   });
   await resourceLoader.reload();
@@ -201,6 +243,55 @@ async function setup(options: { initialAgent?: string; permissionDeny?: boolean 
 }
 
 describe("native MCP with the real pi-base agent and permission policy", () => {
+  it("uses the bundled prompt without replacing tool declarations", async () => {
+    // Inspect both the first request and the request after a tool call to catch a native-prompt fallback.
+    const { requests, extensionErrors } = await setup({ initialAgent: "default" });
+    await session!.prompt("direct:first");
+    expect(requests).toHaveLength(2);
+    for (const request of requests) {
+      const sections = getCurrentSystemMessage(request.messages)?.sections;
+      expect(sections).toMatchObject({
+        preamble: "You are a coding assistant. Help the user work with code and verify the results.",
+        tools: expect.stringContaining("<tools>\n**Your tool usage**"),
+      });
+      expect(sections).not.toHaveProperty("docs");
+      expect(sections).not.toHaveProperty("pi_base_tools");
+      expect(toolDeclarations(request)).toEqual(expect.arrayContaining([
+        expect.objectContaining({ name: "read", parameters: expect.objectContaining({ required: ["path"] }) }),
+        expect.objectContaining({ name: nativeTool, parameters: expect.objectContaining({ required: ["text"] }) }),
+      ]));
+    }
+    expect(await serverCalls()).toEqual(["first"]);
+    expect(extensionErrors).toEqual([]);
+  });
+
+  it.each(["default", "override", "force"] as const)("projects dynamic tool guidance through a loadout switch (%s)", async (mode) => {
+    // Inspect provider requests to cover the pre-hook snapshot and the updated registry on the next turn.
+    const { requests, extensionErrors } = await setup({ initialAgent: "default", changeToolLoadout: mode });
+    await session!.prompt("nested:switch");
+    expect(requests).toHaveLength(2);
+    expect(toolDeclarations(requests[0])).toEqual(expect.arrayContaining([
+      expect.objectContaining({ name: nestedTool, parameters: expect.objectContaining({ required: ["text"] }) }),
+    ]));
+    expect(toolDeclarations(requests[1]).map((tool) => tool.name)).toEqual(["next_fixture"]);
+    const [first, second] = requests.map((request) => getCurrentSystemMessage(request.messages));
+    if (mode === "force") {
+      for (const system of [first, second]) {
+        expect(system?.content).toBe("Forced fixture prompt.");
+        expect(system?.sections).toBeUndefined();
+      }
+    } else {
+      expect(first?.sections?.tools).toContain("Use the `read` tool");
+      const initial = mode === "override" ? "" : "- Initial tool guideline.\n";
+      expect(first?.sections?.rules).toBe(`<rules>\n${initial}- Late extension guideline.\n</rules>`);
+      expect(second?.sections?.tools).toBeUndefined();
+      const replacement = mode === "override" ? "Explicit replacement guideline." : "Replacement tool guideline.";
+      expect(second?.sections?.rules).toBe(`<rules>\n- ${replacement}\n- Late extension guideline.\n</rules>`);
+      expect(second?.sections?.fixture).toBe("<fixture>\nLate extension section.\n</fixture>");
+    }
+    expect(extensionErrors).toEqual([]);
+  });
+
   it("keeps async native discovery active for the explicit agent's first model request and executes direct/nested calls", async () => {
     // No MCP-ready polling: the first prompt must wait for native startup, then pi-base must
     // synchronize the explicit allowlist without filtering the builtin-sourced MCP tool.

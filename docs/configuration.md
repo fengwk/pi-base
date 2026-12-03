@@ -15,7 +15,7 @@ See [`examples/pi-base.json`](../examples/pi-base.json) for a complete example.
 
 The `PI_BASE_GLOBAL_SETTINGS_PATH` environment variable overrides the global configuration path.
 
-Configuration is cached in-process per cwd. Run `/reload` after modifying it.
+Configuration is cached in-process per cwd. Run `/reload` after modifying it. The `globalAgentsFile` setting and its contents are read separately at the start of each run.
 
 Project `pi-base.json` is treated as trusted runtime configuration and is not gated by Pi's project-trust state. It can define executable LSP commands, so use project configuration only in repositories you trust. (MCP servers are configured separately in `.pi/mcp.json` or `~/.pi/agent/mcp.json` under Pi's native project-trust model).
 
@@ -33,6 +33,7 @@ Configuration must be a JSON object. Only the following top-level keys are allow
 - `contextCompression`
 - `subagent`
 - `defaultAgent`
+- `globalAgentsFile` (global only)
 
 Unknown fields produce an error and are not silently ignored.
 
@@ -52,8 +53,23 @@ Project configuration and global configuration are merged field by field:
 | `contextCompression` | Scalars override item by item; arrays are replaced as a whole |
 | `subagent` | Each field overrides item by item |
 | `defaultAgent` | Project value overrides |
+| `globalAgentsFile` | Global only; setting it at project scope is an error |
 
 > **Note**: MCP is no longer configured in `pi-base.json`. Pi native MCP uses `~/.pi/agent/mcp.json` or `.pi/mcp.json` with standard `mcpServers` format. See the [MCP Migration Guide](mcp-migration.md) for migrating existing configs.
+
+## `globalAgentsFile`
+
+By default, pi-base adds `~/.agents/AGENTS.md` as the global file in `<project_context>` for both the main session and subagents. It replaces the context file from Pi's agent directory; Pi still discovers project and ancestor context files as before. If the default file is missing, no global file is added. There is no fallback to `~/.pi/agent/AGENTS.md`.
+
+To choose another file, add the following to the global `~/.pi/agent/pi-base.json`:
+
+```json
+{
+  "globalAgentsFile": "~/dotfiles/AGENTS.md"
+}
+```
+
+Use an absolute path or a path starting with `~/`, `$HOME/`, or `${HOME}/`. Use `null` to skip global instructions without disabling project instructions. The CLI's `--no-context-files` and the SDK's `DefaultResourceLoader({ noContextFiles: true })` both skip global and project instructions, including in subagents. pi-base uses the session's actual agent directory to identify the original global file. An SDK host with a custom resource loader can pass `contextFilePolicy: { agentDir, noContextFiles }` as a pi-base extension option. Without that policy, pi-base leaves the custom loader's context unchanged.
 
 ## `lsp`
 
@@ -153,6 +169,8 @@ Permission guards against accidental operations; it is not a security sandbox.
 - Match priority: exact name > wildcard > `*`.
 - Setting a line count to 0 hides successful content; errors keep a limited diagnostic preview.
 
+If a known display option has an invalid value, Pi warns and ignores the `render` block in that file. A project then inherits valid global display settings, or uses the built-in defaults. Other settings in the file still apply if valid. Malformed JSON, an invalid `render` object, unknown keys, and invalid non-display settings are still rejected. The `loadPiBaseSettings` API also rejects invalid display values.
+
 ## `notify`
 
 ```json
@@ -168,7 +186,7 @@ Permission guards against accidental operations; it is not a security sandbox.
 | Field | Default | Description |
 |-------|---------|-------------|
 | `permissionAsked` | `false` | Notify before a permission prompt |
-| `agentEnd` | `false` | Notify when an agent run settles as completed or a non-retryable error; active Goal continuations do not send completed notifications |
+| `agentEnd` | `false` | Notify once on completion or final error, after retries finish. Cancelled runs and retry waits stay silent; active Goal continuations do not send completion notifications. |
 | `suppressCompletedAfterRejectionMs` | `5000` | Suppress completed notifications after a permission rejection |
 
 Desktop notifications are supported on Linux desktop and WSL. A tmux jump targets stable session, window, and pane IDs, compares the selected client’s current state in that order, and changes only the levels that differ. It stops on failure and verifies what the same client displays. Window and pane selections are shared by tmux, so other clients displaying the same session or a linked window can see those changes without being switched to another session.

@@ -122,7 +122,8 @@ describe("task tool injection", () => {
     const prompt = String(result?.systemPrompt ?? "");
     const sections = buildSystemPromptSections(result.systemPromptOptions);
     expect(sections.preamble).toBe("Orchestrate.");
-    expect(sections.pi_base_subagents).toContain("<available_subagents>");
+    expect(sections.subagents).toMatch(/^<subagents>\n[\s\S]*<available_subagents>[\s\S]*<\/subagents>$/);
+    expect(prompt).not.toContain("<pi_base_subagents>");
     expect(result.systemPromptOptions.selectedTools).toEqual(["read", "grep", "task"]);
     for (const name of ["existing_extension", "before_extension", "after_extension"]) {
       expect(sections[name]).toBeDefined();
@@ -158,7 +159,7 @@ describe("task tool injection", () => {
     );
     expect(String(workerResult?.systemPrompt ?? "")).not.toContain("<available_subagents>");
     expect(workerResult.systemPrompt).not.toContain("You can delegate self-contained subtasks");
-    expect(buildSystemPromptSections(workerResult.systemPromptOptions).pi_base_subagents).toBeUndefined();
+    expect(buildSystemPromptSections(workerResult.systemPromptOptions).subagents).toBeUndefined();
     expect(workerResult.systemPromptOptions.selectedTools).toEqual(["read"]);
     expect(buildSystemPromptSections(workerResult.systemPromptOptions).preamble).toBe("Work.");
   });
@@ -197,7 +198,7 @@ describe("task tool injection", () => {
     const rawOptions = { cwd: root, selectedTools: ["task", "bash"] };
     const blocked = await registry.emit("before_agent_start", { systemPromptOptions: rawOptions }, { cwd: root });
     expect(blocked.systemPromptOptions.selectedTools).not.toContain("task");
-    expect(buildSystemPromptSections(blocked.systemPromptOptions).pi_base_subagents).toBeUndefined();
+    expect(buildSystemPromptSections(blocked.systemPromptOptions).subagents).toBeUndefined();
     expect(blocked.systemPrompt).not.toContain("<available_subagents>");
 
     await writeProjectSettings(root, { subagent: { maxDepth: 2 } });

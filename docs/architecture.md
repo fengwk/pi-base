@@ -83,18 +83,16 @@ Subagent sessions carry their own depth, root session id, and Agent state, and d
 
 ### before_agent_start
 
-The Agent module mutates Pi 1.0's shared `event.systemPromptOptions` in place, based on the current Agent; it does not return `systemPrompt` as an opaque replacement:
+pi-base owns the default conversation prompt and uses Pi's structured renderer. The Agent module updates `event.systemPromptOptions` in place instead of returning an opaque `systemPrompt`:
 
-- Selects `customPrompt`.
-- Applies the tool allowlist and updates `selectedTools` for explicit allowlists.
-- Filters visible skills using the existing skill policy.
-- Injects `task` when the depth and allowlist conditions are met.
-- Writes the tool guide and `<available_subagents>` into `sections.pi_base_tools` and `sections.pi_base_subagents`.
-- Keeps cwd in the native `<cwd>` section with normalized, XML-escaped metadata; does not inject date, time, or timezone information.
+- The preamble comes from the active Agent's Markdown body, then the configured prompt (`--system-prompt` or `SYSTEM.md`), then [`prompts/system.md`](../prompts/system.md). This skips Pi's default identity, tool summaries, generic rules, and documentation links.
+- `<tools>` contains usage guidance, not the tool declarations. Before each model request, pi-base refreshes its `<tools>`, `<rules>`, and `<subagents>` sections from the final tool declarations and contributed guidelines. Explicit sections and forced prompts from other extensions are left intact.
+- `<subagents>` contains delegation instructions and `<available_subagents>` when `task` is available under the Agent and depth policies.
+- pi-base replaces Pi's global context file with the [configured global instructions](configuration.md#globalagentsfile). Pi still discovers project context files and renders the combined context, appended instructions, and filtered skills. `<cwd>` contains the normalized, XML-escaped path.
 
-Other native and extension sections contributed before or after this hook remain available to Pi's final prompt assembly. An existing `forceSystemPrompt` is preserved as an explicit upstream override.
+Extensions can still contribute other sections before or after this hook. An explicit `forceSystemPrompt` continues to override the rendered text.
 
-`contextFiles` remain raw shared inputs so later extensions can inspect and modify them without double escaping. Pi 1.0 renders project context verbatim inside its XML envelopes; this is not an XML-sanitization boundary. pi-base follows that native contract rather than pre-encoding inputs or patching the SDK.
+`contextFiles` remain raw shared inputs so later extensions can inspect and modify them. Pi renders the file paths and contents verbatim; the XML wrappers do not sanitize them.
 
 ### turn_start
 
@@ -141,7 +139,7 @@ The implementation is in [`src/tool-result.ts`](../src/tool-result.ts), [`src/to
 | `/mcp` | Manage Pi native MCP servers, inspect tools, reconnect, OAuth sign-in, and toggle exposure | [MCP tools](tools/mcp.md) |
 | `/subagent [id-or-prefix]` | View running Subagent sessions in the root TUI | [`task`](tools/task.md) |
 | `/yolo` | Toggle the current runtime's Permission bypass without writing back to configuration | [Configuration reference](configuration.md#yolo) |
-| `/resume-all` | Select and resume a session in any project directory from the interactive UI | [`src/resume-all.ts`](../src/resume-all.ts) |
+| `/resume-all` | Pick a session across projects in the current Agent directory, or from the explicitly configured flat session directory | [`src/resume-all.ts`](../src/resume-all.ts) |
 
 ## Shared tool structure
 

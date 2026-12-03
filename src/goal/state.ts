@@ -69,22 +69,29 @@ export function tokenDeltaFromUsage(usage: Partial<Usage> | null | undefined): n
 }
 
 export function parseTokenBudget(input: string): { objective: string; tokenBudget: number | null; error?: string } {
-  const match = input.match(/(?:^|\s)--tokens(?:=|\s+)(\S+\s*[kKmM]?)(?:\s|$)/);
-  if (!match) return { objective: input.trim(), tokenBudget: null };
+  // Recognize the option independently of its value, so missing and repeated options cannot be ignored.
+  const unbudgeted = { objective: input.trim(), tokenBudget: null };
+  const [option, duplicate] = input.matchAll(/(?:^|\s)--tokens(?=[=\s]|$)/g);
+  if (!option) return unbudgeted;
+  if (duplicate) return { ...unbudgeted, error: "--tokens may only be specified once." };
+
+  const valueStart = option.index + option[0].length;
+  const match = input.slice(valueStart).match(/^(?:=|\s+)(\S+\s*[kKmM]?)(?:\s|$)/);
+  if (!match) return { ...unbudgeted, error: "--tokens requires a value (for example, --tokens 50k)." };
 
   const raw = match[1].replace(/\s+/g, "");
   const suffix = raw.slice(-1).toLowerCase();
   const numeric = suffix === "k" || suffix === "m" ? raw.slice(0, -1) : raw;
   const value = Number(numeric);
   if (!Number.isFinite(value) || value <= 0) {
-    return { objective: input.trim(), tokenBudget: null, error: "Token budget must be positive." };
+    return { ...unbudgeted, error: "Token budget must be positive." };
   }
   const multiplier = suffix === "m" ? 1_000_000 : suffix === "k" ? 1_000 : 1;
   const tokenBudget = Math.round(value * multiplier);
   if (!Number.isFinite(tokenBudget) || tokenBudget < 1) {
-    return { objective: input.trim(), tokenBudget: null, error: "Token budget must be at least 1 token." };
+    return { ...unbudgeted, error: "Token budget must be at least 1 token." };
   }
-  const objective = `${input.slice(0, match.index)} ${input.slice((match.index ?? 0) + match[0].length)}`.trim();
+  const objective = `${input.slice(0, option.index)} ${input.slice(valueStart + match[0].length)}`.trim();
   return { objective, tokenBudget };
 }
 

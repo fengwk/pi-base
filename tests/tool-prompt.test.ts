@@ -6,7 +6,7 @@ import { grepSchema } from "../src/schemas/grep.js";
 import { lspGotoDefinitionSchema, lspJavaDecompileSchema, lspWorkspaceSymbolsSchema } from "../src/schemas/lsp.js";
 import { readSchema } from "../src/schemas/read.js";
 import { writeSchema } from "../src/schemas/write.js";
-import { createTaskSchema } from "../src/subagent/schema.js";
+import { taskSchema } from "../src/subagent/schema.js";
 import { loadToolDescription, renderBaseToolGuide } from "../src/tool-prompt.js";
 
 function descriptionOf(schema: unknown): string | undefined {
@@ -90,10 +90,9 @@ describe("tool prompt loading", () => {
     expect(descriptionOf(replacement.properties.old_string)).toContain("exactly once");
     expect(descriptionOf(replacement.properties.new_string)).toContain("may be empty");
 
-    const taskSchema = createTaskSchema(7);
     expect(descriptionOf(taskSchema.properties.subagent_type)).toContain("<available_subagents>");
     expect(descriptionOf(taskSchema.properties.prompt)).toContain("self-contained");
-    expect(descriptionOf(taskSchema.properties.max_turns)).toContain("Defaults to 7");
+    expect(descriptionOf(taskSchema.properties.max_turns)).toContain("current workspace's configured default");
     expect(descriptionOf(taskSchema.properties.session_id)).toContain("<task id=");
   });
 

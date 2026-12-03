@@ -48,7 +48,7 @@
 1. 选择后缀匹配的 server。
 2. 推导 workspace root。
 
-Workspace root 按 `.git` 边界、`rootMarkers` 和 `firstMatchMarkers` 计算。Client cache key 包含 root、server id 和 server config fingerprint。
+Workspace root 按 `.git` 边界、`rootMarkers` 和 `firstMatchMarkers` 计算。Client cache key 包含 root、server id 和 server config fingerprint。查询前会核对目标文档的实际文本，即使外部修改保留了修改时间也会更新。对其他已打开的文档，按文件标识、大小和时间戳检测变化。
 
 ## Capability
 

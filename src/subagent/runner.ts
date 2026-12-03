@@ -23,6 +23,7 @@ import {
   type ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
 import { AGENT_STATE_ENTRY, type AgentRuntimeConfig } from "../agent-support.js";
+import type { ContextFilePolicy } from "../pi-session.js";
 import { reportRuntimeWarning } from "../runtime-diagnostics.js";
 import { escapeXml } from "../xml.js";
 import { TASK_TOOL_NAME } from "./constants.js";
@@ -950,6 +951,7 @@ function createLiveViewSource(session: AgentSession, cwd: string): { source: Sub
 }
 
 export interface RealSubagentFactoryOptions {
+  getContextFilePolicy?: (ctx: ExtensionContext) => ContextFilePolicy | undefined;
   resolveAgentRuntimeConfig?: (agentType: string) => AgentRuntimeConfig | undefined;
   resolveModelMaxRetries?: (cwd: string) => number | undefined;
 }
@@ -1028,13 +1030,14 @@ export function createRealSubagentFactory(options: RealSubagentFactoryOptions = 
     sessionId: string,
     ctx: ExtensionContext,
     runtime: ResolvedAgentRuntime,
+    contextFilePolicy: ContextFilePolicy | undefined,
     prepareSession: () => void,
   ): Promise<SubagentSession> => {
     // pi 0.82+ createAgentSession takes modelRuntime (not modelRegistry). ModelRegistry
     // wraps a private runtime; reuse it when present so subagents share parent auth.
     const parentModelRuntime = (ctx.modelRegistry as unknown as { runtime?: CreateAgentSessionOptions["modelRuntime"] } | undefined)?.runtime;
     const modelMaxRetries = options.resolveModelMaxRetries?.(ctx.cwd);
-    const agentDir = getAgentDir();
+    const agentDir = contextFilePolicy?.agentDir ?? getAgentDir();
     const settingsManager = SettingsManager.create(ctx.cwd, agentDir);
     settingsManager.setProjectTrusted(ctx.isProjectTrusted());
     if (modelMaxRetries !== undefined) settingsManager.applyOverrides({ retry: { maxRetries: modelMaxRetries } });
@@ -1044,6 +1047,7 @@ export function createRealSubagentFactory(options: RealSubagentFactoryOptions = 
       cwd: ctx.cwd,
       agentDir,
       settingsManager,
+      ...(contextFilePolicy?.noContextFiles ? { noContextFiles: true } : {}),
       extensionFactories: [
         { name: "codemode", factory: createCodemodeExtension(), builtin: true, replaceable: true },
         { name: "tool-search", factory: createToolSearchExtension(), builtin: true, replaceable: true },
@@ -1098,8 +1102,9 @@ export function createRealSubagentFactory(options: RealSubagentFactoryOptions = 
   return {
     async spawn({ ctx, agentType, childDepth }) {
       const runtime = resolveAgentRuntime(ctx, agentType, options);
+      const contextFilePolicy = options.getContextFilePolicy?.(ctx);
       const sm = SessionManager.create(ctx.cwd, subagentSessionDir(ctx.cwd));
-      return build(sm, sm.getSessionId(), ctx, runtime, () => {
+      return build(sm, sm.getSessionId(), ctx, runtime, contextFilePolicy, () => {
         sm.appendCustomEntry(AGENT_STATE_ENTRY, { name: agentType });
         sm.appendCustomEntry(DEPTH_ENTRY, { depth: childDepth });
         const rootSessionId = readRootSessionId(ctx);
@@ -1108,11 +1113,12 @@ export function createRealSubagentFactory(options: RealSubagentFactoryOptions = 
     },
     async resume({ ctx, sessionId, agentType, childDepth }) {
       const runtime = resolveAgentRuntime(ctx, agentType, options);
+      const contextFilePolicy = options.getContextFilePolicy?.(ctx);
       const path = findSubagentSessionPath(ctx.cwd, sessionId);
       if (!path) throw new Error(`subagent session "${sessionId}" not found`);
       const sm = SessionManager.open(path);
       const hasExistingMessages = sm.buildSessionContext().messages.length > 0;
-      return build(sm, sm.getSessionId(), ctx, runtime, () => {
+      return build(sm, sm.getSessionId(), ctx, runtime, contextFilePolicy, () => {
         // Last agent-state/depth/model/thinking entries win when resuming in a new delegation layer.
         sm.appendCustomEntry(AGENT_STATE_ENTRY, { name: agentType });
         sm.appendCustomEntry(DEPTH_ENTRY, { depth: childDepth });

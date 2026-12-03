@@ -1,4 +1,4 @@
-import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
+import { closeSync, existsSync, fstatSync, openSync, readFileSync, readdirSync, statSync, type BigIntStats } from "node:fs";
 import { createHash } from "node:crypto";
 import { homedir } from "node:os";
 import { dirname, extname, join, resolve } from "node:path";
@@ -36,9 +36,23 @@ const DEFAULT_SHUTDOWN_GRACE_MS = 1000;
 const FORCE_KILL_WAIT_MS = 1000;
 const NOOP = () => undefined;
 
-function readLspTextFile(filePath: string): string {
+function fileFingerprint({ dev, ino, size, ctimeNs, mtimeNs }: BigIntStats): string {
+  return `${dev}:${ino}:${size}:${ctimeNs}:${mtimeNs}`;
+}
+
+function readLspTextFile(filePath: string): { text: string; fingerprint: string | undefined } {
   try {
-    return decodeTextFile(readFileSync(filePath), filePath).text;
+    const fd = openSync(filePath, "r");
+    try {
+      // Stat the same file we read, even if the path is replaced mid-read.
+      const before = fileFingerprint(fstatSync(fd, { bigint: true }));
+      const bytes = readFileSync(fd);
+      const after = fileFingerprint(fstatSync(fd, { bigint: true }));
+      // A concurrent write invalidates the fingerprint so the next scan reads again.
+      return { text: decodeTextFile(bytes, filePath).text, fingerprint: before === after ? after : undefined };
+    } finally {
+      closeSync(fd);
+    }
   } catch (error) {
     if (error instanceof BinaryFileError) throw new Error(`LSP cannot open binary file: ${filePath}`);
     throw new Error(`LSP cannot open ${filePath}: ${(error as Error).message}`);
@@ -232,7 +246,7 @@ export class LspClient {
   private requestId = 0;
   private openedFiles = new Set<string>();
   private fileVersions = new Map<string, number>();
-  private fileMtimes = new Map<string, number>();
+  private fileFingerprints = new Map<string, string | undefined>();
   private fileContents = new Map<string, string>();
   private positionEncoding: "utf-8" | "utf-16" | "utf-32" = "utf-16";
   private serverCapabilities: Record<string, unknown> = {};
@@ -364,11 +378,18 @@ export class LspClient {
     return this.transportFailure === null && this.proc !== null && this.proc.exitCode === null && !this.proc.killed;
   }
 
-  syncExternalChanges(): void {
+  syncExternalChanges(focusPath?: string): void {
+    const focus = focusPath === undefined ? undefined : resolve(focusPath);
     for (const filePath of this.openedFiles) {
       try {
-        const current = statSync(filePath).mtimeMs;
-        if (this.fileMtimes.get(filePath) !== current) this.syncFile(filePath);
+        // The lookup target needs fresh text even when coarse timestamps hide an edit.
+        if (filePath !== focus) {
+          const current = fileFingerprint(statSync(filePath, { bigint: true }));
+          if (this.fileFingerprints.get(filePath) === current) continue;
+        }
+        const { text, fingerprint } = readLspTextFile(filePath);
+        this.fileFingerprints.set(filePath, fingerprint);
+        if (this.fileContents.get(filePath) !== text) this.notifyFileChange(filePath, text);
       } catch {
         this.closeFile(filePath);
       }
@@ -378,10 +399,10 @@ export class LspClient {
   async openFile(filePath: string): Promise<void> {
     const absPath = resolve(filePath);
     if (this.openedFiles.has(absPath)) return;
-    const text = readLspTextFile(absPath);
+    const { text, fingerprint } = readLspTextFile(absPath);
     const languageId = EXT_TO_LANG[extname(absPath)] || "plaintext";
     this.fileVersions.set(absPath, 1);
-    this.fileMtimes.set(absPath, statSync(absPath).mtimeMs);
+    this.fileFingerprints.set(absPath, fingerprint);
     this.fileContents.set(absPath, text);
     this.notify("textDocument/didOpen", {
       textDocument: {
@@ -397,12 +418,16 @@ export class LspClient {
   syncFile(filePath: string): void {
     const absPath = resolve(filePath);
     if (!this.openedFiles.has(absPath)) return;
-    const text = readLspTextFile(absPath);
-    const version = (this.fileVersions.get(absPath) || 1) + 1;
-    this.fileVersions.set(absPath, version);
-    this.fileMtimes.set(absPath, statSync(absPath).mtimeMs);
-    this.fileContents.set(absPath, text);
-    const uri = pathToFileURL(absPath).href;
+    const { text, fingerprint } = readLspTextFile(absPath);
+    this.fileFingerprints.set(absPath, fingerprint);
+    this.notifyFileChange(absPath, text);
+  }
+
+  private notifyFileChange(filePath: string, text: string): void {
+    const version = (this.fileVersions.get(filePath) || 1) + 1;
+    this.fileVersions.set(filePath, version);
+    this.fileContents.set(filePath, text);
+    const uri = pathToFileURL(filePath).href;
     this.notify("textDocument/didChange", { textDocument: { uri, version }, contentChanges: [{ text }] });
     this.notify("textDocument/didSave", { textDocument: { uri } });
   }
@@ -417,7 +442,7 @@ export class LspClient {
     } finally {
       this.openedFiles.delete(absPath);
       this.fileVersions.delete(absPath);
-      this.fileMtimes.delete(absPath);
+      this.fileFingerprints.delete(absPath);
       this.fileContents.delete(absPath);
     }
   }
@@ -481,7 +506,7 @@ export class LspClient {
     this.terminator = null;
     this.openedFiles.clear();
     this.fileVersions.clear();
-    this.fileMtimes.clear();
+    this.fileFingerprints.clear();
     this.fileContents.clear();
     this.rejectAllPending("LSP client stopped");
   }
@@ -747,7 +772,7 @@ export class LspManager {
         client = await boot;
       }
     }
-    client.syncExternalChanges();
+    client.syncExternalChanges(filePath);
     return client;
   }
 

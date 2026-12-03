@@ -7,7 +7,7 @@ import { registerWriteTool } from "./write.js";
 import { registerBashRendererTool } from "./bash-renderer.js";
 import { type LoadedPiBaseSettings } from "./config.js";
 import { registerPermissionGuard, selectPermissionChoice, truncatePermissionLine } from "./permission.js";
-import { loadRuntimePiBaseSettings, reloadRuntimePiBaseSettings, toggleRuntimeYolo } from "./runtime-settings.js";
+import { loadRuntimePiBaseSettings, reloadRuntimePiBaseSettings, reportRuntimeSettingsWarnings, toggleRuntimeYolo } from "./runtime-settings.js";
 import { lspManager } from "./lsp/client.js";
 import { registerLspTools, type LspResolverFactory } from "./lsp/tools.js";
 import { LspDiscoveryResolver } from "./lsp/discovery.js";
@@ -21,7 +21,7 @@ import { formatOptionalArgs, renderStreamingCallText, renderRawResult, resolveCo
 import { applyContextCompressionToMessages, shouldApplyContextCompression } from "./context-compression.js";
 import { applyAnthropicCompressionBoundaryCacheMarker } from "./anthropic-cache-boundary.js";
 import { registerCompactionModel } from "./compaction-model.js";
-import { registerRuntimeDiagnosticHost } from "./runtime-diagnostics.js";
+import { registerRuntimeDiagnosticHost, reportRuntimeWarning } from "./runtime-diagnostics.js";
 import { registerResumeAllCommand } from "./resume-all.js";
 import { createTimeoutSignal, parseTimeoutSeconds } from "./timeout.js";
 import { withPiBaseErrorMarker } from "./tool-error-marker.js";
@@ -29,6 +29,8 @@ import { describeToolWorkdirForDisplay, resolveToCwd, resolveToolWorkdir } from 
 import { registerNotifySupport, type RegisterNotifySupportOptions } from "./notify.js";
 import { registerAgentSupport } from "./agent-support.js";
 import { getStartupCliOverrides } from "./cli-options.js";
+import { registerGlobalAgentsFile } from "./global-agents.js";
+import { getContextFilePolicy, observePiSessions, type ContextFilePolicy } from "./pi-session.js";
 import { TASK_TOOL_NAME } from "./subagent/constants.js";
 import { resolveSubagentConfig } from "./subagent/config.js";
 import { isRootSession, readDepth, readRootSessionId, ROOT_DEPTH } from "./subagent/depth.js";
@@ -83,6 +85,8 @@ function resolveReplacedBuiltinToolNames(pi: Pick<ExtensionAPI, "getAllTools">):
 
 export interface PiBaseExtensionOptions {
   notify?: Omit<RegisterNotifySupportOptions, "isGoalActive">;
+  /** Optional context policy for SDK hosts whose custom resource loader does not expose one. */
+  contextFilePolicy?: ContextFilePolicy;
 }
 
 
@@ -209,7 +213,9 @@ export function registerFindTool(
 }
 
 export default function piBaseExtension(pi: ExtensionAPI, options: PiBaseExtensionOptions = {}): void {
+  observePiSessions();
   const loadSettings = loadRuntimePiBaseSettings;
+  const contextFilePolicy = (ctx: ExtensionContext) => getContextFilePolicy(ctx) ?? options.contextFilePolicy;
   pi.on("message_end", (event) => {
     const message = canonicalizeAssistantToolCalls(event.message);
     // Returning a replacement lets Pi keep agent state, session persistence, and execution
@@ -240,6 +246,7 @@ export default function piBaseExtension(pi: ExtensionAPI, options: PiBaseExtensi
     } else {
       resolverFactory.clear();
     }
+    reportRuntimeSettingsWarnings(ctx.cwd, (message) => reportRuntimeWarning(ctx, message));
     const activeTools = pi.getActiveTools();
     const defaultTools = [
       ...BASE_TOOL_NAMES,
@@ -304,6 +311,7 @@ export default function piBaseExtension(pi: ExtensionAPI, options: PiBaseExtensi
     type: "string",
     description: "Start in a specific pi-base agent by name (e.g. --agent reviewer). Ignored if the resumed session already has an agent.",
   });
+  registerGlobalAgentsFile(pi, contextFilePolicy);
   let goalHandle: GoalSupportHandle | undefined;
   const agentHandle = registerAgentSupport(pi, {
     baseToolGuide: renderBaseToolGuide,
@@ -313,6 +321,7 @@ export default function piBaseExtension(pi: ExtensionAPI, options: PiBaseExtensi
       return typeof value === "string" && value.length > 0 ? value : undefined;
     },
     getConfiguredDefaultAgentName: (cwd: string) => loadSettings(cwd).settings.defaultAgent,
+    getSessionAgentDir: (ctx) => contextFilePolicy(ctx)?.agentDir,
     getStartupCliOverrides,
     isToolActivatable: (tool) => !isReplacedBuiltinTool(tool),
     runtimeOwnedToolNames: GOAL_TOOL_NAMES,
@@ -341,6 +350,7 @@ export default function piBaseExtension(pi: ExtensionAPI, options: PiBaseExtensi
     getCollapsedResultLines,
     getCollapsedResultMaxChars,
     factory: createRealSubagentFactory({
+      getContextFilePolicy: contextFilePolicy,
       resolveAgentRuntimeConfig: agentHandle.resolveAgentRuntimeConfig,
       resolveModelMaxRetries: (cwd: string) => resolveSubagentConfig(loadSettings(cwd)).modelMaxRetries,
     }),
@@ -357,7 +367,7 @@ export default function piBaseExtension(pi: ExtensionAPI, options: PiBaseExtensi
       return { agentType: agentHandle.getActiveAgentName(), depth, rootSessionId: readRootSessionId(ctx) };
     },
   });
-  registerResumeAllCommand(pi);
+  registerResumeAllCommand(pi, (ctx) => contextFilePolicy(ctx)?.agentDir);
   registerSubagentCommand(pi);
   // Every root owns the process-local diagnostic relay for its child tree. A UI-owning root also
   // hosts subagent permission prompts and the live tree widget.

@@ -101,11 +101,24 @@ async function run() {
   assert.equal(VERSION, manifest.devDependencies["@earendil-works/pi-coding-agent"]);
   root = await mkdtemp(join(tmpdir(), "pi-native-mcp-delegation-"));
   const cwd = join(root, "project");
-  const agentDir = join(root, "agent");
+  const home = join(root, "home");
+  const agentDir = join(home, ".pi", "agent");
+  const processAgentDir = join(home, "unused-process-agent");
+  const globalRules = join(home, ".agents", "AGENTS.md");
+  const legacyRules = join(agentDir, "AGENTS.md");
+  const projectRules = join(cwd, "AGENTS.md");
   await mkdir(cwd);
   await mkdir(join(agentDir, "agents"), { recursive: true });
-  process.env.PI_CODING_AGENT_DIR = agentDir;
+  await mkdir(join(home, ".agents"), { recursive: true });
+  await mkdir(processAgentDir, { recursive: true });
+  process.env.HOME = home;
+  process.env.USERPROFILE = home;
+  // The SDK's agentDir deliberately differs from the process default.
+  process.env.PI_CODING_AGENT_DIR = processAgentDir;
   process.env.PI_BASE_GLOBAL_SETTINGS_PATH = join(agentDir, "pi-base.json");
+  await writeFile(globalRules, "\uFEFFGlobal delegation instructions.\n");
+  await writeFile(legacyRules, "Legacy global instructions.\n");
+  await writeFile(projectRules, "Project delegation instructions.\n");
   await writeFile(join(agentDir, "settings.json"), JSON.stringify({
     // The parent also uses additionalExtensionPaths. The SDK child must independently
     // discover this persistent path and pass the production module-instance check.
@@ -121,7 +134,9 @@ async function run() {
   // No model override: the actual factory must inherit the parent's local fake provider.
   await writeFile(join(agentDir, "agents", "worker.md"),
     `---\nname: worker\ntools: ["${nativeTool}"]\n---\nWorker delegation policy.\n`);
-  await writeFile(join(agentDir, "mcp.json"), JSON.stringify({
+  // Native MCP reads its global config from the process's agent directory,
+  // not the SDK resource loader's directory.
+  await writeFile(join(processAgentDir, "mcp.json"), JSON.stringify({
     autoEnableCodemode: false,
     mcpServers: { fixture: {
       command: process.execPath, args: [serverFixture, join(root, "server.jsonl")], exposure: "direct",
@@ -178,7 +193,7 @@ async function run() {
   settingsManager.setProjectTrusted(false);
   const resourceLoader = new DefaultResourceLoader({
     cwd, agentDir, settingsManager, additionalExtensionPaths: [extensionPath],
-    noContextFiles: true, noSkills: true, noPromptTemplates: true,
+    noContextFiles: process.argv.includes("--sdk-no-context"), noSkills: true, noPromptTemplates: true,
     extensionFactories: [{ name: "mcp", factory: createMcpExtension(), builtin: true, replaceable: true }],
   });
   await resourceLoader.reload();
@@ -210,6 +225,17 @@ async function run() {
   const childRequest = requests.find(({ context }) => context.messages.some((message) =>
     message.role === "user" && JSON.stringify(message.content).includes(workerPrompt)));
   assert.ok(childRequest, "child must reach the inherited fake provider");
+  // Both sessions use the new global source and the project source unless discovery is disabled.
+  for (const { context } of [requests[0], childRequest]) {
+    const text = context.messages.filter((message) => message.role === "system").map(getSystemMessageText).join("\n");
+    if (process.argv.includes("--sdk-no-context")) {
+      assert.ok(!text.includes("<project_context>"), "SDK opt-out must propagate even without the CLI flag");
+    } else {
+      assert.ok(text.includes(`<project_instructions path="${globalRules}">\nGlobal delegation instructions.`));
+      assert.ok(text.includes(`<project_instructions path="${projectRules}">\nProject delegation instructions.`));
+    }
+    assert.ok(!text.includes(legacyRules) && !text.includes("Legacy global instructions."));
+  }
   assert.equal(childRequest.provider, "delegation-fixture");
   assert.equal(childRequest.modelId, "fake");
   const childTools = declarations(childRequest.context);
@@ -223,10 +249,10 @@ async function run() {
   assert.ok(childRequest.context.messages.some((message) =>
     message.role === "system" && message.sections?.preamble === "Worker delegation policy."));
 
-  const childFiles = await readdir(join(agentDir, "subagent-sessions"), { recursive: true });
+  const childFiles = await readdir(join(processAgentDir, "subagent-sessions"), { recursive: true });
   const childFile = childFiles.find((file) => file.endsWith(`${childId}.jsonl`));
   assert.ok(childFile, "real child session must be persisted");
-  const persistedChild = SessionManager.open(join(agentDir, "subagent-sessions", childFile));
+  const persistedChild = SessionManager.open(join(processAgentDir, "subagent-sessions", childFile));
   assert.ok(persistedChild.getEntries().some((entry) =>
     entry.type === "custom" && entry.customType === "pi-base-agent-state" && entry.data.name === "worker"));
   const childToolResult = persistedChild.buildSessionContext().messages.find((message) =>

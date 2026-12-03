@@ -81,6 +81,8 @@ export interface PiBaseSettings {
   subagent?: SubagentConfig;
   /** Fresh sessions start in this named agent when no agent was persisted and no `--agent` flag is provided. */
   defaultAgent?: string;
+  /** User-level context file. Omit for ~/.agents/AGENTS.md; null disables global context. */
+  globalAgentsFile?: string | null;
 }
 
 export interface LoadedPiBaseSettings {
@@ -242,20 +244,24 @@ function sanitizePermissionConfig(value: unknown): PermissionConfig | undefined 
   return Object.keys(output).length > 0 ? output : undefined;
 }
 
+class InvalidRenderValueError extends Error {}
+
+type RenderWarningHandler = (message: string) => void;
+
 function sanitizeCollapsedToolResultLinesConfig(value: unknown, path: string): CollapsedToolResultLinesConfig {
   if (typeof value === "number") {
     if (!Number.isInteger(value) || value < 0) {
-      throw new Error(`${path} must be a non-negative integer.`);
+      throw new InvalidRenderValueError(`${path} must be a non-negative integer.`);
     }
     return value;
   }
   if (!value || typeof value !== "object" || Array.isArray(value)) {
-    throw new Error(`${path} must be a non-negative integer or an object keyed by tool name.`);
+    throw new InvalidRenderValueError(`${path} must be a non-negative integer or an object keyed by tool name.`);
   }
   const output: Record<string, number> = {};
   for (const [toolName, lineCount] of Object.entries(value as Record<string, unknown>)) {
     if (!Number.isInteger(lineCount) || Number(lineCount) < 0) {
-      throw new Error(`${path}.${toolName} must be a non-negative integer.`);
+      throw new InvalidRenderValueError(`${path}.${toolName} must be a non-negative integer.`);
     }
     output[toolName] = Number(lineCount);
   }
@@ -280,17 +286,17 @@ function mergeCollapsedToolResultLinesConfig(
 function sanitizeCollapsedToolResultMaxCharsConfig(value: unknown, path: string): CollapsedToolResultMaxCharsConfig {
   if (typeof value === "number") {
     if (!Number.isInteger(value) || Number(value) < 0) {
-      throw new Error(`${path} must be a non-negative integer.`);
+      throw new InvalidRenderValueError(`${path} must be a non-negative integer.`);
     }
     return Number(value);
   }
   if (!value || typeof value !== "object" || Array.isArray(value)) {
-    throw new Error(`${path} must be a non-negative integer or an object keyed by tool name.`);
+    throw new InvalidRenderValueError(`${path} must be a non-negative integer or an object keyed by tool name.`);
   }
   const output: Record<string, number> = {};
   for (const [toolName, charCount] of Object.entries(value as Record<string, unknown>)) {
     if (!Number.isInteger(charCount) || Number(charCount) < 0) {
-      throw new Error(`${path}.${toolName} must be a non-negative integer.`);
+      throw new InvalidRenderValueError(`${path}.${toolName} must be a non-negative integer.`);
     }
     output[toolName] = Number(charCount);
   }
@@ -475,7 +481,7 @@ function sanitizeContextCompressionConfig(value: unknown): ContextCompressionCon
   }
   return output;
 }
-function sanitizeSettings(value: unknown): PiBaseSettings {
+function sanitizeSettings(value: unknown, scope: "global" | "project", warnRender?: RenderWarningHandler): PiBaseSettings {
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("settings must be a JSON object.");
   const input = value as Record<string, unknown>;
   if (Object.hasOwn(input, "mcp")) {
@@ -495,13 +501,28 @@ function sanitizeSettings(value: unknown): PiBaseSettings {
       "contextCompression",
       "subagent",
       "defaultAgent",
+      "globalAgentsFile",
     ],
     { permissions: "permission" },
   );
+  if (scope === "project" && Object.hasOwn(input, "globalAgentsFile")) {
+    throw new Error("globalAgentsFile may only be set in global settings.");
+  }
+  const lsp = input.lsp === undefined ? undefined : sanitizeLspDiscoveryConfig(input.lsp);
+  const permission = input.permission === undefined ? undefined : sanitizePermissionConfig(input.permission);
+  let render: RenderConfig | undefined;
+  if (input.render !== undefined) {
+    try {
+      render = sanitizeRenderConfig(input.render);
+    } catch (error) {
+      if (!warnRender || !(error instanceof InvalidRenderValueError)) throw error;
+      warnRender(error.message);
+    }
+  }
   return {
-    lsp: input.lsp === undefined ? undefined : sanitizeLspDiscoveryConfig(input.lsp),
-    permission: input.permission === undefined ? undefined : sanitizePermissionConfig(input.permission),
-    render: input.render === undefined ? undefined : sanitizeRenderConfig(input.render),
+    lsp,
+    permission,
+    render,
     notify: input.notify === undefined ? undefined : sanitizeNotifyConfig(input.notify),
     yolo: input.yolo === undefined ? undefined : sanitizeYoloMode(input.yolo),
     compactionModel: input.compactionModel === undefined ? undefined : sanitizeCompactionModel(input.compactionModel),
@@ -511,6 +532,9 @@ function sanitizeSettings(value: unknown): PiBaseSettings {
     contextCompression: input.contextCompression === undefined ? undefined : sanitizeContextCompressionConfig(input.contextCompression),
     subagent: input.subagent === undefined ? undefined : sanitizeSubagentConfig(input.subagent),
     defaultAgent: input.defaultAgent === undefined ? undefined : sanitizeNonEmptyString(input.defaultAgent, "defaultAgent"),
+    globalAgentsFile: input.globalAgentsFile == null
+      ? input.globalAgentsFile
+      : sanitizeNonEmptyString(input.globalAgentsFile, "globalAgentsFile"),
   };
 }
 
@@ -536,14 +560,14 @@ function normalizeLspConfigPaths(config: LspDiscoveryConfig | undefined): LspDis
         ? [normalizeCommandExecutable(command0, `lsp.servers.${id}`), ...rest]
         : entry.command;
       const workspaceData = entry.workspaceData?.baseDir
-        ? { ...entry.workspaceData, baseDir: normalizeDirectoryPath(entry.workspaceData.baseDir, `lsp.servers.${id}.workspaceData.baseDir`) }
+        ? { ...entry.workspaceData, baseDir: normalizeAbsolutePath(entry.workspaceData.baseDir, `lsp.servers.${id}.workspaceData.baseDir`) }
         : entry.workspaceData;
       return [id, { ...entry, command: normalizedCommand, ...(workspaceData ? { workspaceData } : {}) }];
     })),
   };
 }
 
-function normalizeDirectoryPath(value: string, path: string): string {
+function normalizeAbsolutePath(value: string, path: string): string {
   const expanded = expandHomePath(value);
   if (!isAbsolute(expanded)) {
     throw new Error(`${path} must be an absolute path. ~/..., $HOME/..., and \${HOME}/... are supported.`);
@@ -563,13 +587,20 @@ function normalizeSettingsPaths(settings: PiBaseSettings): PiBaseSettings {
     ...(settings.contextCompression ? { contextCompression: settings.contextCompression } : {}),
     ...(settings.subagent ? { subagent: settings.subagent } : {}),
     ...(settings.defaultAgent !== undefined ? { defaultAgent: settings.defaultAgent } : {}),
+    ...(settings.globalAgentsFile !== undefined ? {
+      globalAgentsFile: settings.globalAgentsFile === null ? null : normalizeAbsolutePath(settings.globalAgentsFile, "globalAgentsFile"),
+    } : {}),
   };
 }
 
-function readSettingsFile(filePath: string): PiBaseSettings {
+function readSettingsFile(filePath: string, scope: "global" | "project", warnRender?: RenderWarningHandler): PiBaseSettings {
   if (!existsSync(filePath)) return {};
   try {
-    const settings = sanitizeSettings(JSON.parse(readFileSync(filePath, "utf8")));
+    const settings = sanitizeSettings(
+      JSON.parse(readFileSync(filePath, "utf8")),
+      scope,
+      warnRender && ((message) => warnRender(`Ignoring render settings at ${filePath}: ${message}`)),
+    );
     return normalizeSettingsPaths(settings);
   } catch (error) {
     throw new Error(`Invalid pi-base settings at ${filePath}: ${(error as Error).message}`);
@@ -687,11 +718,26 @@ function mergeContextCompression(
   return Object.keys(output).length > 0 ? output : undefined;
 }
 
+/** Read the user-only instruction setting without touching project configuration. */
+export function loadGlobalAgentsFileSetting(): PiBaseSettings["globalAgentsFile"] {
+  // Session startup reports ignored render options; the instruction reader must not repeat them.
+  return readSettingsFile(defaultGlobalSettingsPath(), "global", () => undefined).globalAgentsFile;
+}
+
 export function loadPiBaseSettings(cwd: string = process.cwd()): LoadedPiBaseSettings {
+  return loadSettings(cwd);
+}
+
+/** Runtime-only fallback for invalid values of known render options. */
+export function loadPiBaseSettingsWithRenderFallback(cwd: string, warnRender: RenderWarningHandler): LoadedPiBaseSettings {
+  return loadSettings(cwd, warnRender);
+}
+
+function loadSettings(cwd: string, warnRender?: RenderWarningHandler): LoadedPiBaseSettings {
   const globalPath = defaultGlobalSettingsPath();
   const projectPath = defaultProjectSettingsPath(cwd);
-  const globalSettings = readSettingsFile(globalPath);
-  const projectSettings = readSettingsFile(projectPath);
+  const globalSettings = readSettingsFile(globalPath, "global", warnRender);
+  const projectSettings = readSettingsFile(projectPath, "project", warnRender);
   return {
     globalPath,
     projectPath,
@@ -709,6 +755,7 @@ export function loadPiBaseSettings(cwd: string = process.cwd()): LoadedPiBaseSet
       contextCompression: mergeContextCompression(globalSettings.contextCompression, projectSettings.contextCompression),
       subagent: mergeSubagent(globalSettings.subagent, projectSettings.subagent),
       defaultAgent: mergeDefaultAgent(globalSettings.defaultAgent, projectSettings.defaultAgent),
+      globalAgentsFile: globalSettings.globalAgentsFile,
     },
   };
 }

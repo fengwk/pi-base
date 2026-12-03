@@ -6,11 +6,12 @@ import {
   type ExtensionCommandContext,
   type SessionInfo,
 } from "@earendil-works/pi-coding-agent";
+import { lstat, readdir } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { shortenHomePath } from "./render.js";
 
-type SessionListProgress = (loaded: number, total: number) => void;
-type ListAllWithSessionDir = (sessionDir?: string, onProgress?: SessionListProgress) => Promise<SessionInfo[]>;
+type SessionLoader = ConstructorParameters<typeof SessionSelectorComponent>[1];
+type ResolveAgentDir = (ctx: ExtensionCommandContext) => string | undefined;
 
 function truncateLabel(value: string, limit: number): string {
   if (value.length <= limit) return value;
@@ -24,26 +25,62 @@ function buildSessionLabel(session: SessionInfo): string {
   return `${title} — ${cwd} — ${path}`;
 }
 
-function getDefaultSessionDirPath(cwd: string): string {
+// Pi's internal getDefaultSessionDir also creates directories, so compare the layout without calling it.
+function getDefaultSessionDirPath(cwd: string, sessionsDir: string): string {
   const resolvedCwd = resolve(cwd);
-  const resolvedAgentDir = resolve(getAgentDir());
   const safePath = `--${resolvedCwd.replace(/^[/\\]/, "").replace(/[/\\:]/g, "-")}--`;
-  return join(resolvedAgentDir, "sessions", safePath);
+  return join(sessionsDir, safePath);
 }
 
-function usesDefaultSessionDir(ctx: ExtensionCommandContext): boolean {
-  return resolve(ctx.sessionManager.getSessionDir()) === getDefaultSessionDirPath(ctx.sessionManager.getCwd());
-}
-
-function listAllSessions(ctx: ExtensionCommandContext, onProgress?: SessionListProgress): Promise<SessionInfo[]> {
-  if (usesDefaultSessionDir(ctx)) {
-    return SessionManager.listAll(onProgress);
+async function getProjectSessionDirs(sessionsDir: string): Promise<string[]> {
+  try {
+    if (!(await lstat(sessionsDir)).isDirectory()) return [];
+    const entries = await readdir(sessionsDir, { withFileTypes: true });
+    return entries
+      .filter((entry) => entry.isDirectory() && entry.name.startsWith("--") && entry.name.endsWith("--"))
+      .map((entry) => join(sessionsDir, entry.name));
+  } catch {
+    return [];
   }
-  return (SessionManager.listAll as unknown as ListAllWithSessionDir)(ctx.sessionManager.getSessionDir(), onProgress);
 }
 
-async function selectSessionWithPicker(ctx: ExtensionCommandContext): Promise<string | undefined> {
-  const sessions = await listAllSessions(ctx);
+function sortByRecentActivity(sessions: SessionInfo[]): SessionInfo[] {
+  return sessions.sort((a, b) => b.modified.getTime() - a.modified.getTime());
+}
+
+function createSessionLoader(ctx: ExtensionCommandContext, agentDir?: string): SessionLoader {
+  const { sessionManager } = ctx;
+  const sessionDir = resolve(sessionManager.getSessionDir());
+  const defaultAgentDir = resolve(getAgentDir());
+  const root = agentDir ? resolve(agentDir) : defaultAgentDir;
+  const sessionsDir = join(root, "sessions");
+  const listFlat: SessionLoader = (onProgress, signal) => SessionManager.listAll(sessionDir, onProgress, signal);
+  if (sessionDir !== getDefaultSessionDirPath(sessionManager.getCwd(), sessionsDir)) return listFlat;
+  if (root === defaultAgentDir) return (onProgress, signal) => SessionManager.listAll(onProgress, signal);
+
+  return async (onProgress, signal) => {
+    signal?.throwIfAborted();
+    const dirs = await getProjectSessionDirs(sessionsDir);
+    signal?.throwIfAborted();
+    if (!dirs.includes(sessionDir)) return listFlat(onProgress, signal);
+
+    // Progress is measured in project directories; Pi still parses files and publishes partial lists.
+    const sessions: SessionInfo[] = [];
+    onProgress?.(0, dirs.length);
+    for (const [index, dir] of dirs.entries()) {
+      const projectSessions = await SessionManager.listAll(dir, onProgress && ((loaded, total, partial) => {
+        if (partial && loaded < total) onProgress(index, dirs.length, sortByRecentActivity([...sessions, ...partial]));
+      }), signal);
+      signal?.throwIfAborted();
+      for (const session of projectSessions) sessions.push(session);
+      onProgress?.(index + 1, dirs.length, sortByRecentActivity([...sessions]));
+    }
+    return sortByRecentActivity(sessions);
+  };
+}
+
+async function selectSessionWithPicker(ctx: ExtensionCommandContext, listAllSessions: SessionLoader): Promise<string | undefined> {
+  const sessions = await listAllSessions();
   if (sessions.length === 0) {
     ctx.ui.notify("No sessions found.", "info");
     return undefined;
@@ -60,11 +97,11 @@ async function selectSessionWithPicker(ctx: ExtensionCommandContext): Promise<st
   return selected ? choiceByLabel.get(selected)?.path : undefined;
 }
 
-async function selectSessionWithSelector(ctx: ExtensionCommandContext): Promise<string | undefined> {
+async function selectSessionWithSelector(ctx: ExtensionCommandContext, listAllSessions: SessionLoader): Promise<string | undefined> {
   return ctx.ui.custom<string | undefined>((tui, _theme, keybindings, done) => {
     const selector = new SessionSelectorComponent(
-      (onProgress) => SessionManager.list(ctx.sessionManager.getCwd(), ctx.sessionManager.getSessionDir(), onProgress),
-      (onProgress) => listAllSessions(ctx, onProgress),
+      (onProgress, signal) => SessionManager.list(ctx.sessionManager.getCwd(), ctx.sessionManager.getSessionDir(), onProgress, signal),
+      listAllSessions,
       (sessionPath) => done(sessionPath),
       () => done(undefined),
       () => done(undefined),
@@ -90,7 +127,7 @@ export function formatResumeAllChoice(session: SessionInfo): string {
   return buildSessionLabel(session);
 }
 
-export function registerResumeAllCommand(pi: Pick<ExtensionAPI, "registerCommand">): void {
+export function registerResumeAllCommand(pi: Pick<ExtensionAPI, "registerCommand">, resolveAgentDir?: ResolveAgentDir): void {
   pi.registerCommand("resume-all", {
     description: "Resume a session from any project directory",
     handler: async (args: string, ctx: ExtensionCommandContext) => {
@@ -104,7 +141,10 @@ export function registerResumeAllCommand(pi: Pick<ExtensionAPI, "registerCommand
       }
 
       const mode = (ctx as ExtensionCommandContext & { mode?: string }).mode;
-      const sessionPath = mode === "tui" ? await selectSessionWithSelector(ctx) : await selectSessionWithPicker(ctx);
+      const listAllSessions = createSessionLoader(ctx, resolveAgentDir?.(ctx));
+      const sessionPath = mode === "tui"
+        ? await selectSessionWithSelector(ctx, listAllSessions)
+        : await selectSessionWithPicker(ctx, listAllSessions);
       if (!sessionPath) return;
 
       const result = await ctx.switchSession(sessionPath, {

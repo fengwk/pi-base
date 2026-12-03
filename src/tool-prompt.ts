@@ -1,4 +1,6 @@
 import { readFileSync } from "node:fs";
+import { getCurrentSystemMessage, type SystemMessage } from "@earendil-works/pi-ai";
+import type { ContextWithSystemEvent } from "@earendil-works/pi-coding-agent";
 
 const cache = new Map<string, string>();
 
@@ -17,6 +19,31 @@ export function loadToolDescription(name: string, replacements?: Record<string, 
 export function loadToolPromptSnippet(name: string, replacements?: Record<string, string>): string {
   const description = loadToolDescription(name, replacements);
   return description.split("\n").find((line) => line.trim().length > 0)?.trim() ?? name;
+}
+
+export function normalizePromptGuidelines(guidelines: readonly string[] = []): string[] {
+  return [...new Set(guidelines.map((guideline) => guideline.trim()).filter(Boolean))];
+}
+
+export function renderPromptGuidelines(guidelines: readonly string[]): string {
+  return normalizePromptGuidelines(guidelines).map((guideline) => `- ${guideline}`).join("\n");
+}
+
+/** Update only the sections we own, leaving Pi's tool declarations and transcript untouched. */
+export function projectToolPromptSections(
+  messages: ContextWithSystemEvent["messages"],
+  getChanges: (toolNames: readonly string[], current: SystemMessage["sections"]) => Record<string, string | null>,
+): ContextWithSystemEvent["messages"] {
+  const systemMessages = messages.filter((message): message is SystemMessage => message.role === "system");
+  const lastSystem = systemMessages.at(-1);
+  if (!lastSystem) return messages;
+  const system = getCurrentSystemMessage(systemMessages);
+  const changes = getChanges(system?.toolsAdded?.map((tool) => tool.name) ?? [], system?.sections);
+  if (!Object.keys(changes).length) return messages;
+  // Attach the update to the current system boundary so repeated requests don't add extra messages.
+  const next = messages.slice();
+  next[messages.lastIndexOf(lastSystem)] = { ...lastSystem, sections: { ...lastSystem.sections, ...changes } };
+  return next;
 }
 
 /** In base.md each section's heading lists the tools that can satisfy its rule. */

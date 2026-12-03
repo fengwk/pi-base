@@ -386,9 +386,11 @@ describe("notify support", () => {
     ]);
   });
 
-  it("does not notify on intermediate retryable errors that will auto-retry", async () => {
-    // Intent: notification should mean "come back now", so transient retryable errors
-    // must stay silent until the retry budget is actually exhausted.
+  it.each([
+    { stopReason: "stop", errorMessage: undefined, kind: "session.completed" },
+    { stopReason: "error", errorMessage: "fatal provider failure", kind: "session.error" },
+  ])("uses the last agent_end ($stopReason) after an intermediate retryable error", async ({ stopReason, errorMessage, kind }) => {
+    // The host settles only after the retry loop, so neither attempt may notify on agent_end.
     const root = await createTempWorkspace();
     await writeProjectSettings(root, {
       notify: { agentEnd: true },
@@ -410,21 +412,29 @@ describe("notify support", () => {
       sessionManager: {
         getSessionId: () => "session-retrying",
         getSessionName: () => "Retrying Session",
-        getEntries: () => [{ type: "message", message: { role: "assistant", stopReason: "error", errorMessage: "HTTP 429 overloaded", timestamp: 1 } }],
       },
     };
     await registry.emit("agent_end", {
       type: "agent_end",
-      messages: [{ role: "assistant", stopReason: "error", errorMessage: "HTTP 429 overloaded", timestamp: 2 }],
+      messages: [{ role: "assistant", stopReason: "error", errorMessage: "HTTP 429 overloaded", timestamp: 1 }],
     }, sessionCtx);
-    await registry.emit("agent_settled", { type: "agent_settled" }, sessionCtx);
-
     expect(payloads).toEqual([]);
+    await registry.emit("agent_end", {
+      type: "agent_end",
+      messages: [{ role: "assistant", stopReason, errorMessage, timestamp: 2 }],
+    }, sessionCtx);
+    expect(payloads).toEqual([]);
+    await registry.emit("agent_settled", { type: "agent_settled", aborted: false }, sessionCtx);
+    expect(payloads.map((payload) => payload.kind)).toEqual([kind]);
   });
 
-  it("sends an error notification when the retry budget is exhausted", async () => {
-    // Intent: once transient failures stop auto-retrying, the user should get the same
-    // stop notification as a normal completion.
+  it.each(["HTTP 429 overloaded", "maximum context length exceeded"])("notifies once for a settled %s despite enabled recovery on disk", async (errorMessage) => {
+    // Runtime overrides can disable recovery without changing the settings file.
+    // Replay that host contract: the first error is immediately followed by settlement.
+    await writeFile(join(process.env.PI_CODING_AGENT_DIR!, "settings.json"), JSON.stringify({
+      retry: { enabled: true, maxRetries: 3 },
+      compaction: { enabled: true },
+    }), "utf8");
     const root = await createTempWorkspace();
     await writeProjectSettings(root, {
       notify: { agentEnd: true },
@@ -446,19 +456,14 @@ describe("notify support", () => {
       sessionManager: {
         getSessionId: () => "session-error",
         getSessionName: () => "Error Session",
-        getEntries: () => [
-          { type: "message", message: { role: "assistant", stopReason: "error", errorMessage: "HTTP 429 overloaded", timestamp: 1 } },
-          { type: "message", message: { role: "assistant", stopReason: "error", errorMessage: "HTTP 429 overloaded", timestamp: 2 } },
-          { type: "message", message: { role: "assistant", stopReason: "error", errorMessage: "HTTP 429 overloaded", timestamp: 3 } },
-        ],
       },
     };
     await registry.emit("agent_end", {
       type: "agent_end",
-      messages: [{ role: "assistant", stopReason: "error", errorMessage: "HTTP 429 overloaded", timestamp: 4 }],
+      messages: [{ role: "assistant", stopReason: "error", errorMessage, timestamp: 1 }],
     }, sessionCtx);
     expect(payloads).toEqual([]);
-    await registry.emit("agent_settled", { type: "agent_settled" }, sessionCtx);
+    await registry.emit("agent_settled", { type: "agent_settled", aborted: false }, sessionCtx);
 
     expect(payloads).toEqual([{
       kind: "session.error",
@@ -467,6 +472,30 @@ describe("notify support", () => {
       sessionID: "session-error",
       sessionTitle: "Error Session",
     }]);
+    await registry.emit("agent_settled", { type: "agent_settled", aborted: false }, sessionCtx);
+    expect(payloads).toHaveLength(1);
+  });
+
+  it("discards a retryable error when the run is aborted during retry wait", async () => {
+    // A full run abort during the wait sets settled.aborted without another agent_end.
+    const root = await createTempWorkspace();
+    const payloads: PiBaseNotifyPayload[] = [];
+    const registry = createToolRegistry({ hasUI: true, cwd: root });
+    registerNotifySupport(registry.pi as any, {
+      loadSettings: () => ({ settings: { notify: { agentEnd: true } } }) as never,
+      sendNotification: async (payload) => {
+        payloads.push(payload);
+      },
+    });
+    const ctx = { cwd: root, hasUI: true, sessionManager: { getSessionId: () => "retry-cancelled" } };
+    await registry.emit("agent_end", {
+      type: "agent_end",
+      messages: [{ role: "assistant", stopReason: "error", errorMessage: "HTTP 429 overloaded", timestamp: 1 }],
+    }, ctx);
+    expect(payloads).toEqual([]);
+    await registry.emit("agent_settled", { type: "agent_settled", aborted: true }, ctx);
+    await registry.emit("agent_settled", { type: "agent_settled", aborted: false }, ctx);
+    expect(payloads).toEqual([]);
   });
 
   it("skips the stop notification when the last assistant message was aborted", async () => {

@@ -110,7 +110,7 @@ reason: non-empty evidence/rationale
 /goal statusbar [on|off]
 ```
 
-Token budget 支持 `k` / `m` 后缀。数值按完整 token 四舍五入，结果必须至少为 1 token。
+`--tokens` 可指定一次，必须带数值，支持 `k` / `m` 后缀。数值四舍五入后必须至少为 1 token。缺值或重复指定时，命令保留当前 Goal，不启动新一轮。
 
 ## 预算
 

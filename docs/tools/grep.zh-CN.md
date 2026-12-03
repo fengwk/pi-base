@@ -68,7 +68,7 @@
 
 系统没有 `rg` 时，内部 tool manager 会尝试下载官方 GitHub Release。`PI_OFFLINE=1`、`true` 或 `yes` 可禁用下载。
 
-`include` glob 相对搜索 path 生效。目录搜索会在搜索根内部运行 ripgrep（因此 glob 跟随调用者给定的 path，符号链接目录也通过链接本身解析），glob 的前导 `./` 会被忽略，因为 ripgrep 永远不会匹配它。不含 `/` 的模式在任意深度匹配文件名。
+`include` glob 相对搜索 path 生效。目录搜索会在搜索根内部运行 ripgrep（因此 glob 跟随调用者给定的 path，符号链接目录也通过链接本身解析），glob 的前导 `./` 会被忽略，因为 ripgrep 永远不会匹配它。不含 `/` 的模式在任意深度匹配文件名；前导 `!` 用于排除匹配路径。`include` 只缩小目录搜索范围，不覆盖忽略规则；没有 Git 元数据的导出目录也遵守 `.gitignore`；在 Git 仓库内，仓库根以上的 `.gitignore` 不生效。路径 glob 会在两次内容扫描打开文件前筛选路径。
 
 ## 目标预检查
 
@@ -89,9 +89,9 @@ ripgrep JSON 中的 base64 `bytes` 字段只用于路径显示；行文本按 UT
 
 ### 文本编码
 
-主搜索直接用 ripgrep 扫描原始文件，由 ripgrep 识别 UTF-8 与 UTF-16/32 BOM；给每个文件强制 `--encoding utf-8` 会明显拖慢常规扫描。结果仍需与 `read` 一致，因此目录搜索会在主搜索之前并发启动第二个预扫描进程：使用相同过滤条件执行 `rg --files-with-matches --ignore-case --encoding utf-8`，模式为 `coding[:=]|charset|<\?xml|pageEncoding|\x{FFFD}`。它列出解码文本可能与主搜索不同的文件：带声明样式的文件，以及不是合法 UTF-8 的文件。两次扫描并行运行，只在格式化结果时等待预扫描完成。
+主搜索直接用 ripgrep 扫描原始文件，由 ripgrep 识别 UTF-8 与 UTF-16/32 BOM；给每个文件强制 `--encoding utf-8` 会明显拖慢常规扫描。结果仍需与 `read` 一致，因此目录搜索会在主搜索之前并发启动第二个预扫描进程：按相同的忽略规则和 `include` 条件执行 `rg --files-with-matches --ignore-case --encoding utf-8`，选出带编码声明样式、包含 U+FFFD（含非法 UTF-8 转码所得）或包含孤立 CR 的文件。两次内容扫描并行运行。
 
-每个候选文件用 [`src/text-codec.ts`](../../src/text-codec.ts) 解码。字节为合法 UTF-8 且声明未选择其他编码的文件保留 ripgrep 的原始结果。未声明的非法 UTF-8 会按参数长度分批重新搜索：`rg --encoding utf-8 --json --max-count … -- <pattern> <paths>`；该编码按与 `read` 相同的方式把非法字节解码为 U+FFFD，且每批只启动一个进程，而不是每个文件一个进程。同类单文件也使用同一文件搜索，因此 CRLF 的处理与目录搜索一致，也与合法 UTF-8 的既有搜索方式一致。带非 UTF-8 BOM 或声明了其他编码的文件，仍由 ripgrep 从 stdin 读取规范化后的替换式解码文本重新搜索。两种重新搜索都与主搜索使用同一正则引擎，因此搜索 U+FFFD (�) 会命中 `read` 展示的同一文本。codec 无法使用的候选会被跳过并丢弃其匹配。两类候选仍使用逐文件 stdin 搜索：文件名不是合法 UTF-8 的候选无法作为 ripgrep 参数传递；含孤立 CR 的文本也是如此，因为 ripgrep 的文件搜索只按 LF 分行，而 `read` 也会在 CR 处分行。当某批因列出的文件消失或不可读而以退出码 2 结束时，该批改为逐文件搜索：不可读的文件进入未搜索提示，其余文件保留各自的匹配。
+每个候选文件用 [`src/text-codec.ts`](../../src/text-codec.ts) 解码。合法 UTF-8 保留 ripgrep 的原始结果，除非文件声明了其他编码或文本含孤立 CR。未声明的非法 UTF-8 会按参数长度分批重新搜索：`rg --encoding utf-8 --json --max-count … -- <pattern> <paths>`；该编码按与 `read` 相同的方式把非法字节解码为 U+FFFD，且每批只启动一个进程，而不是每个文件一个进程。同类单文件也使用同一文件搜索，因此 CRLF 的处理与目录搜索一致，也与合法 UTF-8 的既有搜索方式一致。带非 UTF-8 BOM 或声明了其他编码的文件，仍由 ripgrep 从 stdin 读取规范化后的替换式解码文本重新搜索。两种重新搜索都与主搜索使用同一正则引擎，因此搜索 U+FFFD (�) 会命中 `read` 展示的同一文本。codec 无法使用的候选会被跳过并丢弃其匹配。两类候选仍使用逐文件 stdin 搜索：文件名不是合法 UTF-8 的候选无法作为 ripgrep 参数传递；含孤立 CR 的文本也是如此。单文件和目录搜索都先规范化这类文本的行尾再匹配，因此行号、行锚点和多行匹配都与 `read` 的行边界一致。通常的 LF 和 CRLF 文件无需此规范化。当某批因列出的文件消失或不可读而以退出码 2 结束时，该批改为逐文件搜索：不可读的文件进入未搜索提示，其余文件保留各自的匹配。
 
 最终 `Not searched` 提示会列出无法搜索的候选文件，例如声明编码不受支持或读取失败。最多列出 10 个绝对路径并附带剩余数量；无论是否有匹配都会出现；所有候选都成功搜索时不出现。该提示表示搜索不完整：这些文件的内容没有被检查。
 
@@ -100,7 +100,7 @@ ripgrep JSON 中的 base64 `bytes` 字段只用于路径显示；行文本按 UT
 ## Limit 与截断
 
 - 单个显示片段最多 500 码点，被裁切处另有 `…` 标记。
-- `limit` 统计 match event。仅达到 `limit` 不算截断：只有 ripgrep 再报告至少一个后续 match event 时，才会出现提示和 `details.matchLimitReached`，且该 lookahead 匹配不会展示。
+- `limit` 统计最终有效的匹配事件：先去掉无法搜索的文件，并在需要时用解码后的匹配替换原始匹配。若提前停止时计入的原始匹配在解码后消失，`grep` 会按需继续查找，直到能判断是否还有更多结果。只有有效匹配实际超过上限时，才会出现截断提示和 `details.matchLimitReached`。
 - 多行模式的 `limit` 统计 match event；一个 event 可能展示多行。
 - 长行截断设置 `details.linesTruncated`。
 

@@ -83,18 +83,16 @@ Subagent session 携带自己的 depth、root session id 和 Agent state，不�
 
 ### `before_agent_start`
 
-Agent 模块根据当前 Agent 原地修改 Pi 1.0 共享的 `event.systemPromptOptions`，不返回 `systemPrompt` 做不透明的整体替换：
+pi-base 决定普通会话的默认提示词，沿用 Pi 的结构化渲染。Agent 模块原地更新 `event.systemPromptOptions`，不返回整段 `systemPrompt`：
 
-- 选择 `customPrompt`。
-- 应用 tool allowlist，并为显式 allowlist 更新 `selectedTools`。
-- 按既有 skill 策略过滤可见 skills。
-- 在满足 depth 和 allowlist 条件时注入 `task`。
-- 将工具指南和 `<available_subagents>` 写入 `sections.pi_base_tools` 和 `sections.pi_base_subagents`。
-- cwd 保留在原生 `<cwd>` section 中，对路径元数据规范化并进行 XML escape；不注入日期、时间或时区信息。
+- 开场正文按顺序取当前 Agent 的 Markdown 正文、配置的提示词（`--system-prompt` 或 `SYSTEM.md`）、内置 [`prompts/system.md`](../prompts/system.md)。不再生成 Pi 的默认身份介绍、工具摘要、通用规则和文档链接。
+- `<tools>` 放使用指南，实际工具和参数单独声明。每次请求模型前，pi-base 根据最终工具声明和扩展提供的规则，刷新自己生成的 `<tools>`、`<rules>` 和 `<subagents>`。其他扩展显式提供的段落和强制提示词不受影响。
+- `<subagents>` 包含委派说明和 `<available_subagents>`，仅当 Agent 和深度策略允许使用 `task` 时出现。
+- pi-base 用[配置的全局规则](configuration.zh-CN.md#globalagentsfile)替换 Pi 的全局上下文文件。Pi 继续查找项目规则，并渲染合并后的上下文、追加指令和过滤后的 Skills。`<cwd>` 使用规范化并经过 XML 转义的路径。
 
-本 hook 前后其他原生或扩展贡献的 sections 仍参与 Pi 最终 prompt 组装。已有 `forceSystemPrompt` 作为上游显式覆盖保留。
+其他扩展仍可在本 hook 前后提供其他段落。显式的 `forceSystemPrompt` 仍可整体替换渲染后的文字。
 
-`contextFiles` 保持原始共享输入，后置扩展可继续检查和修改，不会因预编码而重复转义。Pi 1.0 将项目上下文原样插入 XML 包装，这不是 XML 清洗边界；pi-base 遵循该原生契约，不预编码输入或修改 SDK。
+`contextFiles` 保持原始共享输入，后置扩展可以继续检查和修改。Pi 将文件路径和正文原样放入标签，不做 XML 转义。
 
 ### `turn_start`
 
@@ -140,7 +138,7 @@ tool result
 | `/mcp` | 管理 Pi 原生 MCP server、查看工具、重连、OAuth 登录/退出以及切换 exposure | [MCP 动态工具](tools/mcp.zh-CN.md) |
 | `/subagent [id-or-prefix]` | 在 root TUI 中查看运行中的 Subagent session | [`task`](tools/task.zh-CN.md) |
 | `/yolo` | 切换当前运行时的 Permission bypass，不写回配置 | [配置参考](configuration.zh-CN.md#yolo) |
-| `/resume-all` | 在交互式 UI 中选择并恢复任意项目目录的 session | [`src/resume-all.ts`](../src/resume-all.ts) |
+| `/resume-all` | 在当前 Agent 目录下跨项目选择会话；显式指定扁平会话目录时只列该目录 | [`src/resume-all.ts`](../src/resume-all.ts) |
 
 ## 工具公共结构
 

@@ -20,7 +20,7 @@ Default directory:
 
 The directory is scanned recursively for `.md` files. The Agent catalog is reloaded at session startup, whenever `/agent` runs, and before every `task` invocation.
 
-The built-in `default` Agent does not come from this directory; it uses `~/.pi/agent/SYSTEM.md` and Pi's default model settings. Custom Agents cannot use the reserved name `default`.
+The built-in `default` Agent does not come from this directory. It uses the configured system-prompt preamble or pi-base's built-in preamble, and inherits Pi's default model settings. Custom Agents cannot use the reserved name `default`.
 
 ## Minimal example
 
@@ -37,7 +37,7 @@ tools:
 You are a read-only code reviewer.
 ```
 
-The Markdown body after the Frontmatter serves as the Agent's custom prompt. When the body is empty, the default system prompt continues to be used.
+The Markdown body after the frontmatter sets the Agent's preamble. If it is empty, the preamble comes from `--system-prompt` or `SYSTEM.md` if configured, otherwise from [`prompts/system.md`](../prompts/system.md). The tool guide, project context, and skills are added separately.
 
 ## Frontmatter fields
 

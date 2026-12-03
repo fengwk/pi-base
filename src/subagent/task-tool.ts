@@ -12,7 +12,7 @@ import {
   type RunResult,
   type SubagentSessionFactory,
 } from "./runner.js";
-import { createTaskSchema, taskSchema } from "./schema.js";
+import { taskSchema } from "./schema.js";
 import { loadToolDescription, loadToolPromptSnippet } from "../tool-prompt.js";
 import {
   ERROR_RESULT_PREVIEW_LINES,
@@ -284,15 +284,12 @@ function renderFinalResult(
  * to `runSubagent`.
  */
 export function registerSubagentTaskTool(pi: Pick<ExtensionAPI, "registerTool">, deps: SubagentTaskToolDeps): void {
-  // The registered schema/description reflects the process' initial workspace. The authoritative
-  // default remains resolved from ctx.cwd for every invocation, including resumed child sessions.
-  const describedDefaultMaxTurns = deps.getMaxTurns(process.cwd());
   const tool = defineTool({
     name: TASK_TOOL_NAME,
     label: "Task",
-    description: loadToolDescription(TASK_TOOL_NAME, { defaultMaxTurns: String(describedDefaultMaxTurns) }),
+    description: loadToolDescription(TASK_TOOL_NAME),
     promptSnippet: TASK_PROMPT_SNIPPET,
-    parameters: createTaskSchema(describedDefaultMaxTurns),
+    parameters: taskSchema,
     executionMode: "parallel",
     renderCall(args: Static<typeof taskSchema>, theme, context) {
       return renderTaskCall(args ?? {}, theme, context.lastComponent);

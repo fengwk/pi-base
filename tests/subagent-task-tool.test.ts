@@ -182,11 +182,13 @@ describe("task tool", () => {
     expect(calls).toEqual(["refresh", "allowlist", "exists", "resume"]);
   });
 
-  it("advertises the configured default max_turns in the parameter schema", () => {
-    // Intent: structured parameter metadata owns the registration-workspace default while the
-    // runtime resolver remains authoritative for each invocation's ctx.cwd.
-    const tool = registerAndCapture(baseDeps({ getMaxTurns: () => 7 }));
-    expect(tool.parameters.properties.max_turns.description).toContain("Defaults to 7");
+  it("registers without reading any workspace default", () => {
+    // Registration has no session cwd; the static schema must not advertise a different workspace's value.
+    const getMaxTurns = vi.fn(() => 7);
+    const tool = registerAndCapture(baseDeps({ getMaxTurns }));
+    expect(getMaxTurns).not.toHaveBeenCalled();
+    expect(tool.parameters.properties.max_turns.description).toContain("current workspace's configured default");
+    expect(tool.parameters.properties.max_turns.description).not.toMatch(/Defaults to \d+/);
   });
 
   it("describes one call per independent delegation without repeating the system prompt", () => {
@@ -224,9 +226,11 @@ describe("task tool", () => {
       },
       resume: async () => { throw new Error("unused"); },
     };
-    const tool = registerAndCapture(baseDeps({ getMaxTurns: () => 2, factory }));
+    const getMaxTurns = vi.fn(() => 2);
+    const tool = registerAndCapture(baseDeps({ getMaxTurns, factory }));
 
     await tool.execute("configured", { subagent_type: "worker", prompt: "go" }, undefined, undefined, ctx());
+    expect(getMaxTurns).toHaveBeenCalledExactlyOnceWith("/tmp/work");
     expect(steer).not.toHaveBeenCalled();
 
     await tool.execute("override", { subagent_type: "worker", prompt: "go", max_turns: 1 }, undefined, undefined, ctx());

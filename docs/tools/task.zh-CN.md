@@ -28,7 +28,7 @@
 | `max_turns` | 否 | 配置值，默认 50 | 该调用的 soft-stop turn 预算 |
 | `session_id` | 否 | — | 恢复已有 Subagent session |
 
-Schema 由 [`src/subagent/schema.ts`](../../src/subagent/schema.ts) 按当前 workspace 的配置默认值（`subagent.maxTurns`）构建。
+省略 `max_turns` 时，按发起调用的会话工作目录读取 `subagent.maxTurns`。注册[工具 Schema](../../src/subagent/schema.ts) 时不读取项目配置。
 
 ## 执行链
 

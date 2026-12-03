@@ -24,8 +24,9 @@ function snapshotEntry(data: unknown) {
 
 describe("goal token budget parsing", () => {
   it("returns the trimmed objective and no budget when --tokens is absent", () => {
-    expect(parseTokenBudget("  finish the migration  ")).toEqual({
-      objective: "finish the migration",
+    // Only standalone options count; similarly named flags and substrings stay in the objective.
+    expect(parseTokenBudget("  document --tokensXYZ=3 and foo--tokens=4  ")).toEqual({
+      objective: "document --tokensXYZ=3 and foo--tokens=4",
       tokenBudget: null,
     });
   });
@@ -36,6 +37,7 @@ describe("goal token budget parsing", () => {
     expect(parseTokenBudget("--tokens 50k refactor auth")).toEqual({ objective: "refactor auth", tokenBudget: 50_000 });
     expect(parseTokenBudget("refactor auth --tokens=2M")).toEqual({ objective: "refactor auth", tokenBudget: 2_000_000 });
     expect(parseTokenBudget("audit --tokens 1500 the parser")).toEqual({ objective: "audit the parser", tokenBudget: 1_500 });
+    expect(parseTokenBudget("audit --tokens 1.5 k the parser")).toEqual({ objective: "audit the parser", tokenBudget: 1_500 });
   });
 
   it("rounds fractional budgets to whole tokens", () => {

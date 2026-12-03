@@ -7,7 +7,7 @@ import manifest from "../package.json";
 const execute = promisify(execFile);
 const fixture = fileURLToPath(new URL("./fixtures/native-mcp-delegation.mjs", import.meta.url));
 
-it("accepts the complete real JITI task/MCP delegation in an isolated Node process", async () => {
+it.each([false, true])("accepts real JITI task/MCP delegation with SDK context opt-out=%s", async (noContextFiles) => {
   // JITI must not execute pi-base a second time inside Vitest's V8 coverage process.
   // execFile does not inherit execArgv; also remove environment-based coverage/preloads.
   const env = { ...process.env };
@@ -15,7 +15,7 @@ it("accepts the complete real JITI task/MCP delegation in an isolated Node proce
   delete env.NODE_OPTIONS;
   let output;
   try {
-    output = await execute(process.execPath, [fixture], {
+    output = await execute(process.execPath, [fixture, ...(noContextFiles ? ["--sdk-no-context"] : [])], {
       env, encoding: "utf8", timeout: 30_000, killSignal: "SIGTERM", maxBuffer: 1024 * 1024,
     });
   } catch (error) {

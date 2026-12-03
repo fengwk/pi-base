@@ -58,6 +58,32 @@ describe("goal support", () => {
     });
   });
 
+  it.each([
+    ["Inspect the repository --tokens", "--tokens requires a value"],
+    ["--tokens= Inspect the repository", "--tokens requires a value"],
+    ["--tokens 50k Inspect the repository --tokens=2m", "--tokens may only be specified once"],
+    ["--tokens --tokens=50k Inspect the repository", "--tokens may only be specified once"],
+  ])("rejects invalid goal command %s without changing state or starting a turn", async (args, error) => {
+    // Auto-confirm replacement so an invalid budget reaching the goal setter cannot be masked.
+    const registry = createToolRegistry({ ui: { confirm: () => true } });
+    const handle = registerGoalSupport(registry.pi as never);
+    const runInvalid = () => registry.runCommand("goal", args);
+
+    await runInvalid();
+    expect(handle.active).toBe(false);
+    expect(registry.getEntries()).toHaveLength(0);
+    expect(registry.getMessageSends()).toHaveLength(0);
+    expect(registry.getNotifications().at(-1)).toMatchObject({ message: expect.stringContaining(error) });
+
+    await registry.runCommand("goal", "Original objective --tokens 10k");
+    const entries = registry.getEntries();
+    const sends = registry.getMessageSends();
+    await runInvalid();
+    expect(registry.getEntries()).toEqual(entries);
+    expect(registry.getMessageSends()).toEqual(sends);
+    expect(registry.getNotifications().at(-1)).toMatchObject({ message: expect.stringContaining(error) });
+  });
+
   it("exposes the current active lifecycle state through its handle", async () => {
     // Intent: external lifecycle consumers can observe whether goal mode will continue without
     // mutating or duplicating the goal state machine.

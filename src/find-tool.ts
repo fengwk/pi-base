@@ -1,9 +1,9 @@
 import { spawn } from "node:child_process";
-import { access, realpath } from "node:fs/promises";
 import path from "node:path";
 import { createInterface } from "node:readline";
 import { createFindToolDefinition as createUpstreamFindToolDefinition } from "@earendil-works/pi-coding-agent";
 import { Minimatch } from "minimatch";
+import { isInsideGitRepository } from "./git-root.js";
 import { ensureFdNoRequireGit, ensureTool } from "./internal/pi-coding-agent-utils.js";
 import { resolveToCwd } from "./path-utils.js";
 import { createGracefulTerminator } from "./process-termination.js";
@@ -12,28 +12,6 @@ const DEFAULT_LIMIT = 1000;
 
 function toPosixPath(value: string): string {
   return value.split(path.sep).join("/");
-}
-
-async function isInsideGitRepository(searchPath: string, signal?: AbortSignal): Promise<boolean> {
-  let resolvedPath = searchPath;
-  try {
-    // fd follows a symlink passed as its search root; inspect the target's Git
-    // ancestry too, while preserving the caller's path in the actual results.
-    resolvedPath = await realpath(searchPath);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT" && (error as NodeJS.ErrnoException).code !== "ENOTDIR") throw error;
-  }
-  for (let current = resolvedPath; ; current = path.dirname(current)) {
-    if (signal?.aborted) throw new Error("Operation aborted");
-    try {
-      // .git may be a directory or a file (worktrees and submodules).
-      await access(path.join(current, ".git"));
-      return true;
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT" && (error as NodeJS.ErrnoException).code !== "ENOTDIR") throw error;
-    }
-    if (path.dirname(current) === current) return false;
-  }
 }
 
 export function createFindToolDefinition(cwd: string): any {

@@ -1,7 +1,7 @@
 import iconv from "iconv-lite";
 import { createHash } from "node:crypto";
 import { EventEmitter } from "node:events";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rename, rm, stat, unlink, utimes, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -294,18 +294,53 @@ describe("LspClient internals", () => {
       expect(notifySpy).toHaveBeenCalledWith("textDocument/didSave", { textDocument: { uri } });
       expect((client as any).fileContents.get(filePath)).toBe("second\n");
 
-      const missingPath = join(root, "src", "missing.ts");
-      (client as any).openedFiles.add(missingPath);
-      (client as any).fileVersions.set(missingPath, 1);
-      (client as any).fileMtimes.set(missingPath, 1);
-      (client as any).fileContents.set(missingPath, "gone\n");
+      notifySpy.mockClear();
       client.syncExternalChanges();
+      expect(notifySpy).not.toHaveBeenCalled();
 
-      expect(notifySpy).toHaveBeenCalledWith("textDocument/didClose", {
-        textDocument: { uri: pathToFileURL(missingPath).href },
-      });
-      expect((client as any).openedFiles.has(missingPath)).toBe(false);
-      expect((client as any).fileContents.has(missingPath)).toBe(false);
+      await unlink(filePath);
+      client.syncExternalChanges();
+      expect(notifySpy).toHaveBeenCalledExactlyOnceWith("textDocument/didClose", { textDocument: { uri } });
+      expect(client.isOpen(filePath)).toBe(false);
+      expect((client as any).fileContents.has(filePath)).toBe(false);
+    });
+
+    it.each(["rewrite", "replace"])("refreshes an external %s with identical mtime and size", async (operation) => {
+      // Both cases defeat a size/mtime check; rewriting also keeps the inode.
+      const root = await createTempWorkspace();
+      const filePath = await writeWorkspaceFile(root, "example.ts", "first\n");
+      const mtime = 1_700_000_000;
+      await utimes(filePath, mtime, mtime);
+      const client = new LspClient(root, { id: "mock", command: ["mock"], extensions: [".ts"] });
+      const notifySpy = vi.spyOn(client as any, "notify").mockImplementation(() => undefined);
+      await client.openFile(filePath);
+      notifySpy.mockClear();
+      const before = await stat(filePath, { bigint: true });
+
+      const writePath = operation === "rewrite" ? filePath : join(root, "replacement.ts");
+      await writeFile(writePath, "other\n");
+      await utimes(writePath, mtime, mtime);
+      if (operation === "replace") await rename(writePath, filePath);
+      const after = await stat(filePath, { bigint: true });
+      expect(after.mtimeNs).toBe(before.mtimeNs);
+      expect(after.size).toBe(before.size);
+
+      // On coarse filesystems an in-place rewrite may keep ctime too. Check that queried
+      // file by content; a replaced inode should be noticed even on a background scan.
+      client.syncExternalChanges(operation === "rewrite" ? filePath : undefined);
+      const uri = pathToFileURL(filePath).href;
+      expect(notifySpy.mock.calls).toEqual([
+        ["textDocument/didChange", { textDocument: { uri, version: 2 }, contentChanges: [{ text: "other\n" }] }],
+        ["textDocument/didSave", { textDocument: { uri } }],
+      ]);
+      expect((client as any).fileContents.get(filePath)).toBe("other\n");
+
+      notifySpy.mockClear();
+      client.syncExternalChanges();
+      await utimes(filePath, mtime, mtime + 1);
+      client.syncExternalChanges();
+      client.syncExternalChanges();
+      expect(notifySpy).not.toHaveBeenCalled();
     });
 
     it("decodes BOM-marked source before didOpen and didChange", async () => {
@@ -380,7 +415,7 @@ describe("LspClient internals", () => {
       expect(notifySpy).toHaveBeenCalledWith("textDocument/didClose", { textDocument: { uri } });
       expect(client.isOpen(filePath)).toBe(false);
       expect((client as any).fileVersions.has(filePath)).toBe(false);
-      expect((client as any).fileMtimes.has(filePath)).toBe(false);
+      expect((client as any).fileFingerprints.has(filePath)).toBe(false);
       expect((client as any).fileContents.has(filePath)).toBe(false);
 
       client.closeFile(filePath);
@@ -466,6 +501,64 @@ describe("LspClient internals", () => {
   });
 
   describe("LspManager", () => {
+    it("refreshes only the lookup target on a fingerprint collision", async () => {
+      const root = await createTempWorkspace();
+      const manager = new LspManager();
+      const resolver = new LspDiscoveryResolver({
+        servers: { mock: { command: [process.execPath], extensions: [".ts"] } },
+      });
+      const startSpy = vi.spyOn(LspClient.prototype, "start").mockImplementation(async function (this: any) {
+        this.proc = { stdin: { write: () => undefined }, exitCode: null, killed: false };
+      });
+      const initializeSpy = vi.spyOn(LspClient.prototype, "initialize").mockResolvedValue(undefined);
+      const stopSpy = vi.spyOn(LspClient.prototype, "stop").mockResolvedValue(undefined);
+      try {
+        const target = await writeWorkspaceFile(root, "target.ts", "first\n");
+        const other = await writeWorkspaceFile(root, "other.ts", "first\n");
+        const client = await manager.getClient(target, resolver);
+        const notifySpy = vi.spyOn(client as any, "notify");
+        for (const path of [target, other]) {
+          await client.openFile(path);
+          await writeFile(path, "newer\n");
+          // Force the cache and current stat to agree while the cached text is stale.
+          // This models a coarse filesystem regardless of the host's clock precision.
+          const { dev, ino, size, ctimeNs, mtimeNs } = await stat(path, { bigint: true });
+          (client as any).fileFingerprints.set(path, `${dev}:${ino}:${size}:${ctimeNs}:${mtimeNs}`);
+        }
+        const expectedChange = (path: string) => [
+          ["textDocument/didChange", {
+            textDocument: { uri: pathToFileURL(path).href, version: 2 },
+            contentChanges: [{ text: "newer\n" }],
+          }],
+          ["textDocument/didSave", { textDocument: { uri: pathToFileURL(path).href } }],
+        ];
+
+        notifySpy.mockClear();
+        expect(await manager.getClient(target, resolver)).toBe(client);
+        expect(notifySpy.mock.calls).toEqual(expectedChange(target));
+
+        notifySpy.mockClear();
+        await manager.getClient(target, resolver);
+        expect(notifySpy).not.toHaveBeenCalled();
+        await manager.getClient(other, resolver);
+        expect(notifySpy.mock.calls).toEqual(expectedChange(other));
+
+        notifySpy.mockClear();
+        await unlink(target);
+        await manager.getClient(target, resolver);
+        expect(notifySpy).toHaveBeenCalledExactlyOnceWith("textDocument/didClose", {
+          textDocument: { uri: pathToFileURL(target).href },
+        });
+        expect(client.isOpen(target)).toBe(false);
+      } finally {
+        await manager.shutdownAll();
+        startSpy.mockRestore();
+        initializeSpy.mockRestore();
+        stopSpy.mockRestore();
+        await rm(root, { recursive: true, force: true });
+      }
+    });
+
     it("deduplicates concurrent client boot for the same workspace and server", async () => {
       const root = await createTempWorkspace();
       const binDir = join(root, "bin");

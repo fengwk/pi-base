@@ -54,6 +54,29 @@ describe("pi-base config", () => {
     });
   });
 
+  it("accepts a home-relative globalAgentsFile and an explicit opt-out", async () => {
+    // Intent: the path is relative to the user's home, never to the current project.
+    const cwd = await createTempWorkspace();
+    await withTempGlobalSettings(async (globalPath) => {
+      await writeFile(globalPath, JSON.stringify({ globalAgentsFile: "~/dotfiles/instructions.md" }));
+      expect(loadPiBaseSettings(cwd).settings.globalAgentsFile).toBe(join(homedir(), "dotfiles", "instructions.md"));
+      await writeFile(globalPath, JSON.stringify({ globalAgentsFile: null }));
+      expect(loadPiBaseSettings(cwd).settings.globalAgentsFile).toBeNull();
+      await writeFile(globalPath, JSON.stringify({ globalAgentsFile: "docs/instructions.md" }));
+      expect(() => loadPiBaseSettings(cwd)).toThrow(/globalAgentsFile must be an absolute path/);
+    });
+  });
+
+  it("rejects globalAgentsFile in project settings", async () => {
+    // Intent: a project cannot select a local file to inject as the user's global instructions.
+    const cwd = await createTempWorkspace();
+    await mkdir(join(cwd, ".pi"));
+    await writeFile(join(cwd, ".pi", "pi-base.json"), JSON.stringify({ globalAgentsFile: "/other/instructions.md" }));
+    await withTempGlobalSettings(() => {
+      expect(() => loadPiBaseSettings(cwd)).toThrow(/globalAgentsFile may only be set in global settings/);
+    });
+  });
+
   it("loads project settings and overrides global lsp server entries", async () => {
     const root = await createTempWorkspace();
     const projectDir = join(root, ".pi");

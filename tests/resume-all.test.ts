@@ -1,7 +1,7 @@
-import { mkdir } from "node:fs/promises";
-import { join } from "node:path";
+import { mkdir, symlink, utimes } from "node:fs/promises";
+import { dirname, join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { SessionManager, SessionSelectorComponent } from "@earendil-works/pi-coding-agent";
+import { createAgentSession, SessionManager, SessionSelectorComponent } from "@earendil-works/pi-coding-agent";
 import piBaseExtension from "../index.js";
 import { formatResumeAllChoice } from "../src/resume-all.js";
 import { createTempWorkspace, createToolRegistry } from "./helpers.js";
@@ -36,13 +36,15 @@ async function waitFor(check: () => boolean, timeoutMs: number = 2000): Promise<
   throw new Error("Timed out waiting for session selector state");
 }
 
-function appendConversation(session: SessionManager, name: string, userText: string): string {
+function appendConversation(session: SessionManager, name: string, userText: string, timestamp = Date.now()): string {
   session.appendMessage({
     role: "user",
+    timestamp,
     content: [{ type: "text", text: userText }],
   } as any);
   session.appendMessage({
     role: "assistant",
+    timestamp,
     content: [{ type: "text", text: `reply to ${userText}` }],
     usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, cost: { total: 0 } },
   } as any);
@@ -142,6 +144,79 @@ describe("resume-all command", () => {
       expect(selectCalled).toBe(false);
       expect(switched).toEqual([sessionB]);
     });
+  });
+
+  it("lists only the SDK agent's projects in host activity order in RPC mode", async () => {
+    // The real Pi writer puts A and B in sibling directories, with B active more recently despite being written first.
+    const agentDir = await createTempWorkspace();
+    const rootA = join(agentDir, "a");
+    const rootB = join(agentDir, "b");
+    await Promise.all([mkdir(rootA), mkdir(rootB)]);
+    const { session: sdkB } = await createAgentSession({ cwd: rootB, agentDir });
+    const sessionB = appendConversation(sdkB.sessionManager, "SDK B", "beta", 2000);
+    sdkB.dispose();
+    const registry = createToolRegistry({ hasUI: true, cwd: rootA });
+    piBaseExtension(registry.pi as any);
+    const { session: sdkA } = await createAgentSession({ cwd: rootA, agentDir });
+    await sdkA.bindExtensions({});
+    const sessionA = sdkA.sessionManager;
+    const fileA = appendConversation(sessionA, "SDK A", "alpha", 1000);
+    await Promise.all([utimes(fileA, 20, 20), utimes(sessionB, 10, 10)]);
+    const defaultFile = appendConversation(SessionManager.create(rootA), "Process default", "not SDK", 3000);
+    await symlink(dirname(defaultFile), join(agentDir, "sessions", "--outside--"), "junction");
+    const labels: string[] = [];
+    const switched: string[] = [];
+    registry.setUI({ select: async (_title, items) => {
+      labels.push(...items);
+      return items[0];
+    } });
+    try {
+      await registry.runCommand("resume-all", "", {
+        mode: "rpc",
+        sessionManager: sessionA,
+        switchSession: async (path: string) => {
+          switched.push(path);
+          return { cancelled: false };
+        },
+      });
+    } finally {
+      sdkA.dispose();
+    }
+
+    expect(labels).toEqual([
+      `SDK B — ${rootB} — ${sessionB}`,
+      `SDK A — ${rootA} — ${fileA}`,
+    ]);
+    expect(switched).toEqual([sessionB]);
+  });
+
+  it.each([true, false])("keeps a flat directory isolated (known agentDir: %s)", async (knownAgentDir) => {
+    // Even a default-looking directory name must not widen an unverified layout.
+    const agentDir = await createTempWorkspace();
+    const root = join(agentDir, "project");
+    const flatDir = join(agentDir, "explicit", "sessions", "--project--");
+    await mkdir(flatDir, { recursive: true });
+    const current = SessionManager.create(root, flatDir);
+    const flat = appendConversation(current, "Flat", "current");
+    const otherCwd = join(agentDir, "other");
+    const flatOther = appendConversation(SessionManager.create(otherCwd, flatDir), "Flat other cwd", "also here");
+    const siblingDir = join(agentDir, "explicit", "sessions", "--other--");
+    await mkdir(siblingDir);
+    appendConversation(SessionManager.create(otherCwd, siblingDir), "Sibling", "outside flat");
+
+    const registry = createToolRegistry({ hasUI: true, cwd: root });
+    const labels: string[] = [];
+    registry.setUI({ select: async (_title, items) => {
+      labels.push(...items);
+      return undefined;
+    } });
+    piBaseExtension(registry.pi as any, knownAgentDir ? { contextFilePolicy: { agentDir } } : undefined);
+    await registry.runCommand("resume-all", "", { mode: "rpc", sessionManager: current });
+
+    expect(labels.sort()).toEqual([
+      `Flat — ${root} — ${flat}`,
+      `Flat other cwd — ${otherCwd} — ${flatOther}`,
+    ].sort());
   });
 
   it("requires bare /resume-all without arguments", async () => {
