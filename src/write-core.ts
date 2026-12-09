@@ -1,7 +1,7 @@
 import { withFileMutationQueue } from "@earendil-works/pi-coding-agent";
 import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
-import { describeToolWorkdirForDisplay, resolveToCwd, resolveToolWorkdir } from "./path-utils.js";
+import { describeToolWorkdirForDisplay, resolveToolPath, resolveToolWorkdir } from "./path-utils.js";
 import { shortenHomePath, styleAccent, styleMuted, styleOutput, styleToolTitle } from "./render.js";
 import { throwIfAborted, throwIfAbortedAfter } from "./runtime.js";
 import {
@@ -39,13 +39,8 @@ function resolveWriteEncoding(
     }
     return target;
   }
-  const declared = resolveDeclaredEncoding(content, absolutePath, existing.bom);
-  if (declared && declared.name !== existing.encoding.name) {
-    throw new Error(
-      `The new content declares ${declared.name}, but ${rawPath} is ${existing.encoding.name} with a ${existing.bom} byte order mark. `
-      + "Keep the existing declaration, or delete the file first to convert it.",
-    );
-  }
+  // A declaration may omit byte order, but it must still agree with the existing BOM.
+  resolveDeclaredEncoding(content, absolutePath, existing.bom);
   return { encoding: existing.encoding, bom: existing.bom };
 }
 
@@ -121,14 +116,13 @@ export async function executeWrite(
 ): Promise<any> {
   try {
     throwIfAborted(signal);
-    const rawPath = String(params.path ?? "").replace(/^@/, "");
+    const { cwd } = resolveToolWorkdir(params.workdir, ctx.cwd ?? process.cwd());
+    const { rawPath, absolutePath } = resolveToolPath(String(params.path ?? ""), cwd);
     if (!rawPath) throw new Error("path is required.");
     if (!Object.prototype.hasOwnProperty.call(params ?? {}, "content") || typeof params.content !== "string") {
       throw new Error("content is required and must be a string.");
     }
     const content = params.content;
-    const { cwd } = resolveToolWorkdir(params.workdir, ctx.cwd ?? process.cwd());
-    const absolutePath = resolveToCwd(rawPath, cwd);
     const { existed } = await withFileMutationQueue(absolutePath, async () => {
       throwIfAborted(signal);
       let existing: DecodedTextFile | undefined;

@@ -31,13 +31,15 @@ export function isHomeShortcutPath(value: string): boolean {
     || value.startsWith("${HOME}\\");
 }
 
+/** Consume one optional @ marker. Keep the unprefixed spelling for messages, and use the absolute path for I/O. */
+export function resolveToolPath(input: string, cwd: string): { rawPath: string; absolutePath: string } {
+  const rawPath = stripAtPrefix(input);
+  const expanded = expandHomePath(normalizeSlashes(rawPath));
+  return { rawPath, absolutePath: resolvePath(cwd, expanded) };
+}
+
 export function resolveToCwd(filePath: string, cwd: string): string {
-  // Tool paths accept either separator on every platform. Normalize before
-  // resolution so execution, permission matching, and context tracking cannot
-  // interpret the same input as different filesystem targets.
-  const normalized = normalizeSlashes(stripAtPrefix(filePath));
-  const expanded = expandHomePath(normalized);
-  return resolvePath(cwd, expanded);
+  return resolveToolPath(filePath, cwd).absolutePath;
 }
 
 export interface ResolvedToolWorkdir {
@@ -55,7 +57,7 @@ export function describeToolWorkdirForDisplay(workdir: unknown, cwd?: string): {
 
 export function resolveToolWorkdir(workdir: unknown, cwd: string): ResolvedToolWorkdir {
   if (workdir === undefined || workdir === null) return { rawWorkdir: ".", cwd, usedDefault: true };
-  const rawWorkdir = stripAtPrefix(String(workdir));
+  const { rawPath: rawWorkdir, absolutePath } = resolveToolPath(String(workdir), cwd);
   if (rawWorkdir.trim().length === 0) throw new Error("workdir must be a non-empty string when provided.");
-  return { rawWorkdir, cwd: resolveToCwd(rawWorkdir, cwd), usedDefault: false };
+  return { rawWorkdir, cwd: absolutePath, usedDefault: false };
 }

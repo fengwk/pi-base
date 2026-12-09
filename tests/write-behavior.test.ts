@@ -38,6 +38,23 @@ describe("write behavior", () => {
     expect(await readFile(join(root, "x.ts"), "utf8")).toBe("x");
   });
 
+  it.each([
+    { label: "path", args: { path: "@@team/notes.txt" } },
+    { label: "workdir", args: { workdir: "@@team", path: "notes.txt" } },
+  ])("preserves a literal @ in the $label when writing", async ({ args }) => {
+    const root = await createTempWorkspace();
+    const target = await writeWorkspaceFile(root, "@team/notes.txt", "target\n");
+    const other = await writeWorkspaceFile(root, "team/notes.txt", "leave alone\n");
+    const registry = createToolRegistry();
+    registerWriteTool(registry.pi as any);
+
+    const result = await registry.getTool("write").execute("1", { ...args, content: "updated\n" }, undefined, undefined, { cwd: root });
+
+    expect(result.isError).not.toBe(true);
+    expect(await readFile(target, "utf8")).toBe("updated\n");
+    expect(await readFile(other, "utf8")).toBe("leave alone\n");
+  });
+
   it("writes caller-provided line endings when overwriting an existing file", async () => {
     // Intent: whole-file write follows the supplied content while still preserving the existing
     // encoding/BOM; unlike edit, it does not silently restore the previous newline style.

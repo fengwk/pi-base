@@ -12,7 +12,7 @@ import {
   type LineEndingStyle,
   type ParsedLineEndingDocument,
 } from "./line-endings.js";
-import { describeToolWorkdirForDisplay, resolveToCwd, resolveToolWorkdir } from "./path-utils.js";
+import { describeToolWorkdirForDisplay, resolveToolPath, resolveToolWorkdir } from "./path-utils.js";
 import {
   type CollapsedResultLinesResolver,
   type CollapsedResultMaxCharsResolver,
@@ -535,7 +535,8 @@ export function registerEditTool(
       try {
         throwIfAborted(signal);
 
-        const rawPath = String(params.path ?? "").replace(/^@/, "");
+        const { cwd } = resolveToolWorkdir(params.workdir, ctx.cwd ?? process.cwd());
+        const { rawPath, absolutePath } = resolveToolPath(String(params.path ?? ""), cwd);
         if (!rawPath) throw new Error("path is required.");
         const requestedReplacements = readEditReplacements(params);
         const normalizedReplacements = requestedReplacements.map((replacement, index) => {
@@ -547,9 +548,6 @@ export function registerEditTool(
           const newText = normalizeToLF(replacement.new_string);
           return { oldText, newText, replaceAll: replacement.replace_all === true, prefix };
         });
-
-        const { cwd } = resolveToolWorkdir(params.workdir, ctx.cwd ?? process.cwd());
-        const absolutePath = resolveToCwd(rawPath, cwd);
 
         // Serialize the full read-match-write cycle so concurrent edits/writes on the
         // same file cannot compute from the same stale bytes and clobber each other.
@@ -618,9 +616,8 @@ export function registerEditTool(
           // Edits may move text around but must not silently convert the file.
           let resultEncoding: string;
           try {
-            resultEncoding = decodedFile.bom !== "none"
-              ? encodingForBom(decodedFile.bom)!.name
-              : resolveDeclaredEncoding(serializedOutput, absolutePath, "none")?.name ?? "UTF-8";
+            resultEncoding = resolveDeclaredEncoding(serializedOutput, absolutePath, decodedFile.bom)?.name
+              ?? encodingForBom(decodedFile.bom)?.name ?? "UTF-8";
           } catch (error) {
             return { kind: "error", text: `Error: ${rawPath}: ${(error as Error).message}` };
           }

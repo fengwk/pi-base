@@ -1,6 +1,6 @@
 import { existsSync, realpathSync } from "node:fs";
 import { dirname, isAbsolute, relative } from "node:path";
-import { normalizeSlashes, resolveToCwd, stripAtPrefix } from "./path-utils.js";
+import { normalizeSlashes, resolveToCwd, resolveToolPath } from "./path-utils.js";
 import type { ContextCompressionConfig } from "./config.js";
 
 type AnchorHygieneToolName = "read" | "edit";
@@ -74,16 +74,15 @@ function resolveInputBaseCwd(workdir: unknown, cwd: string): string {
   // Mirror resolveToolWorkdir so a tool call's path resolves to the same absolute
   // location the tool itself used; tolerate invalid workdir instead of throwing here.
   if (typeof workdir !== "string") return cwd;
-  const rawWorkdir = stripAtPrefix(workdir);
-  if (rawWorkdir.trim().length === 0) return cwd;
-  return resolveToCwd(rawWorkdir, cwd);
+  const { rawPath, absolutePath } = resolveToolPath(workdir, cwd);
+  return rawPath.trim().length === 0 ? cwd : absolutePath;
 }
 
 function resolveInputPaths(input: unknown, cwd: string): string[] {
   if (!isRecord(input)) return [];
   if (typeof input.path === "string" && input.path.trim().length > 0) {
     const baseCwd = resolveInputBaseCwd(input.workdir, cwd);
-    return [canonicalizePath(resolveToCwd(stripAtPrefix(input.path), baseCwd))];
+    return [canonicalizePath(resolveToCwd(input.path, baseCwd))];
   }
   return [];
 }

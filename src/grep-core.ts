@@ -6,7 +6,7 @@ import { createInterface } from "node:readline";
 import { isInsideGitRepository } from "./git-root.js";
 import { ensureTool } from "./internal/pi-coding-agent-utils.js";
 import { normalizeToLF } from "./line-endings.js";
-import { describeToolWorkdirForDisplay, resolveToCwd, resolveToolWorkdir } from "./path-utils.js";
+import { describeToolWorkdirForDisplay, resolveToolPath, resolveToolWorkdir } from "./path-utils.js";
 import { createGracefulTerminator } from "./process-termination.js";
 import { formatOptionalArgs, shortenHomePath, styleAccent, styleMuted, styleOutput, styleToolTitle } from "./render.js";
 import {
@@ -1015,11 +1015,10 @@ async function executeGrepSearch(rgPath: string, options: GrepSearchOptions, sig
 export async function executeGrep(toolCallId: string, params: any, signal?: AbortSignal, onUpdate?: any, ctx: any = {}, createBuiltInGrepTool?: GrepFactory): Promise<any> {
   try {
     const pattern = String(params.pattern ?? "");
-    const rawPath = String(params.path ?? "").replace(/^@/, "");
     if (!pattern) throw new Error("pattern is required.");
-    if (!rawPath) throw new Error("path is required.");
     const { cwd } = resolveToolWorkdir(params.workdir, ctx.cwd ?? process.cwd());
-    const absolutePath = resolveToCwd(rawPath, cwd);
+    const { rawPath, absolutePath } = resolveToolPath(String(params.path ?? ""), cwd);
+    if (!rawPath) throw new Error("path is required.");
     const timeoutSeconds = parseTimeoutSeconds(params.timeout_seconds, "timeout_seconds", DEFAULT_TIMEOUT_SECONDS);
     const limit = parsePositiveNumber(params.limit, "limit", DEFAULT_LIMIT);
     const multiline = params.multiline === true;

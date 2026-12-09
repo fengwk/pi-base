@@ -2,10 +2,11 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { createReadTool, withFileMutationQueue } from "@earendil-works/pi-coding-agent";
 import { readdir, readFile, stat } from "node:fs/promises";
 import { dirname, extname } from "node:path";
+import { pathToFileURL } from "node:url";
 import { buildImageReadDowngradeMessage, modelSupportsImages } from "./image-fallback.js";
 import { normalizeToLF } from "./line-endings.js";
 import { LspDiscoveryResolver, type LspSupportInfo } from "./lsp/discovery.js";
-import { describeToolWorkdirForDisplay, resolveToCwd, resolveToolWorkdir } from "./path-utils.js";
+import { describeToolWorkdirForDisplay, resolveToolPath, resolveToolWorkdir } from "./path-utils.js";
 import {
   type CollapsedResultLinesResolver,
   type CollapsedResultMaxCharsResolver,
@@ -253,14 +254,13 @@ export function registerReadTool(
     async execute(toolCallId: string, params: any, signal?: AbortSignal, onUpdate?: any, ctx: any = {}) {
       try {
         throwIfAborted(signal);
-        const rawPath = String(params.path ?? "").replace(/^@/, "");
+        const { cwd } = resolveToolWorkdir(params.workdir, ctx.cwd ?? process.cwd());
+        const { rawPath, absolutePath } = resolveToolPath(String(params.path ?? ""), cwd);
         if (!rawPath) throw new Error("path is required.");
         const offset = parsePositiveInteger(params.offset, "offset", 1);
         const limit = parsePositiveInteger(params.limit, "limit", DEFAULT_LIMIT);
         if (limit > MAX_LIMIT) throw new Error(`limit must be <= ${MAX_LIMIT}.`);
         const columnOffset = parsePositiveInteger(params.column_offset, "column_offset", 1);
-        const { cwd } = resolveToolWorkdir(params.workdir, ctx.cwd ?? process.cwd());
-        const absolutePath = resolveToCwd(rawPath, cwd);
         const st = await throwIfAbortedAfter(stat(absolutePath), signal);
 
         if (st.isDirectory()) {
@@ -271,7 +271,7 @@ export function registerReadTool(
         }
         assertRegularReadFile(rawPath, st);
 
-        if (IMAGE_EXTENSIONS.has(extname(rawPath).toLowerCase())) {
+        if (IMAGE_EXTENSIONS.has(extname(absolutePath).toLowerCase())) {
           rejectExplicitColumnOffset(params);
           if (!modelSupportsImages(ctx?.model)) {
             return { content: [{ type: "text" as const, text: buildImageReadDowngradeMessage(absolutePath) }] };
@@ -279,7 +279,9 @@ export function registerReadTool(
           const builtIn = (options.createBuiltInReadTool ?? createReadTool)(cwd) as {
             execute: (toolCallId: string, params: any, signal?: AbortSignal, onUpdate?: any, ctx?: any) => Promise<any>;
           };
-          const builtInParams = { ...params, path: rawPath };
+          // Pi rebases relative inputs on ctx.cwd and folds Unicode spaces in native paths.
+          // An absolute file URL preserves the exact path we checked and locked.
+          const builtInParams = { ...params, path: pathToFileURL(absolutePath).href };
           delete builtInParams.workdir;
           const result = await withFileMutationQueue(absolutePath, async () => {
             const currentStat = await throwIfAbortedAfter(stat(absolutePath), signal);

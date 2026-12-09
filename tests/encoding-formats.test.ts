@@ -236,6 +236,28 @@ describe("common text encoding formats", () => {
     expect(await readFile(join(root, "sample.ts"))).toEqual(Buffer.from(content, "utf8"));
   });
 
+  it.each([
+    { tool: "write", codec: "utf8", current: "UTF-8", next: "UTF-16" },
+    { tool: "edit", codec: "utf16le", current: "UTF-16LE", next: "UTF-32" },
+  ] as const)("rejects a conflicting Unicode family during $tool without changing the file", async ({ tool, codec, current, next }) => {
+    const root = await createTempWorkspace();
+    const registry = tools();
+    const path = "report.xml";
+    const file = join(root, path);
+    const text = `<?xml version="1.0" encoding="${current}"?><note>中文</note>\n`;
+    const bytes = Buffer.from("\uFEFF" + text, codec);
+    await writeFile(file, bytes);
+
+    const args = tool === "write"
+      ? { content: text.replace(current, next) }
+      : { edits: [{ old_string: current, new_string: next }] };
+    const result = await run(registry, tool, root, { path, ...args });
+
+    expect(result.isError).toBe(true);
+    expect(getText(result)).toContain(`Declared text encoding ${next} in the XML declaration, but the byte order mark is ${current}.`);
+    expect(await readFile(file)).toEqual(bytes);
+  });
+
   it("keeps a BOM-marked file's encoding when the new content declares another", async () => {
     // Intent: an existing BOM stays authoritative; a conflicting declaration is refused.
     const root = await createTempWorkspace();

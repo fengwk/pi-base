@@ -238,13 +238,14 @@ function resolveLabel(label: string, source: DeclarationSource): TextEncoding | 
 
 function resolveDeclaredLabel(declared: DeclaredLabel, bom: TextBomKind): TextEncoding {
   const label = declared.label.trim();
-  if (/^utf[-_]?16$/i.test(label) || /^utf[-_]?32$/i.test(label)) {
-    if (bom === "none") {
-      throw new EncodingDeclarationConflictError(
-        `Declared text encoding ${label.toUpperCase()} ${declared.where}, but the file has no byte order mark.`,
-      );
-    }
-    return BOM_SPECS.find((spec) => spec.bom === bom)!.encoding;
+  const bomEncoding = encodingForBom(bom);
+  const width = /^utf[-_]?(16|32)$/i.exec(label)?.[1];
+  if (width) {
+    const family = `UTF-${width}`;
+    // A generic label leaves only the byte order unspecified, not the code unit width.
+    if (bomEncoding?.name.startsWith(family)) return bomEncoding;
+    const reason = bomEncoding ? `the byte order mark is ${bomEncoding.name}` : "the file has no byte order mark";
+    throw new EncodingDeclarationConflictError(`Declared text encoding ${family} ${declared.where}, but ${reason}.`);
   }
   const encoding = resolveLabel(label, declared.source);
   if (!encoding) throw new UnsupportedEncodingLabelError(label, declared.where);
@@ -256,10 +257,9 @@ function resolveDeclaredLabel(declared: DeclaredLabel, bom: TextBomKind): TextEn
     );
   }
   // A byte order mark is authoritative, so a declaration beside it must agree.
-  const bomSpec = BOM_SPECS.find((spec) => spec.bom === bom);
-  if (bomSpec && bomSpec.encoding.name !== encoding.name) {
+  if (bomEncoding && bomEncoding.name !== encoding.name) {
     throw new EncodingDeclarationConflictError(
-      `Declared text encoding ${encoding.name} ${declared.where}, but the byte order mark is ${bomSpec.encoding.name}.`,
+      `Declared text encoding ${encoding.name} ${declared.where}, but the byte order mark is ${bomEncoding.name}.`,
     );
   }
   return encoding;

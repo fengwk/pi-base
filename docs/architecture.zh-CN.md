@@ -172,6 +172,7 @@ schema
 
 - 相对路径，基于 `workdir` 或当前 session cwd。
 - 绝对路径。
+- `path` 和 `workdir` 支持一个可选的 `@` 前缀。目录名本身以 `@` 开头时，例如 `@team`，可写成 `./@team` 或 `@@team`。
 - `~/`、`$HOME/`、`${HOME}/`。
 - `filePath` 到 `path` 的兼容别名映射。
 

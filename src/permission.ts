@@ -2,7 +2,7 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { analyzeBashSurfaceCommand, buildBashSurfaceCandidates } from "./bash-command-analyzer.js";
 import { dirname, relative } from "node:path";
 import { type LoadedPiBaseSettings, type PermissionAction, type PermissionConfig, type PermissionRuleEntry } from "./config.js";
-import { describeToolWorkdirForDisplay, expandHomePath, normalizeSlashes, resolveToCwd, resolveToolWorkdir, stripAtPrefix } from "./path-utils.js";
+import { describeToolWorkdirForDisplay, expandHomePath, normalizeSlashes, resolveToolPath, resolveToolWorkdir } from "./path-utils.js";
 import { PI_BASE_PERMISSION_STATUS_KEY } from "./yolo-footer.js";
 import { loadRuntimePiBaseSettings, toggleRuntimeYolo } from "./runtime-settings.js";
 import { askSubagentPermissionHost } from "./subagent/permission-host.js";
@@ -74,13 +74,12 @@ function projectRootFromSettingsPath(settingsPath: string): string {
 }
 
 function buildPathTargetDescriptor(
-  rawPath: string,
+  inputPath: string,
   cwd: string,
   loaded: LoadedPiBaseSettings,
   platform: NodeJS.Platform,
 ): TargetDescriptor {
-  const normalizedRawPath = normalizeSlashes(stripAtPrefix(rawPath));
-  const absolutePath = resolveToCwd(rawPath, cwd);
+  const { rawPath, absolutePath } = resolveToolPath(inputPath, cwd);
   const normalizedAbsolutePath = normalizeSlashes(absolutePath);
   const relativeToCwd = normalizeRelativePath(relative(cwd, absolutePath));
   const projectRoot = projectRootFromSettingsPath(loaded.projectPath);
@@ -88,7 +87,7 @@ function buildPathTargetDescriptor(
   const inProjectRoot = relativeToProject !== ".." && !relativeToProject.startsWith("../");
   return {
     candidates: uniqueStrings([
-      normalizedRawPath,
+      rawPath,
       relativeToCwd,
       inProjectRoot ? relativeToProject : undefined,
       normalizedAbsolutePath,

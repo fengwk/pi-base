@@ -216,8 +216,7 @@ export function buildBashRenderText(result: any, renderOptions: any, theme: any,
     }
   }
 
-  const rawWorkdir = String(context?.args?.workdir ?? "").replace(/^@/, "");
-  const cwd = rawWorkdir ? resolveToCwd(rawWorkdir, context.cwd ?? process.cwd()) : (context.cwd ?? process.cwd());
+  const cwd = resolveToCwd(String(context?.args?.workdir ?? "."), context?.cwd ?? process.cwd());
   const collapsedLines = resolveCollapsedResultLines("bash", undefined, context, collapsedLinesResolver) ?? 20;
   const maxCollapsedChars = resolveCollapsedResultMaxChars("bash", undefined, context, maxCharsResolver);
   const text = (context.lastComponent as Text | undefined) ?? new Text("", 0, 0);

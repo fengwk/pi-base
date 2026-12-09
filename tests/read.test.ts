@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { mkdir, open, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { withFileMutationQueue } from "@earendil-works/pi-coding-agent";
 import iconv from "iconv-lite";
 import { registerReadTool } from "../src/read.js";
@@ -292,7 +293,27 @@ describe("read tool", () => {
     expect(text).not.toContain(`path: ${imagePath}`);
     expect(text.startsWith("kind: file\nmediaType: image\n")).toBe(true);
     expect(text).toContain("image delegated");
-    expect(seenPath).toBe(imagePath);
+    expect(seenPath).toBe(pathToFileURL(join(root, imagePath)).href);
+  });
+
+  it("returns the image attachment from the requested workdir", async () => {
+    const root = await createTempWorkspace();
+    // Include an ideographic space: passing the whole path must not rewrite its directory name.
+    const workdir = "design\u3000assets";
+    const assets = join(root, workdir);
+    await mkdir(assets);
+    // Distinct 1×1 PNGs: a successful read of the wrong file must not pass.
+    const red = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC";
+    const blue = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgYPgPAAEDAQAIicLsAAAAAElFTkSuQmCC";
+    await writeFile(join(root, "logo.png"), Buffer.from(red, "base64"));
+    await writeFile(join(assets, "logo.png"), Buffer.from(blue, "base64"));
+    const registry = createToolRegistry();
+    registerReadTool(registry.pi as any);
+
+    const result = await registry.getTool("read").execute("1", { workdir, path: "logo.png" }, undefined, undefined, {
+      cwd: root, model: { input: ["text", "image"] },
+    });
+    expect(result.content).toContainEqual({ type: "image", mimeType: "image/png", data: blue });
   });
 
   it("calls onSuccessfulRead only for text file reads", async () => {
