@@ -1,6 +1,7 @@
 // Session records the background-jobs design relies on (docs/background-jobs-design.zh-CN.md §9.1, §12).
 // Reminders find lost jobs by matching these records on the current branch, so their shape is a contract.
 
+import type { SessionEntry } from "@earendil-works/pi-coding-agent";
 import type { JobOutcome, StopCause, StopReason } from "./registry.js";
 
 /** Custom message carrying a receipt: `<shell_result>` or `<subagent_result>` blocks (§10.6). */
@@ -75,6 +76,24 @@ export function readJobStart(details: unknown): JobStartRecord | undefined {
 export function readEndedJobIds(details: unknown): string[] {
   if (!isRecord(details) || !Array.isArray(details.endedJobIds)) return [];
   return details.endedJobIds.filter((id): id is string => typeof id === "string");
+}
+
+/**
+ * Job records on a branch (§9.1): start records come from tool results; any entry's `details`
+ * may end jobs (receipts and reminders are custom messages, `jobs cancel` replies are tool results).
+ */
+export function readBranchJobRecords(branch: readonly SessionEntry[]): { starts: Map<string, JobStartRecord>; ended: Set<string> } {
+  const starts = new Map<string, JobStartRecord>();
+  const ended = new Set<string>();
+  for (const entry of branch) {
+    const details = entry.type === "message"
+      ? (entry.message.role === "toolResult" ? entry.message.details : undefined)
+      : "details" in entry ? entry.details : undefined;
+    const start = entry.type === "message" ? readJobStart(details) : undefined;
+    if (start && !starts.has(start.id)) starts.set(start.id, start);
+    for (const id of readEndedJobIds(details)) ended.add(id);
+  }
+  return { starts, ended };
 }
 
 const OUTCOMES: ReadonlySet<string> = new Set(["completed", "failed", "timed_out", "cancelled"]);

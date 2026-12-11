@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   createAgentSession, DefaultResourceLoader, ModelRuntime, SessionManager, SettingsManager, VERSION,
-  type AgentSession, type CustomMessageEntryDraft, type ExtensionAPI, type ExtensionContext,
+  type AgentSession, type CustomMessageEntryDraft, type ExtensionAPI, type ExtensionContext, type ExtensionUIContext,
 } from "@earendil-works/pi-coding-agent";
 import {
   createAssistantMessageEventStream, type AssistantMessage, type TranscriptContext,
@@ -26,6 +26,13 @@ export interface Harness {
 
 const roots = new Set<string>();
 const active = new Set<AgentSession>();
+
+export interface OfflineSessionOptions {
+  /** Override selected methods on Pi's default stub UI context and pass it through bindExtensions. */
+  uiContext?: (defaultContext: ExtensionUIContext) => ExtensionUIContext;
+  /** Use a real session file instead of SessionManager.inMemory(). */
+  persistedSession?: boolean;
+}
 export const cleanups: Array<() => void | Promise<void>> = [];
 
 const afterEachErrors: unknown[] = [];
@@ -58,6 +65,7 @@ const USAGE = {
 
 export async function setup(
   steps: Step[], probe: (pi: ExtensionAPI) => void = () => undefined, mode?: ExtensionContext["mode"],
+  options: OfflineSessionOptions = {},
 ): Promise<Harness> {
   expect(VERSION).toBe(manifest.devDependencies["@earendil-works/pi-coding-agent"]);
   const root = await mkdtemp(join(tmpdir(), "pi-boundary-contract-"));
@@ -131,9 +139,12 @@ export async function setup(
   await resourceLoader.reload();
   expect(resourceLoader.getExtensions().errors).toEqual([]);
 
+  const sessionManager = options.persistedSession
+    ? SessionManager.create(cwd, join(root, "sessions"))
+    : SessionManager.inMemory(cwd);
   const created = await createAgentSession({
     cwd, agentDir, settingsManager, resourceLoader, modelRuntime: runtime,
-    model: runtime.getModel("contract", "fake")!, sessionManager: SessionManager.inMemory(cwd),
+    model: runtime.getModel("contract", "fake")!, sessionManager,
   });
   active.add(created.session);
   // Applied after loading: a settings reload rebuilds the merged settings and drops earlier overrides.
@@ -143,7 +154,8 @@ export async function setup(
     compaction: { enabled: false, keepRecentTokens: 1 },
   });
   created.session.extensionRunner.onError((error) => afterEachErrors.push(error));
-  await created.session.bindExtensions({ mode });
+  const uiContext = options.uiContext?.(created.session.extensionRunner.getUIContext());
+  await created.session.bindExtensions({ mode, ...(uiContext ? { uiContext } : {}) });
   return { session: created.session, pi: api!, requests };
 }
 

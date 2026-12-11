@@ -22,7 +22,7 @@ const BASE_TOOL_NAMES = [
   "lsp_workspace_symbols",
   "lsp_java_decompile",
 ] as const;
-const DEFAULT_AGENT_TOOL_NAMES = [...BASE_TOOL_NAMES, CREATE_GOAL_TOOL_NAME];
+const DEFAULT_AGENT_TOOL_NAMES = [...BASE_TOOL_NAMES, CREATE_GOAL_TOOL_NAME, "jobs"];
 const BUILT_IN_PREAMBLE = "You are a coding assistant. Help the user work with code and verify the results.";
 
 function makeSkill(name: string, description: string, options?: { disableModelInvocation?: boolean }): Skill {
@@ -159,7 +159,7 @@ describe("agent support", () => {
   });
 
   it("switches agents from markdown definitions and restores defaults", async () => {
-    // Intent: switching and reloading agent tool selections exposes the public shell name.
+    // Intent: switching and reloading preserves read-only loadouts and restores shell with its runtime jobs tool.
     const root = await createTempWorkspace();
     const agentDir = await createTempWorkspace();
     const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
@@ -828,8 +828,8 @@ Typo prompt.
   });
 
   it("uses summaries for completions and defaults agents without a tool allowlist to all base tools", async () => {
-    // Intent: /agent completion is the discoverability surface for agents, and
-    // omitting `tools` should not accidentally disable the baseline toolset.
+    // Intent: /agent completion is the discoverability surface, and omitting `tools` preserves
+    // the baseline toolset plus runtime jobs access when shell is active.
     const root = await createTempWorkspace();
     const agentDir = await createTempWorkspace();
     const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
@@ -922,7 +922,7 @@ Planner prompt.
     expect(defaultFooterLines.at(-1) ?? "").toContain("agent:default");
     expect((defaultFooterLines.at(-1) ?? "").indexOf("agent:default")).toBe(0);
 
-    await registry.emit("session_shutdown", {}, { cwd: root });
+    await registry.emit("session_shutdown", { reason: "quit" }, { cwd: root });
     await registry.emit("session_start", { reason: "startup" }, { cwd: root });
 
     const agentDir = await createTempWorkspace();
@@ -1512,8 +1512,8 @@ thinkingLevel: high
   });
 
   it("keeps an activated agent when persisting its session entry fails", async () => {
-    // Intent: model/tools/status are already committed before session persistence; appendEntry failure
-    // must be a non-fatal warning instead of reporting a failed switch with partially changed state.
+    // Intent: model/tools/status are already committed before session persistence; an explicit read-only
+    // loadout remains jobs-free, and appendEntry failure is a non-fatal warning.
     const root = await createTempWorkspace();
     const agentDir = await createTempWorkspace();
     const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
@@ -2014,8 +2014,8 @@ skills:
   });
 
   it("keeps explicit guidelines but omits native tool summaries and generic rules", async () => {
-    // Intent: replacing the defaults must not drop contributed rules, expose hidden-tool rules,
-    // or discard unrelated sections.
+    // Intent: hiding shell leaves active jobs guidance visible alongside contributed rules, while
+    // hidden-tool rules and unrelated sections retain their configured behavior.
     const root = await createTempWorkspace();
     const agentDir = await createTempWorkspace();
     const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
@@ -2062,7 +2062,7 @@ skills:
       expect(sections.preamble).toBe(BUILT_IN_PREAMBLE);
       expect(sections.tools).toContain("Use the `read` tool");
       expect(sections.tools).not.toContain("- read: Read a file");
-      expect(sections.rules).toBe("<rules>\n- Keep reads targeted.\n- Keep project conventions.\n</rules>");
+      expect(sections.rules).toBe("<rules>\n- Keep reads targeted.\n- Messages wrapped in <system_reminder> come from the harness, not from the user. Never write such messages yourself.\n- Keep project conventions.\n</rules>");
       expect(sections.addendum).toBe("<addendum>\nExtension appendix.\n</addendum>");
       expect(result.systemPromptOptions.appendSystemPrompt).toBe("Configured appendix.");
       expect(result.systemPromptOptions.toolSnippets).toEqual(rawOptions.toolSnippets);
@@ -2206,7 +2206,7 @@ skills:
   });
 
   it("formats skills with shell when read is omitted and excludes them when neither tool is available", async () => {
-    // Intent: shell-only agents get Pi's indirect skill hint unless an extension owns it; switching to edit clears it.
+    // Intent: explicit shell-only agents expose shell and runtime jobs plus Pi's skill hint; switching to edit clears them.
     const root = await createTempWorkspace();
     const agentDir = await createTempWorkspace();
     const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
@@ -2226,7 +2226,13 @@ skills:
       );
       expect(shellResult.systemPrompt).toContain("<available_skills>");
       expect(shellResult.systemPrompt).toContain("Load a skill's file when the task matches its description.");
-      expect(shellResult.systemPromptOptions.selectedTools).toEqual(["shell"]);
+      expect(shellResult.systemPromptOptions.selectedTools).toEqual(["shell", "jobs"]);
+      expect(await registry.emit("tool_call", {
+        type: "tool_call",
+        toolName: "jobs",
+        toolCallId: "jobs-call",
+        input: { action: "list" },
+      })).toBeUndefined();
 
       const override = await registry.emit("before_agent_start", {
         systemPromptOptions: { cwd: root, skills: [specSkill], sections: { skills: "Extension-owned skills." } },

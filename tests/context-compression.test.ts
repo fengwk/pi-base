@@ -339,6 +339,27 @@ describe("context compression", () => {
     expect(getText(transformed.messages[2])).toBe(BASH_OUTPUT_PLACEHOLDER);
   });
 
+  it("preserves a background job start when compressing neighboring shell output", async () => {
+    // Intent: job IDs in direct tool replies survive compression without exempting ordinary outputs.
+    const root = await createTempWorkspace();
+    const messages = [
+      userMessage("start work"),
+      ...toolExchange("shell", "start", { command: "npm run e2e" }, {
+        content: [{ type: "text", text: "Started jb_test" }],
+        details: { job: { id: "jb_test", kind: "shell", summary: "npm run e2e" } },
+      }),
+      ...toolExchange("shell", "ordinary", { command: "echo hi" }, {
+        content: [{ type: "text", text: "hi" }],
+      }),
+      assistantTextMessage("done"), userMessage("later"), assistantTextMessage("done again"),
+    ];
+    const next = applyContextCompressionToMessages(messages, root, {
+      tools: ["shell"], retainedUserMessageRounds: 1, retainedAssistantTurns: 1,
+    });
+    expect(next[2]).toBe(messages[2]);
+    expect(getText(next[4])).toBe(BASH_OUTPUT_PLACEHOLDER);
+  });
+
   // Intent: skill reads from <available_skills> must stay visible even when age compression would mask reads.
   it("does not mask skill read outputs when the path is listed in available_skills", async () => {
     const root = await createTempWorkspace();

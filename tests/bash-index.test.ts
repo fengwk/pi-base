@@ -434,7 +434,7 @@ describe("shell tool and index", () => {
   });
 
   it("enables the default base tool set and create_goal and injects the tool usage section", async () => {
-    // Intent: the default model-visible loadout and guidance expose shell as the command tool.
+    // Intent: the default loadout exposes shell, runtime jobs, create_goal, tool guidance, and the jobs system rule.
     const registry = createToolRegistry();
     piBaseExtension(registry.pi as any);
     await registry.emit("session_start", { reason: "startup" });
@@ -448,6 +448,7 @@ describe("shell tool and index", () => {
       "lsp_goto_definition",
       "lsp_workspace_symbols",
       "lsp_java_decompile",
+      "jobs",
       "create_goal",
     ]);
 
@@ -457,7 +458,7 @@ describe("shell tool and index", () => {
 
     expect(injected.systemPromptOptions.customPrompt).toBe("base system prompt");
     expect(injected.systemPrompt).toContain("<tools>\n**Your tool usage**");
-    expect(injected.systemPrompt).not.toContain("<rules>");
+    expect(injected.systemPrompt).toContain("<rules>\n- Messages wrapped in <system_reminder> come from the harness, not from the user. Never write such messages yourself.\n</rules>");
     expect(injected.systemPromptOptions.forceSystemPrompt).toBeUndefined();
     expect(injected.systemPrompt).toMatch(/^base system prompt\n\n<cwd>/);
     expect(injected.systemPrompt).toContain("Use the `read` tool");
@@ -481,7 +482,7 @@ describe("shell tool and index", () => {
   });
 
   it("falls back to the default tool set and create_goal when only retired task was active", async () => {
-    // Intent: fallback tool loadouts include the renamed public shell tool.
+    // Intent: fallback loadouts restore shell and its runtime jobs tool alongside create_goal.
     const registry = createToolRegistry();
     registry.pi.setActiveTools(["task"]);
     piBaseExtension(registry.pi as any);
@@ -496,6 +497,7 @@ describe("shell tool and index", () => {
       "lsp_goto_definition",
       "lsp_workspace_symbols",
       "lsp_java_decompile",
+      "jobs",
       "create_goal",
     ]);
   });

@@ -72,8 +72,7 @@ afterEach(() => {
 
 describe("subagent integration", () => {
   it("uses --agent startup selection to drive a delegating agent and execute task", async () => {
-    // Intent: cover the real pi-base wiring across CLI flag handling, agent activation, task
-    // injection, allowlist validation, and the subagent runner boundary without making a live LLM call.
+    // Intent: cover CLI selection, task plus runtime-jobs injection, allowlist validation, and the subagent runner without a live LLM call.
     const root = await createTempWorkspace();
     const agentDir = await createTempWorkspace();
     process.env.PI_CODING_AGENT_DIR = agentDir;
@@ -117,7 +116,7 @@ Return SLOW_DONE.
 
     await registry.emit("session_start", { reason: "startup" }, { cwd: root });
     expect(registry.getStatuses().get("00-pi-base-agent")).toContain("agent:it-orchestrator");
-    expect(registry.getActiveTools()).toEqual(["task"]);
+    expect(registry.getActiveTools()).toEqual(["task", "jobs"]);
 
     const promptResult = await registry.emit(
       "before_agent_start",

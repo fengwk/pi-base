@@ -1,0 +1,288 @@
+import { describe, expect, it } from "vitest";
+import { Type } from "typebox";
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { stopJobs, startJob } from "../src/jobs/control.js";
+import { newJobId } from "../src/jobs/ids.js";
+import { registerJobSupport } from "../src/jobs/index.js";
+import { JOB_REMINDER_MESSAGE, JOB_SNAPSHOT_ENTRY, type JobRecordKind } from "../src/jobs/records.js";
+import { jobTable } from "../src/jobs/registry.js";
+import { cleanups, customEntries, setup, type Step } from "./support/offline-session.js";
+
+type StartSeed = {
+  name: string;
+  kind: JobRecordKind;
+  summary: string;
+  owned?: boolean;
+  trackedDetached?: boolean;
+  alreadyEnded?: boolean;
+};
+
+function registerStarts(pi: ExtensionAPI, seeds: StartSeed[]) {
+  const controlled: string[] = [];
+  const roots = new Set<string>();
+  let nextSeed = 0;
+
+  pi.registerTool({
+    name: "record_test_job_start",
+    label: "Record test job start",
+    description: "Writes a background-job start record for reminder tests.",
+    parameters: Type.Object({}),
+    async execute(_toolCallId, _params, _signal, _onUpdate, ctx) {
+      const seed = seeds[nextSeed++];
+      if (!seed) throw new Error("No job-start fixture remains.");
+      const id = newJobId();
+      const job = {
+        id,
+        kind: seed.kind,
+        summary: seed.summary,
+        ...(seed.kind === "shell" || seed.kind === "detached" ? { outputPath: `/tmp/jobs/${seed.name}.log` } : {}),
+        ...(seed.kind === "detached" ? { pid: 41235 } : {}),
+        ...(seed.kind === "subagent" ? { sessionId: `child-${seed.name}`, agentType: "explorer" } : {}),
+      };
+      if (seed.trackedDetached) {
+        if (seed.kind !== "detached") throw new Error("Only detached fixtures can enter the detached-process table.");
+        const ownerSessionId = ctx.sessionManager.getSessionId();
+        roots.add(ownerSessionId);
+        jobTable.addDetached({
+          id, ownerSessionId, rootSessionId: ownerSessionId, command: seed.summary, workdir: ctx.cwd,
+          pid: 41235, outputPath: `/tmp/jobs/${seed.name}.log`, startedAt: Date.now(),
+        });
+      }
+      if (seed.owned) {
+        if (seed.kind !== "shell") throw new Error("Only shell fixtures can be owned by the test session.");
+        roots.add(ctx.sessionManager.getSessionId());
+        startJob({
+          id, kind: "shell", state: "running", ownerSessionId: ctx.sessionManager.getSessionId(),
+          rootSessionId: ctx.sessionManager.getSessionId(), startedAt: Date.now(), summary: seed.summary,
+          command: seed.summary, workdir: ctx.cwd, pid: 1, outputPath: `/tmp/jobs/${seed.name}.log`, deadlineAt: 0,
+        }, { stop: async () => "<shell_result state=\"cancelled\">test stopped</shell_result>" });
+        controlled.push(id);
+      }
+      return {
+        content: [{ type: "text", text: `Started ${seed.name}` }],
+        details: {
+          job,
+          ...(seed.alreadyEnded ? { endedJobIds: [id] } : {}),
+        },
+      };
+    },
+  });
+
+  cleanups.push(async () => {
+    if (controlled.length) await stopJobs(controlled, "model");
+    for (const root of roots) jobTable.removeForRoot(root);
+  });
+}
+
+function startSteps(count: number, ...tail: Step[]): Step[] {
+  return [...Array.from({ length: count }, () => ({ toolCall: "record_test_job_start" as const })), ...tail];
+}
+
+function branchReminderText(h: Awaited<ReturnType<typeof setup>>): string[] {
+  return h.session.sessionManager.getBranch().flatMap((entry) =>
+    entry.type === "custom_message" && entry.customType === JOB_REMINDER_MESSAGE
+      ? [typeof entry.content === "string" ? entry.content : JSON.stringify(entry.content)]
+      : [],
+  );
+}
+
+describe("background job reminders with a real offline Pi session", () => {
+  it("reminds on startup only for lost non-detached, not-already-ended, non-owned jobs; the persisted reminder ends them once", async () => {
+    // Intent: startup reminders are based on branch records, exclude detached/owned/ended jobs, and persist their end IDs so later checks do not repeat them.
+    const seeds: StartSeed[] = [
+      { name: "lost-shell", kind: "shell", summary: "npm run e2e" },
+      { name: "lost-agent", kind: "subagent", summary: "Trace auth flow" },
+      { name: "detached", kind: "detached", summary: "npm run dev" },
+      { name: "owned", kind: "shell", summary: "still running", owned: true },
+      { name: "ended", kind: "subagent", summary: "already finished", alreadyEnded: true },
+    ];
+    const h = await setup(startSteps(seeds.length, { text: "Recorded starts" }, { text: "Handled reminder" }, { text: "No duplicate" }), (pi) => {
+      registerJobSupport(pi);
+      registerStarts(pi, seeds);
+    }, "tui");
+    await h.session.prompt("record jobs");
+
+    // Give the already-bound offline session a real UI context; rebinding emits session_start
+    // against the existing transcript while the owned job remains in the process table.
+    const notifications: string[] = [];
+    await h.session.bindExtensions({
+      mode: "tui",
+      uiContext: { ...h.session.extensionRunner.getUIContext(), notify: (message) => { notifications.push(message); } },
+    });
+    expect(notifications).toEqual(["2 background jobs from earlier in this conversation are no longer running."]);
+    await h.session.prompt("continue");
+
+    const reminder = branchReminderText(h);
+    expect(reminder).toHaveLength(1);
+    expect(reminder[0]).toContain("<system_reminder>");
+    expect(reminder[0]).toContain("pi restarted after an unexpected exit.");
+    expect(reminder[0]).toContain("</system_reminder>");
+    expect(reminder[0]).toContain("npm run e2e");
+    expect(reminder[0]).toContain("/tmp/jobs/lost-shell.log");
+    expect(reminder[0]).toContain(`se_child-lost-agent (explorer)`);
+    expect(reminder[0]).toContain("Trace auth flow");
+    expect(reminder[0]).not.toContain("npm run dev");
+    expect(reminder[0]).not.toContain("still running");
+    expect(reminder[0]).not.toContain("already finished");
+    const reminderEntry = customEntries(h.session, JOB_REMINDER_MESSAGE)[0] as { details?: { endedJobIds?: string[] } };
+    // IDs are generated by the fake tool; the branch reminder must end exactly the starts that were lost.
+    const starts = h.session.sessionManager.getBranch().flatMap((entry) => {
+      if (entry.type !== "message" || entry.message.role !== "toolResult") return [];
+      const details = entry.message.details as { job?: { id?: string } } | undefined;
+      return details?.job?.id ? [details.job.id] : [];
+    });
+    expect(reminderEntry.details?.endedJobIds).toEqual([starts[0], starts[1]]);
+    await h.session.extensionRunner.emit({ type: "session_start", reason: "startup" });
+    await h.session.prompt("check again");
+    expect(customEntries(h.session, JOB_REMINDER_MESSAGE)).toHaveLength(1);
+    const reminderMessages = h.requests.at(-1)!.messages.filter((message) =>
+      JSON.stringify(message).includes("pi restarted after an unexpected exit."));
+    expect(reminderMessages).toHaveLength(1);
+    expect(notifications).toEqual(["2 background jobs from earlier in this conversation are no longer running."]);
+  });
+
+  it.each([
+    {
+      name: "fork",
+      trigger: async (session: Awaited<ReturnType<typeof setup>>) => {
+        await session.session.extensionRunner.emit({ type: "session_start", reason: "fork" });
+      },
+      firstLine: "This conversation was forked from another session.",
+      tip: "Jobs started before the fork stay with that session",
+    },
+    {
+      name: "tree move",
+      trigger: async (session: Awaited<ReturnType<typeof setup>>) => {
+        const manager = session.session.sessionManager;
+        const oldLeafId = manager.getLeafId();
+        const startEntry = manager.getBranch().find((entry) => {
+          if (entry.type !== "message" || entry.message.role !== "toolResult") return false;
+          const details = entry.message.details as { job?: { summary?: string } } | undefined;
+          return details?.job?.summary === "make build";
+        });
+        if (!startEntry) throw new Error("Test start record missing.");
+        manager.branch(startEntry.id);
+        await session.session.extensionRunner.emit({ type: "session_tree", newLeafId: startEntry.id, oldLeafId });
+      },
+      firstLine: "You moved to another point in this conversation.",
+      tip: "Jobs marked stopped will not report.",
+    },
+  ])("uses the $name reminder wording and records lost IDs", async ({ trigger, firstLine, tip }) => {
+    // Intent: fork and tree-navigation checks use their dedicated §10.7 lead/tip while retaining transcript IDs and shell output paths.
+    const seeds: StartSeed[] = [
+      { name: "lost", kind: "shell", summary: "make build" },
+    ];
+    const h = await setup(startSteps(1, { text: "Recorded start" }, { text: "Handled lost job" }), (pi) => {
+      registerJobSupport(pi);
+      registerStarts(pi, seeds);
+    }, "tui");
+    await h.session.prompt("start job");
+    await trigger(h);
+    await h.session.prompt("continue after navigation");
+
+    const [text] = branchReminderText(h);
+    expect(text).toContain("<system_reminder>");
+    expect(text).toContain(firstLine);
+    expect(text).toContain("</system_reminder>");
+    expect(text).toContain(tip);
+    expect(text).toContain("make build");
+    expect(text).toContain("/tmp/jobs/lost.log");
+    const details = customEntries(h.session, JOB_REMINDER_MESSAGE)[0] as { details?: { endedJobIds?: string[] } };
+    expect(details.details?.endedJobIds).toEqual([newJobIdFromBranch(h)]);
+  });
+
+  it("snapshots running jobs on manual compaction and replays the same projection immediately after the summary on each request", async () => {
+    // Intent: compaction snapshots are persisted with their compaction ID and projected directly after the latest summary, stably across subsequent model requests.
+    const seeds: StartSeed[] = [{ name: "compact-job", kind: "shell", summary: "npm run e2e", owned: true }];
+    const compactionIds: string[] = [];
+    const h = await setup(startSteps(1, { text: "Job started" }, { text: "Summary text: prior work" }, { text: "First post-compaction answer" }, { text: "Second post-compaction answer" }), (pi) => {
+      registerJobSupport(pi);
+      registerStarts(pi, seeds);
+      pi.on("session_compact", (event) => { compactionIds.push(event.compactionEntry.id); });
+    }, "tui");
+    await h.session.prompt("start background work");
+    await h.session.compact();
+
+    const snapshots = h.session.sessionManager.getBranch().filter((entry) => entry.type === "custom" && entry.customType === JOB_SNAPSHOT_ENTRY);
+    expect(snapshots).toHaveLength(1);
+    const snapshotData = (snapshots[0] as { data?: { compactionEntryId?: string; text?: string } }).data;
+    expect(snapshotData?.compactionEntryId).toBe(compactionIds[0]);
+    expect(snapshotData?.text).toContain("The conversation was just compacted.");
+    expect(snapshotData?.text).toContain("Jobs:");
+    expect(snapshotData?.text).toContain("npm run e2e");
+
+    await h.session.prompt("first request after compaction");
+    await h.session.prompt("next request before another compaction");
+
+    const postCompactionRequests = h.requests.filter((request) =>
+      request.messages.some((message) => JSON.stringify(message).includes("Summary text: prior work")));
+    expect(postCompactionRequests).toHaveLength(2);
+    const projections = postCompactionRequests.map((request) => {
+      const serialized = request.messages.map((message) => JSON.stringify(message));
+      const summaryIndex = serialized.findIndex((message) => message.includes("Summary text: prior work"));
+      expect(summaryIndex).toBeGreaterThanOrEqual(0);
+      const projected = serialized[summaryIndex + 1];
+      expect(projected).toContain("The conversation was just compacted.");
+      expect(projected).toContain("npm run e2e");
+      return projected;
+    });
+    expect(projections[1]).toBe(projections[0]);
+  });
+
+  it("projects a snapshot into the first request after threshold compaction during a run", async () => {
+    // Intent: threshold compaction during an active run exposes the newly persisted snapshot on that run's first post-compaction provider request.
+    const seeds: StartSeed[] = [{ name: "auto-compact-job", kind: "shell", summary: "npm run e2e", owned: true }];
+    const compactions: Array<{ reason: string; willRetry: boolean; nextRequestIndex: number }> = [];
+    let h!: Awaited<ReturnType<typeof setup>>;
+    h = await setup(startSteps(1, { text: "Job started" }, { text: "Threshold summary" }, { text: "Response after automatic compaction" }), (pi) => {
+      registerJobSupport(pi);
+      registerStarts(pi, seeds);
+      pi.on("session_compact", (event) => {
+        compactions.push({ reason: event.reason, willRetry: event.willRetry, nextRequestIndex: h.requests.length });
+      });
+    }, "tui");
+    h.session.settingsManager.applyOverrides({
+      compaction: { enabled: true, reserveTokens: 99_950, keepRecentTokens: 1 },
+    });
+
+    await h.session.prompt("start work and trigger threshold compaction");
+
+    expect(compactions.length).toBeGreaterThan(0);
+    expect(compactions[0]).toMatchObject({ reason: "threshold", willRetry: false });
+    const firstPostCompactionRequest = h.requests[compactions[0]!.nextRequestIndex]!;
+    const serialized = firstPostCompactionRequest.messages.map((message) => JSON.stringify(message));
+    const summaryIndex = serialized.findIndex((message) => message.includes("The conversation history before this point was compacted into the following summary:"));
+    expect(summaryIndex).toBeGreaterThanOrEqual(0);
+    expect(serialized[summaryIndex + 1]).toContain("The conversation was just compacted.");
+    expect(serialized[summaryIndex + 1]).toContain("npm run e2e");
+  });
+
+  it("uses the detached-only compaction tip without a Jobs section", async () => {
+    // Intent: a tracked detached process alone produces the detached-specific snapshot tip and omits the empty Jobs section.
+    const seeds: StartSeed[] = [{ name: "detached-only", kind: "detached", summary: "npm run dev", trackedDetached: true }];
+    const h = await setup(startSteps(1, { text: "Detached process registered" }, { text: "Summary text: detached process" }), (pi) => {
+      registerJobSupport(pi);
+      registerStarts(pi, seeds);
+    }, "tui");
+    await h.session.prompt("start detached process");
+    await h.session.compact();
+
+    const snapshot = h.session.sessionManager.getBranch().find((entry) => entry.type === "custom" && entry.customType === JOB_SNAPSHOT_ENTRY);
+    const text = snapshot?.type === "custom" ? (snapshot.data as { text?: string } | undefined)?.text : undefined;
+    expect(text).toContain("The conversation was just compacted.");
+    expect(text).toContain("Tip: These detached processes were still running at that point; cancel them with jobs when you no longer need them.");
+    expect(text).toContain("Detached processes (no result, run until cancelled):");
+    expect(text).toContain("PID 41235");
+    expect(text).not.toContain("Jobs:");
+  });
+});
+
+function newJobIdFromBranch(h: Awaited<ReturnType<typeof setup>>): string {
+  const start = h.session.sessionManager.getBranch().find((entry) => {
+    if (entry.type !== "message" || entry.message.role !== "toolResult") return false;
+    const details = entry.message.details as { job?: { summary?: string } } | undefined;
+    return details?.job?.summary === "make build";
+  });
+  if (!start || start.type !== "message" || start.message.role !== "toolResult") throw new Error("Test start record missing.");
+  return (start.message.details as { job: { id: string } }).job.id;
+}

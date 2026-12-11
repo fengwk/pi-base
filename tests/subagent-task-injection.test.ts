@@ -1,4 +1,4 @@
-// Intent: delegated task prompts receive the public shell tool in their selected loadout.
+// Intent: delegated task prompts receive task and runtime jobs in the selected loadout.
 import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -93,7 +93,8 @@ describe("task tool injection", () => {
   });
 
   it("injects task instructions and available subagents into the system prompt when delegating", async () => {
-    // Intent: expose the async dispatch contract only to agents with `task` active.
+    // Intent: expose the async dispatch contract and task instructions with valid subagents only to agents
+    // with `task` active; the task loadout also gains runtime jobs.
     const { root } = await setupAgents();
     await writeProjectSettings(root, { subagent: { maxTurns: 7 } });
     const registry = createToolRegistry({ model: defaultModel, models: [defaultModel] });
@@ -126,7 +127,7 @@ describe("task tool injection", () => {
     expect(sections.preamble).toBe("Orchestrate.");
     expect(sections.subagents).toMatch(/^<subagents>\n[\s\S]*<available_subagents>[\s\S]*<\/subagents>$/);
     expect(prompt).not.toContain("<pi_base_subagents>");
-    expect(result.systemPromptOptions.selectedTools).toEqual(["read", "grep", "task"]);
+    expect(result.systemPromptOptions.selectedTools).toEqual(["read", "grep", "task", "jobs"]);
     for (const name of ["existing_extension", "before_extension", "after_extension"]) {
       expect(sections[name]).toBeDefined();
     }
