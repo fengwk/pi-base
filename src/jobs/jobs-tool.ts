@@ -3,7 +3,7 @@ import { loadToolDescription, loadToolPromptSnippet } from "../tool-prompt.js";
 import { jobsSchema } from "../schemas/jobs.js";
 import { parseSessionRef, sessionRef } from "./ids.js";
 import { stopJobs } from "./control.js";
-import { readEndedJobIds, readJobStart } from "./records.js";
+import { readBranchJobRecords } from "./records.js";
 import { jobTable, type Job, type SubagentJob } from "./registry.js";
 import { stopDetached } from "./shell-jobs.js";
 
@@ -42,29 +42,12 @@ function listJobs(sessionId: string): string {
   return lines.join("\n");
 }
 
-function currentBranchRecords(ctx: { sessionManager?: { getBranch?: () => unknown[] } }): {
-  starts: Map<string, ReturnType<typeof readJobStart>>;
-  ended: Set<string>;
-} {
-  const starts = new Map<string, ReturnType<typeof readJobStart>>();
-  const ended = new Set<string>();
-  for (const entry of ctx.sessionManager?.getBranch?.() ?? []) {
-    if (typeof entry !== "object" || entry === null || !("type" in entry) || entry.type !== "message" || !("message" in entry)) continue;
-    const message = entry.message;
-    if (typeof message !== "object" || message === null || !("role" in message) || !("details" in message)) continue;
-    if (message.role === "toolResult") {
-      const start = readJobStart(message.details);
-      if (start) starts.set(start.id, start);
-    }
-    for (const id of readEndedJobIds(message.details)) ended.add(id);
-  }
-  return { starts, ended };
-}
+type BranchContext = Pick<ExtensionContext, "sessionManager">;
 
-function notFoundLine(id: string, ownerSessionId: string, ctx: { sessionManager?: { getBranch?: () => unknown[] } }): string {
+function notFoundLine(id: string, ownerSessionId: string, ctx: BranchContext): string {
   const known = jobTable.get(id);
   if (known?.ownerSessionId === ownerSessionId && known.state === "ended") return `- ${id}: already finished; its result is delivered separately.`;
-  const { starts, ended } = currentBranchRecords(ctx);
+  const { starts, ended } = readBranchJobRecords(ctx.sessionManager.getBranch());
   const record = starts.get(id);
   if (record && ended.has(id)) return `- ${id}: already finished; its result is delivered separately.`;
   if (record?.kind === "detached" && record.pid !== undefined) {
@@ -80,7 +63,7 @@ function cancelledLine(id: string, job: Job, endedIds: string[]): string {
   return `- ${id}: cancelled, with ${children} background ${children === 1 ? "job" : "jobs"} its subagent started. The subagent keeps its session; resume it with task if needed.`;
 }
 
-async function cancelJobs(ids: string[], ownerSessionId: string, ctx: { sessionManager?: { getBranch?: () => unknown[] } }) {
+async function cancelJobs(ids: string[], ownerSessionId: string, ctx: BranchContext) {
   const lines: string[] = [];
   const endedJobIds: string[] = [];
   for (const id of [...new Set(ids)]) {

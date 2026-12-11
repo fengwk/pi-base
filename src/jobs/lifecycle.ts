@@ -1,16 +1,8 @@
-import type { ExtensionAPI, ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { isRootSession, readRootSessionId } from "../subagent/depth.js";
 import { stopJobs, stopOwnedJobs } from "./control.js";
-import { readJobStart, type JobStartRecord } from "./records.js";
+import { readBranchJobRecords } from "./records.js";
 import { jobTable, type Job } from "./registry.js";
-
-export function jobStarts(branch: readonly SessionEntry[]): JobStartRecord[] {
-  return branch.flatMap((entry) => {
-    if (entry.type !== "message" || entry.message.role !== "toolResult") return [];
-    const start = readJobStart(entry.message.details);
-    return start ? [start] : [];
-  });
-}
 
 export function runningDuration(startedAt: number, now: number): string {
   const seconds = Math.max(0, Math.floor((now - startedAt) / 1000));
@@ -22,7 +14,7 @@ export function runningDuration(startedAt: number, now: number): string {
 function leavingJobs(ctx: ExtensionContext, targetId?: string): Job[] {
   const jobs = jobTable.owned(ctx.sessionManager.getSessionId());
   if (!jobs.length) return jobs;
-  const starts = new Set(jobStarts(ctx.sessionManager.getBranch(targetId)).map(({ id }) => id));
+  const { starts } = readBranchJobRecords(ctx.sessionManager.getBranch(targetId));
   return jobs.filter(({ id }) => !starts.has(id));
 }
 

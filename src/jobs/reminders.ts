@@ -1,22 +1,15 @@
-import type { ExtensionAPI, ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { sessionRef } from "./ids.js";
-import { jobStarts, runningDuration } from "./lifecycle.js";
-import { JOB_REMINDER_MESSAGE, JOB_SNAPSHOT_ENTRY, readEndedJobIds, systemReminder, type JobStartRecord } from "./records.js";
+import { runningDuration } from "./lifecycle.js";
+import { JOB_REMINDER_MESSAGE, JOB_SNAPSHOT_ENTRY, readBranchJobRecords, systemReminder, type JobStartRecord } from "./records.js";
 import { jobTable } from "./registry.js";
 
 type LostTrigger = "fork" | "tree" | "restart";
 
-function entryDetails(entry: SessionEntry): unknown {
-  if (entry.type === "message" && entry.message.role === "toolResult") return entry.message.details;
-  return "details" in entry ? entry.details : undefined;
-}
-
 function lostJobs(ctx: ExtensionContext): JobStartRecord[] {
-  const branch = ctx.sessionManager.getBranch();
-  const ended = new Set(branch.flatMap((entry) => readEndedJobIds(entryDetails(entry))));
+  const { starts, ended } = readBranchJobRecords(ctx.sessionManager.getBranch());
   const owned = new Set(jobTable.owned(ctx.sessionManager.getSessionId()).map(({ id }) => id));
-  return [...new Map(jobStarts(branch).map((job) => [job.id, job])).values()]
-    .filter(({ id, kind }) => kind !== "detached" && !ended.has(id) && !owned.has(id));
+  return [...starts.values()].filter(({ id, kind }) => kind !== "detached" && !ended.has(id) && !owned.has(id));
 }
 
 function subagentLabel(sessionId?: string, agentType?: string): string {

@@ -152,7 +152,8 @@ describe("jobs tool", () => {
 
     const startRecord = { type: "message", message: { role: "toolResult", details: { job: { id: "jb_old-detached", kind: "detached", summary: "npm run old", pid: 9876, outputPath: "/tmp/old.log" } } } };
     const historicalStart = { type: "message", message: { role: "toolResult", details: { job: { id: "jb_historical", kind: "shell", summary: "npm test" } } } };
-    const finishedRecord = { type: "message", message: { role: "custom", details: { endedJobIds: ["jb_historical"] } } };
+    // Receipts are custom_message entries in real sessions, not message entries.
+    const finishedRecord = { type: "custom_message", customType: "pi-base-job-result", details: { endedJobIds: ["jb_historical"] } };
     const result = await execute({ action: "cancel", ids: [active.id, endedJob.id, "jb_historical", "jb_old-detached", "jb_missing"] }, root, [startRecord, historicalStart, finishedRecord]);
     expect(result.content[0].text).toBe([
       `- ${active.id}: cancelled.`,

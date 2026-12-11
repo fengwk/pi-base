@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { isJobId, newJobId, parseSessionRef, sessionRef, shortId } from "../src/jobs/ids.js";
-import { readEndedJobIds, readJobResults, readJobStart, systemReminder } from "../src/jobs/records.js";
+import type { SessionEntry } from "@earendil-works/pi-coding-agent";
+import { readBranchJobRecords, readEndedJobIds, readJobResults, readJobStart, systemReminder } from "../src/jobs/records.js";
 import { JobTable, type DetachedProcess, type ShellJob, type SubagentJob } from "../src/jobs/registry.js";
 
 let clock = 1_000;
@@ -148,5 +149,20 @@ describe("job session records", () => {
       ],
     })).toEqual([{ id: "jb_1", kind: "shell", outcome: "failed", summary: "npm test" }]);
     expect(systemReminder("body")).toBe("<system_reminder>\nbody\n</system_reminder>");
+  });
+
+  it("collects branch start records only from tool results and end records from any entry", () => {
+    // Intent: receipts and reminders are custom_message entries and jobs-cancel replies are tool
+    // results; all of them end jobs, but only a tool result can start one (§9.1).
+    const branch = [
+      { type: "message", message: { role: "toolResult", details: { job: { id: "jb_a", kind: "shell", summary: "a" } } } },
+      { type: "message", message: { role: "user", details: { job: { id: "jb_fake", kind: "shell", summary: "x" } } } },
+      { type: "custom_message", customType: "pi-base-job-result", details: { endedJobIds: ["jb_a"] } },
+      { type: "message", message: { role: "toolResult", details: { job: { id: "jb_b", kind: "subagent", summary: "b" } } } },
+      { type: "message", message: { role: "toolResult", details: { endedJobIds: ["jb_c"] } } },
+    ] as unknown as SessionEntry[];
+    const { starts, ended } = readBranchJobRecords(branch);
+    expect([...starts.keys()]).toEqual(["jb_a", "jb_b"]);
+    expect([...ended]).toEqual(["jb_a", "jb_c"]);
   });
 });

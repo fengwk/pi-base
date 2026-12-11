@@ -1,7 +1,7 @@
 import type {
   AgentBeforeSettleEvent, CustomMessageEntryDraft, ExtensionAPI, ExtensionContext, TurnEndEvent,
 } from "@earendil-works/pi-coding-agent";
-import { readJobStart, type JobResultDetails } from "./records.js";
+import { readBranchJobRecords, type JobResultDetails } from "./records.js";
 import { jobTable } from "./registry.js";
 
 type SessionMode = ExtensionContext["mode"];
@@ -91,11 +91,7 @@ function drain(sessionId: string, binding: Binding, resume: boolean): PendingInp
   const pending = binding.outbox.splice(0);
   if (binding.ctx && pending.some(({ endedJobIds }) => endedJobIds?.length)) {
     // Use the whole branch, not just the portion visible after compaction.
-    const starts = new Set(binding.ctx.sessionManager.getBranch().flatMap((entry) => {
-      if (entry.type !== "message" || entry.message.role !== "toolResult") return [];
-      const start = readJobStart(entry.message.details);
-      return start ? [start.id] : [];
-    }));
+    const { starts } = readBranchJobRecords(binding.ctx.sessionManager.getBranch());
     // A combined receipt is one record: never write it to a branch missing one of its starts.
     for (let i = pending.length - 1; i >= 0; i--) {
       if (pending[i]!.endedJobIds?.some((id) => !starts.has(id))) pending.splice(i, 1);
