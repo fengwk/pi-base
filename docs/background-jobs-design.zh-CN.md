@@ -892,6 +892,7 @@ Tip: A stopped subagent keeps its session; resume it with task if you still need
 ```text
 The user stopped your turn and these background jobs:
 The user stopped this background job:
+The user stopped these background jobs:
 You were stopped, so these background jobs you started were stopped too:
 pi exited, so these background jobs were stopped:
 The user switched to another session, so these background jobs were stopped:
