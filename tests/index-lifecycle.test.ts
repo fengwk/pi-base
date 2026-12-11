@@ -44,7 +44,7 @@ describe("index lifecycle behavior", () => {
     const root = await createTempWorkspace();
     const registry = createToolRegistry({ cwd: root });
     piBaseExtension(registry.pi as any);
-    const basicTools = ["read", "shell", "edit", "write", "grep", "find", "ls", "powershell"];
+    const basicTools = ["read", "bash", "edit", "write", "grep", "find", "ls", "powershell"];
     const nativeTools = ["mcp__demo__echo", "codemode", "tool_search", "list_mcp_resources", "future_builtin"];
     for (const name of [...basicTools, ...nativeTools]) {
       registry.pi.registerTool({
@@ -53,7 +53,6 @@ describe("index lifecycle behavior", () => {
         execute: async () => ({ content: [] }),
       });
     }
-    registry.pi.registerTool({ name: "bash", sourceInfo: { source: "builtin" }, execute: async () => ({ content: [] }) });
     registry.pi.registerTool({
       name: "local_tool",
       sourceInfo: { source: "local" },
@@ -61,7 +60,7 @@ describe("index lifecycle behavior", () => {
     });
     const preserved = [...nativeTools, "local_tool"];
     for (const reason of ["startup", "reload"]) {
-      registry.pi.setActiveTools([...basicTools, ...preserved, "bash", "task"]);
+      registry.pi.setActiveTools([...basicTools, ...preserved, "task"]);
       await registry.emit("session_start", { reason }, { cwd: root });
       expect(registry.getActiveTools()).toEqual(preserved);
     }
