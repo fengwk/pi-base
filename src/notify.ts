@@ -25,6 +25,7 @@ export interface RegisterNotifySupportOptions {
   sendNotification?: (payload: PiBaseNotifyPayload, ctx: ExtensionContext) => Promise<void>;
   /** Read after goal's agent_settled handler to suppress completions that will auto-continue. */
   isGoalActive?: () => boolean;
+  hasUnfinishedJobs?: (sessionId: string) => boolean;
 }
 
 export interface NotifyPermissionAskedInput {
@@ -109,7 +110,7 @@ export function registerNotifySupport(
     if (!sessionID) return;
     const payload = takePendingNotification(sessionID);
     if (!payload || event.aborted) return;
-    if (payload.kind === "session.completed" && isGoalActive()) return;
+    if (payload.kind === "session.completed" && (isGoalActive() || options.hasUnfinishedJobs?.(sessionID))) return;
     const suppressedUntil = suppressCompletedUntil.get(payload.sessionID) ?? 0;
     if (payload.kind === "session.completed" && Date.now() < suppressedUntil) return;
     suppressCompletedUntil.delete(payload.sessionID);

@@ -27,6 +27,9 @@ import { createTimeoutSignal, parseTimeoutSeconds } from "./timeout.js";
 import { withPiBaseErrorMarker } from "./tool-error-marker.js";
 import { describeToolWorkdirForDisplay, resolveToCwd, resolveToolWorkdir } from "./path-utils.js";
 import { registerNotifySupport, type RegisterNotifySupportOptions } from "./notify.js";
+import { hasUnfinishedJobs } from "./jobs/control.js";
+import { hasPendingJobWake } from "./jobs/delivery.js";
+import { registerJobSupport } from "./jobs/index.js";
 import { registerAgentSupport } from "./agent-support.js";
 import { getStartupCliOverrides } from "./cli-options.js";
 import { registerGlobalAgentsFile } from "./global-agents.js";
@@ -84,7 +87,7 @@ function resolveReplacedBuiltinToolNames(pi: Pick<ExtensionAPI, "getAllTools">):
 }
 
 export interface PiBaseExtensionOptions {
-  notify?: Omit<RegisterNotifySupportOptions, "isGoalActive">;
+  notify?: Omit<RegisterNotifySupportOptions, "isGoalActive" | "hasUnfinishedJobs">;
   /** Optional context policy for SDK hosts whose custom resource loader does not expose one. */
   contextFilePolicy?: ContextFilePolicy;
 }
@@ -332,13 +335,16 @@ export default function piBaseExtension(pi: ExtensionAPI, options: PiBaseExtensi
           ?? (hasExplicitToolPolicy ? [] : [CREATE_GOAL_TOOL_NAME]))
         : [],
   });
-  goalHandle = registerGoalSupport(pi, { isSessionSupported: isRootSession });
+  registerJobSupport(pi);
+  const hasJobWork = (sessionId: string) => hasUnfinishedJobs(sessionId) || hasPendingJobWake(sessionId);
+  goalHandle = registerGoalSupport(pi, { isSessionSupported: isRootSession, hasUnfinishedJobs: hasJobWork });
   // Register after goal support: its agent_settled handler must expose the final goal state before
   // notify decides whether a completed run is terminal or about to continue automatically.
   const notifyHooks = registerNotifySupport(pi, {
     loadSettings,
     ...options.notify,
     isGoalActive: () => goalHandle?.active === true,
+    hasUnfinishedJobs: hasJobWork,
   });
   registerSubagentTaskTool(pi, {
     refreshAgentCatalog: agentHandle.refreshAgentCatalog,
