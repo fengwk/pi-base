@@ -19,18 +19,21 @@
 | `read` | 读取文本、目录和支持的图片 |
 | `grep` | 在文件或目录中搜索内容 |
 | `find` | 按 glob 查找文件和目录 |
-| `shell` | 运行构建、测试、Git 和其他命令 |
+| `shell` | 取代 `bash`；支持前台、后台和 detach 方式运行命令 |
 | `edit` | 精确替换已有文本 |
 | `write` | 创建新文件或重写整个文件 |
 | `lsp_goto_definition` | 查询符号定义 |
 | `lsp_workspace_symbols` | 搜索工作区符号 |
 | `lsp_java_decompile` | 反编译 JDTLS 工作区中的外部 Java class |
-| `task` | 创建或恢复 Subagent session |
+| `task` | 启动、恢复或引导 Subagent；直接委派在后台运行 |
+| `jobs` | 列出或取消任务；`shell` 或 `task` 可用时自动加入 |
 | `create_goal` | 创建持久 Goal |
 | `get_goal` | 读取 Goal 状态 |
 | `update_goal` | 将 Goal 标记为完成或阻塞 |
 
 所有模型默认使用 `edit` 和 `write` 作为文件修改工具。显式配置的 Agent tools 会按声明生效；删除或移动文件请使用 `shell` 工具。
+
+长命令可通过 `shell` 的 `background: true` 在后台运行，也可直接调用 `task` 在后台委派。发起任务的 session 可以继续工作，并自动收到任务结果。使用 `detach: true` 的命令不发送完成回执。
 
 参数和使用边界见[工具文档](docs/tools/README.zh-CN.md)。
 
@@ -65,7 +68,7 @@ pi install git:github.com/fengwk/pi-base -l
 - 在 Agent 的 `subagents` 中声明可委派的 Agent，即可启用 [`task`](docs/tools/task.zh-CN.md)。
 - 在 `~/.pi/agent/mcp.json` 或 `.pi/mcp.json` 中配置 MCP servers 后，可使用[原生 MCP 工具](docs/tools/mcp.zh-CN.md)（采用官方 `mcp__server__tool` 命名与 `/mcp` 管理；参见 [MCP 迁移指南](docs/mcp-migration.zh-CN.md)）。
 - 使用 `/goal <objective>` 创建可持久化、可暂停和可恢复的 [Goal](docs/tools/goal-tools.zh-CN.md)。
-- 使用 `/mcp`、`/subagent` 和 `/goal status` 查看运行状态。
+- 使用 `/mcp` 和 `/goal status` 查看运行状态，使用 `/subagent [id-or-prefix]` 在 root TUI 查看 Subagent session。[任务界面设计](docs/background-jobs-design.zh-CN.md#112-jobs)规定用 `/jobs` 查看和停止后台任务，并保留 `/subagent` 作为别名；当前分支尚未接入该界面。
 
 ## 说明
 

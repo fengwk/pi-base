@@ -170,6 +170,8 @@ Vitest 只收集 `tests/**/*.test.ts`，默认单测试超时 10 秒。
 测试约定：
 
 - 使用 [`tests/helpers.ts`](../tests/helpers.ts) 创建临时工作区和 mock Pi registry。
+- 使用 [`tests/support/offline-session.ts`](../tests/support/offline-session.ts) 通过本地脚本化 provider 离线测试真实 Pi session。
+- 升级 Pi 时必须通过 [`tests/pi-boundary-contract.test.ts`](../tests/pi-boundary-contract.test.ts)，它验证后台任务设计所依赖的 Pi session 行为。
 - 测试意图写成简短注释。
 - 测试临时文件放在系统临时目录。
 - 不依赖开发者 HOME、固定 checkout 路径或全局配置。

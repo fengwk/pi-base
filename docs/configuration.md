@@ -295,9 +295,9 @@ the [migration guide](mcp-migration.md) for the one-time CLI and safety rules.
 | Field | Default | Description |
 |-------|---------|-------------|
 | `maxDepth` | `2` | Root depth is 1; `task` is not injected once the limit is reached |
-| `maxConcurrency` | `10` | Concurrency limit for children of a single parent session |
-| `maxTotalConcurrency` | Not enabled | Concurrency limit for the whole delegation tree |
-| `idleTimeoutMs` | Not enabled | Timeout when there is no session activity |
+| `maxConcurrency` | `10` | Limit on running or waiting Subagent jobs directly owned by one parent session |
+| `maxTotalConcurrency` | Not enabled | Limit on running or waiting Subagent jobs across the root delegation tree |
+| `idleTimeoutMs` | Not enabled | Timeout when there is no session activity; pauses while a Subagent waits for its own jobs |
 | `modelMaxRetries` | Inherit Pi `retry.maxRetries` | Automatic model-call retries for each delegated session; `0` disables them |
 | `maxTurns` | `50` | Default soft-stop turn budget |
 

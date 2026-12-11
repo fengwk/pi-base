@@ -13,6 +13,7 @@
   - 生命周期事件
   - 工具公共执行链
   - Agent、原生 MCP、LSP、Goal 与 Subagent 的关系
+- [后台任务设计记录](background-jobs-design.zh-CN.md)（中文）
 - [Markdown Agent](agents.zh-CN.md)
   - Agent 文件格式
   - Tool、skill 与 subagent allowlist
@@ -35,7 +36,7 @@
 - [工具实现索引](tools/README.zh-CN.md)
   - 基础文件工具
   - LSP 工具
-  - Subagent、Goal 与原生 MCP 工具
+  - Shell、后台任务、Subagent、Goal 与原生 MCP 工具
 
 ## 维护原则
 
