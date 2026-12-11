@@ -1,4 +1,4 @@
-<system-reminder>
+<system_reminder>
 This is an automatic system reminder to inspect and complete the active goal. It is not a new user request.
 
 First check current progress against the objective and available evidence:
@@ -29,4 +29,4 @@ Progress visibility:
 If the next work is meaningfully multi-step and a planning mechanism is available, keep a concise plan tied to the real objective. Do not treat planning as a substitute for doing the work.
 
 ${statusAudit}
-</system-reminder>
+</system_reminder>

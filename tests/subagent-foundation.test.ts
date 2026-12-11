@@ -1,3 +1,4 @@
+// Intent: delegated permission prompts name the public shell tool consistently.
 import { describe, expect, it, vi } from "vitest";
 import { DEPTH_ENTRY, ROOT_DEPTH, ROOT_SESSION_ENTRY, isRootSession, readDepth, readRootSessionId, rootSessionEntryData } from "../src/subagent/depth.js";
 import { SubagentRegistry, type SubagentNode } from "../src/subagent/registry.js";
@@ -142,7 +143,7 @@ describe("subagent permission host", () => {
     // Intent: headless top-level (no UI host) must return null so the guard can safely block, not allow.
     clearSubagentPermissionHost();
     expect(hasSubagentPermissionHost()).toBe(false);
-    await expect(askSubagentPermissionHost({ agentType: "w", depth: 2, rootSessionId: "root-a", prompt: "bash: rm -rf" })).resolves.toBeNull();
+    await expect(askSubagentPermissionHost({ agentType: "w", depth: 2, rootSessionId: "root-a", prompt: "shell: rm -rf" })).resolves.toBeNull();
   });
 
   it("forwards to the registered root host and clears by identity", async () => {
@@ -150,13 +151,13 @@ describe("subagent permission host", () => {
     const hostA = vi.fn(async () => true);
     const hostB = vi.fn(async () => false);
     setSubagentPermissionHost("root-a", hostA);
-    await expect(askSubagentPermissionHost({ agentType: "w", depth: 2, rootSessionId: "root-a", prompt: "bash: rm -rf" })).resolves.toBe(true);
-    await expect(askSubagentPermissionHost({ agentType: "w", depth: 2, rootSessionId: "root-b", prompt: "bash: rm -rf" })).resolves.toBeNull();
+    await expect(askSubagentPermissionHost({ agentType: "w", depth: 2, rootSessionId: "root-a", prompt: "shell: rm -rf" })).resolves.toBe(true);
+    await expect(askSubagentPermissionHost({ agentType: "w", depth: 2, rootSessionId: "root-b", prompt: "shell: rm -rf" })).resolves.toBeNull();
 
     setSubagentPermissionHost("root-a", hostB);
     clearSubagentPermissionHost("root-a", hostA); // hostA is stale; must be a no-op
     expect(hasSubagentPermissionHost("root-a")).toBe(true);
-    await expect(askSubagentPermissionHost({ agentType: "w", depth: 2, rootSessionId: "root-a", prompt: "bash: rm -rf" })).resolves.toBe(false);
+    await expect(askSubagentPermissionHost({ agentType: "w", depth: 2, rootSessionId: "root-a", prompt: "shell: rm -rf" })).resolves.toBe(false);
 
     clearSubagentPermissionHost("root-a", hostB);
     expect(hasSubagentPermissionHost("root-a")).toBe(false);

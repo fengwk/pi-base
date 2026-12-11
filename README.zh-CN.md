@@ -19,7 +19,7 @@
 | `read` | 读取文本、目录和支持的图片 |
 | `grep` | 在文件或目录中搜索内容 |
 | `find` | 按 glob 查找文件和目录 |
-| `bash` | 运行构建、测试、Git 和其他命令 |
+| `shell` | 运行构建、测试、Git 和其他命令 |
 | `edit` | 精确替换已有文本 |
 | `write` | 创建新文件或重写整个文件 |
 | `lsp_goto_definition` | 查询符号定义 |
@@ -30,7 +30,7 @@
 | `get_goal` | 读取 Goal 状态 |
 | `update_goal` | 将 Goal 标记为完成或阻塞 |
 
-所有模型默认使用 `edit` 和 `write` 作为文件修改工具。显式配置的 Agent tools 会按声明生效；删除或移动文件请使用 Bash。
+所有模型默认使用 `edit` 和 `write` 作为文件修改工具。显式配置的 Agent tools 会按声明生效；删除或移动文件请使用 `shell` 工具。
 
 参数和使用边界见[工具文档](docs/tools/README.zh-CN.md)。
 

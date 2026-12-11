@@ -1,3 +1,4 @@
+// Intent: result-error recognition follows shell calls and retains historical bash transcript support.
 import { describe, expect, it } from "vitest";
 import { inferToolResultIsError } from "../src/tool-result.js";
 import { markPiBaseToolErrorDetails } from "../src/tool-error-marker.js";
@@ -15,7 +16,7 @@ describe("inferToolResultIsError", () => {
     expect(inferToolResultIsError("read", textResult(""))).toBe(false);
   });
 
-  it("treats bash output as an error only for genuine failure shapes", () => {
+  it("treats shell and historical bash output as errors only for genuine failure shapes", () => {
     // Intent: bash success output frequently starts with prose, so only a bare
     // Error: line or a trailing failure/timeout footer should count as an error.
     expect(inferToolResultIsError("bash", textResult("Error: command missing"))).toBe(true);
@@ -23,6 +24,11 @@ describe("inferToolResultIsError", () => {
     expect(inferToolResultIsError("bash", textResult("Error: slow\n\nCommand timed out after 2s"))).toBe(true);
     expect(inferToolResultIsError("bash", textResult("Error: context\nstill running normally"))).toBe(false);
     expect(inferToolResultIsError("bash", textResult("all good"))).toBe(false);
+    expect(inferToolResultIsError("shell", textResult("Error: command missing"))).toBe(true);
+    expect(inferToolResultIsError("shell", textResult("Error: boom\n\nCommand exited with code 2"))).toBe(true);
+    expect(inferToolResultIsError("shell", textResult("Error: slow\n\nCommand timed out after 2s"))).toBe(true);
+    expect(inferToolResultIsError("shell", textResult("Error: context\nstill running normally"))).toBe(false);
+    expect(inferToolResultIsError("shell", textResult("all good"))).toBe(false);
   });
 
   it("uses prefix heuristics for edit and simple Error: detection for read-like tools", () => {

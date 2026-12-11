@@ -1,8 +1,8 @@
 <p align="center">
-  🌐 <a href="bash.md">English</a> · <a href="bash.zh-CN.md">简体中文</a>
+  🌐 <a href="shell.md">English</a> · <a href="shell.zh-CN.md">简体中文</a>
 </p>
 
-# `bash`
+# `shell`
 
 [← Tool index](README.md) · [Shared architecture](../architecture.md)
 
@@ -15,8 +15,8 @@ Runs shell commands in a specified working directory and streams stdout/stderr.
 - Registration: [`src/bash-renderer-register.ts`](../../src/bash-renderer-register.ts)
 - Child process adaptation: [`src/bash-operations.ts`](../../src/bash-operations.ts)
 - Call/result rendering: [`src/bash-renderer-core.ts`](../../src/bash-renderer-core.ts)
-- Schema: [`src/schemas/bash.ts`](../../src/schemas/bash.ts)
-- Prompt: [`prompts/bash.md`](../../prompts/bash.md)
+- Schema: [`src/schemas/shell.ts`](../../src/schemas/shell.ts)
+- Prompt: [`prompts/shell.md`](../../prompts/shell.md)
 
 ## Parameters
 
@@ -24,19 +24,20 @@ Runs shell commands in a specified working directory and streams stdout/stderr.
 |-----------|----------|---------|-------------|
 | `command` | yes | — | Shell command |
 | `workdir` | no | session cwd | Directory in which the command runs |
-| `timeout_seconds` | no | `120` | Timeout in seconds |
+| `timeout_seconds` | no | `120` foreground / `1800` background | Maximum runtime in seconds; the command and its child processes are killed at the limit. Must be positive and is not allowed with `detach`. |
+| `background` | no | `false` | Start a managed background job; returns a job ID immediately and delivers a `<shell_result>` when it ends. Cannot be used in nested tool calls. |
+| `detach` | no | `false` | Start a process that outlives the session; returns a job ID, PID, and log path. No timeout or result; cannot be combined with `background`. |
 
 ## Execution chain
 
 ```text
-Resolve workdir
-  -> Get cwd-scoped Bash tool
-  -> Map timeout_seconds to upstream timeout
+Resolve workdir and validate mode
+  -> Get cwd-scoped `shell` tool
   -> getShellConfig
-  -> Spawn shell
-  -> stdout/stderr -> onData
-  -> exit / timeout / abort
-  -> Bash renderer
+  -> Foreground: spawn, stream output, wait for exit / timeout / abort
+  -> Background: spawn managed job, write log, deliver `<shell_result>` on exit
+  -> Detach: spawn independent process, write log, return PID and log path
+  -> `shell` renderer
 ```
 
 The registration layer reuses the Bash tool contract of `@earendil-works/pi-coding-agent` but injects the local `createGracefulBashOperations` to unify process-tree termination and inherited stdio handling.
@@ -54,19 +55,19 @@ Windows uses the platform default shell configuration.
 
 The local operations follow the command transport selected by `getShellConfig`: argv (the default), stdin, or env. Pi 1.8 uses env transport for native Windows Bash: the command is passed in Pi's designated environment variable rather than appended to the shell's arguments.
 
-## Child processes
+## Execution modes and child processes
 
-- Non-Windows uses a detached process group.
-- Both stdout and stderr go into the same `onData` stream.
-- Both abort and timeout terminate the process tree.
-- Timeout first triggers terminate, which can be escalated to a forced kill by the common terminator.
-- After the child exits, the timer, AbortSignal listener, and stdio handles are cleaned up.
+- **Foreground (default):** waits for the command and returns its output. The default timeout is 120 seconds. A timed-out command and its process tree are terminated; timeout results include the configured limit.
+- **Background (`background: true`):** returns immediately with a `jb_` job ID. The default timeout is 1800 seconds. Output is appended to a per-job log under the system temporary directory; completion or failure is delivered asynchronously as a `<shell_result>` receipt. Background mode is rejected for nested tool calls because they cannot receive later messages.
+- **Detach (`detach: true`):** starts a process independent of the session, waits about one second, then returns a `jb_` ID, PID, and log path if it is still running. It has no timeout and sends no completion result. Use `jobs` to cancel it. It cannot be combined with `background` or `timeout_seconds`.
+- Non-Windows managed processes use a detached process group. Foreground stdout and stderr go into the same stream; timeout and abort terminate the process tree.
+- After the foreground shell exits, the tool waits at most one second for remaining output. If a descendant still holds the pipes open, later output is discarded without closing the pipes or keeping Pi alive.
 
-The implementation relies on [`src/process-termination.ts`](../../src/process-termination.ts) and the internal `waitForChildProcess` helper.
+The foreground implementation relies on [`src/process-termination.ts`](../../src/process-termination.ts) and the internal `waitForChildProcess` helper.
 
 ## Permission
 
-Bash does not match by path; it first goes through [`src/bash-command-analyzer.ts`](../../src/bash-command-analyzer.ts).
+The `shell` tool does not match by path; it first goes through [`src/bash-command-analyzer.ts`](../../src/bash-command-analyzer.ts).
 
 The analyzer splits the command on the following top-level separators:
 
@@ -84,7 +85,7 @@ Dynamic command heads, command substitution, process substitution, control flow,
 
 ## Result and rendering
 
-The Bash renderer:
+The `shell` renderer:
 
 - The streaming status shows elapsed time.
 - The completed status shows total duration.
@@ -94,10 +95,12 @@ The Bash renderer:
 
 ## Error
 
+- Invalid mode combinations, non-positive timeouts, and nested background calls are rejected before execution.
 - Spawn errors are converted to `Error: ...`.
-- Timeout uses the `timeout:<seconds>` marker inside the operations and is converted into a user result by the upstream Bash tool.
+- Foreground timeout uses the `timeout:<seconds>` marker inside the operations and is converted into a user result by the upstream Bash tool, with the actual timeout limit included.
+- Background completion reports the exit status and a bounded output tail; the full output remains in the job log.
 - Abort uses the `aborted` marker.
-- Non-zero command exits are returned by the upstream Bash tool with the exit code and output.
+- Non-zero foreground command exits are returned by the upstream Bash tool with the exit code and output.
 
 ## Related tests
 

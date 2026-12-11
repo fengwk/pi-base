@@ -6,7 +6,7 @@
     "find": "allow",
     "edit": "ask",
     "write": "ask",
-    "bash": {
+    "shell": {
       "*": "ask",
       "git status*": "allow",
       "git diff*": "allow",
@@ -17,7 +17,7 @@
   "render": {
     "collapsedToolResultLines": {
       "*": 10,
-      "bash": 20
+      "shell": 20
     },
     "collapsedToolResultMaxChars": {
       "*": 4000

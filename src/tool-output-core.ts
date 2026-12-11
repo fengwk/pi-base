@@ -190,7 +190,7 @@ async function truncateTextOutput(
 ): Promise<TruncationResult> {
   const totalLines = countLines(text);
   const totalBytes = Buffer.byteLength(text, "utf8");
-  alreadyTruncatedByUpstream = alreadyTruncatedByUpstream || (toolName === "bash" && BASH_TRUNCATION_HINT_REGEX.test(text));
+  alreadyTruncatedByUpstream = alreadyTruncatedByUpstream || ((toolName === "shell" || toolName === "bash") && BASH_TRUNCATION_HINT_REGEX.test(text));
   if (alreadyTruncatedByUpstream) {
     return {
       truncated: true,
@@ -312,7 +312,7 @@ export async function applyUnifiedOutputTruncation<TDetails>(toolName: string, r
     declaredStructuredTruncation
       || details?.upstreamTextTruncated === true
       || details?.linesTruncated === true
-      || (toolName === "bash" && typeof details?.fullOutputPath === "string" && details.fullOutputPath.length > 0),
+      || ((toolName === "shell" || toolName === "bash") && typeof details?.fullOutputPath === "string" && details.fullOutputPath.length > 0),
   );
   const truncated = await truncateTextOutput(
     combined,
@@ -334,7 +334,7 @@ export async function applyUnifiedOutputTruncation<TDetails>(toolName: string, r
   }
 
   const hint = truncated.alreadyTruncated
-    ? buildUpstreamRetruncationHint(truncated.outputPath, toolName === "bash" ? details?.fullOutputError : undefined)
+    ? buildUpstreamRetruncationHint(truncated.outputPath, (toolName === "shell" || toolName === "bash") ? details?.fullOutputError : undefined)
     : buildTruncationHint(truncated.totalBytes, truncated.totalLines, truncated.outputPath);
   const unit = truncated.totalBytes > MAX_BYTES ? "bytes" : "lines";
   const maximumRemoved = unit === "bytes" ? truncated.totalBytes : truncated.totalLines;

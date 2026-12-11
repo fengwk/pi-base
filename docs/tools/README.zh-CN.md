@@ -11,7 +11,7 @@
 - [`read`](read.zh-CN.md)
 - [`grep`](grep.zh-CN.md)
 - [`find`](find.zh-CN.md)
-- [`bash`](bash.zh-CN.md)
+- [`shell`](shell.zh-CN.md)
 - [`edit`](edit.zh-CN.md)
 - [`write`](write.zh-CN.md)
 
@@ -23,6 +23,7 @@
 
 ## 动态工具
 
+- [`jobs`](jobs.zh-CN.md)
 - [`task`](task.zh-CN.md)
 - [Goal tools](goal-tools.zh-CN.md)
 - [原生 MCP 工具](mcp.zh-CN.md)

@@ -32,7 +32,7 @@ Pi
    - `read`
    - `grep`
    - `find`
-   - `bash`
+   - `shell`
    - `edit`
    - `write`
    - three LSP tools
@@ -108,7 +108,7 @@ The Permission guard then applies operation rules before execution:
 
 ```text
 tool args
-  -> target description or Bash command analysis
+  -> target description or `shell` command analysis
   -> global/tool-specific rules
   -> allow / ask / deny
   -> optional root UI confirmation
@@ -177,7 +177,7 @@ Path-based tools support:
 - `~/`, `$HOME/`, `${HOME}/`.
 - Compatible alias mapping from `filePath` to `path`.
 
-`edit` and `write` use a file change queue to serialize the read-modify-write process for the same target. Existing targets are decoded with the shared replacement decoder: invalid byte sequences become U+FFFD (�), while binary files and unsupported declared encodings are rejected. A declaration is written in ASCII bytes, so labels that would rewrite them (for example UTF-7) are unsupported and a BOM-less explicit UTF-16/32 byte order is a conflict. `edit` keeps the file's encoding (a change that would convert it is refused) and preserves its BOM and line endings; `write` keeps an existing BOM and encoding, while a declaration in `content` may convert a file without a BOM. Both write in place to the target path after validation. A symlink is followed and the resolved file's inode is kept, so hard links, owner/group, and ordinary file permissions follow normal in-place semantics. Validation failures do not write; a crash or full disk during the write can leave partial content. Use Bash to delete or move files.
+`edit` and `write` use a file change queue to serialize the read-modify-write process for the same target. Existing targets are decoded with the shared replacement decoder: invalid byte sequences become U+FFFD (�), while binary files and unsupported declared encodings are rejected. A declaration is written in ASCII bytes, so labels that would rewrite them (for example UTF-7) are unsupported and a BOM-less explicit UTF-16/32 byte order is a conflict. `edit` keeps the file's encoding (a change that would convert it is refused) and preserves its BOM and line endings; `write` keeps an existing BOM and encoding, while a declaration in `content` may convert a file without a BOM. Both write in place to the target path after validation. A symlink is followed and the resolved file's inode is kept, so hard links, owner/group, and ordinary file permissions follow normal in-place semantics. Validation failures do not write; a crash or full disk during the write can leave partial content. Use the `shell` tool to delete or move files.
 
 `permission` is a lexical safeguard against accidental misuse, not a filesystem sandbox. When security isolation is required, containers, restricted accounts, or OS-level boundaries must be used.
 
@@ -185,7 +185,7 @@ Path-based tools support:
 
 ### Default file modification tools
 
-All models use `edit` and `write` as the default file modification tools. Explicitly configured Agent tools are used as declared. Use Bash to delete or move files.
+All models use `edit` and `write` as the default file modification tools. Explicitly configured Agent tools are used as declared. Use the `shell` tool to delete or move files.
 
 ### MCP
 

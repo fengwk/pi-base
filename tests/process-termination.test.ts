@@ -1,3 +1,4 @@
+// Intent: process-group termination remains the safety contract for shell and other command wrappers.
 import { once } from "node:events";
 import { EventEmitter } from "node:events";
 import { mkdtemp, readFile } from "node:fs/promises";
@@ -25,7 +26,7 @@ describe("createGracefulTerminator", () => {
 
   it("sends SIGTERM once, force-kills later, and cleanup cancels pending force kill", async () => {
     // Intent: the terminator's idempotence and delayed hard-kill behavior are
-    // the safety contract used by grep/find/bash wrappers.
+    // the safety contract used by grep/find/shell wrappers.
     vi.useFakeTimers();
     try {
       class FakeChild extends EventEmitter {

@@ -11,7 +11,7 @@
 - [`read`](read.md)
 - [`grep`](grep.md)
 - [`find`](find.md)
-- [`bash`](bash.md)
+- [`shell`](shell.md)
 - [`edit`](edit.md)
 - [`write`](write.md)
 
@@ -23,6 +23,7 @@
 
 ## Dynamic tools
 
+- [`jobs`](jobs.md)
 - [`task`](task.md)
 - [Goal tools](goal-tools.md)
 - [Native MCP tools](mcp.md)

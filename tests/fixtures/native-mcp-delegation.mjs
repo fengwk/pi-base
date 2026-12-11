@@ -214,16 +214,32 @@ async function run() {
   await parent.bindExtensions({});
   await parent.prompt("Delegate to worker.");
 
-  // Completion is only accepted after the unmodified real factory's identity check, MCP
-  // execution, report collection and automatic child disposal have all run.
+  // Intent: the real task tool must acknowledge background dispatch, then deliver its
+  // completed child report as a receipt after the native MCP call and child disposal.
   const taskResult = parent.messages.find((message) => message.role === "toolResult" && message.toolName === "task");
-  assert.ok(taskResult, "parent must receive the actual task result");
+  assert.ok(taskResult, "parent must receive the actual task dispatch result");
   assert.equal(taskResult.isError, false);
-  assert.equal(taskResult.details.result.state, "completed");
-  assert.equal(taskResult.details.result.report, "Echo report: delegated-echo");
-  const childId = taskResult.details.result.sessionId;
+  assert.match(taskResult.content.map((part) => part.text ?? "").join(""), /Dispatched to new subagent .*working in the background/);
+  const dispatch = taskResult.details.job;
+  assert.equal(dispatch.kind, "subagent");
+  assert.equal(dispatch.agentType, "worker");
+  assert.ok(dispatch.id);
+  const childId = dispatch.sessionId;
   assert.ok(childId);
   assert.notEqual(childId, parent.sessionId);
+  let receipt;
+  await poll("the real subagent completion receipt", () => {
+    receipt = parent.sessionManager.getBranch().find((entry) =>
+      entry.type === "custom_message" && entry.customType === "pi-base-job-result"
+      && entry.details?.endedJobIds?.includes(dispatch.id));
+    return Boolean(receipt);
+  });
+  assert.deepEqual(receipt.details.endedJobIds, [dispatch.id]);
+  assert.deepEqual(receipt.details.jobs, [{
+    id: dispatch.id, kind: "subagent", outcome: "completed", summary: workerPrompt,
+  }]);
+  assert.match(receipt.content, new RegExp(`<subagent_result job_id="${dispatch.id}"`));
+  assert.ok(receipt.content.includes("<result>\nEcho report: delegated-echo\n</result>"));
   const childRequest = requests.find(({ context }) => context.messages.some((message) =>
     message.role === "user" && JSON.stringify(message.content).includes(workerPrompt)));
   assert.ok(childRequest, "child must reach the inherited fake provider");

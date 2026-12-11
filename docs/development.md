@@ -139,7 +139,7 @@ Text tools share the following constraints:
 
 ## Child processes
 
-`bash`, `find`, `grep`, and LSP all spawn child processes.
+`shell`, `find`, `grep`, and LSP all spawn child processes.
 
 New child-process logic must handle:
 

@@ -87,6 +87,7 @@ function fakeSession(
 ) {
   const listeners = new Set<(event: AgentSessionEvent) => void>();
   return {
+    agent: { finishTurn: vi.fn(async () => undefined) },
     bindExtensions: vi.fn(async () => undefined),
     prompt: vi.fn(async () => undefined),
     steer: vi.fn(async () => "queued" as const),
@@ -152,6 +153,7 @@ describe("createRealSubagentFactory", () => {
   it("persists agent/depth/root metadata before binding an isolated child session", async () => {
     // Intent: after extension identity is verified, children must carry enough persisted metadata
     // for prompt rebuilding, depth limits, and root-owned permission relay before session_start.
+    // Prompt-entry notification is unrelated to this metadata check, so the child gets a no-op callback.
     const { createRealSubagentFactory, subagentSessionDir } = await import("../src/subagent/runner.js");
     const session = fakeSession();
     const manager = fakeManager("child-1");
@@ -171,7 +173,7 @@ describe("createRealSubagentFactory", () => {
     expect(manager.appendCustomEntry.mock.invocationCallOrder[0]).toBeLessThan(session.bindExtensions.mock.invocationCallOrder[0]);
     expect(session.bindExtensions).toHaveBeenCalledWith({});
     expect(session.prompt).not.toHaveBeenCalled();
-    await child.prompt("go");
+    await child.prompt("go", () => {});
     expect(mocked.loaderOptions).toHaveBeenCalledWith({
       cwd: "/work/repo",
       agentDir: "/agent-home",
@@ -184,7 +186,7 @@ describe("createRealSubagentFactory", () => {
     });
     expect(mocked.loaderReload.mock.invocationCallOrder[0]).toBeLessThan(mocked.createAgentSession.mock.invocationCallOrder[0]);
     expect(mocked.settingsManagerSetProjectTrusted).toHaveBeenCalledWith(false);
-    expect(session.prompt).toHaveBeenCalledWith("go");
+    expect(session.prompt).toHaveBeenCalledWith("go", { expandPromptTemplates: false });
     await expect(child.steer?.("finish now")).resolves.toBeUndefined();
     expect(session.steer).toHaveBeenCalledWith("finish now");
     expect(child.collect()).toEqual({ report: "final answer", toolCount: 1 });

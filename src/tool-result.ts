@@ -25,7 +25,7 @@ export function inferToolResultIsError(toolName: string, result: Pick<AgentToolR
     return text.startsWith("Error:") || text.startsWith("Could not find") || text.startsWith("Found ") || text.startsWith("File ") || text.startsWith("No changes") || text.startsWith("old_string") || text.startsWith("new_string");
   }
 
-  if (toolName === "bash") {
+  if (toolName === "shell" || toolName === "bash") {
     return inferBashError(text);
   }
 

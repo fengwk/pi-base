@@ -3,7 +3,7 @@ import { homedir } from "node:os";
 
 const INTERNAL_DEFAULT_COLLAPSED_RESULT_LINES = {
   "*": 20,
-  bash: 20,
+  shell: 20,
   grep: 15,
   read: 10,
   write: 10,

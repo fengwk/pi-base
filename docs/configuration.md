@@ -6,6 +6,8 @@
 
 See [`examples/pi-base.json`](../examples/pi-base.json) for a complete example.
 
+> **Migration note:** The `bash` tool was renamed to `shell` (no alias). Rename `permission.bash` to `permission.shell`, `toolModels.bash` to `toolModels.shell`, `render.collapsedToolResultLines.bash` and `render.collapsedToolResultMaxChars.bash` to their `shell` keys, and `bash` to `shell` in `contextCompression.tools` and Agent `tools` lists.
+
 ## Configuration files
 
 | Scope | Path |
@@ -143,7 +145,7 @@ Supports `allow`, `ask`, and `deny`.
     "*": "allow",
     "edit": "ask",
     "write": "ask",
-    "bash": {
+    "shell": {
       "*": "ask",
       "git status*": "allow"
     }
@@ -160,7 +162,7 @@ Path tools consider all of:
 - The path relative to the project root.
 - The absolute path.
 
-Bash uses static command analysis; commands that cannot be conservatively analyzed and are not explicitly denied fall back to `ask`.
+The `shell` tool uses static command analysis; commands that cannot be conservatively analyzed and are not explicitly denied fall back to `ask`.
 
 Permission guards against accidental operations; it is not a security sandbox.
 
@@ -177,7 +179,7 @@ Permission guards against accidental operations; it is not a security sandbox.
     },
     "collapsedToolResultMaxChars": {
       "*": 10000,
-      "bash": 4000
+      "shell": 4000
     }
   }
 }
@@ -316,7 +318,7 @@ Enable it only in long sessions with dense tool calls that show clear context pr
 {
   "contextCompression": {
     "anchorHygiene": true,
-    "tools": ["read", "grep", "find", "bash", "edit", "write"],
+    "tools": ["read", "grep", "find", "shell", "edit", "write"],
     "retainedUserMessageRounds": 2,
     "retainedAssistantTurns": 4,
     "enabledProviders": ["openai"],

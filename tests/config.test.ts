@@ -1,3 +1,4 @@
+// Intent: validate the shell rename through public settings loading and retain actionable legacy-key failures.
 import { describe, expect, it } from "vitest";
 import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
@@ -299,7 +300,7 @@ describe("pi-base config", () => {
     ["invalid workspaceData object", { lsp: { servers: { ts: { command: ["ts"], extensions: [".ts"], workspaceData: [] } } } }, /workspaceData must be an object/],
     ["invalid workspaceData baseDir", { lsp: { servers: { ts: { command: ["ts"], extensions: [".ts"], workspaceData: { baseDir: "" } } } } }, /workspaceData\.baseDir/],
     ["invalid permission shape", { permission: [] }, /permission must be/],
-    ["invalid permission rule", { permission: { bash: { "*": "maybe" } } }, /permission\.bash\.\*/],
+    ["invalid permission rule", { permission: { shell: { "*": "maybe" } } }, /permission\.shell\.\*/],
     ["invalid toolModels shape", { toolModels: [] }, /toolModels must be an object/],
     ["toolModels wildcard tool name", { toolModels: { "web_*": ["xai/*"] } }, /must be an exact, non-empty tool name/],
     ["toolModels non-array rule", { toolModels: { web_search: "xai/*" } }, /toolModels\.web_search must be an array of strings/],
@@ -339,7 +340,7 @@ describe("pi-base config", () => {
   it.each([
     [
       "top-level permission typo",
-      { permissions: { bash: "allow" } },
+      { permissions: { shell: "allow" } },
       /settings\.permissions is not recognized\. Did you mean "permission"\?/,
     ],
     [
@@ -405,6 +406,7 @@ describe("pi-base config", () => {
   });
 
   it("loads permission rules from unified pi-base config and merges global/project entries", async () => {
+    // Intent: global and project shell permission rules merge under the renamed public tool key.
     const root = await createTempWorkspace();
     const projectDir = join(root, ".pi");
     await mkdir(projectDir, { recursive: true });
@@ -415,7 +417,7 @@ describe("pi-base config", () => {
         JSON.stringify({
           permission: {
             "*": "allow",
-            bash: { "*": "ask", "git *": "allow" },
+            shell: { "*": "ask", "git *": "allow" },
             write: "deny",
           },
         }),
@@ -425,7 +427,7 @@ describe("pi-base config", () => {
         join(projectDir, "pi-base.json"),
         JSON.stringify({
           permission: {
-            bash: { "npm *": "allow" },
+            shell: { "npm *": "allow" },
             write: "ask",
           },
         }),
@@ -435,7 +437,7 @@ describe("pi-base config", () => {
       expect(loaded.projectPath).toBe(join(projectDir, "pi-base.json"));
       expect(loaded.settings.permission).toEqual({
         "*": [{ pattern: "*", action: "allow" }],
-        bash: [
+        shell: [
           { pattern: "*", action: "ask" },
           { pattern: "git *", action: "allow" },
           { pattern: "npm *", action: "allow" },
@@ -589,6 +591,7 @@ describe("pi-base config", () => {
   });
 
   it("loads context compression settings and lets project settings override shared retention values and tool list", async () => {
+    // Intent: project overrides retain the current shell tool name in the merged settings.
     const root = await createTempWorkspace();
     const projectDir = join(root, ".pi");
     await mkdir(projectDir, { recursive: true });
@@ -599,7 +602,7 @@ describe("pi-base config", () => {
           anchorHygiene: true,
           retainedUserMessageRounds: 4,
           retainedAssistantTurns: 8,
-          tools: ["bash", "custom_tool"],
+          tools: ["shell", "custom_tool"],
           enabledProviders: ["openai", "google"],
           disabledProviders: ["xai"],
         },
@@ -608,7 +611,7 @@ describe("pi-base config", () => {
         contextCompression: {
           anchorHygiene: false,
           retainedAssistantTurns: 6,
-          tools: ["bash", "read"],
+          tools: ["shell", "read"],
           enabledProviders: ["openai"],
         },
       }), "utf8");
@@ -617,7 +620,7 @@ describe("pi-base config", () => {
         anchorHygiene: false,
         retainedUserMessageRounds: 4,
         retainedAssistantTurns: 6,
-        tools: ["bash", "read"],
+        tools: ["shell", "read"],
         enabledProviders: ["openai"],
         disabledProviders: ["xai"],
       });
@@ -750,12 +753,28 @@ describe("pi-base config", () => {
   });
 
   it("rejects legacy per-tool context compression objects", async () => {
+    // Intent: the context compression tool list remains an array after the settings rename.
     await withTempGlobalSettings(async () => {
       const root = await createTempWorkspace();
       const projectDir = join(root, ".pi");
       await mkdir(projectDir, { recursive: true });
-      await writeFile(join(projectDir, "pi-base.json"), JSON.stringify({ contextCompression: { tools: { bash: {} } } }), "utf8");
+      await writeFile(join(projectDir, "pi-base.json"), JSON.stringify({ contextCompression: { tools: { shell: {} } } }), "utf8");
       expect(() => loadPiBaseSettings(root)).toThrowError(/Invalid pi-base settings at .*pi-base\.json: contextCompression\.tools must be an array of strings/);
+    });
+  });
+
+  it.each([
+    ["permission.bash", { permission: { bash: "allow" } }, /permission\.bash.*renamed to shell.*permission\.shell/],
+    ["toolModels.bash", { toolModels: { bash: ["openai/*"] } }, /toolModels\.bash.*renamed to shell.*toolModels\.shell/],
+    ["contextCompression.tools bash", { contextCompression: { tools: ["bash"] } }, /contextCompression\.tools.*bash.*renamed to shell/],
+  ] as const)("rejects legacy setting %s with an actionable rename message", async (_name, settings, expected) => {
+    // Intent: old model-visible tool settings must fail through normal settings loading, not be silently ignored.
+    await withTempGlobalSettings(async () => {
+      const root = await createTempWorkspace();
+      const projectDir = join(root, ".pi");
+      await mkdir(projectDir, { recursive: true });
+      await writeFile(join(projectDir, "pi-base.json"), JSON.stringify(settings), "utf8");
+      expect(() => loadPiBaseSettings(root)).toThrowError(expected);
     });
   });
 });

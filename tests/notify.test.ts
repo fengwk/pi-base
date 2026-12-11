@@ -132,6 +132,45 @@ describe("notify support", () => {
     expect(selects).toBe(1);
   });
 
+  it("does not send session.completed while the session owns unfinished jobs", async () => {
+    // Intent: background work must keep the main session from being reported complete, while
+    // the normal notification remains available after the last receipt run clears that ownership.
+    let unfinishedJobs = true;
+    const checkedSessions: string[] = [];
+    const payloads: PiBaseNotifyPayload[] = [];
+    const registry = createToolRegistry();
+    const ctx = {
+      cwd: process.cwd(),
+      sessionManager: {
+        getSessionId: () => "jobs-notify-session",
+        getSessionName: () => "Jobs Notify Session",
+      },
+    };
+    registerNotifySupport(registry.pi as any, {
+      loadSettings: () => ({ settings: { notify: { agentEnd: true } } }) as never,
+      hasUnfinishedJobs: (sessionId) => {
+        checkedSessions.push(sessionId);
+        return unfinishedJobs;
+      },
+      sendNotification: async (payload) => {
+        payloads.push(payload);
+      },
+    });
+
+    await registry.emit("agent_end", { type: "agent_end", messages: [] }, ctx);
+    await registry.emit("agent_settled", { type: "agent_settled" }, ctx);
+    expect(payloads).toEqual([]);
+
+    unfinishedJobs = false;
+    await registry.emit("agent_end", { type: "agent_end", messages: [] }, ctx);
+    await registry.emit("agent_settled", { type: "agent_settled" }, ctx);
+    expect(payloads).toEqual([expect.objectContaining({
+      kind: "session.completed",
+      sessionID: "jobs-notify-session",
+    })]);
+    expect(checkedSessions).toEqual(["jobs-notify-session", "jobs-notify-session"]);
+  });
+
   it("does not let notification delivery failure reject agent_settled", async () => {
     // Intent: final notifications are best-effort lifecycle side effects and cannot turn a
     // completed agent run into an extension error.
@@ -222,6 +261,7 @@ describe("notify support", () => {
         getSessionId: () => "root-session",
         getSessionName: () => "Root Session",
         getEntries: () => [],
+        getBranch: () => [],
       },
     };
     await registry.emit("session_start", { reason: "startup" }, rootCtx);
@@ -266,6 +306,7 @@ describe("notify support", () => {
         getSessionId: () => "root-session-turn",
         getSessionName: () => "Root Turn Session",
         getEntries: () => [],
+        getBranch: () => [],
       },
     };
     await registry.emit("session_start", { reason: "startup" }, rootCtx);

@@ -34,6 +34,7 @@ describe("subagent permission relay", () => {
       sessionManager: {
         getSessionId: () => "root-session",
         getEntries: () => [],
+        getBranch: () => [],
       },
     });
 
@@ -63,18 +64,19 @@ describe("subagent permission relay", () => {
       sessionManager: {
         getSessionId: () => sessionId,
         getEntries: () => [],
+        getBranch: () => [],
       },
     });
 
     await registry.emit("session_start", { reason: "startup" }, rootContext("first-root"));
     expect(hasSubagentPermissionHost("first-root")).toBe(true);
 
-    await registry.emit("session_start", { reason: "switch" }, rootContext("second-root"));
+    await registry.emit("session_start", { reason: "resume" }, rootContext("second-root"));
 
     expect(hasSubagentPermissionHost("first-root")).toBe(false);
     expect(hasSubagentPermissionHost("second-root")).toBe(true);
 
-    await registry.emit("session_shutdown", { reason: "switch" }, rootContext("first-root"));
+    await registry.emit("session_shutdown", { reason: "resume" }, rootContext("first-root"));
     expect(hasSubagentPermissionHost("second-root")).toBe(true);
 
     await registry.emit("session_shutdown", { reason: "quit" }, rootContext("second-root"));
@@ -107,6 +109,7 @@ describe("subagent permission relay", () => {
       sessionManager: {
         getSessionId: () => sessionId,
         getEntries: () => [],
+        getBranch: () => [],
       },
     });
     await registry.emit("session_start", { reason: "startup" }, rootContext("old-root"));
@@ -118,7 +121,7 @@ describe("subagent permission relay", () => {
     });
     await selectStarted;
 
-    await registry.emit("session_start", { reason: "switch" }, rootContext("new-root"));
+    await registry.emit("session_start", { reason: "resume" }, rootContext("new-root"));
     finishSelect("Yes");
 
     await expect(oldDecision).rejects.toThrow("Subagent permission host is no longer active");
@@ -159,6 +162,7 @@ describe("subagent permission relay", () => {
       sessionManager: {
         getSessionId: () => "root-session-abort",
         getEntries: () => [],
+        getBranch: () => [],
       },
     });
 
@@ -203,6 +207,7 @@ describe("subagent permission relay", () => {
       sessionManager: {
         getSessionId: () => "root-session-ui-error",
         getEntries: () => [],
+        getBranch: () => [],
       },
     };
     await registry.emit("session_start", { reason: "startup" }, rootCtx);

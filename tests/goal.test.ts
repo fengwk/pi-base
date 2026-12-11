@@ -1,3 +1,4 @@
+// Intent: goal continuations persist the system_reminder control tag expected by Pi.
 import { describe, expect, it } from "vitest";
 import { filterGoalContextMessages, registerGoalSupport, UPDATE_GOAL_TOOL_NAME } from "../src/goal/index.js";
 import { buildGoalBudgetLimitPrompt } from "../src/goal/prompts.js";
@@ -124,6 +125,29 @@ describe("goal support", () => {
       options: { triggerTurn: true },
     });
     expect(latestGoal(registry)).toMatchObject({ status: "active", tokensUsed: 17 });
+  });
+
+  it("defers automatic continuation while the session owns unfinished jobs", async () => {
+    // Intent: a goal must not compete with active background jobs, and the last receipt run
+    // gets the ordinary settled-time continuation decision once no jobs remain.
+    let unfinishedJobs = true;
+    const checkedSessions: string[] = [];
+    const registry = createToolRegistry();
+    registerGoalSupport(registry.pi as never, {
+      hasUnfinishedJobs: (sessionId) => {
+        checkedSessions.push(sessionId);
+        return unfinishedJobs;
+      },
+    });
+    await registry.runCommand("goal", "Wait for the background work");
+
+    await finishAgentRun(registry);
+    expect(registry.getMessageSends().filter((send) => send.message.details?.kind === "continuation")).toHaveLength(0);
+
+    unfinishedJobs = false;
+    await finishAgentRun(registry);
+    expect(registry.getMessageSends().filter((send) => send.message.details?.kind === "continuation")).toHaveLength(1);
+    expect(checkedSessions).toEqual(["test-session", "test-session"]);
   });
 
   it("steers a user-set goal without scheduling continuation during an active run", async () => {
@@ -582,14 +606,14 @@ describe("goal support", () => {
     });
     expect(result.messages[0].content).toContain("Verify every named artifact");
     expect(result.messages[0].content).toContain("Completion audit:");
-    expect(result.messages[0].content).toContain("<system-reminder>");
+    expect(result.messages[0].content).toContain("<system_reminder>");
     expect(result.messages[0].content).toContain("not a new user request");
     expect(result.messages[0].content).toContain("detailed reason");
     expect(result.messages[0].content).toContain("genuinely complete");
     expect(result.messages[0].content).toContain("Do not turn an unspecified edge case");
     expect(result.messages[0].content).not.toContain("manufacture more work");
     expect(result.messages[0].content).not.toContain("search for extra work");
-    expect(result.messages[0].content).toContain("</system-reminder>");
+    expect(result.messages[0].content).toContain("</system_reminder>");
     expect(registry.getMessages()[0]?.content).toContain("Verify every named artifact");
     expect(registry.getMessages()[0]?.content).toContain("Blocked audit:");
   });

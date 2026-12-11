@@ -1,7 +1,7 @@
 import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { join } from "node:path";
 import type { Api, Model } from "@earendil-works/pi-ai";
-import { getAgentDir, parseFrontmatter, type ExtensionAPI, type ExtensionContext, type Skill } from "@earendil-works/pi-coding-agent";
+import { formatSkillsForPrompt, getAgentDir, parseFrontmatter, type ExtensionAPI, type ExtensionContext, type Skill } from "@earendil-works/pi-coding-agent";
 import { reportRuntimeError, reportRuntimeWarning } from "./runtime-diagnostics.js";
 import { getStartToolGuidelines, setRequestPromptProjection } from "./pi-session.js";
 import { projectToolPromptSections, renderPromptGuidelines } from "./tool-prompt.js";
@@ -19,6 +19,15 @@ const AGENTS_DIR = "agents";
 const SYSTEM_PROMPT_FILE = "SYSTEM.md";
 const AGENT_SELECTOR_ITEM_MAX_COLUMNS = 120;
 const AGENT_COMPLETION_DESCRIPTION_MAX_COLUMNS = 96;
+const SUBAGENT_REPORT_GUIDANCE = "When your work is done and none of your background jobs are running, your last message is sent to the delegating agent as your report; it sees nothing else. Make that message complete and self-contained, not just an update on the latest step.";
+const subagentAgentSwitchHooks = new Map<string, (agentType: string) => Promise<void>>();
+
+/** Switch the active agent for a live subagent session at its next run boundary. */
+export async function switchSubagentAgent(sessionId: string, agentType: string): Promise<void> {
+  const hook = subagentAgentSwitchHooks.get(sessionId);
+  if (!hook) throw new Error(`No active pi-base agent switch hook for subagent session ${sessionId}.`);
+  await hook(agentType);
+}
 
 const VALID_THINKING_LEVELS = new Set<ReturnType<ExtensionAPI["getThinkingLevel"]>>([
   "off",
@@ -152,27 +161,32 @@ export function registerAgentSupport(
   // Mirrors opencode's <available_skills>/<available_references> pattern: a clear XML envelope
   // (`<available_subagents>` containing one `<subagent>` element per delegate) is much easier for
   // the model to parse than nested bullet lists, and matches the rest of pi-base's prompt XML.
-  const buildSubagentSection = (agent: AgentDefinition, activeTools: readonly string[], cwd: string): string => {
-    if (!subagentControls || !activeTools.includes(subagentControls.taskToolName)) return "";
-    const names = agent.subagents ?? [];
-    if (names.length === 0) return "";
-    const entries = names.map((name) => {
-      const sub = resolveAgent(name);
-      const description = sub?.description?.trim() || (sub ? "(no description)" : "(agent not found)");
-      return [
-        "  <subagent>",
-        `    <name>${escapeXml(name)}</name>`,
-        `    <description>${escapeXml(description)}</description>`,
-        "  </subagent>",
-      ].join("\n");
-    });
-    return [
-      TASK_SYSTEM_PROMPT.replaceAll("${defaultMaxTurns}", String(subagentControls.getMaxTurns(cwd))),
-      "",
-      "<available_subagents>",
-      entries.join("\n"),
-      "</available_subagents>",
-    ].join("\n");
+  const buildSubagentSection = (agent: AgentDefinition, activeTools: readonly string[], cwd: string, ctx: ExtensionContext): string => {
+    const sections: string[] = [];
+    if (subagentControls && activeTools.includes(subagentControls.taskToolName)) {
+      const names = agent.subagents ?? [];
+      const entries = names.map((name) => {
+        const sub = resolveAgent(name);
+        const description = sub?.description?.trim() || (sub ? "(no description)" : "(agent not found)");
+        return [
+          "  <subagent>",
+          `    <name>${escapeXml(name)}</name>`,
+          `    <description>${escapeXml(description)}</description>`,
+          "  </subagent>",
+        ].join("\n");
+      });
+      if (names.length > 0) {
+        sections.push([
+          TASK_SYSTEM_PROMPT.replaceAll("${defaultMaxTurns}", String(subagentControls.getMaxTurns(cwd))),
+          "",
+          "<available_subagents>",
+          entries.join("\n"),
+          "</available_subagents>",
+        ].join("\n"));
+      }
+    }
+    if (subagentControls && subagentControls.readDepth(ctx) > 1) sections.push(SUBAGENT_REPORT_GUIDANCE);
+    return sections.join("\n\n");
   };
 
   const refreshCatalog = (ctx?: ExtensionContext): AgentCatalog => {
@@ -244,6 +258,13 @@ export function registerAgentSupport(
     pi.appendEntry(AGENT_STATE_ENTRY, { name: agentName });
   };
 
+  const withJobs = (tools: string[]): string[] => {
+    if (!options.runtimeOwnedToolNames?.includes("jobs")) return tools;
+    const shouldInclude = (tools.includes("shell") || tools.includes("task")) && allRegisteredToolNames().includes("jobs");
+    if (shouldInclude === tools.includes("jobs")) return tools;
+    return shouldInclude ? [...tools, "jobs"] : tools.filter((name) => name !== "jobs");
+  };
+
   const resolveAgent = (name: string): AgentDefinition | undefined => {
     if (name === DEFAULT_AGENT_NAME) return catalog.byName.get(DEFAULT_AGENT_NAME);
     return catalog.byName.get(name);
@@ -256,7 +277,7 @@ export function registerAgentSupport(
     // injection hook. Explicit allowlists retain their ability to name a runtime-owned tool.
     const eligibleToolNames = agent.tools === undefined
       ? allToolNames.filter((name) => !runtimeOwnedToolNames.has(name))
-      : allToolNames;
+      : allToolNames.filter((name) => name !== "jobs" || !runtimeOwnedToolNames.has(name));
     const validTools = filterKnownTools(agent.tools, eligibleToolNames);
     // A model rule can add a registered ordinary tool without repeating it in the Agent list.
     // Runtime-owned tools still require their own activation rules.
@@ -274,8 +295,8 @@ export function registerAgentSupport(
     ctx: ExtensionContext,
     rules: ToolModelsConfig | undefined,
     model = ctx.model,
-  ): string[] => declarableToolNames(applyTaskInjection(projectAgentTools(agent, rules), agent, ctx))
-    .filter((name) => isToolAllowedForModel(rules, name, model));
+  ): string[] => withJobs(declarableToolNames(applyTaskInjection(projectAgentTools(agent, rules), agent, ctx))
+    .filter((name) => isToolAllowedForModel(rules, name, model)));
 
   const synchronizeToolLoadout = (
     ctx: ExtensionContext,
@@ -286,10 +307,9 @@ export function registerAgentSupport(
     if (!agent) return;
     // Switching models and implicit Agents only change the tools managed by toolModels.
     const preserveUnmanaged = modelOnly || agent.tools === undefined;
-    if (preserveUnmanaged && !rules) return;
-    const allowed = resolveToolLoadout(agent, ctx, rules, model);
     const active = pi.getActiveTools();
-    const next = preserveUnmanaged && rules ? mergeModelToolSelection(active, allowed, rules) : allowed;
+    const allowed = preserveUnmanaged && !rules ? active : resolveToolLoadout(agent, ctx, rules, model);
+    const next = withJobs(preserveUnmanaged && rules ? mergeModelToolSelection(active, allowed, rules) : allowed);
     // Pi preserves the order of tools that remain active; policy synchronizes membership only.
     const activeSet = new Set(active);
     if (next.length !== active.length || next.some((name) => !activeSet.has(name))) {
@@ -527,6 +547,17 @@ export function registerAgentSupport(
   });
 
   pi.on("session_start", async (_event, ctx) => {
+    const sessionId = ctx.sessionManager.getSessionId();
+    subagentAgentSwitchHooks.set(sessionId, async (agentType) => {
+      const nextCatalog = refreshCatalog(ctx);
+      warnDiagnostics(ctx, nextCatalog.diagnostics);
+      const applied = await safeApplyAgent(agentType, ctx, {
+        persist: true,
+        notify: false,
+        policy: { applyModel: true, applyThinking: true },
+      });
+      if (!applied) throw new Error(`Could not switch subagent session ${sessionId} to agent "${agentType}".`);
+    });
     const nextCatalog = refreshCatalog(ctx);
     warnDiagnostics(ctx, nextCatalog.diagnostics);
     const requested = pickAgentFromEntries(ctx);
@@ -581,7 +612,9 @@ export function registerAgentSupport(
     const agent = resolveActiveAgent();
     const tool = pi.getAllTools().find((item) => item.name === event.toolName);
     if (agent && tool && !(event.parentToolCallId && tool.exposure === "model-only")
-      && applyTaskInjection(projectAgentTools(agent, rules), agent, ctx).includes(event.toolName)) {
+      && (event.toolName === "jobs" && options.runtimeOwnedToolNames?.includes("jobs")
+        ? withJobs(pi.getActiveTools()).includes("jobs")
+        : applyTaskInjection(projectAgentTools(agent, rules), agent, ctx).includes(event.toolName))) {
       return;
     }
     return { block: true, reason: `Agent "${activeAgentName}" is not allowed to call tool "${event.toolName}".` };
@@ -623,13 +656,20 @@ export function registerAgentSupport(
         ...promptOptions.promptGuidelines,
       ]);
     };
+    promptOptions.selectedTools = withJobs(promptOptions.selectedTools);
+    const declaredTools = promptOptions.selectedTools.filter((name) => !promptOptions.hiddenTools.includes(name));
+    // Pi handles declared read/bash itself, but does not recognize shell as a skill reader.
+    if (promptOptions.sections.skills === undefined
+      && declaredTools.includes("shell") && !declaredTools.includes("read") && !declaredTools.includes("bash")) {
+      promptOptions.sections.skills = formatSkillsForPrompt(promptOptions.skills, "indirect").trim();
+    }
     const visibleTools = activeTools.filter((name) => !promptOptions.hiddenTools.includes(name));
     const renderSubagents = (names: readonly string[]) => activeAgent
-      ? buildSubagentSection(activeAgent, names, promptOptions.cwd).trim()
-      : "";
+      ? buildSubagentSection(activeAgent, names, promptOptions.cwd, ctx).trim()
+      : subagentControls && subagentControls.readDepth(ctx) > 1 ? SUBAGENT_REPORT_GUIDANCE : "";
     const initialSections = {
       tools: options.baseToolGuide(visibleTools).trim(),
-      rules: renderRules(promptOptions.selectedTools.filter((name) => !promptOptions.hiddenTools.includes(name))),
+      rules: renderRules(declaredTools),
       subagents: renderSubagents(visibleTools),
     };
     const ownedSections = (Object.keys(initialSections) as Array<keyof typeof initialSections>)
@@ -660,7 +700,10 @@ export function registerAgentSupport(
     });
   });
   pi.on("agent_settled", (_event, ctx) => setRequestPromptProjection(ctx));
-  pi.on("session_shutdown", (_event, ctx) => setRequestPromptProjection(ctx));
+  pi.on("session_shutdown", (_event, ctx) => {
+    subagentAgentSwitchHooks.delete(ctx.sessionManager.getSessionId());
+    setRequestPromptProjection(ctx);
+  });
 
   return {
     refreshAgentCatalog: (ctx: ExtensionContext) => {
@@ -834,6 +877,9 @@ function loadAgentCatalog(agentDir = getAgentDir()): AgentCatalog {
       if (byName.has(agent.name)) {
         diagnostics.push(`pi-base agent warning: duplicate agent name "${agent.name}" at ${filePath}; ignoring this file.`);
         continue;
+      }
+      if (agent.tools?.includes("bash")) {
+        diagnostics.push(`pi-base agent warning: Agent "${agent.name}": tool "bash" was renamed to "shell"; update its tools list.`);
       }
       byName.set(agent.name, agent);
       agents.push(agent);

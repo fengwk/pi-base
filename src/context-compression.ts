@@ -2,6 +2,7 @@ import { existsSync, realpathSync } from "node:fs";
 import { dirname, isAbsolute, relative } from "node:path";
 import { normalizeSlashes, resolveToCwd, resolveToolPath } from "./path-utils.js";
 import type { ContextCompressionConfig } from "./config.js";
+import { readJobStart } from "./jobs/records.js";
 
 type AnchorHygieneToolName = "read" | "edit";
 
@@ -259,7 +260,7 @@ function shouldMarkMutationPathsDirty(toolName: string): boolean {
 
 function placeholderForToolName(toolName: string): string {
   if (toolName === "write" || toolName === "edit") return WRITE_EDIT_OUTPUT_PLACEHOLDER;
-  if (toolName === "bash") return BASH_OUTPUT_PLACEHOLDER;
+  if (toolName === "shell") return BASH_OUTPUT_PLACEHOLDER;
   return GENERIC_TOOL_OUTPUT_PLACEHOLDER;
 }
 
@@ -317,7 +318,8 @@ export function applyContextCompressionToMessages<T extends ToolResultMessageLik
     if (!call) continue;
     // Errors stay visible, and a failed edit/write does not invalidate older file context.
     if (message.isError === true) continue;
-    const toolName = call.toolName;
+    // Apply shell compression rules to calls recorded before the rename, too.
+    const toolName = call.toolName === "bash" ? "shell" : call.toolName;
     const paths = resolveInputPaths(call.input, cwd);
     const skillRead = toolName === "read" && paths.some((candidate) => isSkillReadPath(candidate, skillRoots));
 
@@ -328,7 +330,7 @@ export function applyContextCompressionToMessages<T extends ToolResultMessageLik
       reason = "older_tool_output";
     }
 
-    if (reason) {
+    if (reason && !readJobStart(message.details)) {
       next[index] = maskMessage(message, toolName);
       changed = true;
     }
