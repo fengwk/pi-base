@@ -553,7 +553,9 @@ export async function runSubagent(
   const complete = async (result: RunResult): Promise<RunResult> => {
     if (job?.state === "stopping") await stoppingOwnWork;
     queue?.close(result.state === "error" ? STEER_FAILED : STEER_CANCELLED);
-    const receipt = formatRunResult(result, args.prompt, job, queue?.delivered);
+    const reportResult = job?.state === "running" && result.state === "cancelled"
+      ? { ...result, state: "error" as const } : result;
+    const receipt = formatRunResult(reportResult, args.prompt, job, queue?.delivered);
     // End the job before yielding: a later call is a resume, not a steer into a closed queue.
     // The resumed session cannot bind until the old instance has finished shutting down.
     const closing = Promise.resolve().then(async () => {
@@ -588,10 +590,8 @@ export async function runSubagent(
           await handle.switchAgent(switchedTo);
           jobTable.updateSubagent(job.id, { agentType: switchedTo });
           if (!canEnter()) {
-            if (job.state === "running") {
-              await handle.switchAgent(previousType);
-              jobTable.updateSubagent(job.id, { agentType: previousType });
-            }
+            await handle.switchAgent(previousType);
+            jobTable.updateSubagent(job.id, { agentType: previousType });
             continue;
           }
         }
@@ -600,7 +600,7 @@ export async function runSubagent(
           entered = true;
           if (canEnter()) queue!.accept(steer, switchedTo);
         }, canEnter);
-        if (!entered && job.state === "running") {
+        if (!entered) {
           if (canEnter()) throw new Error("Steer prompt did not enter the conversation.");
           if (switchedTo && handle.switchAgent) {
             await handle.switchAgent(previousType);
@@ -873,7 +873,7 @@ export function collectFromMessages(messages: RuntimeMessage[]): { report?: stri
         .map((part) => part.text as string)
         .join("")
         .trim();
-      if (text) report = text;
+      report = text || undefined;
     }
   }
   return { report, toolCount };
@@ -1137,10 +1137,11 @@ export function createRealSubagentFactory(options: RealSubagentFactoryOptions = 
         const agent = session.agent;
         const prompt = agent.prompt;
         const withdrawn = new Error("Subagent prompt withdrawn before entering the conversation.");
-        const guardedPrompt: typeof prompt = (...args) => {
+        type Messages = typeof agent.state.messages;
+        const guardedPrompt: typeof prompt = (input: string | Messages[number] | Messages, images?: Parameters<typeof prompt>[1]) => {
           agent.prompt = prompt;
           if (canEnter && !canEnter()) throw withdrawn;
-          return prompt.apply(agent, args);
+          return typeof input === "string" ? agent.prompt(input, images) : agent.prompt(input);
         };
         if (canEnter) agent.prompt = guardedPrompt;
         const unsubscribe = session.subscribe((event) => {

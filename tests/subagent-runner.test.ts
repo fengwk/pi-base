@@ -981,6 +981,73 @@ describe("formatRunResult", () => {
     expect(xml).toContain("<error>\nboom\n</error>");
   });
 
+  it("reports only live detached processes in this child subtree that started during the job", () => {
+    // Intent: receipts include active work attributable to this delegation, not unrelated or pre-existing processes.
+    const job: SubagentJob = {
+      id: "receipt-job",
+      kind: "subagent",
+      ownerSessionId: "parent",
+      rootSessionId: "parent",
+      startedAt: 100,
+      summary: "receipt task",
+      state: "ended",
+      outcome: "completed",
+      sessionId: "receipt-child",
+      agentType: "worker",
+      turns: 1,
+      toolCount: 0,
+    };
+    jobTable.add(job);
+    jobTable.add({
+      id: "receipt-grandchild-job",
+      kind: "subagent",
+      ownerSessionId: "receipt-child",
+      rootSessionId: "parent",
+      startedAt: 101,
+      summary: "nested task",
+      state: "ended",
+      outcome: "completed",
+      sessionId: "receipt-grandchild",
+      agentType: "worker",
+      turns: 1,
+      toolCount: 0,
+    });
+
+    const addProcess = (id: string, ownerSessionId: string, startedAt: number) => jobTable.addDetached({
+      id,
+      ownerSessionId,
+      rootSessionId: "parent",
+      command: `${id}-command`,
+      workdir: "/tmp/work",
+      pid: startedAt,
+      outputPath: `/tmp/${id}.log`,
+      startedAt,
+    });
+    addProcess("preexisting-child", "receipt-child", 99);
+    addProcess("live-child", "receipt-child", 101);
+    addProcess("live-grandchild", "receipt-grandchild", 102);
+    addProcess("unrelated-sibling", "other-child", 103);
+    addProcess("already-finished", "receipt-grandchild", 104);
+    jobTable.removeDetached("already-finished");
+
+    const xml = formatRunResult(
+      { sessionId: "receipt-child", state: "completed", report: "done" },
+      "receipt task",
+      job,
+      ["first delivered steer", "second delivered steer"],
+    );
+
+    const detached = xml.match(/<detached>\n([\s\S]*?)\n<\/detached>/)?.[1];
+    expect(detached).toBe([
+      "- live-child PID 101: `live-child-command`. Output: /tmp/live-child.log",
+      "- live-grandchild PID 102: `live-grandchild-command`. Output: /tmp/live-grandchild.log",
+    ].join("\n"));
+    expect(detached).not.toContain("preexisting-child");
+    expect(detached).not.toContain("unrelated-sibling");
+    expect(detached).not.toContain("already-finished");
+    expect(xml.indexOf("first delivered steer")).toBeLessThan(xml.indexOf("second delivered steer"));
+  });
+
   it("includes a bounded partial report in a failed task envelope", () => {
     // Intent: the parent needs useful interrupted output without allowing an unbounded failed
     // generation to consume its context; the full transcript remains resumable by session id.

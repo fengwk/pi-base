@@ -723,14 +723,111 @@ describe("task tool", () => {
     );
   });
 
-  it("refuses concurrent resumes before the first session finishes opening", async () => {
-    // Intent: the resume guard must cover the factory-open window before the child appears as
-    // running in the registry, otherwise two SessionManagers can write the same JSONL session.
+  it("rejects non-owner steering and job IDs as session references", async () => {
+    // Intent: only the owning session may steer a child, and task references must be session IDs rather than job IDs.
+    let releasePrompt!: () => void;
+    const promptGate = new Promise<void>((resolve) => { releasePrompt = resolve; });
+    const factory: SubagentSessionFactory = {
+      spawn: async () => ({
+        sessionId: "protected-child",
+        prompt: async (_prompt, onEntered) => { onEntered(); await promptGate; },
+        collect: () => ({ report: "ok", toolCount: 0 }),
+        abort: vi.fn(),
+        dispose: vi.fn(),
+      }),
+      resume: async () => { throw new Error("unused"); },
+    };
+    const tool = registerAndCapture(baseDeps({ factory }));
+    await tool.execute("dispatch", { subagent_type: "worker", prompt: "original" }, undefined, undefined, ctx());
+    const job = jobTable.currentSubagentJob("protected-child")!;
+
+    const nonOwner = await tool.execute(
+      "outsider",
+      { subagent_type: "worker", prompt: "intrude", session_id: "protected-child" },
+      undefined,
+      undefined,
+      ctx("outsider"),
+    );
+    const jobReference = await tool.execute(
+      "owner",
+      { subagent_type: "worker", prompt: "resume", session_id: job.id },
+      undefined,
+      undefined,
+      ctx(),
+    );
+    releasePrompt();
+
+    expect(nonOwner.isError).toBe(true);
+    expect(text(nonOwner)).toContain("started by another agent");
+    expect(jobReference.isError).toBe(true);
+    expect(text(jobReference)).toContain("session_id takes a subagent session ID (se_…), not a job ID.");
+    expect(text(jobReference)).toContain(job.id);
+  });
+
+  it.each([
+    ["model", undefined],
+    ["owner_stopped", undefined],
+    ["session_closed", "quit"],
+  ] as const)("closes queued steers for %s stops", async (reason, cause) => {
+    // Intent: every non-user stop reason cancels an undelivered steer instead of leaving its caller blocked.
+    let releasePrompt!: () => void;
+    const promptGate = new Promise<void>((resolve) => { releasePrompt = resolve; });
+    const factory: SubagentSessionFactory = {
+      spawn: async () => ({
+        sessionId: `stopped-${reason}`,
+        prompt: async (_prompt, onEntered) => { onEntered(); await promptGate; },
+        collect: () => ({ report: "unused", toolCount: 0 }),
+        abort: vi.fn(() => releasePrompt()),
+        dispose: vi.fn(),
+      }),
+      resume: async () => { throw new Error("unused"); },
+    };
+    const tool = registerAndCapture(baseDeps({ factory }));
+    await tool.execute("dispatch", { subagent_type: "worker", prompt: "original" }, undefined, undefined, ctx());
+    const job = jobTable.currentSubagentJob(`stopped-${reason}`)!;
+    const steer = tool.execute(
+      "steer",
+      { subagent_type: "worker", prompt: "pending", session_id: job.sessionId },
+      undefined,
+      undefined,
+      ctx(),
+    );
+    const queue = getSteerQueue(job.id)!;
+    for (let i = 0; i < 20 && !queue.peek(); i++) await Promise.resolve();
+
+    await stopJobs([job.id], reason, cause);
+    const result = await steer;
+
+    expect(result.isError).toBe(true);
+    expect(text(result)).toContain("Not delivered: the subagent's job was cancelled before it received this prompt.");
+    expect(queue.delivered).toEqual([]);
+  });
+
+  it("does not create a job when factory startup fails", async () => {
+    // Intent: a failed spawn must not leave a phantom running job or consume the parent's job slot.
+    const spawn = vi.fn(async () => { throw new Error("factory startup failed"); });
+    const tool = registerAndCapture(baseDeps({
+      factory: { spawn, resume: async () => { throw new Error("unused"); } },
+    }));
+
+    const result = await tool.execute("1", { subagent_type: "worker", prompt: "go" }, undefined, undefined, ctx());
+
+    expect(result.isError).toBe(true);
+    expect(text(result)).toContain("factory startup failed");
+    expect(spawn).toHaveBeenCalledTimes(1);
+    expect(jobTable.owned("parent")).toEqual([]);
+  });
+
+  it("steers a parallel resume into the first job instead of opening the session twice", async () => {
+    // Intent: serialize the factory-open window and deliver the second prompt to the existing job.
     let resumeCalls = 0;
     let releaseResume!: () => void;
     const resumeGate = new Promise<void>((resolve) => {
       releaseResume = resolve;
     });
+    let releasePrompt!: () => void;
+    const running = new Promise<void>((resolve) => { releasePrompt = resolve; });
+    const prompts: string[] = [];
     const factory: SubagentSessionFactory = {
       spawn: async () => { throw new Error("unused"); },
       resume: async ({ sessionId }) => {
@@ -738,7 +835,11 @@ describe("task tool", () => {
         await resumeGate;
         return {
           sessionId,
-          prompt: async (_text, onEntered) => { onEntered(); },
+          prompt: async (prompt, onEntered) => {
+            prompts.push(prompt);
+            onEntered();
+            if (prompts.length === 1) await running;
+          },
           collect: () => ({ report: "ok", toolCount: 0 }),
           abort: vi.fn(),
           dispose: vi.fn(),
@@ -748,14 +849,18 @@ describe("task tool", () => {
     const tool = registerAndCapture(baseDeps({ factory }));
 
     const first = tool.execute("1", { subagent_type: "worker", prompt: "go-a", session_id: "same" }, undefined, undefined, ctx());
-    const second = tool.execute("2/nested", { subagent_type: "worker", prompt: "go-b", session_id: "same" }, undefined, undefined, ctx());
+    const second = tool.execute("2", { subagent_type: "worker", prompt: "go-b", session_id: "same" }, undefined, undefined, ctx());
 
     expect(resumeCalls).toBe(1);
     releaseResume();
-    expect((await first).isError).not.toBe(true);
-    const secondResult = await second;
-    expect(secondResult.isError).toBe(true);
-    expect(text(secondResult)).toContain("currently running");
+    const dispatch = await first;
+    expect(dispatch.isError).toBe(false);
+    const id = jobTable.currentSubagentJob("same")?.id;
+    expect(id).toBeDefined();
+    releasePrompt();
+    expect(text(await second)).toContain(`Steered job ${id}`);
+    expect(prompts).toEqual(["go-a", "New input from the delegating agent for your current task:\n\ngo-b"]);
+    expect(resumeCalls).toBe(1);
   });
 
   it("refuses to resume a session that is currently running", async () => {

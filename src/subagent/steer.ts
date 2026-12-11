@@ -54,7 +54,11 @@ export class SteerQueue {
 
   enqueue(prompt: string, agentType: string | undefined, maxTurns: number, signal?: AbortSignal): Promise<{ text: string; delivered: boolean }> {
     return new Promise((resolve) => {
-      const withdraw = () => steer.finish(INTERRUPTED_STEER);
+      const withdraw = () => {
+        // A stop marks the job before recursively stopping its children. Let its control
+        // report the actual stop reason rather than treating a later abort as a withdrawal.
+        if (this.job.state !== "stopping") steer.finish(INTERRUPTED_STEER);
+      };
       const handOff = () => signal?.removeEventListener("abort", withdraw);
       const steer: Steer = { prompt, agentType, maxTurns, handOff, finish: (text, delivered = false) => {
         const index = this.pending.indexOf(steer);
@@ -62,8 +66,8 @@ export class SteerQueue {
         handOff();
         resolve({ text, delivered });
       } };
-      if (signal?.aborted) return withdraw();
       if (this.closed || this.job.state !== "running") return steer.finish(this.closed ?? STEER_CANCELLED);
+      if (signal?.aborted) return withdraw();
       this.pending.push(steer);
       signal?.addEventListener("abort", withdraw, { once: true });
       wakeSession(this.job.sessionId);
