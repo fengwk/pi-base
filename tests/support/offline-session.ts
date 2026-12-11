@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   createAgentSession, DefaultResourceLoader, ModelRuntime, SessionManager, SettingsManager, VERSION,
-  type AgentSession, type CustomMessageEntryDraft, type ExtensionAPI, type ExtensionContext,
+  type AgentSession, type CustomMessageEntryDraft, type ExtensionAPI, type ExtensionContext, type ExtensionUIContext,
 } from "@earendil-works/pi-coding-agent";
 import {
   createAssistantMessageEventStream, type AssistantMessage, type TranscriptContext,
@@ -22,6 +22,13 @@ export interface Harness {
   session: AgentSession;
   pi: ExtensionAPI;
   requests: TranscriptContext[];
+}
+
+export interface OfflineSessionOptions {
+  /** Override selected methods on Pi's default stub UI context and pass it through bindExtensions. */
+  uiContext?: (defaultContext: ExtensionUIContext) => ExtensionUIContext;
+  /** Use a real session file instead of SessionManager.inMemory(). */
+  persistedSession?: boolean;
 }
 
 let root: string | undefined;
@@ -59,6 +66,7 @@ const USAGE = {
 
 export async function setup(
   steps: Step[], probe: (pi: ExtensionAPI) => void = () => undefined, mode?: ExtensionContext["mode"],
+  options: OfflineSessionOptions = {},
 ): Promise<Harness> {
   expect(VERSION).toBe(manifest.devDependencies["@earendil-works/pi-coding-agent"]);
   root = await mkdtemp(join(tmpdir(), "pi-boundary-contract-"));
@@ -129,9 +137,12 @@ export async function setup(
   await resourceLoader.reload();
   expect(resourceLoader.getExtensions().errors).toEqual([]);
 
+  const sessionManager = options.persistedSession
+    ? SessionManager.create(cwd, join(root, "sessions"))
+    : SessionManager.inMemory(cwd);
   const created = await createAgentSession({
     cwd, agentDir, settingsManager, resourceLoader, modelRuntime: runtime,
-    model: runtime.getModel("contract", "fake")!, sessionManager: SessionManager.inMemory(cwd),
+    model: runtime.getModel("contract", "fake")!, sessionManager,
   });
   active = created.session;
   // Applied after loading: a settings reload rebuilds the merged settings and drops earlier overrides.
@@ -142,7 +153,8 @@ export async function setup(
   });
   const errors: unknown[] = [];
   active.extensionRunner.onError((error) => errors.push(error));
-  await active.bindExtensions({ mode });
+  const uiContext = options.uiContext?.(active.extensionRunner.getUIContext());
+  await active.bindExtensions({ mode, ...(uiContext ? { uiContext } : {}) });
   afterEachErrors = errors;
   return { session: active, pi: api!, requests };
 }

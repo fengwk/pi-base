@@ -2,6 +2,7 @@ import { existsSync, realpathSync } from "node:fs";
 import { dirname, isAbsolute, relative } from "node:path";
 import { normalizeSlashes, resolveToCwd, resolveToolPath } from "./path-utils.js";
 import type { ContextCompressionConfig } from "./config.js";
+import { readJobStart } from "./jobs/records.js";
 
 type AnchorHygieneToolName = "read" | "edit";
 
@@ -329,7 +330,7 @@ export function applyContextCompressionToMessages<T extends ToolResultMessageLik
       reason = "older_tool_output";
     }
 
-    if (reason) {
+    if (reason && !readJobStart(message.details)) {
       next[index] = maskMessage(message, toolName);
       changed = true;
     }

@@ -160,6 +160,7 @@ describe("index lifecycle behavior", () => {
         getSessionId: () => "goal-notify-session",
         getSessionName: () => "Goal Notify Session",
         getEntries: () => [],
+        getBranch: () => [],
       },
     };
     await registry.emit("session_start", { type: "session_start", reason: "startup" }, sessionCtx);
