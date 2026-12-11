@@ -129,7 +129,7 @@ async function beforeSettle(sessionId: string, binding: Binding, event: AgentBef
   const pending: PendingInput[] = [];
   try {
     for (;;) {
-      if (sessions.get(sessionId) !== binding) return undefined;
+      if (sessions.get(sessionId) !== binding) return boundaryResult(event, pending, false);
       const resume = canResume(sessionId) && event.outcome !== "aborted";
       pending.push(...drain(sessionId, binding, resume));
       const shouldContinue = resume && pending.some((input) => input.wake);
@@ -181,7 +181,8 @@ export function registerJobDelivery(pi: ExtensionAPI, stop: () => Promise<unknow
     const binding = sessions.get(id);
     if (binding?.pi !== pi) return;
     const resume = canResume(id) && event.outcome !== "aborted";
-    return boundaryResult(event, drain(id, binding, resume), resume);
+    const pending = drain(id, binding, resume);
+    return boundaryResult(event, pending, resume && pending.some(({ wake }) => wake));
   });
   pi.on("agent_before_settle", (event, ctx) => {
     const id = ctx.sessionManager.getSessionId();

@@ -105,14 +105,15 @@ describe("job stop control", () => {
     const shell = f.shell();
     const agent = f.subagent(f.root, `${f.root}-worker`);
     startJob(shell, { stop: async () => `<shell_result id="${shell.id}" state="cancelled">shell stopped</shell_result>` });
-    startJob(agent, { stop: async () => `<subagent_result id="${agent.id}" state="cancelled">agent stopped</subagent_result>` });
+    // The formatter uses job kind, not the opaque block text, to select the tip.
+    startJob(agent, { stop: async () => "agent stopped" });
 
     await stopJobs([shell.id, agent.id], "user", "turn_aborted");
 
     expect(sendMessage).toHaveBeenCalledTimes(1);
     expect(sendMessage).toHaveBeenCalledWith({
       customType: JOB_RESULT_MESSAGE,
-      content: `<system_reminder>\nThe user stopped your turn and these background jobs:\n<shell_result id="${shell.id}" state="cancelled">shell stopped</shell_result>\n<subagent_result id="${agent.id}" state="cancelled">agent stopped</subagent_result>\nTip: A stopped subagent keeps its session; resume it with task if you still need it.\n</system_reminder>`,
+      content: `<system_reminder>\nThe user stopped your turn and these background jobs:\n<shell_result id="${shell.id}" state="cancelled">shell stopped</shell_result>\nagent stopped\nTip: A stopped subagent keeps its session; resume it with task if you still need it.\n</system_reminder>`,
       display: true,
       details: {
         endedJobIds: [shell.id, agent.id],
@@ -206,6 +207,25 @@ describe("job stop control", () => {
     expect(ended).toHaveLength(jobs.length);
     expect(ended).toEqual(expect.arrayContaining(jobs.map(({ id }) => id)));
     expect(jobs.every((job) => job.state === "ended" && job.outcome === "cancelled")).toBe(true);
+  });
+
+  it("sends successful sibling receipts before propagating a stop error", async () => {
+    // Intent: a failed stop has no receipt block and cannot suppress a successful sibling's receipt.
+    const f = fixture();
+    const sendMessage = f.owner(f.root);
+    const failed = f.shell();
+    const sibling = f.shell();
+    const failure = new Error("stop failed");
+    startJob(failed, { stop: async () => { throw failure; } });
+    startJob(sibling, { stop: async () => "sibling stopped" });
+
+    await expect(stopJobs([failed.id, sibling.id], "user", "jobs_panel")).rejects.toBe(failure);
+    expect(failed).toMatchObject({ state: "ended", outcome: "cancelled" });
+    expect(sibling).toMatchObject({ state: "ended", outcome: "cancelled" });
+    expect(sendMessage).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      content: "<system_reminder>\nThe user stopped this background job:\nsibling stopped\n</system_reminder>",
+      details: expect.objectContaining({ endedJobIds: [sibling.id] }),
+    }), { triggerTurn: false });
   });
 
   it("honors the first final outcome when a natural finish races a stop", async () => {

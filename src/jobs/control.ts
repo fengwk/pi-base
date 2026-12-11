@@ -85,14 +85,26 @@ async function stopGroup(jobs: Job[], reason: StopReason, cause?: StopCause): Pr
 
     // Install the shared stop before changing state, which synchronously notifies observers.
     const stop = Promise.resolve().then(async () => {
-      const children = job.kind === "subagent" ? await stopOwnedJobs(job.sessionId, "owner_stopped") : [];
-      const block = await control.stop(reason);
-      controls.delete(job.id);
-      if (!jobTable.markEnded(job.id, "cancelled")) return children;
-      const receipts = byOwner.get(job.ownerSessionId) ?? [];
-      receipts.push({ job, block });
-      byOwner.set(job.ownerSessionId, receipts);
-      return [...children, job.id];
+      let children: string[] = [];
+      let block: string | undefined;
+      let ended = false;
+      try {
+        try {
+          if (job.kind === "subagent") children = await stopOwnedJobs(job.sessionId, "owner_stopped");
+        } finally {
+          // A child stop failure must not prevent stopping the parent after the children settle.
+          block = await control.stop(reason);
+        }
+      } finally {
+        controls.delete(job.id);
+        ended = jobTable.markEnded(job.id, "cancelled");
+        if (ended && block !== undefined) {
+          const receipts = byOwner.get(job.ownerSessionId) ?? [];
+          receipts.push({ job, block });
+          byOwner.set(job.ownerSessionId, receipts);
+        }
+      }
+      return ended ? [...children, job.id] : children;
     });
     stopping.set(job.id, stop);
     jobTable.markStopping(job.id);
@@ -106,17 +118,16 @@ async function stopGroup(jobs: Job[], reason: StopReason, cause?: StopCause): Pr
 
   for (const [sessionId, receipts] of byOwner) {
     const intro = stopIntro(reason, cause, receipts.length);
-    if (!intro) {
-      wakeSession(sessionId);
-      continue;
-    }
+    if (!intro) continue;
     const lines = [intro, ...receipts.map(({ block }) => block)];
-    if (receipts.some(({ block }) => /^\s*<subagent_result(?:\s|>)/.test(block))) {
+    if (receipts.some(({ job }) => job.kind === "subagent")) {
       lines.push("Tip: A stopped subagent keeps its session; resume it with task if you still need it.");
     }
     const wake = reason === "user" && jobTable.currentSubagentJob(sessionId)?.state === "running";
     sendReceipt(sessionId, receipts.map(({ job }) => job), "cancelled", lines.join("\n"), wake, reason, cause);
   }
+  // Even stops with no receipt (including rejected handlers) must release any owner hold.
+  for (const sessionId of new Set(jobs.map(({ ownerSessionId }) => ownerSessionId))) wakeSession(sessionId);
   return settled.flatMap((result) => {
     if (result.status === "rejected") throw result.reason;
     return result.value;
