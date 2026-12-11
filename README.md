@@ -68,7 +68,7 @@ Ready-to-copy global configuration and Agent examples are in [`examples`](exampl
 - Declare delegable Agents in an Agent's `subagents` to enable [`task`](docs/tools/task.md).
 - Configure MCP servers in `~/.pi/agent/mcp.json` or `.pi/mcp.json` to use [native MCP tools](docs/tools/mcp.md) (named `mcp__server__tool`, managed via `/mcp` or `pi mcp`; see the [MCP Migration Guide](docs/mcp-migration.md)).
 - Use `/goal <objective>` to create persistent, pausable, and resumable [Goals](docs/tools/goal-tools.md).
-- Use `/mcp` and `/goal status` to view runtime status, and `/subagent [id-or-prefix]` to view Subagent sessions in the root TUI. The [jobs UI design](docs/background-jobs-design.zh-CN.md#112-jobs) specifies `/jobs` for viewing and stopping background work, with `/subagent` as an alias; that UI wiring is pending on this branch.
+- Use `/mcp` and `/goal status` to view runtime status, and `/jobs` to view and stop background jobs and detached processes in the root TUI. `/subagent` without arguments opens the same panel; `/subagent <id-or-prefix>` opens that Subagent session directly.
 
 ## Notes
 

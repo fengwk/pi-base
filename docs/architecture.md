@@ -40,7 +40,7 @@ Pi
 5. Register the Markdown Agents and the `--agent` flag.
 6. Register background-job support (`src/jobs/index.ts`): shutdown, delivery, lifecycle, and reminder hooks.
 7. Register Goal, Notify, and Subagent (MCP tools are provided natively by Pi via `~/.pi/agent/mcp.json`).
-8. Register the Permission guard, `/yolo`, `/resume-all`, and `/subagent`.
+8. Register the Permission guard, `/yolo`, `/resume-all`, `/jobs`, and `/subagent`.
 9. Register context compression, provider request, and the unified `tool_result` hooks.
 
 Registration order is constrained by the following dependencies: Goal's settled handler is registered before Notify; Permission reuses Notify's permission callback; Subagent is registered after the Agent catalog can provide allowlists.
@@ -55,7 +55,7 @@ Registration order is constrained by the following dependencies: Goal's settled 
 | [`src/agent-support.ts`](../src/agent-support.ts) | Markdown Agent loading, switching, and tool and skill allowlists |
 | [`src/subagent/`](../src/subagent/) | `task`, session creation/resumption, concurrency, permission relay, and UI |
 | [`src/jobs/`](../src/jobs/) | IDs and the process-wide table (`ids`, `registry`), transcript records (`records`), start/stop control (`control`), receipt delivery (`delivery`), lifecycle and reminders (`lifecycle`, `reminders`), shell execution and process cleanup (`shell-jobs`, `guardian`), and the `jobs` tool (`jobs-tool`) |
-| `src/jobs/ui/` (separate UI slice) | Job tree and management panels; see [design §11](background-jobs-design.zh-CN.md#11-界面) |
+| [`src/jobs/ui/`](../src/jobs/ui/) | Job tree widget, `/jobs` panel, command panel, and job message renderers; see [design §11](background-jobs-design.zh-CN.md#11-界面) |
 | [`src/goal/`](../src/goal/) | Persistent Goals, budget, auto-resume, and control tools |
 | [`src/lsp/`](../src/lsp/) | LSP discovery, client pool, and tool implementations |
 | [`src/permission.ts`](../src/permission.ts) | Tool call permission matching and confirmation |
@@ -150,8 +150,8 @@ The implementation is in [`src/tool-result.ts`](../src/tool-result.ts), [`src/to
 | `/agent [name]` | Select or switch the Markdown Agent; `/agent default` restores the built-in default Agent | [Markdown Agents](agents.md) |
 | `/goal ...` | Create, view, pause, resume, or end a long-term Goal | [Goal tools](tools/goal-tools.md) |
 | `/mcp` | Manage Pi native MCP servers, inspect tools, reconnect, OAuth sign-in, and toggle exposure | [MCP tools](tools/mcp.md) |
-| `/jobs` (separate UI slice) | View and stop background jobs or detached processes in the root TUI | [Design §11.2](background-jobs-design.zh-CN.md#112-jobs) |
-| `/subagent [id-or-prefix]` | View Subagent sessions in the root TUI. With the new UI, no argument opens `/jobs`; an ID still opens the Subagent view directly | [Design §11.2](background-jobs-design.zh-CN.md#112-jobs) |
+| `/jobs` | View and stop background jobs or detached processes in the root TUI | [Design §11.2](background-jobs-design.zh-CN.md#112-jobs) |
+| `/subagent [id-or-prefix]` | Without arguments, opens `/jobs`; with an ID or prefix, opens that Subagent session view directly | [Design §11.2](background-jobs-design.zh-CN.md#112-jobs) |
 | `/yolo` | Toggle the current runtime's Permission bypass without writing back to configuration | [Configuration reference](configuration.md#yolo) |
 | `/resume-all` | Pick a session across projects in the current Agent directory, or from the explicitly configured flat session directory | [`src/resume-all.ts`](../src/resume-all.ts) |
 

@@ -40,7 +40,7 @@ Pi
 5. 注册 Markdown Agent 和 `--agent` flag。
 6. 注册后台任务支持（`src/jobs/index.ts`）：shutdown、回执送达、生命周期和提醒钩子。
 7. 注册 Goal、Notify 和 Subagent（MCP 工具由 Pi 内置 MCP 扩展通过 `~/.pi/agent/mcp.json` 原生提供）。
-8. 注册 Permission guard、`/yolo`、`/resume-all`、`/subagent`。
+8. 注册 Permission guard、`/yolo`、`/resume-all`、`/jobs`、`/subagent`。
 9. 注册 context compression、provider request 和统一 `tool_result` 钩子。
 
 注册顺序受以下依赖约束：Goal 的 settled handler 先于 Notify；Permission 复用 Notify 的 permission 回调；Subagent 在 Agent catalog 可提供 allowlist 后注册。
@@ -55,7 +55,7 @@ Pi
 | [`src/agent-support.ts`](../src/agent-support.ts) | Markdown Agent 加载、切换、工具与 skill allowlist |
 | [`src/subagent/`](../src/subagent/) | `task`、session 创建/恢复、并发、权限中继和 UI |
 | [`src/jobs/`](../src/jobs/) | ID 与进程内任务表（`ids`、`registry`）、会话记录（`records`）、启停控制（`control`）、回执送达（`delivery`）、生命周期和提醒（`lifecycle`、`reminders`）、命令执行和进程清理（`shell-jobs`、`guardian`）、`jobs` 工具（`jobs-tool`） |
-| `src/jobs/ui/`（独立界面切片） | 任务树和管理面板，见[设计 §11](background-jobs-design.zh-CN.md#11-界面) |
+| [`src/jobs/ui/`](../src/jobs/ui/) | 任务树 widget、`/jobs` 面板、命令面板和任务消息渲染，见[设计 §11](background-jobs-design.zh-CN.md#11-界面) |
 | [`src/goal/`](../src/goal/) | 持久化 Goal、预算、自动续跑和控制工具 |
 | [`src/lsp/`](../src/lsp/) | LSP discovery、client pool 和工具实现 |
 | [`src/permission.ts`](../src/permission.ts) | 工具调用权限匹配和确认 |
@@ -149,8 +149,8 @@ tool result
 | `/agent [name]` | 选择或切换 Markdown Agent；`/agent default` 恢复内置默认 Agent | [Markdown Agent](agents.zh-CN.md) |
 | `/goal ...` | 创建、查看、暂停、恢复或结束长期 Goal | [Goal tools](tools/goal-tools.zh-CN.md) |
 | `/mcp` | 管理 Pi 原生 MCP server、查看工具、重连、OAuth 登录/退出以及切换 exposure | [MCP 动态工具](tools/mcp.zh-CN.md) |
-| `/jobs`（独立界面切片） | 在 root TUI 中查看和停止后台任务或 detach 进程 | [设计 §11.2](background-jobs-design.zh-CN.md#112-jobs) |
-| `/subagent [id-or-prefix]` | 在 root TUI 中查看 Subagent session。接入新界面后，不带参数时打开 `/jobs`，指定 ID 仍直接打开 Subagent 视图 | [设计 §11.2](background-jobs-design.zh-CN.md#112-jobs) |
+| `/jobs` | 在 root TUI 中查看和停止后台任务或 detach 进程 | [设计 §11.2](background-jobs-design.zh-CN.md#112-jobs) |
+| `/subagent [id-or-prefix]` | 不带参数时打开 `/jobs`；指定 ID 或前缀时直接打开 Subagent session 视图 | [设计 §11.2](background-jobs-design.zh-CN.md#112-jobs) |
 | `/yolo` | 切换当前运行时的 Permission bypass，不写回配置 | [配置参考](configuration.zh-CN.md#yolo) |
 | `/resume-all` | 在当前 Agent 目录下跨项目选择会话；显式指定扁平会话目录时只列该目录 | [`src/resume-all.ts`](../src/resume-all.ts) |
 

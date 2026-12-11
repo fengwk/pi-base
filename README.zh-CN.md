@@ -68,7 +68,7 @@ pi install git:github.com/fengwk/pi-base -l
 - 在 Agent 的 `subagents` 中声明可委派的 Agent，即可启用 [`task`](docs/tools/task.zh-CN.md)。
 - 在 `~/.pi/agent/mcp.json` 或 `.pi/mcp.json` 中配置 MCP servers 后，可使用[原生 MCP 工具](docs/tools/mcp.zh-CN.md)（采用官方 `mcp__server__tool` 命名与 `/mcp` 管理；参见 [MCP 迁移指南](docs/mcp-migration.zh-CN.md)）。
 - 使用 `/goal <objective>` 创建可持久化、可暂停和可恢复的 [Goal](docs/tools/goal-tools.zh-CN.md)。
-- 使用 `/mcp` 和 `/goal status` 查看运行状态，使用 `/subagent [id-or-prefix]` 在 root TUI 查看 Subagent session。[任务界面设计](docs/background-jobs-design.zh-CN.md#112-jobs)规定用 `/jobs` 查看和停止后台任务，并保留 `/subagent` 作为别名；当前分支尚未接入该界面。
+- 使用 `/mcp` 和 `/goal status` 查看运行状态；使用 `/jobs` 在 root TUI 查看和停止后台任务与 detach 进程。`/subagent` 不带参数时打开同一面板，`/subagent <id-or-prefix>` 直接打开对应 Subagent session。
 
 ## 说明
 
