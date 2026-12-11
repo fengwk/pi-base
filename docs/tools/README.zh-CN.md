@@ -23,6 +23,7 @@
 
 ## 动态工具
 
+- [`jobs`](jobs.zh-CN.md)
 - [`task`](task.zh-CN.md)
 - [Goal tools](goal-tools.zh-CN.md)
 - [原生 MCP 工具](mcp.zh-CN.md)
