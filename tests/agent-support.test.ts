@@ -2206,7 +2206,7 @@ skills:
   });
 
   it("formats skills with shell when read is omitted and excludes them when neither tool is available", async () => {
-    // Intent: preserve skill discovery via the command tool after its rename, but omit it without a reader.
+    // Intent: shell-only agents get Pi's indirect skill hint unless an extension owns it; switching to edit clears it.
     const root = await createTempWorkspace();
     const agentDir = await createTempWorkspace();
     const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
@@ -2225,8 +2225,14 @@ skills:
         { cwd: root },
       );
       expect(shellResult.systemPrompt).toContain("<available_skills>");
-      expect(shellResult.systemPrompt).toContain("Use shell to load a skill's file");
+      expect(shellResult.systemPrompt).toContain("Load a skill's file when the task matches its description.");
       expect(shellResult.systemPromptOptions.selectedTools).toEqual(["shell"]);
+
+      const override = await registry.emit("before_agent_start", {
+        systemPromptOptions: { cwd: root, skills: [specSkill], sections: { skills: "Extension-owned skills." } },
+      }, { cwd: root });
+      expect(override.systemPrompt).toContain("<skills>\nExtension-owned skills.\n</skills>");
+      expect(override.systemPrompt).not.toContain("<available_skills>");
 
       await registry.runCommand("agent", "edit-agent", { cwd: root });
       const editResult = await registry.emit(
@@ -2235,7 +2241,7 @@ skills:
         { cwd: root },
       );
       expect(editResult.systemPrompt).not.toContain("<available_skills>");
-      expect(editResult.systemPrompt).not.toContain("Use shell to load a skill's file");
+      expect(editResult.systemPrompt).not.toContain("<skills>");
       expect(editResult.systemPromptOptions.selectedTools).toEqual(["edit"]);
     } finally {
       if (previousAgentDir === undefined) {
@@ -2249,8 +2255,7 @@ skills:
   it.each(["default", "custom", "empty", "locked"])(
     "preserves preceding and following extension sections across %s agent turns",
     async (agentName) => {
-      // Intent: each Agent mode replaces the default template without losing other extensions'
-      // sections or retaining the previous Agent's settings in a fresh run.
+      // Intent: preserve extension sections and render the current Agent's direct or indirect skill hint on fresh runs.
       const root = await createTempWorkspace();
       const agentDir = await createTempWorkspace();
       const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
@@ -2309,7 +2314,8 @@ skills:
           expect(sections.preamble).toBe(expectedCustom);
           expect(finalOptions.selectedTools).toEqual(agentName === "locked" ? ["read"] : ["shell"]);
           expect(finalOptions.skills).toEqual(agentName === "locked" ? [spec] : [spec, other]);
-          expect(sections.skills).toContain(agentName === "locked" ? "Use the read tool" : "Use shell");
+          expect(sections.skills).toContain(agentName === "locked"
+            ? "Use the read tool" : "Load a skill's file when the task matches its description.");
           for (const [key, value] of Object.entries({
             existing_extension: "Existing section.",
             before_extension: "Earlier extension.",

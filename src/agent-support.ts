@@ -1,7 +1,7 @@
 import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { join } from "node:path";
 import type { Api, Model } from "@earendil-works/pi-ai";
-import { getAgentDir, parseFrontmatter, type ExtensionAPI, type ExtensionContext, type Skill } from "@earendil-works/pi-coding-agent";
+import { formatSkillsForPrompt, getAgentDir, parseFrontmatter, type ExtensionAPI, type ExtensionContext, type Skill } from "@earendil-works/pi-coding-agent";
 import { reportRuntimeError, reportRuntimeWarning } from "./runtime-diagnostics.js";
 import { getStartToolGuidelines, setRequestPromptProjection } from "./pi-session.js";
 import { projectToolPromptSections, renderPromptGuidelines } from "./tool-prompt.js";
@@ -623,13 +623,19 @@ export function registerAgentSupport(
         ...promptOptions.promptGuidelines,
       ]);
     };
+    const declaredTools = promptOptions.selectedTools.filter((name) => !promptOptions.hiddenTools.includes(name));
+    // Pi handles declared read/bash itself, but does not recognize shell as a skill reader.
+    if (promptOptions.sections.skills === undefined
+      && declaredTools.includes("shell") && !declaredTools.includes("read") && !declaredTools.includes("bash")) {
+      promptOptions.sections.skills = formatSkillsForPrompt(promptOptions.skills, "indirect").trim();
+    }
     const visibleTools = activeTools.filter((name) => !promptOptions.hiddenTools.includes(name));
     const renderSubagents = (names: readonly string[]) => activeAgent
       ? buildSubagentSection(activeAgent, names, promptOptions.cwd).trim()
       : "";
     const initialSections = {
       tools: options.baseToolGuide(visibleTools).trim(),
-      rules: renderRules(promptOptions.selectedTools.filter((name) => !promptOptions.hiddenTools.includes(name))),
+      rules: renderRules(declaredTools),
       subagents: renderSubagents(visibleTools),
     };
     const ownedSections = (Object.keys(initialSections) as Array<keyof typeof initialSections>)
