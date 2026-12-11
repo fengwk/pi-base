@@ -20,6 +20,12 @@ export interface JobStartRecord {
   summary: string;
   /** Subagent session ID (without `se_`) for subagent jobs. */
   sessionId?: string;
+  /** Subagent type for subagent jobs. */
+  agentType?: string;
+  /** Log file of shell jobs and detached processes; reminders cite it even after a fork changed the session ID. */
+  outputPath?: string;
+  /** Process ID of a detached process, for the hint once it is no longer tracked. */
+  pid?: number;
 }
 
 /** `details` of a direct reply that started a job: the job's start record. */
@@ -53,10 +59,16 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 /** The start record in a tool result's `details`, if any. */
 export function readJobStart(details: unknown): JobStartRecord | undefined {
   if (!isRecord(details) || !isRecord(details.job)) return undefined;
-  const { id, kind, summary, sessionId } = details.job;
+  const { id, kind, summary, sessionId, agentType, outputPath, pid } = details.job;
   if (typeof id !== "string" || typeof summary !== "string") return undefined;
   if (kind !== "shell" && kind !== "subagent" && kind !== "detached") return undefined;
-  return { id, kind, summary, ...(typeof sessionId === "string" ? { sessionId } : {}) };
+  return {
+    id, kind, summary,
+    ...(typeof sessionId === "string" ? { sessionId } : {}),
+    ...(typeof agentType === "string" ? { agentType } : {}),
+    ...(typeof outputPath === "string" ? { outputPath } : {}),
+    ...(typeof pid === "number" && Number.isInteger(pid) ? { pid } : {}),
+  };
 }
 
 /** Job IDs ended by a record's `details`; empty when it is not an end record. */

@@ -132,8 +132,10 @@ describe("JobTable", () => {
 describe("job session records", () => {
   it("reads start and end records defensively", () => {
     // Intent: lost-job detection scans arbitrary transcript details; malformed data is ignored.
-    expect(readJobStart({ job: { id: "jb_1", kind: "subagent", summary: "Trace", sessionId: "s1" } }))
-      .toEqual({ id: "jb_1", kind: "subagent", summary: "Trace", sessionId: "s1" });
+    expect(readJobStart({ job: { id: "jb_1", kind: "subagent", summary: "Trace", sessionId: "s1", agentType: "explorer" } }))
+      .toEqual({ id: "jb_1", kind: "subagent", summary: "Trace", sessionId: "s1", agentType: "explorer" });
+    expect(readJobStart({ job: { id: "jb_2", kind: "detached", summary: "npm run dev", outputPath: "/tmp/x.log", pid: 42.5 } }))
+      .toEqual({ id: "jb_2", kind: "detached", summary: "npm run dev", outputPath: "/tmp/x.log" });
     expect(readJobStart({ job: { id: "jb_1", kind: "other", summary: "x" } })).toBeUndefined();
     expect(readJobStart(undefined)).toBeUndefined();
     expect(readEndedJobIds({ endedJobIds: ["jb_1", 7, "jb_2"] })).toEqual(["jb_1", "jb_2"]);
