@@ -30,6 +30,8 @@ import { registerNotifySupport, type RegisterNotifySupportOptions } from "./noti
 import { hasUnfinishedJobs } from "./jobs/control.js";
 import { hasPendingJobWake } from "./jobs/delivery.js";
 import { registerJobSupport } from "./jobs/index.js";
+import { registerJobsTool } from "./jobs/jobs-tool.js";
+import { cleanJobLogsOnce } from "./jobs/shell-jobs.js";
 import { registerAgentSupport } from "./agent-support.js";
 import { getStartupCliOverrides } from "./cli-options.js";
 import { registerGlobalAgentsFile } from "./global-agents.js";
@@ -292,6 +294,10 @@ export default function piBaseExtension(pi: ExtensionAPI, options: PiBaseExtensi
   // with the local grep/bash wrappers.
   registerFindTool(pi, createFindToolDefinition, { getCollapsedResultLines, getCollapsedResultMaxChars });
   registerBashRendererTool(pi, { getCollapsedResultLines, getCollapsedResultMaxChars });
+  registerJobsTool(pi);
+  pi.on("session_start", async (_event, ctx) => {
+    if (isRootSession(ctx)) await cleanJobLogsOnce();
+  });
   registerEditTool(pi, {
     getCollapsedResultLines,
     getCollapsedResultMaxChars,
@@ -328,7 +334,7 @@ export default function piBaseExtension(pi: ExtensionAPI, options: PiBaseExtensi
     getToolModels: (cwd) => loadSettings(cwd).settings.toolModels,
     getStartupCliOverrides,
     isToolActivatable: (tool) => !isReplacedBuiltinTool(tool),
-    runtimeOwnedToolNames: GOAL_TOOL_NAMES,
+    runtimeOwnedToolNames: [...GOAL_TOOL_NAMES, "jobs"],
     getInjectedToolNames: (hasExplicitToolPolicy) =>
       goalToolsAvailableInSession
         ? (goalHandle?.getInjectedToolNames(hasExplicitToolPolicy)

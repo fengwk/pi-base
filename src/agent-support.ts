@@ -244,6 +244,13 @@ export function registerAgentSupport(
     pi.appendEntry(AGENT_STATE_ENTRY, { name: agentName });
   };
 
+  const withJobs = (tools: string[]): string[] => {
+    if (!options.runtimeOwnedToolNames?.includes("jobs")) return tools;
+    const shouldInclude = (tools.includes("shell") || tools.includes("task")) && allRegisteredToolNames().includes("jobs");
+    if (shouldInclude === tools.includes("jobs")) return tools;
+    return shouldInclude ? [...tools, "jobs"] : tools.filter((name) => name !== "jobs");
+  };
+
   const resolveAgent = (name: string): AgentDefinition | undefined => {
     if (name === DEFAULT_AGENT_NAME) return catalog.byName.get(DEFAULT_AGENT_NAME);
     return catalog.byName.get(name);
@@ -256,7 +263,7 @@ export function registerAgentSupport(
     // injection hook. Explicit allowlists retain their ability to name a runtime-owned tool.
     const eligibleToolNames = agent.tools === undefined
       ? allToolNames.filter((name) => !runtimeOwnedToolNames.has(name))
-      : allToolNames;
+      : allToolNames.filter((name) => name !== "jobs" || !runtimeOwnedToolNames.has(name));
     const validTools = filterKnownTools(agent.tools, eligibleToolNames);
     // A model rule can add a registered ordinary tool without repeating it in the Agent list.
     // Runtime-owned tools still require their own activation rules.
@@ -274,8 +281,8 @@ export function registerAgentSupport(
     ctx: ExtensionContext,
     rules: ToolModelsConfig | undefined,
     model = ctx.model,
-  ): string[] => declarableToolNames(applyTaskInjection(projectAgentTools(agent, rules), agent, ctx))
-    .filter((name) => isToolAllowedForModel(rules, name, model));
+  ): string[] => withJobs(declarableToolNames(applyTaskInjection(projectAgentTools(agent, rules), agent, ctx))
+    .filter((name) => isToolAllowedForModel(rules, name, model)));
 
   const synchronizeToolLoadout = (
     ctx: ExtensionContext,
@@ -286,10 +293,9 @@ export function registerAgentSupport(
     if (!agent) return;
     // Switching models and implicit Agents only change the tools managed by toolModels.
     const preserveUnmanaged = modelOnly || agent.tools === undefined;
-    if (preserveUnmanaged && !rules) return;
-    const allowed = resolveToolLoadout(agent, ctx, rules, model);
     const active = pi.getActiveTools();
-    const next = preserveUnmanaged && rules ? mergeModelToolSelection(active, allowed, rules) : allowed;
+    const allowed = preserveUnmanaged && !rules ? active : resolveToolLoadout(agent, ctx, rules, model);
+    const next = withJobs(preserveUnmanaged && rules ? mergeModelToolSelection(active, allowed, rules) : allowed);
     // Pi preserves the order of tools that remain active; policy synchronizes membership only.
     const activeSet = new Set(active);
     if (next.length !== active.length || next.some((name) => !activeSet.has(name))) {
@@ -581,7 +587,9 @@ export function registerAgentSupport(
     const agent = resolveActiveAgent();
     const tool = pi.getAllTools().find((item) => item.name === event.toolName);
     if (agent && tool && !(event.parentToolCallId && tool.exposure === "model-only")
-      && applyTaskInjection(projectAgentTools(agent, rules), agent, ctx).includes(event.toolName)) {
+      && (event.toolName === "jobs" && options.runtimeOwnedToolNames?.includes("jobs")
+        ? withJobs(pi.getActiveTools()).includes("jobs")
+        : applyTaskInjection(projectAgentTools(agent, rules), agent, ctx).includes(event.toolName))) {
       return;
     }
     return { block: true, reason: `Agent "${activeAgentName}" is not allowed to call tool "${event.toolName}".` };
@@ -623,6 +631,7 @@ export function registerAgentSupport(
         ...promptOptions.promptGuidelines,
       ]);
     };
+    promptOptions.selectedTools = withJobs(promptOptions.selectedTools);
     const declaredTools = promptOptions.selectedTools.filter((name) => !promptOptions.hiddenTools.includes(name));
     // Pi handles declared read/bash itself, but does not recognize shell as a skill reader.
     if (promptOptions.sections.skills === undefined

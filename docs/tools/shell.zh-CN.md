@@ -24,18 +24,19 @@
 |------|------|------|------|
 | `command` | 是 | — | shell 命令 |
 | `workdir` | 否 | session cwd | 命令执行目录 |
-| `timeout_seconds` | 否 | `120` | timeout 秒数 |
+| `timeout_seconds` | 否 | 前台 `120` / 后台 `1800` | 最大运行秒数；到时会终止命令及其子进程。必须为正数，且不能与 `detach` 同用。 |
+| `background` | 否 | `false` | 启动受管理的后台 job；立即返回 job ID，结束后异步发送 `<shell_result>`。不能用于嵌套工具调用。 |
+| `detach` | 否 | `false` | 启动一个在会话结束后仍运行的进程；返回 job ID、PID 和日志路径。无超时、无结果，不能与 `background` 同用。 |
 
 ## 执行链
 
 ```text
-解析 workdir
+解析 workdir 并校验模式
   -> 取得 cwd-scoped `shell` tool
-  -> timeout_seconds 映射为上游 timeout
   -> getShellConfig
-  -> spawn shell
-  -> stdout/stderr -> onData
-  -> exit / timeout / abort
+  -> 前台：spawn、流式输出、等待 exit / timeout / abort
+  -> 后台：spawn 受管理 job、写入日志、退出后发送 `<shell_result>`
+  -> detach：spawn 独立进程、写入日志、返回 PID 和日志路径
   -> `shell` renderer
 ```
 
@@ -54,15 +55,15 @@ Windows 使用平台默认 shell 配置。
 
 本地 operations 遵循 `getShellConfig` 选择的命令传递方式：argv（默认）、stdin 或 env。Pi 1.8 对 Windows 原生 Bash 使用 env 方式：通过 Pi 指定的环境变量传递命令，不把命令追加到 shell 参数。
 
-## 子进程
+## 执行模式与子进程
 
-- 非 Windows 使用 detached process group。
-- stdout 和 stderr 都进入同一 `onData` 流。
-- abort 和 timeout 都终止进程树。
-- timeout 先触发 terminate，并可由通用 terminator 升级为强制 kill。
-- shell 退出后，工具最多再等一秒接收剩余输出。如果后代进程仍持有管道，后续输出会被丢弃，但不会关闭管道，也不会阻止 Pi 退出。
+- **前台（默认）：** 等待命令结束并返回输出。默认超时为 120 秒；超时后终止命令及其进程树，超时结果包含配置的时限。
+- **后台（`background: true`）：** 立即返回 `jb_` job ID。默认超时为 1800 秒。输出追加到系统临时目录中的 job 日志；完成或失败后异步发送 `<shell_result>` 回执。嵌套工具调用无法接收后续消息，因此不允许后台模式。
+- **Detach（`detach: true`）：** 启动独立于会话的进程，等待约一秒后，如果仍在运行则返回 `jb_` ID、PID 和日志路径。它没有超时，也不发送完成结果。使用 `jobs` 取消；不能与 `background` 或 `timeout_seconds` 同用。
+- 非 Windows 的受管理进程使用 detached process group。前台 stdout 和 stderr 进入同一流；timeout 和 abort 会终止进程树。
+- 前台 shell 退出后，工具最多再等一秒接收剩余输出。如果后代进程仍持有管道，后续输出会被丢弃，但不会关闭管道，也不会阻止 Pi 退出。
 
-实现依赖 [`src/process-termination.ts`](../../src/process-termination.ts) 与内部 `waitForChildProcess` helper。
+前台实现依赖 [`src/process-termination.ts`](../../src/process-termination.ts) 与内部 `waitForChildProcess` helper。
 
 ## Permission
 
@@ -94,10 +95,12 @@ Analyzer 识别引号、重定向和 heredoc。`command`、`env`、`exec`、`noh
 
 ## Error
 
+- 无效的模式组合、非正 timeout，以及嵌套后台调用会在执行前被拒绝。
 - spawn 错误转换为 `Error: ...`。
-- timeout 在 operations 内使用 `timeout:<seconds>` marker，由上游 Bash tool 转换为用户结果。
+- 前台 timeout 在 operations 内使用 `timeout:<seconds>` marker，由上游 Bash tool 转换为用户结果，并包含实际超时时限。
+- 后台完成结果包含退出状态和受限的输出尾部；完整输出保存在 job 日志中。
 - abort 使用 `aborted` marker。
-- 非零命令退出由上游 Bash tool 返回退出码和输出。
+- 非零前台命令退出由上游 Bash tool 返回退出码和输出。
 
 ## 相关测试
 
