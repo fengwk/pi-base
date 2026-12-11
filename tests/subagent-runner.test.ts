@@ -10,19 +10,27 @@ import {
   type SubagentSessionFactory,
 } from "../src/subagent/runner.js";
 import { ROOT_SESSION_ENTRY, rootSessionEntryData } from "../src/subagent/depth.js";
-import { subagentRegistry } from "../src/subagent/registry.js";
+import { jobTable, type SubagentJob } from "../src/jobs/registry.js";
 import { createTempWorkspace } from "./helpers.js";
 
-afterEach(() => subagentRegistry.clear());
+afterEach(() => {
+  for (const rootSessionId of ["parent", "new-parent", "root-session", "root-123"]) {
+    jobTable.removeForRoot(rootSessionId);
+  }
+});
 
 function fakeCtx(sessionId = "parent", entries: Array<{ type: string; customType?: string; data?: unknown }> = []): never {
   return { cwd: "/tmp/work", sessionManager: { getSessionId: () => sessionId, getEntries: () => entries } } as never;
 }
 
-function handle(id: string, opts: { prompt?: () => Promise<void>; report?: string; toolCount?: number }): SubagentSession {
+function handle(id: string, opts: { prompt?: (text: string, onEntered: () => void) => Promise<void>; entered?: boolean; report?: string; toolCount?: number }): SubagentSession {
   return {
     sessionId: id,
-    prompt: opts.prompt ?? (async () => undefined),
+    // Intent: fake prompts enter only when opting into job registration, matching the synchronous no-job path.
+    prompt: async (_text, onEntered) => {
+      if (opts.entered) onEntered();
+      await opts.prompt?.(_text, onEntered);
+    },
     collect: () => ({ report: opts.report, toolCount: opts.toolCount ?? 0 }),
     abort: vi.fn(),
     dispose: vi.fn(),
@@ -50,23 +58,29 @@ function handleWithAssistantEvents(
 }
 
 describe("runSubagent", () => {
-  it("spawns, marks running then done, and returns the report + session id", async () => {
-    // Intent: the happy path must return a real session id + report and reflect done in the registry.
+  it("spawns, marks the job completed, and returns the report + session id", async () => {
+    // Intent: the opt-in runner contract registers a job at prompt entry and records its final outcome.
+    let startedJob: SubagentJob | undefined;
     const factory: SubagentSessionFactory = {
-      spawn: async () => handle("child-1", { report: "final report", toolCount: 3 }),
+      spawn: async () => handle("child-1", { entered: true, report: "final report", toolCount: 3 }),
       resume: async () => handle("child-1", {}),
     };
     const result = await runSubagent(
       fakeCtx(),
-      { agentType: "worker", prompt: "go", childDepth: 2 },
+      { agentType: "worker", prompt: "go", childDepth: 2, onStarted: (job) => { startedJob = job; } },
       factory,
     );
-    expect(result).toEqual({ sessionId: "child-1", state: "completed", report: "final report" });
-    const node = subagentRegistry.get("child-1")!;
-    expect(node.status).toBe("done");
-    expect(node.toolCount).toBe(3);
-    expect(node.parentSessionId).toBe("parent");
-    expect(node.rootSessionId).toBe("parent");
+    expect(result).toMatchObject({ sessionId: "child-1", state: "completed", report: "final report" });
+    expect(startedJob).toBeDefined();
+    expect(jobTable.get(startedJob!.id)).toMatchObject({
+      kind: "subagent",
+      state: "ended",
+      outcome: "completed",
+      sessionId: "child-1",
+      toolCount: 3,
+      ownerSessionId: "parent",
+      rootSessionId: "parent",
+    });
   });
 
   it("passes the current child depth when resuming through a new delegation layer", async () => {
@@ -105,9 +119,12 @@ describe("runSubagent", () => {
     };
     const child: SubagentSession = {
       sessionId: "child-view",
-      prompt: () => new Promise<void>((resolve) => {
-        releasePrompt = resolve;
-      }),
+      prompt: (_text, onEntered) => {
+        onEntered();
+        return new Promise<void>((resolve) => {
+          releasePrompt = resolve;
+        });
+      },
       collect: () => ({ report: "done", toolCount: 0 }),
       view,
       abort: vi.fn(),
@@ -127,17 +144,19 @@ describe("runSubagent", () => {
     expect(getLiveSubagentView("child-view")).toBeUndefined();
   });
 
-  it("preserves the caller's persisted root-session id in registry nodes", async () => {
+  it("preserves the caller's persisted root-session id in the job record", async () => {
+    // Intent: the opt-in job tree must retain the persisted root id supplied by the caller.
+    let startedJob: SubagentJob | undefined;
     const factory: SubagentSessionFactory = {
-      spawn: async () => handle("child-rooted", { report: "ok" }),
+      spawn: async () => handle("child-rooted", { entered: true, report: "ok" }),
       resume: async () => handle("child-rooted", {}),
     };
     await runSubagent(
       fakeCtx("child-parent", [{ type: "custom", customType: ROOT_SESSION_ENTRY, data: rootSessionEntryData("root-123") }]),
-      { agentType: "worker", prompt: "go", childDepth: 3 },
+      { agentType: "worker", prompt: "go", childDepth: 3, onStarted: (job) => { startedJob = job; } },
       factory,
     );
-    expect(subagentRegistry.get("child-rooted")?.rootSessionId).toBe("root-123");
+    expect(jobTable.get(startedJob!.id)?.rootSessionId).toBe("root-123");
   });
 
   it("returns error state (not throwing) when the subagent prompt fails", async () => {
@@ -150,7 +169,6 @@ describe("runSubagent", () => {
     expect(result.state).toBe("error");
     expect(result.sessionId).toBe("child-err");
     expect(result.error).toContain("boom");
-    expect(subagentRegistry.get("child-err")!.status).toBe("error");
   });
 
   it("uses the final assistant error state even when prompt resolves normally", async () => {
@@ -172,13 +190,12 @@ describe("runSubagent", () => {
       { spawn: async () => child, resume: async () => child },
     );
 
-    expect(result).toEqual({
+    expect(result).toMatchObject({
       sessionId: "child-terminal-error",
       state: "error",
       error: "upstream provider returned 502",
       partialReport: "partial",
     });
-    expect(subagentRegistry.get("child-terminal-error")?.status).toBe("error");
   });
 
   it("does not expose text from an interrupted assistant turn that contains tool calls", async () => {
@@ -202,7 +219,7 @@ describe("runSubagent", () => {
       { spawn: async () => child, resume: async () => child },
     );
 
-    expect(result).toEqual({
+    expect(result).toMatchObject({
       sessionId: "child-toolcall-error",
       state: "error",
       error: "tool call stream failed",
@@ -227,13 +244,12 @@ describe("runSubagent", () => {
       { spawn: async () => child, resume: async () => child },
     );
 
-    expect(result).toEqual({
+    expect(result).toMatchObject({
       sessionId: "child-length",
       state: "error",
       error: "Subagent assistant response was truncated before completion.",
       partialReport: "unfinished final report",
     });
-    expect(subagentRegistry.get("child-length")?.status).toBe("error");
   });
 
   it("bounds interrupted output before returning the structured task result", async () => {
@@ -285,7 +301,7 @@ describe("runSubagent", () => {
       { spawn: async () => child, resume: async () => child },
     );
 
-    expect(result).toEqual({
+    expect(result).toMatchObject({
       sessionId: "child-terminal-recovered",
       state: "completed",
       report: "recovered",
@@ -308,14 +324,14 @@ describe("runSubagent", () => {
 
     expect(result.state).toBe("cancelled");
     expect(result.error).toContain("aborted");
-    expect(subagentRegistry.get("child-terminal-aborted")?.status).toBe("cancelled");
   });
 
   it("cascades parent-turn cancellation to the subagent and reports cancelled", async () => {
     // Intent: aborting the parent turn must abort the child session and yield a cancelled result.
     const controller = new AbortController();
     const child = handle("child-cx", {
-      prompt: async () => {
+      prompt: async (_text, onEntered) => {
+        onEntered();
         controller.abort();
         throw new Error("interrupted");
       },
@@ -329,7 +345,6 @@ describe("runSubagent", () => {
     expect(result.state).toBe("cancelled");
     expect(result.error).toContain("Cancelled by user");
     expect(child.abort).toHaveBeenCalledTimes(1);
-    expect(subagentRegistry.get("child-cx")!.status).toBe("cancelled");
   });
 
   it("treats a prompt that resolves after abort as cancelled instead of completed", async () => {
@@ -337,7 +352,8 @@ describe("runSubagent", () => {
     // surface cancellation rather than incorrectly reporting completion.
     const controller = new AbortController();
     const child = handle("child-cx-resolved", {
-      prompt: async () => {
+      prompt: async (_text, onEntered) => {
+        onEntered();
         controller.abort();
       },
       report: "should not surface",
@@ -353,7 +369,6 @@ describe("runSubagent", () => {
     expect(result.error).toContain("Cancelled by user");
     expect(result.error).toContain("child-cx-resolved");
     expect(child.abort).toHaveBeenCalledTimes(1);
-    expect(subagentRegistry.get("child-cx-resolved")!.status).toBe("cancelled");
   });
 
   it("keeps terminal response text when parent cancellation resolves the prompt", async () => {
@@ -403,9 +418,12 @@ describe("runSubagent", () => {
     let releaseGrandchild!: () => void;
     const grandchild: SubagentSession = {
       sessionId: "grandchild-running",
-      prompt: () => new Promise<void>((_resolve, reject) => {
-        releaseGrandchild = () => reject(new Error("grandchild aborted"));
-      }),
+      prompt: (_text, onEntered) => {
+        onEntered();
+        return new Promise<void>((_resolve, reject) => {
+          releaseGrandchild = () => reject(new Error("grandchild aborted"));
+        });
+      },
       collect: () => ({ report: undefined, toolCount: 0 }),
       abort: vi.fn(() => releaseGrandchild()),
       dispose: vi.fn(),
@@ -420,7 +438,7 @@ describe("runSubagent", () => {
       prompt: async () => {
         const nested = runSubagent(
           fakeCtx("child-parent", [{ type: "custom", customType: ROOT_SESSION_ENTRY, data: rootSessionEntryData("root-session") }]),
-          { agentType: "leaf", prompt: "leaf", childDepth: 3 },
+          { agentType: "leaf", prompt: "leaf", childDepth: 3, onStarted: () => undefined },
           nestedFactory,
         );
         await Promise.resolve();
@@ -441,9 +459,8 @@ describe("runSubagent", () => {
       topFactory,
     );
     expect(result.state).toBe("cancelled");
-    expect(childAbort).toHaveBeenCalledTimes(1);
-    expect(grandchild.abort).toHaveBeenCalledTimes(1);
-    expect(subagentRegistry.get("child-parent")!.status).toBe("cancelled");
+    await vi.waitFor(() => expect(childAbort).toHaveBeenCalledTimes(1));
+    await vi.waitFor(() => expect(grandchild.abort).toHaveBeenCalledTimes(1));
   });
 
   it("returns an error result when the session cannot even be created", async () => {
@@ -491,7 +508,7 @@ describe("runSubagent", () => {
     expect(resumed.error).toContain("resume later");
     expect(spawn).not.toHaveBeenCalled();
     expect(resume).not.toHaveBeenCalled();
-    expect(subagentRegistry.all()).toEqual([]);
+    expect(jobTable.forRoot("parent")).toEqual([]);
   });
 
   it("cancels while session creation is in flight and disposes a late session", async () => {
@@ -535,31 +552,30 @@ describe("runSubagent", () => {
       error: "Cancelled by user before subagent session started.",
     });
     expect(prompt).not.toHaveBeenCalled();
-    expect(subagentRegistry.get("late-child")).toBeUndefined();
   });
 
-  it("emits live progress, updates widget counters, and ignores registration hook failures", async () => {
-    // Intent: structured progress drives both tool updates and registry-backed widget counters,
-    // while auxiliary registration hooks must not break a successful delegation.
+  it("emits live progress, updates job counters, and ignores registration hook failures", async () => {
+    // Intent: structured progress drives job-table counters, while auxiliary hooks cannot break delegation.
     const progress: Array<{ kind: string; text: string; turns?: number; toolCalls?: number }> = [];
-    const registrySnapshots: Array<{ status: string; turns: number; toolCount: number; lastActivity?: string }> = [];
-    const stopObservingRegistry = subagentRegistry.onChange(() => {
-      const node = subagentRegistry.get("child-progress");
-      if (node) {
-        registrySnapshots.push({
-          status: node.status,
-          turns: node.turns,
-          toolCount: node.toolCount,
-          ...(node.lastActivity ? { lastActivity: node.lastActivity } : {}),
+    const jobSnapshots: Array<{ state: string; turns: number; toolCount: number; lastActivity?: string }> = [];
+    let jobId: string | undefined;
+    const stopObservingJobs = jobTable.onChange(() => {
+      const job = jobId ? jobTable.get(jobId) : undefined;
+      if (job?.kind === "subagent") {
+        jobSnapshots.push({
+          state: job.state,
+          turns: job.turns,
+          toolCount: job.toolCount,
+          ...(job.lastActivity ? { lastActivity: job.lastActivity } : {}),
         });
       }
     });
     const unsubscribe = vi.fn();
+    let listener!: (event: unknown) => void;
     const child: SubagentSession = {
       sessionId: "child-progress",
-      prompt: async () => undefined,
-      collect: () => ({ report: "done", toolCount: 2 }),
-      subscribe(listener) {
+      async prompt(_text, onEntered) {
+        onEntered();
         listener({ type: "tool_execution_start", toolCallId: "call-1", toolName: "read", args: { path: "src/a.ts" } });
         listener({ type: "tool_execution_update", toolCallId: "call-1", toolName: "read", partialResult: { content: [{ type: "text", text: "path: src/a.ts" }] } });
         listener({ type: "tool_execution_end", toolCallId: "call-1", toolName: "read", result: { content: [{ type: "text", text: "path: src/a.ts\n1|alpha" }] } });
@@ -568,6 +584,10 @@ describe("runSubagent", () => {
           message: { role: "assistant", content: [{ type: "text", text: "final summary" }] },
         });
         listener({ type: "ignored" });
+      },
+      collect: () => ({ report: "done", toolCount: 2 }),
+      subscribe(callback) {
+        listener = callback;
         return unsubscribe;
       },
       abort: vi.fn(),
@@ -580,6 +600,7 @@ describe("runSubagent", () => {
         agentType: "worker",
         prompt: "go",
         childDepth: 2,
+        onStarted(job) { jobId = job.id; },
         onRegistered() {
           throw new Error("ignore me");
         },
@@ -589,14 +610,15 @@ describe("runSubagent", () => {
       },
       factory,
     );
-    stopObservingRegistry();
-    expect(result).toEqual({ sessionId: "child-progress", state: "completed", report: "done" });
-    expect(registrySnapshots).toContainEqual({
-      status: "running",
+    stopObservingJobs();
+    expect(result).toMatchObject({ sessionId: "child-progress", state: "completed", report: "done" });
+    expect(jobSnapshots).toContainEqual({
+      state: "running",
       turns: 1,
       toolCount: 1,
       lastActivity: '✓ read {"path":"src/a.ts"}',
     });
+    expect(jobTable.get(jobId!)).toMatchObject({ state: "ended", outcome: "completed", toolCount: 2 });
     expect(progress).toEqual([
       { kind: "status", text: "started worker session child-progress" },
       { kind: "tool", text: '→ read {"path":"src/a.ts"}', toolCalls: 1 },
@@ -634,7 +656,6 @@ describe("runSubagent", () => {
       expect(result.state).toBe("error");
       expect(result.error).toContain("idle timeout after 50ms");
       expect(child.abort).toHaveBeenCalledTimes(1);
-      expect(subagentRegistry.get("child-idle")?.status).toBe("error");
     } finally {
       vi.useRealTimers();
     }
@@ -771,7 +792,7 @@ describe("runSubagent", () => {
     expect(steer).toHaveBeenCalledWith(expect.stringContaining("delegated task turn limit"));
     expect(steer).toHaveBeenCalledWith(expect.stringContaining("phase report"));
     expect(child.abort).toHaveBeenCalledTimes(0);
-    expect(result).toEqual({ sessionId: "child-turn-limit", state: "completed", report: "final answer" });
+    expect(result).toMatchObject({ sessionId: "child-turn-limit", state: "completed", report: "final answer" });
     expect(progress.join("\n")).toContain("turn limit reached (1/1)");
     expect(progress.join("\n")).not.toContain("turn limit reached (2/1)");
   });
@@ -805,8 +826,7 @@ describe("runSubagent", () => {
     );
 
     expect(steer).not.toHaveBeenCalled();
-    expect(result).toEqual({ sessionId: "child-final-at-limit", state: "completed", report: "final answer" });
-    expect(subagentRegistry.get("child-final-at-limit")?.turns).toBe(1);
+    expect(result).toMatchObject({ sessionId: "child-final-at-limit", state: "completed", report: "final answer" });
   });
 
   it("re-steers every five effective tool-driving turns after maxTurns", async () => {
@@ -858,7 +878,7 @@ describe("runSubagent", () => {
     expect(progress).toContain("turn limit reached (2/2); asking subagent for a phase report");
     expect(progress).toContain("turn limit still exceeded (7/2); asking subagent for an updated phase report");
     expect(progress.join("\n")).not.toContain("turn limit still exceeded (3/2)");
-    expect(result).toEqual({ sessionId: "child-repeat-reminder", state: "completed", report: "final answer" });
+    expect(result).toMatchObject({ sessionId: "child-repeat-reminder", state: "completed", report: "final answer" });
   });
 
   it("does not count errored or aborted assistant messages toward maxTurns", async () => {
@@ -917,8 +937,7 @@ describe("runSubagent", () => {
     );
 
     expect(steer).toHaveBeenCalledTimes(1);
-    expect(subagentRegistry.get("child-error-turns")?.turns).toBe(2);
-    expect(result).toEqual({ sessionId: "child-error-turns", state: "completed", report: "recovered" });
+    expect(result).toMatchObject({ sessionId: "child-error-turns", state: "completed", report: "recovered" });
   });
 });
 
@@ -941,10 +960,11 @@ describe("collectFromMessages", () => {
 
 describe("formatRunResult", () => {
   it("wraps a completed report and includes the session id for resume", () => {
+    // Intent: assert the current subagent result envelope and its resumable session reference.
     const xml = formatRunResult({ sessionId: "s1", state: "completed", report: "done" });
-    expect(xml).toContain('id="s1"');
+    expect(xml).toContain('session_id="se_s1"');
     expect(xml).toContain("state=\"completed\"");
-    expect(xml).toContain("<task_result>\ndone\n</task_result>");
+    expect(xml).toContain("<result>\ndone\n</result>\n</subagent_result>");
   });
 
   it("renders a placeholder when the completed child produced no textual report", () => {
@@ -954,9 +974,78 @@ describe("formatRunResult", () => {
   });
 
   it("emits an error envelope with the session id for failures", () => {
+    // Intent: failed runs must use the current failed-state envelope and keep the child resumable.
     const xml = formatRunResult({ sessionId: "s2", state: "error", error: "boom" });
-    expect(xml).toContain('id="s2"');
-    expect(xml).toContain("<task_error>boom</task_error>");
+    expect(xml).toContain('session_id="se_s2"');
+    expect(xml).toContain('state="failed"');
+    expect(xml).toContain("<error>\nboom\n</error>");
+  });
+
+  it("reports only live detached processes in this child subtree that started during the job", () => {
+    // Intent: receipts include active work attributable to this delegation, not unrelated or pre-existing processes.
+    const job: SubagentJob = {
+      id: "receipt-job",
+      kind: "subagent",
+      ownerSessionId: "parent",
+      rootSessionId: "parent",
+      startedAt: 100,
+      summary: "receipt task",
+      state: "ended",
+      outcome: "completed",
+      sessionId: "receipt-child",
+      agentType: "worker",
+      turns: 1,
+      toolCount: 0,
+    };
+    jobTable.add(job);
+    jobTable.add({
+      id: "receipt-grandchild-job",
+      kind: "subagent",
+      ownerSessionId: "receipt-child",
+      rootSessionId: "parent",
+      startedAt: 101,
+      summary: "nested task",
+      state: "ended",
+      outcome: "completed",
+      sessionId: "receipt-grandchild",
+      agentType: "worker",
+      turns: 1,
+      toolCount: 0,
+    });
+
+    const addProcess = (id: string, ownerSessionId: string, startedAt: number) => jobTable.addDetached({
+      id,
+      ownerSessionId,
+      rootSessionId: "parent",
+      command: `${id}-command`,
+      workdir: "/tmp/work",
+      pid: startedAt,
+      outputPath: `/tmp/${id}.log`,
+      startedAt,
+    });
+    addProcess("preexisting-child", "receipt-child", 99);
+    addProcess("live-child", "receipt-child", 101);
+    addProcess("live-grandchild", "receipt-grandchild", 102);
+    addProcess("unrelated-sibling", "other-child", 103);
+    addProcess("already-finished", "receipt-grandchild", 104);
+    jobTable.removeDetached("already-finished");
+
+    const xml = formatRunResult(
+      { sessionId: "receipt-child", state: "completed", report: "done" },
+      "receipt task",
+      job,
+      ["first delivered steer", "second delivered steer"],
+    );
+
+    const detached = xml.match(/<detached>\n([\s\S]*?)\n<\/detached>/)?.[1];
+    expect(detached).toBe([
+      "- live-child PID 101: `live-child-command`. Output: /tmp/live-child.log",
+      "- live-grandchild PID 102: `live-grandchild-command`. Output: /tmp/live-grandchild.log",
+    ].join("\n"));
+    expect(detached).not.toContain("preexisting-child");
+    expect(detached).not.toContain("unrelated-sibling");
+    expect(detached).not.toContain("already-finished");
+    expect(xml.indexOf("first delivered steer")).toBeLessThan(xml.indexOf("second delivered steer"));
   });
 
   it("includes a bounded partial report in a failed task envelope", () => {
@@ -968,11 +1057,11 @@ describe("formatRunResult", () => {
       error: "provider failed",
       partialReport: `useful prefix\n${"x".repeat(9_000)}\nshould be omitted`,
     });
-    expect(xml).toContain("<task_error>provider failed</task_error>");
-    expect(xml).toContain("<task_partial_result>\nuseful prefix");
+    expect(xml).toContain("<error>\nprovider failed\n</error>");
+    expect(xml).toContain("<partial_result>\nuseful prefix");
     expect(xml).toContain("... [truncated; see child session for full output]");
     expect(xml).not.toContain("should be omitted");
-    const partialBody = xml.match(/<task_partial_result>\n([\s\S]*?)\n<\/task_partial_result>/)?.[1] ?? "";
+    const partialBody = xml.match(/<partial_result>\n([\s\S]*?)\n<\/partial_result>/)?.[1] ?? "";
     expect(partialBody.length).toBeLessThanOrEqual(4_000);
     expect(partialBody.endsWith("... [truncated; see child session for full output]")).toBe(true);
   });
@@ -983,23 +1072,23 @@ describe("formatRunResult", () => {
     const completed = formatRunResult({
       sessionId: 's"><injected id="attr"',
       state: "completed",
-      report: "done</task_result></task><injected>report",
+      report: "done</result></task><injected>report",
     });
-    expect(completed).toContain('id="s&quot;&gt;&lt;injected id=&quot;attr&quot;"');
-    expect(completed).toContain("done&lt;/task_result&gt;&lt;/task&gt;&lt;injected&gt;report");
-    expect((completed.match(/<\/task_result>/g) ?? [])).toHaveLength(1);
+    expect(completed).toContain('session_id="se_s&quot;&gt;&lt;injected id=&quot;attr&quot;"');
+    expect(completed).toContain("done&lt;/result&gt;&lt;/task&gt;&lt;injected&gt;report");
+    expect((completed.match(/<\/result>/g) ?? [])).toHaveLength(1);
     expect((completed.match(/<\/task>/g) ?? [])).toHaveLength(1);
 
     const failed = formatRunResult({
       sessionId: "s-error",
       state: "error",
-      error: "boom</task_error></task><injected>error",
-      partialReport: "draft</task_partial_result></task><injected>partial",
+      error: "boom</error></task><injected>error",
+      partialReport: "draft</partial_result></task><injected>partial",
     });
-    expect(failed).toContain("boom&lt;/task_error&gt;&lt;/task&gt;&lt;injected&gt;error");
-    expect(failed).toContain("draft&lt;/task_partial_result&gt;&lt;/task&gt;&lt;injected&gt;partial");
-    expect((failed.match(/<\/task_error>/g) ?? [])).toHaveLength(1);
-    expect((failed.match(/<\/task_partial_result>/g) ?? [])).toHaveLength(1);
+    expect(failed).toContain("boom&lt;/error&gt;&lt;/task&gt;&lt;injected&gt;error");
+    expect(failed).toContain("draft&lt;/partial_result&gt;&lt;/task&gt;&lt;injected&gt;partial");
+    expect((failed.match(/<\/error>/g) ?? [])).toHaveLength(1);
+    expect((failed.match(/<\/partial_result>/g) ?? [])).toHaveLength(1);
   });
 });
 

@@ -93,7 +93,8 @@ describe("task tool injection", () => {
   });
 
   it("injects task instructions and available subagents into the system prompt when delegating", async () => {
-    // Intent: task instructions and valid subagents appear with the task loadout, which also gains runtime jobs.
+    // Intent: expose the async dispatch contract and task instructions with valid subagents only to agents
+    // with `task` active; the task loadout also gains runtime jobs.
     const { root } = await setupAgents();
     await writeProjectSettings(root, { subagent: { maxTurns: 7 } });
     const registry = createToolRegistry({ model: defaultModel, models: [defaultModel] });
@@ -121,6 +122,7 @@ describe("task tool injection", () => {
       { cwd: root },
     );
     const prompt = String(result?.systemPrompt ?? "");
+    const normalizedPrompt = prompt.replace(/\s+/g, " ");
     const sections = buildSystemPromptSections(result.systemPromptOptions);
     expect(sections.preamble).toBe("Orchestrate.");
     expect(sections.subagents).toMatch(/^<subagents>\n[\s\S]*<available_subagents>[\s\S]*<\/subagents>$/);
@@ -132,19 +134,16 @@ describe("task tool injection", () => {
     expect(result.systemPromptOptions.forceSystemPrompt).toBeUndefined();
     expect(result.buildSystemPrompt()).toBe(prompt);
     expect(rawOptions.sections).toEqual({ existing_extension: "Existing extension." });
-    expect(prompt).toContain("You can delegate self-contained subtasks with the `task` tool.");
-    expect(prompt).toContain("Maximize parallel delegation.");
-    expect(prompt).toContain("the delegating agent cannot continue until the batch completes");
-    expect(prompt).toContain("together in a single assistant turn");
-    expect(prompt).toContain("The delegating agent remains responsible for decomposition, decisions, integration, validation, review, convergence, and final judgment.");
-    expect(prompt).toContain("if a subagent returns a phase report after reaching `max_turns`");
-    expect(prompt).toContain("use that report to decide whether further work is warranted");
-    expect(prompt).toContain("the `<task id=\"...\">` value from that result as `session_id`");
-    expect(prompt).toContain("resume the same subagent session");
-    expect(prompt).toContain("After 2-3 well-directed attempts without meaningful progress, take over the work, switch approaches, or report the blocker.");
-    expect(prompt).toContain("`max_turns` is an optional interaction-turn budget");
-    expect(prompt).toContain("The default is `7`");
-    expect(prompt).toContain("phase report");
+    expect(normalizedPrompt).toContain("You can delegate self-contained subtasks with the `task` tool.");
+    expect(normalizedPrompt).toContain("Subagents run in the background, so dispatch all ready, independent tasks in the same assistant turn to run them in parallel.");
+    expect(normalizedPrompt).toContain("Serialize only for genuine ordering or result dependencies.");
+    expect(normalizedPrompt).toContain("The delegating agent remains responsible for decomposition, decisions, integration, validation, review, convergence, and final judgment.");
+    expect(normalizedPrompt).toContain("Resume a subagent instead of starting over while its session context is still useful;");
+    expect(normalizedPrompt).toContain("An unfinished subagent reports its progress when it reaches the budget");
+    expect(normalizedPrompt).toContain("the value controls how often it reports back.");
+    expect(normalizedPrompt).toContain("For example, if a subagent sends a phase report after reaching `max_turns`, decide from that report whether further work is warranted");
+    expect(normalizedPrompt).toContain("The default is `7`");
+    expect(normalizedPrompt).not.toContain("Maximize parallel delegation.");
     expect(prompt).toContain("Set `subagent_type` to one of the names listed below.");
     expect(prompt).toContain("<available_subagents>");
     expect(prompt).toContain("</available_subagents>");

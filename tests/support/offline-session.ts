@@ -13,7 +13,7 @@ import { Type } from "typebox";
 import manifest from "../../package.json";
 
 export type Step =
-  | { text: string }
+  | { text: string; wait?: Promise<void> }
   | { toolCall: string }
   /** Never answers until the request is aborted. */
   | { block: true };
@@ -24,39 +24,38 @@ export interface Harness {
   requests: TranscriptContext[];
 }
 
+const roots = new Set<string>();
+const active = new Set<AgentSession>();
+
 export interface OfflineSessionOptions {
   /** Override selected methods on Pi's default stub UI context and pass it through bindExtensions. */
   uiContext?: (defaultContext: ExtensionUIContext) => ExtensionUIContext;
   /** Use a real session file instead of SessionManager.inMemory(). */
   persistedSession?: boolean;
 }
-
-let root: string | undefined;
-let active: AgentSession | undefined;
 export const cleanups: Array<() => void | Promise<void>> = [];
 
-let afterEachErrors: unknown[] = [];
+const afterEachErrors: unknown[] = [];
 afterEach(async () => {
   try {
     for (const cleanup of cleanups.splice(0)) await cleanup();
-    if (active) {
+    for (const session of active) {
       try {
-        await active.abort();
+        await session.abort();
       } finally {
-        active.dispose();
+        session.dispose();
       }
     }
   } finally {
-    active = undefined;
-    if (root) await rm(root, { recursive: true, force: true });
-    root = undefined;
+    active.clear();
+    await Promise.all([...roots].map((path) => rm(path, { recursive: true, force: true })));
+    roots.clear();
   }
 });
 
 afterEach(() => {
   // Extension handler failures surface through onError instead of failing the run.
-  expect(afterEachErrors).toEqual([]);
-  afterEachErrors = [];
+  expect(afterEachErrors.splice(0)).toEqual([]);
 });
 
 const USAGE = {
@@ -69,7 +68,8 @@ export async function setup(
   options: OfflineSessionOptions = {},
 ): Promise<Harness> {
   expect(VERSION).toBe(manifest.devDependencies["@earendil-works/pi-coding-agent"]);
-  root = await mkdtemp(join(tmpdir(), "pi-boundary-contract-"));
+  const root = await mkdtemp(join(tmpdir(), "pi-boundary-contract-"));
+  roots.add(root);
   const cwd = join(root, "project");
   const agentDir = join(root, "agent");
   await mkdir(cwd);
@@ -112,7 +112,9 @@ export async function setup(
         }
         : { ...base, stopReason: "stop", timestamp: Date.now(), content: [{ type: "text", text: step.text }] };
       stream.push({ type: "start", partial: message });
-      stream.push({ type: "done", reason: message.stopReason === "toolUse" ? "toolUse" : "stop", message });
+      const finish = () => stream.push({ type: "done", reason: message.stopReason === "toolUse" ? "toolUse" : "stop", message });
+      if ("wait" in step && step.wait) void step.wait.then(finish);
+      else finish();
       return stream;
     },
   });
@@ -144,19 +146,17 @@ export async function setup(
     cwd, agentDir, settingsManager, resourceLoader, modelRuntime: runtime,
     model: runtime.getModel("contract", "fake")!, sessionManager,
   });
-  active = created.session;
+  active.add(created.session);
   // Applied after loading: a settings reload rebuilds the merged settings and drops earlier overrides.
   // keepRecentTokens 1 lets manual compaction summarize even this tiny transcript.
   settingsManager.applyOverrides({
     retry: { enabled: false },
     compaction: { enabled: false, keepRecentTokens: 1 },
   });
-  const errors: unknown[] = [];
-  active.extensionRunner.onError((error) => errors.push(error));
-  const uiContext = options.uiContext?.(active.extensionRunner.getUIContext());
-  await active.bindExtensions({ mode, ...(uiContext ? { uiContext } : {}) });
-  afterEachErrors = errors;
-  return { session: active, pi: api!, requests };
+  created.session.extensionRunner.onError((error) => afterEachErrors.push(error));
+  const uiContext = options.uiContext?.(created.session.extensionRunner.getUIContext());
+  await created.session.bindExtensions({ mode, ...(uiContext ? { uiContext } : {}) });
+  return { session: created.session, pi: api!, requests };
 }
 
 export function draft(customType: string, text: string, details?: unknown): CustomMessageEntryDraft {

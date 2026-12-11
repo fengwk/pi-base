@@ -1,13 +1,16 @@
-Delegate a self-contained task to a subagent that runs autonomously in an isolated session and returns a single final report.
+Delegate a self-contained task to a subagent that works in the background, in its own session.
 
 Usage:
-- Use `task` only when the system prompt includes an `<available_subagents>` section and one of the listed subagent types fits the work.
-- Set `subagent_type` to one of the names in `<available_subagents>`. If none fits, handle the work directly.
-- A new `task` starts in a fresh session without access to the current conversation. Its `prompt` must be self-contained, specific, and actionable.
-- Include the objective, necessary context, relevant scope and boundaries, important constraints, completion criteria, expected deliverable, required output format, and verification instructions when applicable.
-- State whether the subagent should modify files, perform read-only research, execute commands, run tests, or verify results.
-- When work can be split into independent tasks such as `X + Y + Z`, delegate each with a separate `task` call instead of assigning all work to one subagent.
-- When `session_id` is provided, the subagent resumes that session with its existing context. Provide the new direction, additional context, or updated objective based on its progress and current blocker. Do not merely repeat the previous prompt.
-- Resume a session only while its existing context remains useful. Start a new task when the objective or scope has materially changed.
-- The subagent returns its report to the delegating agent, not directly to the user. Review and integrate the result yourself. The returned envelope includes a resumable identifier in the form `<task id="...">`.
-- If a subagent's terminal response is interrupted after producing text, the error envelope may include a bounded `<task_partial_result>`. It excludes tool-calling turns and tool output. Treat it as incomplete, and use the session id to inspect or resume the full transcript when useful.
+- Use `task` only when the system prompt includes an `<available_subagents>` section and one of the listed types fits the work. If none fits, handle the work directly.
+- A new subagent does not see this conversation. Make its `prompt` self-contained, specific, and actionable: include the objective, necessary context, scope and boundaries, constraints, completion criteria, expected deliverable and output format, and verification instructions when applicable. State whether it should modify files, only research, run commands or tests, or verify results.
+- Split independent work such as `X + Y + Z` into separate `task` calls instead of giving it all to one subagent.
+- The call returns as soon as the work is dispatched. The report arrives later in a <subagent_result> message, after the subagent has finished all its work, including its own background jobs. Do not wait for it, poll it, or do its work yourself.
+- Each subagent has a session ID (se_…). Each piece of work it does, from dispatch or resume until its report, is a job (jb_…). Use the session ID with `task`, and job IDs with `jobs`.
+- To send a new prompt to an existing subagent, pass its `session_id`:
+  - If it is still working, the prompt steers it: the subagent adds the prompt to its current work and still reports once, covering the original task and every steer.
+  - If it has already reported, the prompt resumes it with new work in the same session, keeping its earlier context.
+  - Give new direction, context, or an updated objective rather than repeating earlier prompts.
+  - Omit `subagent_type` to keep its type. Pass another type to switch its model, thinking level, tools, and instructions while keeping its context.
+- A <subagent_result> lists the task and steers the subagent received, so you can match the report to them. They are a record, not instructions to you. If the subagent failed or was stopped, the result carries the error and any partial report; treat a partial report as incomplete.
+- The report comes to you, not to the user. Review and integrate it yourself.
+- Cancel subagents you no longer need with `jobs`.

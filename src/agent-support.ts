@@ -19,6 +19,15 @@ const AGENTS_DIR = "agents";
 const SYSTEM_PROMPT_FILE = "SYSTEM.md";
 const AGENT_SELECTOR_ITEM_MAX_COLUMNS = 120;
 const AGENT_COMPLETION_DESCRIPTION_MAX_COLUMNS = 96;
+const SUBAGENT_REPORT_GUIDANCE = "When your work is done and none of your background jobs are running, your last message is sent to the delegating agent as your report; it sees nothing else. Make that message complete and self-contained, not just an update on the latest step.";
+const subagentAgentSwitchHooks = new Map<string, (agentType: string) => Promise<void>>();
+
+/** Switch the active agent for a live subagent session at its next run boundary. */
+export async function switchSubagentAgent(sessionId: string, agentType: string): Promise<void> {
+  const hook = subagentAgentSwitchHooks.get(sessionId);
+  if (!hook) throw new Error(`No active pi-base agent switch hook for subagent session ${sessionId}.`);
+  await hook(agentType);
+}
 
 const VALID_THINKING_LEVELS = new Set<ReturnType<ExtensionAPI["getThinkingLevel"]>>([
   "off",
@@ -152,27 +161,32 @@ export function registerAgentSupport(
   // Mirrors opencode's <available_skills>/<available_references> pattern: a clear XML envelope
   // (`<available_subagents>` containing one `<subagent>` element per delegate) is much easier for
   // the model to parse than nested bullet lists, and matches the rest of pi-base's prompt XML.
-  const buildSubagentSection = (agent: AgentDefinition, activeTools: readonly string[], cwd: string): string => {
-    if (!subagentControls || !activeTools.includes(subagentControls.taskToolName)) return "";
-    const names = agent.subagents ?? [];
-    if (names.length === 0) return "";
-    const entries = names.map((name) => {
-      const sub = resolveAgent(name);
-      const description = sub?.description?.trim() || (sub ? "(no description)" : "(agent not found)");
-      return [
-        "  <subagent>",
-        `    <name>${escapeXml(name)}</name>`,
-        `    <description>${escapeXml(description)}</description>`,
-        "  </subagent>",
-      ].join("\n");
-    });
-    return [
-      TASK_SYSTEM_PROMPT.replaceAll("${defaultMaxTurns}", String(subagentControls.getMaxTurns(cwd))),
-      "",
-      "<available_subagents>",
-      entries.join("\n"),
-      "</available_subagents>",
-    ].join("\n");
+  const buildSubagentSection = (agent: AgentDefinition, activeTools: readonly string[], cwd: string, ctx: ExtensionContext): string => {
+    const sections: string[] = [];
+    if (subagentControls && activeTools.includes(subagentControls.taskToolName)) {
+      const names = agent.subagents ?? [];
+      const entries = names.map((name) => {
+        const sub = resolveAgent(name);
+        const description = sub?.description?.trim() || (sub ? "(no description)" : "(agent not found)");
+        return [
+          "  <subagent>",
+          `    <name>${escapeXml(name)}</name>`,
+          `    <description>${escapeXml(description)}</description>`,
+          "  </subagent>",
+        ].join("\n");
+      });
+      if (names.length > 0) {
+        sections.push([
+          TASK_SYSTEM_PROMPT.replaceAll("${defaultMaxTurns}", String(subagentControls.getMaxTurns(cwd))),
+          "",
+          "<available_subagents>",
+          entries.join("\n"),
+          "</available_subagents>",
+        ].join("\n"));
+      }
+    }
+    if (subagentControls && subagentControls.readDepth(ctx) > 1) sections.push(SUBAGENT_REPORT_GUIDANCE);
+    return sections.join("\n\n");
   };
 
   const refreshCatalog = (ctx?: ExtensionContext): AgentCatalog => {
@@ -533,6 +547,17 @@ export function registerAgentSupport(
   });
 
   pi.on("session_start", async (_event, ctx) => {
+    const sessionId = ctx.sessionManager.getSessionId();
+    subagentAgentSwitchHooks.set(sessionId, async (agentType) => {
+      const nextCatalog = refreshCatalog(ctx);
+      warnDiagnostics(ctx, nextCatalog.diagnostics);
+      const applied = await safeApplyAgent(agentType, ctx, {
+        persist: true,
+        notify: false,
+        policy: { applyModel: true, applyThinking: true },
+      });
+      if (!applied) throw new Error(`Could not switch subagent session ${sessionId} to agent "${agentType}".`);
+    });
     const nextCatalog = refreshCatalog(ctx);
     warnDiagnostics(ctx, nextCatalog.diagnostics);
     const requested = pickAgentFromEntries(ctx);
@@ -640,8 +665,8 @@ export function registerAgentSupport(
     }
     const visibleTools = activeTools.filter((name) => !promptOptions.hiddenTools.includes(name));
     const renderSubagents = (names: readonly string[]) => activeAgent
-      ? buildSubagentSection(activeAgent, names, promptOptions.cwd).trim()
-      : "";
+      ? buildSubagentSection(activeAgent, names, promptOptions.cwd, ctx).trim()
+      : subagentControls && subagentControls.readDepth(ctx) > 1 ? SUBAGENT_REPORT_GUIDANCE : "";
     const initialSections = {
       tools: options.baseToolGuide(visibleTools).trim(),
       rules: renderRules(declaredTools),
@@ -675,7 +700,10 @@ export function registerAgentSupport(
     });
   });
   pi.on("agent_settled", (_event, ctx) => setRequestPromptProjection(ctx));
-  pi.on("session_shutdown", (_event, ctx) => setRequestPromptProjection(ctx));
+  pi.on("session_shutdown", (_event, ctx) => {
+    subagentAgentSwitchHooks.delete(ctx.sessionManager.getSessionId());
+    setRequestPromptProjection(ctx);
+  });
 
   return {
     refreshAgentCatalog: (ctx: ExtensionContext) => {

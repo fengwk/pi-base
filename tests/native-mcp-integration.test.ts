@@ -133,11 +133,12 @@ async function setup(projectTrusted = false, projectConfig = false) {
 
 describe("official MCP in SDK subagents", () => {
   it("executes direct and nested calls with native declarations/hooks and independent parent/child connections", async () => {
+    // Intent: child prompts must exercise the real session lifecycle while preserving independent native tool connections.
     // Actual factory and provider loop prove that registered tools are active, not just constructed.
     const { ctx, requests } = await setup();
     await parent!.prompt("direct:parent");
     child = await createRealSubagentFactory().spawn({ ctx, agentType: "worker", childDepth: 1 });
-    await child.prompt("direct:child");
+    await child.prompt("direct:child", () => {});
     expect(child.collect()).toEqual({ report: "done", toolCount: 1 });
     // Inspect the child's provider request specifically, not just the parent's declaration.
     const childRequest = requests.find((r) => r.messages.some((m) => m.role === "user"
@@ -159,7 +160,7 @@ describe("official MCP in SDK subagents", () => {
     expect(childDeclarations.map((tool) => tool.name)).not.toContain("tool_search");
     expect(parent!.getAllTools().map((t) => t.name)).not.toContain("codemode");
     expect(parent!.getAllTools().map((t) => t.name)).not.toContain("tool_search");
-    await child.prompt("nested:inner");
+    await child.prompt("nested:inner", () => {});
     expect(child.view!.getMessages().filter((m) => m.role === "toolResult").at(-1)).toMatchObject({
       toolName: "task", isError: false, content: [{ type: "text", text: "inner" }],
       details: { isError: false },
@@ -181,14 +182,15 @@ describe("official MCP in SDK subagents", () => {
   });
 
   it("preserves MCP errors and aborts an in-flight child call before closing its connection", async () => {
+    // Intent: direct child prompts must provide the required entry callback without changing MCP failure/abort behavior.
     const { ctx } = await setup();
     await parent!.prompt("ready");
     child = await createRealSubagentFactory().spawn({ ctx, agentType: "worker", childDepth: 1 });
-    await child.prompt("direct:fail");
+    await child.prompt("direct:fail", () => {});
     expect(child.view!.getMessages().find((m) => m.role === "toolResult")).toMatchObject({
       isError: true, content: [{ type: "text", text: "fixture failure" }],
     });
-    const running = child.prompt("direct:wait");
+    const running = child.prompt("direct:wait", () => {});
     await expect.poll(async () => (await records(join(root, "server.jsonl"))).some((r) => r.type === "call" && r.text === "wait")).toBe(true);
     await child.abort();
     await running;
@@ -222,10 +224,11 @@ describe("official MCP in SDK subagents", () => {
   });
 
   it.each([false, true])("honors official project mcp.json trust (trusted=%s)", async (trusted) => {
+    // Intent: provide the child prompt's entry callback while verifying project trust gates native MCP setup.
     const { ctx } = await setup(trusted, true);
     await parent!.prompt("ready");
     child = await createRealSubagentFactory().spawn({ ctx, agentType: "worker", childDepth: 1 });
-    await child.prompt("ready");
+    await child.prompt("ready", () => {});
     expect(parent!.getActiveToolNames().includes(toolName)).toBe(trusted);
     expect(child.view!.getToolDefinition(toolName) !== undefined).toBe(trusted);
     expect((await records(join(root, "server.jsonl"))).filter((r) => r.type === "start")).toHaveLength(trusted ? 2 : 0);

@@ -3,12 +3,14 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import piBaseExtension from "../index.js";
 import { subagentRegistry } from "../src/subagent/registry.js";
+import { jobTable } from "../src/jobs/registry.js";
 import { createTempWorkspace, createToolRegistry, getText } from "./helpers.js";
 
 const runnerState = vi.hoisted(() => ({
   spawned: [] as Array<{ agentType: string; childDepth: number }>,
   prompts: [] as string[],
   disposed: 0,
+  release: undefined as (() => void) | undefined,
 }));
 
 vi.mock("../src/subagent/runner.js", async (importOriginal) => {
@@ -20,8 +22,10 @@ vi.mock("../src/subagent/runner.js", async (importOriginal) => {
         runnerState.spawned.push({ agentType, childDepth });
         return {
           sessionId: "it-child-session",
-          prompt: async (text: string) => {
+          prompt: async (text: string, onEntered: () => void) => {
             runnerState.prompts.push(text);
+            onEntered();
+            await new Promise<void>((resolve) => { runnerState.release = resolve; });
           },
           collect: () => ({ report: "SLOW_DONE", toolCount: 1 }),
           abort: () => undefined,
@@ -54,6 +58,7 @@ beforeEach(() => {
   runnerState.spawned.length = 0;
   runnerState.prompts.length = 0;
   runnerState.disposed = 0;
+  runnerState.release = undefined;
   subagentRegistry.clear();
 });
 
@@ -141,11 +146,19 @@ Return SLOW_DONE.
     );
 
     expect(result.isError).toBeFalsy();
-    expect(getText(result)).toContain('<task id="it-child-session" state="completed">');
-    expect(getText(result)).toContain("SLOW_DONE");
+    expect(getText(result)).toContain("Dispatched to new subagent se_it-child-session as job jb_");
+    expect(result.details).toMatchObject({
+      job: { kind: "subagent", sessionId: "it-child-session", agentType: "it-slowworker", summary: "Run the slow worker integration check and return SLOW_DONE." },
+    });
+    const jobId = result.details?.job?.id;
+    expect(jobId).toBeTruthy();
+    expect(jobTable.get(jobId!)?.state).toBe("running");
     expect(runnerState.spawned).toEqual([{ agentType: "it-slowworker", childDepth: 2 }]);
     expect(runnerState.prompts).toEqual(["Run the slow worker integration check and return SLOW_DONE."]);
+
+    runnerState.release!();
+    await expect.poll(() => jobTable.get(jobId!)?.state).toBe("ended");
     expect(runnerState.disposed).toBe(1);
-    expect(subagentRegistry.get("it-child-session")?.status).toBe("done");
+    expect(subagentRegistry.get("it-child-session")).toBeUndefined();
   });
 });
