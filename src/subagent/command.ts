@@ -1,6 +1,4 @@
 import {
-  keyHint,
-  rawKeyHint,
   type ExtensionAPI,
   type ExtensionCommandContext,
   type Theme,
@@ -9,11 +7,9 @@ import {
   type Component,
   type KeybindingsManager,
   type TUI,
-  truncateToWidth,
-  visibleWidth,
 } from "@earendil-works/pi-tui";
 import { isRootSession, readRootSessionId } from "./depth.js";
-import { subagentRegistry, type SubagentNode } from "./registry.js";
+import { jobTable, type SubagentJob } from "../jobs/registry.js";
 import { getLiveSubagentView, getPersistedSubagentView, type SubagentViewSource } from "./runner.js";
 import { SubagentSessionPanel, type SubagentViewportKeybindings } from "./session-panel.js";
 
@@ -53,58 +49,37 @@ interface SubagentPanelTarget {
   sessionId: string;
   source: SubagentViewSource;
   live: boolean;
-  getNode: () => SubagentNode | undefined;
 }
 
-function formatChoice(node: SubagentNode): string {
-  const activity = node.lastActivity ? ` · ${node.lastActivity}` : "";
-  return `${node.agentType} · ${node.status} · turns: ${node.turns} · tool calls: ${node.toolCount} · ${node.sessionId}${activity}`;
-}
-
-function resolveRequestedNode(nodes: SubagentNode[], query: string): SubagentNode | "ambiguous" | undefined {
-  const exact = nodes.find((node) => node.sessionId === query);
+function resolveRequestedJob(jobs: SubagentJob[], query: string): SubagentJob | "ambiguous" | undefined {
+  const exact = jobs.find((job) => job.sessionId === query);
   if (exact) return exact;
-  const prefixed = nodes.filter((node) => node.sessionId.startsWith(query));
+  const prefixed = jobs.filter((job) => job.sessionId.startsWith(query));
   if (prefixed.length === 0) return undefined;
   return prefixed.length === 1 ? prefixed[0] : "ambiguous";
 }
 
-function createLiveTarget(node: SubagentNode): SubagentPanelTarget | undefined {
-  const source = getLiveSubagentView(node.sessionId);
+function createLiveTarget(job: SubagentJob): SubagentPanelTarget | undefined {
+  const source = getLiveSubagentView(job.sessionId);
   if (!source) return undefined;
-  return {
-    sessionId: node.sessionId,
-    source,
-    live: true,
-    getNode: () => subagentRegistry.get(node.sessionId),
-  };
+  return { sessionId: job.sessionId, source, live: true };
 }
 
 function resolveSubagentTarget(
   cwd: string,
-  nodes: SubagentNode[],
+  jobs: SubagentJob[],
   query: string,
 ): SubagentPanelTarget | "ambiguous" | undefined {
-  const liveNode = resolveRequestedNode(nodes, query);
-  if (liveNode === "ambiguous") return "ambiguous";
-  if (liveNode) {
-    const liveTarget = createLiveTarget(liveNode);
+  const liveJob = resolveRequestedJob(jobs, query);
+  if (liveJob === "ambiguous") return "ambiguous";
+  if (liveJob) {
+    const liveTarget = createLiveTarget(liveJob);
     if (liveTarget) return liveTarget;
   }
 
-  const persisted = getPersistedSubagentView(cwd, liveNode?.sessionId ?? query);
+  const persisted = getPersistedSubagentView(cwd, liveJob?.sessionId ?? query);
   if (!persisted || persisted === "ambiguous") return persisted;
-  return {
-    sessionId: persisted.sessionId,
-    source: persisted.source,
-    live: false,
-    getNode: () => subagentRegistry.get(persisted.sessionId),
-  };
-}
-
-function padToWidth(value: string, width: number): string {
-  const clipped = truncateToWidth(value, width, "…");
-  return `${clipped}${" ".repeat(Math.max(0, width - visibleWidth(clipped)))}`;
+  return { sessionId: persisted.sessionId, source: persisted.source, live: false };
 }
 
 function disableFullscreenViewportBindings(keybindings: KeybindingsManager): () => void {
@@ -144,73 +119,6 @@ function captureFullscreenViewportBindings(keybindings: KeybindingsManager): Sub
   };
 }
 
-class SubagentSelector implements Component {
-  private readonly tui: TUI;
-  private readonly theme: Theme;
-  private readonly keybindings: KeybindingsManager;
-  private readonly nodes: SubagentNode[];
-  private readonly onSelect: (node: SubagentNode) => void;
-  private readonly onCancel: () => void;
-  private selectedIndex = 0;
-
-  constructor(options: {
-    tui: TUI;
-    theme: Theme;
-    keybindings: KeybindingsManager;
-    nodes: SubagentNode[];
-    onSelect: (node: SubagentNode) => void;
-    onCancel: () => void;
-  }) {
-    this.tui = options.tui;
-    this.theme = options.theme;
-    this.keybindings = options.keybindings;
-    this.nodes = options.nodes;
-    this.onSelect = options.onSelect;
-    this.onCancel = options.onCancel;
-  }
-
-  handleInput(data: string): void {
-    if (this.keybindings.matches(data, "tui.select.up") || data === "k") {
-      this.selectedIndex = Math.max(0, this.selectedIndex - 1);
-      this.tui.requestRender();
-      return;
-    }
-    if (this.keybindings.matches(data, "tui.select.down") || data === "j") {
-      this.selectedIndex = Math.min(this.nodes.length - 1, this.selectedIndex + 1);
-      this.tui.requestRender();
-      return;
-    }
-    if (this.keybindings.matches(data, "tui.select.confirm") || data === "\n") {
-      const selected = this.nodes[this.selectedIndex];
-      if (selected) this.onSelect(selected);
-      return;
-    }
-    if (this.keybindings.matches(data, "tui.select.cancel")) this.onCancel();
-  }
-
-  render(width: number): string[] {
-    const safeWidth = Math.max(4, width);
-    const border = this.theme.fg("borderAccent", "─".repeat(safeWidth));
-    const title = padToWidth(` ${this.theme.fg("accent", "View subagent")}`, safeWidth);
-    const choices = this.nodes.map((node, index) => {
-      const selected = index === this.selectedIndex;
-      const prefix = selected ? "→ " : "  ";
-      const currentNode = subagentRegistry.get(node.sessionId) ?? node;
-      const label = truncateToWidth(formatChoice(currentNode), Math.max(1, safeWidth - 3), "…");
-      const color = selected ? "accent" : "text";
-      return padToWidth(` ${this.theme.fg(color, prefix + label)}`, safeWidth);
-    });
-    const footer = padToWidth(
-      ` ${rawKeyHint("↑↓", "navigate")}  ${keyHint("tui.select.confirm", "select")}  ${keyHint("tui.select.cancel", "cancel")}`,
-      safeWidth,
-    );
-    const empty = " ".repeat(safeWidth);
-    return [border, empty, title, empty, ...choices, empty, footer, empty, border];
-  }
-
-  invalidate(): void {}
-}
-
 class SubagentCommandOverlay implements Component {
   private readonly tui: TUI;
   private readonly theme: Theme;
@@ -218,7 +126,6 @@ class SubagentCommandOverlay implements Component {
   private readonly cwd: string;
   private readonly done: () => void;
   private readonly notifyUnavailable: (sessionId: string) => void;
-  private readonly nodes: SubagentNode[];
   private readonly viewportKeybindings: SubagentViewportKeybindings;
   private readonly restoreFullscreenViewportBindings: () => void;
   private current: DisposableComponent;
@@ -232,8 +139,7 @@ class SubagentCommandOverlay implements Component {
     keybindings: KeybindingsManager;
     cwd: string;
     done: () => void;
-    nodes: SubagentNode[];
-    initialTarget?: SubagentPanelTarget;
+    initialTarget: SubagentPanelTarget;
     notifyUnavailable: (sessionId: string) => void;
   }) {
     this.tui = options.tui;
@@ -242,7 +148,6 @@ class SubagentCommandOverlay implements Component {
     this.cwd = options.cwd;
     this.done = options.done;
     this.notifyUnavailable = options.notifyUnavailable;
-    this.nodes = options.nodes;
     const fullscreen = this.tui.mode === "fullscreen";
     this.viewportKeybindings = fullscreen
       ? captureFullscreenViewportBindings(this.keybindings)
@@ -251,7 +156,7 @@ class SubagentCommandOverlay implements Component {
       ? disableFullscreenViewportBindings(this.keybindings)
       : () => undefined;
     try {
-      this.current = options.initialTarget ? this.createSessionPanel(options.initialTarget) : this.createSelector();
+      this.current = this.createSessionPanel(options.initialTarget);
     } catch (error) {
       this.restoreFullscreenViewportBindings();
       throw error;
@@ -282,25 +187,14 @@ class SubagentCommandOverlay implements Component {
     }, 0);
   }
 
-  private createSelector(): SubagentSelector {
-    return new SubagentSelector({
-      tui: this.tui,
-      theme: this.theme,
-      keybindings: this.keybindings,
-      nodes: this.nodes,
-      onSelect: (node) => this.showSession(node),
-      onCancel: () => this.requestClose(),
-    });
-  }
-
   private createSessionPanel(target: SubagentPanelTarget): DisposableComponent {
     let currentTarget = target;
     if (currentTarget.live && getLiveSubagentView(currentTarget.sessionId) === undefined) {
-      const fallback = resolveSubagentTarget(this.cwd, this.nodes, currentTarget.sessionId);
+      const fallback = resolveSubagentTarget(this.cwd, [], currentTarget.sessionId);
       if (!fallback || fallback === "ambiguous") {
         this.notifyUnavailable(currentTarget.sessionId);
         this.scheduleClose();
-        return this.createSelector();
+        return { render: () => [], invalidate: () => undefined };
       }
       currentTarget = fallback;
     }
@@ -311,23 +205,9 @@ class SubagentCommandOverlay implements Component {
       done: () => this.requestClose(),
       sessionId: currentTarget.sessionId,
       source: currentTarget.source,
-      getNode: currentTarget.getNode,
-      subscribeRegistry: (listener) => subagentRegistry.onChange(listener),
+      jobTable,
       viewportKeybindings: this.viewportKeybindings,
     });
-  }
-
-  private showSession(node: SubagentNode): void {
-    const target = resolveSubagentTarget(this.cwd, this.nodes, node.sessionId);
-    if (!target || target === "ambiguous") {
-      this.notifyUnavailable(node.sessionId);
-      this.scheduleClose();
-      return;
-    }
-    const next = this.createSessionPanel(target);
-    this.current.dispose?.();
-    this.current = next;
-    this.tui.requestRender();
   }
 
   handleInput(data: string): void {
@@ -357,7 +237,10 @@ class SubagentCommandOverlay implements Component {
   }
 }
 
-export function registerSubagentCommand(pi: Pick<ExtensionAPI, "registerCommand">): void {
+export function registerSubagentCommand(
+  pi: Pick<ExtensionAPI, "registerCommand">,
+  openJobs: (ctx: ExtensionCommandContext) => Promise<void>,
+): void {
   let commandOpen = false;
   pi.registerCommand("subagent", {
     description: "View a subagent session",
@@ -373,31 +256,25 @@ export function registerSubagentCommand(pi: Pick<ExtensionAPI, "registerCommand"
 
       commandOpen = true;
       try {
-        const rootSessionId = readRootSessionId(ctx) || ctx.sessionManager.getSessionId();
-        const nodes = subagentRegistry
-          .forRoot(rootSessionId)
-          .filter((node) => node.status === "running" && getLiveSubagentView(node.sessionId) !== undefined)
-          .sort((left, right) => left.startedAt - right.startedAt);
         const query = args.trim();
-        let initialTarget: SubagentPanelTarget | undefined;
-
         if (!query) {
-          if (nodes.length === 0) {
-            ctx.ui.notify("No running subagents are available to view.", "info");
-            return;
-          }
-        } else {
-          const resolvedTarget = resolveSubagentTarget(ctx.cwd, nodes, query);
-          if (resolvedTarget === "ambiguous") {
-            ctx.ui.notify(`Subagent "${query}" is ambiguous.`, "warning");
-            return;
-          }
-          if (!resolvedTarget) {
-            ctx.ui.notify(`Subagent "${query}" was not found.`, "warning");
-            return;
-          }
-          initialTarget = resolvedTarget;
+          await openJobs(ctx);
+          return;
         }
+
+        const rootSessionId = readRootSessionId(ctx) || ctx.sessionManager.getSessionId();
+        const jobs = jobTable.forRoot(rootSessionId)
+          .filter((job): job is SubagentJob => job.kind === "subagent" && job.state === "running");
+        const resolvedTarget = resolveSubagentTarget(ctx.cwd, jobs, query);
+        if (resolvedTarget === "ambiguous") {
+          ctx.ui.notify(`Subagent "${query}" is ambiguous.`, "warning");
+          return;
+        }
+        if (!resolvedTarget) {
+          ctx.ui.notify(`Subagent "${query}" was not found.`, "warning");
+          return;
+        }
+        const initialTarget = resolvedTarget;
 
         await ctx.ui.custom<void>((tui, theme, keybindings, done) => new SubagentCommandOverlay({
           tui,
@@ -405,8 +282,7 @@ export function registerSubagentCommand(pi: Pick<ExtensionAPI, "registerCommand"
           keybindings,
           cwd: ctx.cwd,
           done: () => done(undefined),
-          nodes,
-          ...(initialTarget ? { initialTarget } : {}),
+          initialTarget,
           notifyUnavailable: (sessionId) => {
             ctx.ui.notify(`Subagent "${sessionId}" is no longer available.`, "info");
           },

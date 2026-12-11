@@ -45,8 +45,11 @@ import {
   type SubagentPermissionHost,
 } from "./subagent/permission-host.js";
 import { createRealSubagentFactory } from "./subagent/runner.js";
-import { subagentRegistry } from "./subagent/registry.js";
-import { createSubagentWidgetComponent, renderSubagentWidget, SUBAGENT_WIDGET_KEY } from "./subagent/widget.js";
+import { stopJobs } from "./jobs/control.js";
+import { stopDetached } from "./jobs/shell-jobs.js";
+import { registerJobsCommand } from "./jobs/ui/command.js";
+import { mountJobsWidget } from "./jobs/ui/widget.js";
+import { registerJobMessageRenderers } from "./jobs/ui/messages.js";
 import { registerSubagentTaskTool } from "./subagent/task-tool.js";
 import { registerSubagentCommand } from "./subagent/command.js";
 import {
@@ -381,14 +384,18 @@ export default function piBaseExtension(pi: ExtensionAPI, options: PiBaseExtensi
     },
   });
   registerResumeAllCommand(pi, (ctx) => contextFilePolicy(ctx)?.agentDir);
-  registerSubagentCommand(pi);
+  const openJobs = registerJobsCommand(pi, {
+    stopJobs: (ids) => stopJobs(ids, "user", "jobs_panel"),
+    stopDetached,
+  });
+  registerSubagentCommand(pi, openJobs);
+  registerJobMessageRenderers(pi);
   // Every root owns the process-local diagnostic relay for its child tree. A UI-owning root also
   // hosts subagent permission prompts and the live tree widget.
   let registeredHost: SubagentPermissionHost | null = null;
   let registeredHostRootSessionId: string | null = null;
   let hostChain: Promise<unknown> = Promise.resolve();
   let unsubscribeWidget: (() => void) | null = null;
-  let widgetRenderTimer: ReturnType<typeof setTimeout> | null = null;
   let disposeRuntimeDiagnosticHost: (() => void) | null = null;
   let runtimeDiagnosticHostRootSessionId: string | null = null;
   pi.on("session_start", async (_event, ctx?: ExtensionContext) => {
@@ -429,28 +436,8 @@ export default function piBaseExtension(pi: ExtensionAPI, options: PiBaseExtensi
     registeredHostRootSessionId = rootSessionId;
     setSubagentPermissionHost(rootSessionId, host);
 
-    // Live subagent tree widget: re-render (throttled) whenever the registry changes, so parallel
-    // and nested delegation is visible while a `task` call blocks the parent turn.
-    if (unsubscribeWidget) unsubscribeWidget();
-    if (widgetRenderTimer) {
-      clearTimeout(widgetRenderTimer);
-      widgetRenderTimer = null;
-    }
-    const render = () => {
-      widgetRenderTimer = null;
-      const nodes = subagentRegistry.forRoot(rootSessionId);
-      const visible = renderSubagentWidget(nodes, rootSessionId);
-      ctx.ui.setWidget(
-        SUBAGENT_WIDGET_KEY,
-        visible ? () => createSubagentWidgetComponent(nodes, rootSessionId) : undefined,
-      );
-    };
-    const scheduleRender = () => {
-      if (widgetRenderTimer) return;
-      widgetRenderTimer = setTimeout(render, 50);
-    };
-    render();
-    unsubscribeWidget = subagentRegistry.onChange(scheduleRender);
+    unsubscribeWidget?.();
+    unsubscribeWidget = mountJobsWidget(ctx.ui, rootSessionId);
   });
   pi.on("session_shutdown", async (_event, ctx) => {
     const shutdownRootSessionId = isRootSession(ctx) ? readRootSessionId(ctx) : null;
@@ -469,14 +456,6 @@ export default function piBaseExtension(pi: ExtensionAPI, options: PiBaseExtensi
     if (ownsRegisteredUi && unsubscribeWidget) {
       unsubscribeWidget();
       unsubscribeWidget = null;
-    }
-    if (ownsRegisteredUi && widgetRenderTimer) {
-      clearTimeout(widgetRenderTimer);
-      widgetRenderTimer = null;
-    }
-    if (shutdownRootSessionId !== null) {
-      subagentRegistry.removeForRoot(shutdownRootSessionId);
-      if (ownsRegisteredUi && ctx.hasUI) ctx.ui.setWidget(SUBAGENT_WIDGET_KEY, undefined);
     }
   });
 

@@ -133,7 +133,7 @@ shell / task / jobs（模型可见工具）
 
 - **Job 表是唯一的运行状态来源。**
   - 父子会话在同一个进程中共享它。
-  - 前提与现有的 `subagentRegistry` 相同：子会话加载的是同一个 pi-base 模块实例（`src/subagent/registry.ts:24-29`）。`src/subagent/runner.ts:1081` 会检查这一点。
+  - 子会话必须加载同一个 pi-base 模块实例，才能共享 `jobTable`。`src/subagent/runner.ts` 会检查这一点。
 - **会话文件只保存模型看到的内容：** 直接回复、回执和提醒。
   - 提醒依靠这些记录判断哪些 job 已经丢失（§9），不另外记账。
 
