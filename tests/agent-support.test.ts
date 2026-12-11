@@ -922,7 +922,7 @@ Planner prompt.
     expect(defaultFooterLines.at(-1) ?? "").toContain("agent:default");
     expect((defaultFooterLines.at(-1) ?? "").indexOf("agent:default")).toBe(0);
 
-    await registry.emit("session_shutdown", {}, { cwd: root });
+    await registry.emit("session_shutdown", { reason: "quit" }, { cwd: root });
     await registry.emit("session_start", { reason: "startup" }, { cwd: root });
 
     const agentDir = await createTempWorkspace();

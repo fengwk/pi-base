@@ -261,6 +261,7 @@ describe("notify support", () => {
         getSessionId: () => "root-session",
         getSessionName: () => "Root Session",
         getEntries: () => [],
+        getBranch: () => [],
       },
     };
     await registry.emit("session_start", { reason: "startup" }, rootCtx);
@@ -305,6 +306,7 @@ describe("notify support", () => {
         getSessionId: () => "root-session-turn",
         getSessionName: () => "Root Turn Session",
         getEntries: () => [],
+        getBranch: () => [],
       },
     };
     await registry.emit("session_start", { reason: "startup" }, rootCtx);
