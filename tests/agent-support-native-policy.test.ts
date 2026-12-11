@@ -1,3 +1,4 @@
+// Intent: native policy resolution applies to shell agents and the public shell tool name.
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -52,19 +53,19 @@ describe("native agent tool policy", () => {
   }
 
   it.each([false, true])("enforces the actual tool_call handler (nested=%s), even after manual activation", async (nested) => {
-    // The parent id and active loadout must not grant a tool absent from an explicit policy.
+    // Intent: explicit agent policy blocks tools outside the loadout even after manual activation.
     await writeAgent("reader", "tools: [read, codemode, hidden]");
     const { registry, register, call } = harness();
     register("read");
-    register("bash");
+    register("shell");
     register("codemode", "codemode");
     register("hidden", "hidden");
     await registry.runCommand("agent", "reader");
     expect(registry.getActiveTools()).toEqual(["read"]);
-    registry.pi.setActiveTools(["read", "bash", "hidden"]);
+    registry.pi.setActiveTools(["read", "shell", "hidden"]);
     expect(await call("read", nested)).toBeUndefined();
     expect(await call("codemode", nested)).toBeUndefined();
-    for (const tool of ["bash", "hidden", "unknown"]) {
+    for (const tool of ["shell", "hidden", "unknown"]) {
       expect(await call(tool, nested)).toEqual({
         block: true,
         reason: `Agent "reader" is not allowed to call tool "${tool}".`,
@@ -199,25 +200,25 @@ describe("native agent tool policy", () => {
   });
 
   it("switches policy immediately and preserves an implicit agent's manual direct loadout", async () => {
-    // Implicit capability checks use registered tools, not the user-reduced active declaration set.
+    // Intent: the policy switch recognizes the renamed shell tool and preserves manual implicit loadouts.
     await writeAgent("reader", "tools: [read]");
-    await writeAgent("writer", "tools: [bash]");
+    await writeAgent("writer", "tools: [shell]");
     const { registry, register, call, start } = harness();
     register("read");
-    register("bash");
+    register("shell");
     for (const name of ["edit", "write"]) register(name);
     register("server_code", "codemode");
     await registry.runCommand("agent", "reader");
-    expect(await call("bash", true)).toMatchObject({ block: true });
+    expect(await call("shell", true)).toMatchObject({ block: true });
     await registry.runCommand("agent", "writer");
     expect(await call("read", true)).toMatchObject({ block: true });
-    expect(await call("bash", true)).toBeUndefined();
+    expect(await call("shell", true)).toBeUndefined();
     await registry.runCommand("agent", "default");
     registry.pi.setActiveTools(["read"]);
     await start();
     await registry.emit("turn_start", {});
     expect(registry.getActiveTools()).toEqual(["read"]);
-    expect(await call("bash", true)).toBeUndefined();
+    expect(await call("shell", true)).toBeUndefined();
     expect(await call("server_code", true)).toBeUndefined();
     expect(await call("edit", true)).toBeUndefined();
     expect(await call("unknown", true)).toMatchObject({ block: true });

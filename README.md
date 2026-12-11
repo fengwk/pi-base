@@ -19,7 +19,7 @@ More and more people inject large numbers of rules and tools into agents, believ
 | `read` | Read text, directories, and supported images |
 | `grep` | Search for content in files or directories |
 | `find` | Find files and directories by glob |
-| `bash` | Run builds, tests, Git, and other commands |
+| `shell` | Run builds, tests, Git, and other commands |
 | `edit` | Precisely replace existing text |
 | `write` | Create new files or rewrite entire files |
 | `lsp_goto_definition` | Look up symbol definitions |
@@ -30,7 +30,7 @@ More and more people inject large numbers of rules and tools into agents, believ
 | `get_goal` | Read Goal status |
 | `update_goal` | Mark a Goal as complete or blocked |
 
-All models use `edit` and `write` as the default file modification tools. Explicitly configured Agent tools are used as declared; use Bash to delete or move files.
+All models use `edit` and `write` as the default file modification tools. Explicitly configured Agent tools are used as declared; use the `shell` tool to delete or move files.
 
 See the [tool documentation](docs/tools/README.md) for parameters and usage boundaries.
 

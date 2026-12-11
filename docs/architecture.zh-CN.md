@@ -32,7 +32,7 @@ Pi
    - `read`
    - `grep`
    - `find`
-   - `bash`
+   - `shell`
    - `edit`
    - `write`
    - 三个 LSP 工具
@@ -107,7 +107,7 @@ MCP 调用。这与 Permission guard 独立，也不是官方 SDK `tools` 选项
 
 ```text
 tool args
-  -> 目标描述或 Bash 命令分析
+  -> 目标描述或 `shell` 命令分析
   -> global/tool-specific rules
   -> allow / ask / deny
   -> 可选 root UI 确认
@@ -176,7 +176,7 @@ schema
 - `~/`、`$HOME/`、`${HOME}/`。
 - `filePath` 到 `path` 的兼容别名映射。
 
-`edit` 和 `write` 使用文件变更队列串行化同一目标的读改写过程。已有目标使用共享替换式 decoder 解码：非法字节变为 U+FFFD (�)，二进制文件与不受支持的声明编码会被拒绝。声明本身以 ASCII 字节书写：会改写这些字节的标签（例如 UTF-7）不受支持，没有 BOM 的显式 UTF-16/32 字节序声明视为冲突。`edit` 不改变文件编码（会改变编码的修改直接拒绝），并保留 BOM 和行尾；`write` 保留已有的 BOM 与编码，`content` 中的声明可以转换没有 BOM 的文件。两者在校验通过后原地写入目标路径。符号链接会被跟随，解析后的文件保留原 inode，因此 hardlink、owner/group 与普通文件权限符合原地写入语义。校验失败不会写入；写入期间崩溃或磁盘写满可能留下部分内容。删除或移动文件请使用 Bash。
+`edit` 和 `write` 使用文件变更队列串行化同一目标的读改写过程。已有目标使用共享替换式 decoder 解码：非法字节变为 U+FFFD (�)，二进制文件与不受支持的声明编码会被拒绝。声明本身以 ASCII 字节书写：会改写这些字节的标签（例如 UTF-7）不受支持，没有 BOM 的显式 UTF-16/32 字节序声明视为冲突。`edit` 不改变文件编码（会改变编码的修改直接拒绝），并保留 BOM 和行尾；`write` 保留已有的 BOM 与编码，`content` 中的声明可以转换没有 BOM 的文件。两者在校验通过后原地写入目标路径。符号链接会被跟随，解析后的文件保留原 inode，因此 hardlink、owner/group 与普通文件权限符合原地写入语义。校验失败不会写入；写入期间崩溃或磁盘写满可能留下部分内容。删除或移动文件请使用 `shell` 工具。
 
 `permission` 是词法防误操作机制，不是文件系统沙箱。需要安全隔离时必须使用容器、受限账户或操作系统级边界。
 
@@ -184,7 +184,7 @@ schema
 
 ### 默认文件修改工具
 
-所有模型默认使用 `edit` 和 `write` 作为文件修改工具。显式配置的 Agent tools 会按声明生效。删除或移动文件请使用 Bash。
+所有模型默认使用 `edit` 和 `write` 作为文件修改工具。显式配置的 Agent tools 会按声明生效。删除或移动文件请使用 `shell` 工具。
 
 ### MCP
 

@@ -12,7 +12,7 @@ Usage:
 - Follow the continuation notice after the numbered body: it names the exact next `offset`, plus `column_offset` when a long line was cut mid-line.
 - `column_offset` is a 1-based Unicode code-point column and applies only to the first returned line; use it to continue reading a line that was cut at the 2000-code-point display cap.
 - When a file is central to the task, keep reading in chunks until you have covered the whole relevant file.
-- Use `read` on directories instead of `bash ls`.
+- Use `read` on directories instead of `shell` with `ls`.
 
 Examples:
 - `read({ path: "src/example.ts", workdir: "packages/web" })`

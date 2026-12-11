@@ -11,7 +11,7 @@
 - [`read`](read.md)
 - [`grep`](grep.md)
 - [`find`](find.md)
-- [`bash`](bash.md)
+- [`shell`](shell.md)
 - [`edit`](edit.md)
 - [`write`](write.md)
 

@@ -1,3 +1,4 @@
+// Intent: goal continuations persist the system_reminder control tag expected by Pi.
 import { describe, expect, it } from "vitest";
 import { filterGoalContextMessages, registerGoalSupport, UPDATE_GOAL_TOOL_NAME } from "../src/goal/index.js";
 import { buildGoalBudgetLimitPrompt } from "../src/goal/prompts.js";
@@ -582,14 +583,14 @@ describe("goal support", () => {
     });
     expect(result.messages[0].content).toContain("Verify every named artifact");
     expect(result.messages[0].content).toContain("Completion audit:");
-    expect(result.messages[0].content).toContain("<system-reminder>");
+    expect(result.messages[0].content).toContain("<system_reminder>");
     expect(result.messages[0].content).toContain("not a new user request");
     expect(result.messages[0].content).toContain("detailed reason");
     expect(result.messages[0].content).toContain("genuinely complete");
     expect(result.messages[0].content).toContain("Do not turn an unspecified edge case");
     expect(result.messages[0].content).not.toContain("manufacture more work");
     expect(result.messages[0].content).not.toContain("search for extra work");
-    expect(result.messages[0].content).toContain("</system-reminder>");
+    expect(result.messages[0].content).toContain("</system_reminder>");
     expect(registry.getMessages()[0]?.content).toContain("Verify every named artifact");
     expect(registry.getMessages()[0]?.content).toContain("Blocked audit:");
   });

@@ -243,6 +243,7 @@ function sanitizePermissionConfig(value: unknown): PermissionConfig | undefined 
   }
   const output: PermissionConfig = {};
   for (const [toolName, rule] of Object.entries(value as Record<string, unknown>)) {
+    if (toolName === "bash") throw new Error("permission.bash: the bash tool was renamed to shell; move these rules to permission.shell.");
     output[toolName] = sanitizePermissionRule(rule, `permission.${toolName}`);
   }
   return Object.keys(output).length > 0 ? output : undefined;
@@ -264,6 +265,7 @@ function sanitizeCollapsedToolResultLinesConfig(value: unknown, path: string): C
   }
   const output: Record<string, number> = {};
   for (const [toolName, lineCount] of Object.entries(value as Record<string, unknown>)) {
+    if (toolName === "bash") throw new InvalidRenderValueError(`${path}.bash: the bash tool was renamed to shell; use ${path}.shell.`);
     if (!Number.isInteger(lineCount) || Number(lineCount) < 0) {
       throw new InvalidRenderValueError(`${path}.${toolName} must be a non-negative integer.`);
     }
@@ -299,6 +301,7 @@ function sanitizeCollapsedToolResultMaxCharsConfig(value: unknown, path: string)
   }
   const output: Record<string, number> = {};
   for (const [toolName, charCount] of Object.entries(value as Record<string, unknown>)) {
+    if (toolName === "bash") throw new InvalidRenderValueError(`${path}.bash: the bash tool was renamed to shell; use ${path}.shell.`);
     if (!Number.isInteger(charCount) || Number(charCount) < 0) {
       throw new InvalidRenderValueError(`${path}.${toolName} must be a non-negative integer.`);
     }
@@ -437,6 +440,7 @@ function sanitizeContextCompressionToolsConfig(value: unknown): string[] {
   for (const toolName of tools) {
     const normalizedToolName = toolName.trim();
     if (!normalizedToolName) throw new Error("contextCompression.tools contains an empty tool name.");
+    if (normalizedToolName === "bash") throw new Error('contextCompression.tools: the bash tool was renamed to shell; replace "bash" with "shell".');
     if (seen.has(normalizedToolName)) continue;
     seen.add(normalizedToolName);
     output.push(normalizedToolName);
@@ -494,6 +498,7 @@ function sanitizeToolModelsConfig(value: unknown): ToolModelsConfig {
     if (!/^[^\s*]+$/.test(toolName)) {
       throw new Error(`toolModels key ${JSON.stringify(toolName)} must be an exact, non-empty tool name.`);
     }
+    if (toolName === "bash") throw new Error("toolModels.bash: the bash tool was renamed to shell; move these rules to toolModels.shell.");
     const path = `toolModels.${toolName}`;
     const normalized = requireStringArray(patterns, path).map((entry, index) => {
       const pattern = entry.trim();

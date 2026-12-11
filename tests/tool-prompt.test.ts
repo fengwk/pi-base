@@ -1,3 +1,4 @@
+// Intent: prompt, schema, and description lookup expose shell as the model-visible tool name.
 import { describe, expect, it } from "vitest";
 import { describeShellFor, loadBashDescription, loadBashPromptSnippet } from "../src/bash-renderer-core.js";
 import { editSchema } from "../src/schemas/edit.js";
@@ -38,7 +39,7 @@ describe("tool prompt loading", () => {
     expect(editGuide).not.toContain("`write`");
   });
 
-  it("substitutes every bash placeholder in both the description and the snippet", () => {
+  it("substitutes every shell placeholder in both the description and the snippet", () => {
     // Intent: loadToolDescription wraps each key as `${key}`, so callers must pass bare names.
     // Passing pre-wrapped `${shell}` keys silently leaves raw placeholders in model-visible text.
     const description = loadBashDescription();
@@ -56,7 +57,7 @@ describe("tool prompt loading", () => {
   it("replaces named placeholders in tool descriptions", () => {
     // Intent: prompt snippets use `${name}` placeholders; replacement must use
     // the actual key, not the literal word "placeholder".
-    const description = loadToolDescription("bash", {
+    const description = loadToolDescription("shell", {
       shell: "TestShell",
     });
 
@@ -130,7 +131,7 @@ describe("tool prompt loading", () => {
     // Intent: schemas own structured parameter documentation for every registered tool.
     const schemaOwnedTools = [
       "read",
-      "bash",
+      "shell",
       "edit",
       "write",
       "find",

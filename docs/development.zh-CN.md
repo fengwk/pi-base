@@ -141,7 +141,7 @@ Pi 1.5 使用 `@earendil-works/pi-schema` 校验工具参数。继续用 TypeBox
 
 ## 子进程
 
-`bash`、`find`、`grep` 和 LSP 都会启动子进程。
+`shell`、`find`、`grep` 和 LSP 都会启动子进程。
 
 新增子进程逻辑时必须处理：
 

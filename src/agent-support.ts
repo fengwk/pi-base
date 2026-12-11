@@ -835,6 +835,9 @@ function loadAgentCatalog(agentDir = getAgentDir()): AgentCatalog {
         diagnostics.push(`pi-base agent warning: duplicate agent name "${agent.name}" at ${filePath}; ignoring this file.`);
         continue;
       }
+      if (agent.tools?.includes("bash")) {
+        diagnostics.push(`pi-base agent warning: Agent "${agent.name}": tool "bash" was renamed to "shell"; update its tools list.`);
+      }
       byName.set(agent.name, agent);
       agents.push(agent);
     } catch (error) {

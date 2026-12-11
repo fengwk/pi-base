@@ -1,3 +1,4 @@
+// Intent: lifecycle replacement exposes shell while continuing to hide Pi's native bash builtin.
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
@@ -43,7 +44,7 @@ describe("index lifecycle behavior", () => {
     const root = await createTempWorkspace();
     const registry = createToolRegistry({ cwd: root });
     piBaseExtension(registry.pi as any);
-    const basicTools = ["read", "bash", "edit", "write", "grep", "find", "ls", "powershell"];
+    const basicTools = ["read", "shell", "edit", "write", "grep", "find", "ls", "powershell"];
     const nativeTools = ["mcp__demo__echo", "codemode", "tool_search", "list_mcp_resources", "future_builtin"];
     for (const name of [...basicTools, ...nativeTools]) {
       registry.pi.registerTool({
@@ -52,6 +53,7 @@ describe("index lifecycle behavior", () => {
         execute: async () => ({ content: [] }),
       });
     }
+    registry.pi.registerTool({ name: "bash", sourceInfo: { source: "builtin" }, execute: async () => ({ content: [] }) });
     registry.pi.registerTool({
       name: "local_tool",
       sourceInfo: { source: "local" },
@@ -59,7 +61,7 @@ describe("index lifecycle behavior", () => {
     });
     const preserved = [...nativeTools, "local_tool"];
     for (const reason of ["startup", "reload"]) {
-      registry.pi.setActiveTools([...basicTools, ...preserved, "task"]);
+      registry.pi.setActiveTools([...basicTools, ...preserved, "bash", "task"]);
       await registry.emit("session_start", { reason }, { cwd: root });
       expect(registry.getActiveTools()).toEqual(preserved);
     }
@@ -78,7 +80,7 @@ describe("index lifecycle behavior", () => {
     try {
       await mkdir(join(agentDir, "agents"), { recursive: true });
       const toolPolicy = policy === "explicit"
-        ? "tools: [read, bash, ls, powershell, mcp__demo__echo, codemode, tool_search, future_builtin]\n"
+        ? "tools: [read, shell, ls, powershell, mcp__demo__echo, codemode, tool_search, future_builtin]\n"
         : "";
       await writeFile(join(agentDir, "agents", "native.md"), `---\nname: native\n${toolPolicy}---\nNative tools.\n`, "utf8");
       const registry = createToolRegistry({ cwd: root });
@@ -92,7 +94,7 @@ describe("index lifecycle behavior", () => {
       piBaseExtension(registry.pi as any);
       await registry.runCommand("agent", "native", { cwd: root });
       expect(registry.getActiveTools()).toEqual(expect.arrayContaining([
-        "read", "bash", "mcp__demo__echo", "codemode", "tool_search", "future_builtin",
+        "read", "shell", "mcp__demo__echo", "codemode", "tool_search", "future_builtin",
       ]));
       expect(registry.getActiveTools()).not.toContain("ls");
       expect(registry.getActiveTools()).not.toContain("powershell");

@@ -36,8 +36,8 @@ Copy-Item examples/agents/*.md "$HOME/.pi/agent/agents/"
 | 字段 | 示例值 | 行为 |
 |------|--------|------|
 | `defaultAgent` | `jiji` | 全新 session 没有持久化 Agent 且未通过 `--agent` 指定时选择 `jiji` |
-| `permission` | 读取和搜索允许；文件修改询问；Bash 默认询问 | Git 状态、diff、log 和 show 命令直接允许，其他 Bash 命令进入权限确认 |
-| `render` | 默认 10 行、Bash 20 行、最多 4000 字符 | 控制折叠工具结果的可见范围 |
+| `permission` | 读取和搜索允许；文件修改询问；`shell` 默认询问 | Git 状态、diff、log 和 show 命令直接允许，其他 `shell` 命令进入权限确认 |
+| `render` | 默认 10 行、`shell` 20 行、最多 4000 字符 | 控制折叠工具结果的可见范围 |
 | `subagent.maxDepth` | `3` | root session depth 为 1，最大委派深度为 3 |
 | `subagent.maxConcurrency` | `4` | 每个 parent 同时运行最多 4 个直接 child |
 | `subagent.maxTotalConcurrency` | `8` | 同一 root delegation tree 同时运行最多 8 个 Subagent |
@@ -201,7 +201,7 @@ Context compression 默认关闭，不写入 [`pi-base.json`](pi-base.json)。�
 - `anchorHygiene: true`：文件被后续成功修改后，替换同一路径上更早的成功 `read` 和 `edit` 结果。
 - 非空 `tools`：对列出的工具执行 age compression。`retainedUserMessageRounds` 和 `retainedAssistantTurns` 共同定义结果进入压缩范围的年龄阈值，默认值分别为 `2` 和 `4`。
 
-工具错误、user message、assistant message 和 tool call 参数不会被替换。启用后，模型需要旧输出细节时必须重新读取文件或重新执行工具；重新执行 Bash 等有副作用的命令可能不安全。因此只在长时间、工具输出较多且已出现上下文压力的 session 中开启。
+工具错误、user message、assistant message 和 tool call 参数不会被替换。启用后，模型需要旧输出细节时必须重新读取文件或重新执行工具；重新通过 `shell` 执行有副作用的命令可能不安全。因此只在长时间、工具输出较多且已出现上下文压力的 session 中开启。
 
 可选配置：
 
@@ -209,7 +209,7 @@ Context compression 默认关闭，不写入 [`pi-base.json`](pi-base.json)。�
 {
   "contextCompression": {
     "anchorHygiene": true,
-    "tools": ["read", "grep", "find", "bash", "edit", "write"],
+    "tools": ["read", "grep", "find", "shell", "edit", "write"],
     "retainedUserMessageRounds": 2,
     "retainedAssistantTurns": 4,
     "enabledProviders": ["openai"]

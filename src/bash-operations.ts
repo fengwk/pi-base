@@ -30,7 +30,7 @@ function resolveSignalExitCode(signalCode: NodeJS.Signals | null): number {
   return signalNumber === undefined ? 1 : 128 + signalNumber;
 }
 
-export function createGracefulBashOperations(options?: { shellPath?: string }): BashOperations {
+export function createGracefulBashOperations(options?: { shellPath?: string; maxPostExitWaitMs?: number }): BashOperations {
   return {
     exec: (command: string, cwd: string, { onData, signal, timeout, env }: {
       onData: (data: Buffer) => void;
@@ -103,10 +103,12 @@ export function createGracefulBashOperations(options?: { shellPath?: string }): 
         const cleanup = () => {
           if (timeoutHandle) clearTimeout(timeoutHandle);
           signal?.removeEventListener("abort", onAbort);
+          child.stdout?.removeListener("data", onData);
+          child.stderr?.removeListener("data", onData);
           terminator.cleanup();
         };
 
-        waitForChildProcess(child, drainController.signal)
+        waitForChildProcess(child, drainController.signal, options?.maxPostExitWaitMs)
           .then((code: number | null) => {
             cleanup();
             if (signal?.aborted) {

@@ -1,7 +1,7 @@
 import { createBashTool, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { createGracefulBashOperations } from "./bash-operations.js";
 import { renderStreamingCallText, renderRawResult } from "./render.js";
-import { bashSchema } from "./schemas/bash.js";
+import { shellSchema } from "./schemas/shell.js";
 import {
   buildBashRenderText,
   buildHostShellOptions,
@@ -33,7 +33,7 @@ export function registerBashRendererTool(
           ? options.createBuiltInBashTool(cwd)
           : createBashTool(cwd, {
               ...shellOptions,
-              operations: createGracefulBashOperations({ shellPath: shellOptions?.shellPath }),
+              operations: createGracefulBashOperations({ shellPath: shellOptions?.shellPath, maxPostExitWaitMs: 1_000 }),
             }),
         definition: options.createBuiltInBashToolDefinition ? options.createBuiltInBashToolDefinition(cwd) : {},
       };
@@ -43,11 +43,11 @@ export function registerBashRendererTool(
   };
 
   const tool = {
-    name: "bash",
-    label: "bash",
+    name: "shell",
+    label: "shell",
     description: loadBashDescription(),
     promptSnippet: loadBashPromptSnippet(),
-    parameters: bashSchema,
+    parameters: shellSchema,
     renderCall(args: any, theme: any, context: any) {
       const state = context.state ?? {};
       if (context.executionStarted && state.startedAt === undefined) {
@@ -59,7 +59,7 @@ export function registerBashRendererTool(
     renderResult(result: any, renderOptions: any, theme: any, context: any) {
       const built = buildBashRenderText(result, renderOptions, theme, context, options.getCollapsedResultLines, options.getCollapsedResultMaxChars);
       const builtIn = getBuiltIn(built.cwd);
-      const configuredCollapsedLines = options.getCollapsedResultLines?.(context?.cwd ?? process.cwd(), "bash");
+      const configuredCollapsedLines = options.getCollapsedResultLines?.(context?.cwd ?? process.cwd(), "shell");
       if (configuredCollapsedLines === undefined && built.maxCollapsedChars === undefined && options.createBuiltInBashToolDefinition && builtIn.definition.renderResult) {
         const builtInContext = {
           ...context,

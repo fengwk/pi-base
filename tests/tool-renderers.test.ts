@@ -1,3 +1,4 @@
+// Intent: renderer calls and collapsed-result configuration use the public shell tool name.
 import { describe, expect, it } from "vitest";
 import { readFile, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
@@ -27,6 +28,7 @@ async function withTempGlobalPiBaseConfig<T>(content: unknown, run: (root: strin
 
 describe("tool renderers", () => {
   it("renders calls and results for tools that pi-base customizes", async () => {
+    // Intent: the custom shell renderer is exercised alongside the other registered base tools.
     await withTempGlobalPiBaseConfig({}, async () => {
       const registry = createToolRegistry();
       piBaseExtension(registry.pi as any);
@@ -34,7 +36,7 @@ describe("tool renderers", () => {
       const cases = [
         { name: "read", args: { path: "src/example.ts", workdir: "packages/web", offset: 2, limit: 5 } },
         { name: "grep", args: { pattern: "demo", path: "src", workdir: "services/api", include: "*.ts" } },
-        { name: "bash", args: { command: "pwd", workdir: "services/api", timeout_seconds: 5 } },
+        { name: "shell", args: { command: "pwd", workdir: "services/api", timeout_seconds: 5 } },
         {
           name: "edit",
           args: {
@@ -70,7 +72,7 @@ describe("tool renderers", () => {
         { name: "read", args: { path: `src/${longText}.ts`, offset: 1, limit: 20 } },
         { name: "grep", args: { pattern: longText, path: "src", include: "**/*.ts" } },
         { name: "find", args: { pattern: `*${longText}*`, path: "src" } },
-        { name: "bash", args: { command: `printf '%s\\n' ${longText}`, timeout_seconds: 5 } },
+        { name: "shell", args: { command: `printf '%s\\n' ${longText}`, timeout_seconds: 5 } },
         { name: "edit", args: { path: "src/demo.ts", edits: [{ old_string: longText, new_string: `${longText}x` }] }, isError: true },
         { name: "write", args: { path: "src/demo.ts", content: `${longText}\n${resultText}` } },
         { name: "lsp_goto_definition", args: { path: "src/demo.ts", line: 3, character: 0 } },
@@ -119,20 +121,21 @@ describe("tool renderers", () => {
   });
 
   it("honors per-tool collapsed result line overrides from pi-base.json", async () => {
-    await withTempGlobalPiBaseConfig({ render: { collapsedToolResultLines: { bash: 0, find: 0, read: 1 } } }, async (root) => {
+    // Intent: the shell-specific override controls the public tool's collapsed preview.
+    await withTempGlobalPiBaseConfig({ render: { collapsedToolResultLines: { shell: 0, find: 0, read: 1 } } }, async (root) => {
       const registry = createToolRegistry();
       piBaseExtension(registry.pi as any);
       const output = Array.from({ length: 25 }, (_, index) => `line-${index + 1}`).join("\n");
 
-      const bashRendered = render(registry.getTool("bash").renderResult(
+      const shellRendered = render(registry.getTool("shell").renderResult(
         { content: [{ type: "text", text: output }] },
         { expanded: false, isPartial: false },
         {} as any,
         { lastComponent: undefined, args: { workdir: "." }, cwd: root, state: { startedAt: Date.now(), endedAt: Date.now() } },
       ));
-      expect(bashRendered).not.toContain("line-1");
-      expect(bashRendered).not.toContain("line-25");
-      expect(bashRendered).toContain("25 earlier lines");
+      expect(shellRendered).not.toContain("line-1");
+      expect(shellRendered).not.toContain("line-25");
+      expect(shellRendered).toContain("25 earlier lines");
 
       const findRendered = render(registry.getTool("find").renderResult(
         { content: [{ type: "text", text: output }] },
@@ -380,6 +383,7 @@ describe("tool renderers", () => {
   });
 
   it("renders streaming call state consistently across pi-base tools", async () => {
+    // Intent: shell call rendering remains complete during argument streaming.
     await withTempGlobalPiBaseConfig({}, async (root) => {
       const registry = createToolRegistry();
       piBaseExtension(registry.pi as any);
@@ -399,7 +403,7 @@ describe("tool renderers", () => {
         { name: "read", args: { offset: 1 } },
         { name: "grep", args: { pattern: "demo" } },
         { name: "find", args: { path: "src" } },
-        { name: "bash", args: { timeout_seconds: 5 } },
+        { name: "shell", args: { timeout_seconds: 5 } },
         { name: "edit", args: { path: "src/example.ts", edits: [{ old_string: Array.from({ length: 14 }, (_, index) => `old-${index + 1}`).join("\n"), new_string: "new" }] } },
         { name: "write", args: { path: "src/example.ts", content: Array.from({ length: 14 }, (_, index) => `line-${index + 1}`).join("\n") } },
         { name: "lsp_goto_definition", args: { line: 3 } },
@@ -714,6 +718,7 @@ describe("tool renderers", () => {
   });
 
   it("renders calls in concise opencode style for pi-base-wrapped tools", () => {
+    // Intent: shell calls use the concise renderer presentation under the public name.
     const registry = createToolRegistry();
     piBaseExtension(registry.pi as any);
     const homeSourcePath = join(homedir(), "proj", "pi-base", "src", "edit.ts");
@@ -722,7 +727,7 @@ describe("tool renderers", () => {
       { name: "read", args: { path: homeSourcePath, workdir: ".", offset: 150, limit: 110 }, expected: "Read ~/proj/pi-base/src/edit.ts in . [offset=150, limit=110]" },
       { name: "grep", args: { pattern: "demo", path: "src", workdir: "packages/web", include: "*.ts", multiline: true }, expected: "grep \"demo\" in src from packages/web [include=*.ts, multiline=true]" },
       { name: "find", args: { pattern: "*.ts", path: "src", workdir: "packages/web" }, expected: "find *.ts in src from packages/web" },
-      { name: "bash", args: { command: "npm test", workdir: "packages/web", timeout_seconds: 5 }, expected: "$ npm test (timeout 5s) in packages/web" },
+      { name: "shell", args: { command: "npm test", workdir: "packages/web", timeout_seconds: 5 }, expected: "$ npm test (timeout 5s) in packages/web" },
       { name: "edit", args: { workdir: "services/api", path: "src/example.ts", edits: [{ old_string: "alpha", new_string: "beta" }] }, expected: "edit src/example.ts in services/api [1 edit]" },
       { name: "write", args: { path: "src/example.ts", workdir: "services/api", content: "export const x = 1;" }, expected: "write src/example.ts in services/api" },
       { name: "lsp_goto_definition", args: { path: "src/example.ts", workdir: "services/api", line: 2 }, expected: "lsp_goto_definition src/example.ts in services/api [line=2, character=0]" },

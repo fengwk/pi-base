@@ -1,8 +1,8 @@
 <p align="center">
-  🌐 <a href="bash.md">English</a> · <a href="bash.zh-CN.md">简体中文</a>
+  🌐 <a href="shell.md">English</a> · <a href="shell.zh-CN.md">简体中文</a>
 </p>
 
-# `bash`
+# `shell`
 
 [← Tool index](README.md) · [Shared architecture](../architecture.md)
 
@@ -15,8 +15,8 @@ Runs shell commands in a specified working directory and streams stdout/stderr.
 - Registration: [`src/bash-renderer-register.ts`](../../src/bash-renderer-register.ts)
 - Child process adaptation: [`src/bash-operations.ts`](../../src/bash-operations.ts)
 - Call/result rendering: [`src/bash-renderer-core.ts`](../../src/bash-renderer-core.ts)
-- Schema: [`src/schemas/bash.ts`](../../src/schemas/bash.ts)
-- Prompt: [`prompts/bash.md`](../../prompts/bash.md)
+- Schema: [`src/schemas/shell.ts`](../../src/schemas/shell.ts)
+- Prompt: [`prompts/shell.md`](../../prompts/shell.md)
 
 ## Parameters
 
@@ -30,13 +30,13 @@ Runs shell commands in a specified working directory and streams stdout/stderr.
 
 ```text
 Resolve workdir
-  -> Get cwd-scoped Bash tool
+  -> Get cwd-scoped `shell` tool
   -> Map timeout_seconds to upstream timeout
   -> getShellConfig
   -> Spawn shell
   -> stdout/stderr -> onData
   -> exit / timeout / abort
-  -> Bash renderer
+  -> `shell` renderer
 ```
 
 The registration layer reuses the Bash tool contract of `@earendil-works/pi-coding-agent` but injects the local `createGracefulBashOperations` to unify process-tree termination and inherited stdio handling.
@@ -60,13 +60,13 @@ The local operations follow the command transport selected by `getShellConfig`: 
 - Both stdout and stderr go into the same `onData` stream.
 - Both abort and timeout terminate the process tree.
 - Timeout first triggers terminate, which can be escalated to a forced kill by the common terminator.
-- After the child exits, the timer, AbortSignal listener, and stdio handles are cleaned up.
+- After the shell exits, the tool waits at most one second for remaining output. If a descendant still holds the pipes open, later output is discarded without closing the pipes or keeping Pi alive.
 
 The implementation relies on [`src/process-termination.ts`](../../src/process-termination.ts) and the internal `waitForChildProcess` helper.
 
 ## Permission
 
-Bash does not match by path; it first goes through [`src/bash-command-analyzer.ts`](../../src/bash-command-analyzer.ts).
+The `shell` tool does not match by path; it first goes through [`src/bash-command-analyzer.ts`](../../src/bash-command-analyzer.ts).
 
 The analyzer splits the command on the following top-level separators:
 
@@ -84,7 +84,7 @@ Dynamic command heads, command substitution, process substitution, control flow,
 
 ## Result and rendering
 
-The Bash renderer:
+The `shell` renderer:
 
 - The streaming status shows elapsed time.
 - The completed status shows total duration.

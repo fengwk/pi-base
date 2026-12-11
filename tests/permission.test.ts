@@ -1,3 +1,4 @@
+// Intent: permission rules and command authorization attach to the shell tool, not the host executable.
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { mkdir, readFile, readdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -186,7 +187,7 @@ describe("permission guard", () => {
         ...loaded,
         settings: {
           permission: {
-            bash: [
+            shell: [
               { pattern: "*", action: "ask" },
               { pattern: "GIT *", action: "allow" },
             ],
@@ -198,7 +199,7 @@ describe("permission guard", () => {
     });
     await expect(bashRegistry.emit("tool_call", {
       type: "tool_call",
-      toolName: "bash",
+      toolName: "shell",
       toolCallId: "case-sensitive-command",
       input: { command: "git status" },
     }, { cwd: root, hasUI: false })).resolves.toMatchObject({ block: true });
@@ -603,11 +604,12 @@ describe("permission guard", () => {
     expect(getText(blocked)).toContain("Permission denied by user for write");
   });
 
-  it("respects configured bash patterns and still asks for unmatched commands", async () => {
+  it("respects configured shell patterns and still asks for unmatched commands", async () => {
+    // Intent: configured shell rules allow matched commands and prompt for unmatched ones.
     const root = await createTempWorkspace();
     await writeProjectSettings(root, {
       permission: {
-        bash: {
+        shell: {
           "*": "ask",
           "git *": "allow",
         },
@@ -633,7 +635,7 @@ describe("permission guard", () => {
     });
     await registry.emit("session_start", { reason: "startup" }, { cwd: root });
 
-    const gitResult = await registry.getTool("bash").execute(
+    const gitResult = await registry.getTool("shell").execute(
       "1",
       { command: "git status --short", workdir: "." },
       undefined,
@@ -643,7 +645,7 @@ describe("permission guard", () => {
     expect(gitResult.isError).not.toBe(true);
     expect(prompts).toHaveLength(0);
 
-    const npmResult = await registry.getTool("bash").execute(
+    const npmResult = await registry.getTool("shell").execute(
       "2",
       { command: "npm test", workdir: "." },
       undefined,
@@ -652,14 +654,15 @@ describe("permission guard", () => {
     );
     expect(npmResult.isError).not.toBe(true);
     expect(prompts).toHaveLength(1);
-    expect(prompts[0]).toBe("Permission request: bash npm test in .");
+    expect(prompts[0]).toBe("Permission request: shell npm test in .");
   });
 
-  it("asks for composite bash commands even when early segments are allowlisted", async () => {
+  it("asks for composite shell commands even when early segments are allowlisted", async () => {
+    // Intent: an allowed shell segment cannot authorize a composite command containing later work.
     const root = await createTempWorkspace();
     await writeProjectSettings(root, {
       permission: {
-        bash: {
+        shell: {
           "*": "ask",
           "pwd *": "allow",
           "ls *": "allow",
@@ -686,7 +689,7 @@ describe("permission guard", () => {
     });
     await registry.emit("session_start", { reason: "startup" }, { cwd: root });
 
-    const result = await registry.getTool("bash").execute(
+    const result = await registry.getTool("shell").execute(
       "1",
       { command: "pwd && ls -ld . && touch a.py", workdir: "." },
       undefined,
@@ -700,10 +703,11 @@ describe("permission guard", () => {
     expect(prompts[0]).toContain("pwd && ls -ld . && touch a.py");
   });
   it("uses quote-aware bash segments for static surface permission matching", async () => {
+    // Intent: shell permission matching understands static quoted and escaped command segments.
     const root = await createTempWorkspace();
     await writeProjectSettings(root, {
       permission: {
-        bash: {
+        shell: {
           "*": "ask",
           "echo *": "allow",
           "grep *": "allow",
@@ -725,7 +729,7 @@ describe("permission guard", () => {
     });
     await registry.emit("session_start", { reason: "startup" }, { cwd: root });
 
-    const result = await registry.getTool("bash").execute(
+    const result = await registry.getTool("shell").execute(
       "1",
       { command: "echo 'a && b; c | d' && echo a\\;b | grep a", workdir: "." },
       undefined,
@@ -738,10 +742,11 @@ describe("permission guard", () => {
   });
 
   it("matches bash executable candidates after environment assignment prefixes", async () => {
+    // Intent: shell authorization recognizes an executable following environment assignments.
     const root = await createTempWorkspace();
     await writeProjectSettings(root, {
       permission: {
-        bash: {
+        shell: {
           "*": "ask",
           "npm *": "allow",
         },
@@ -762,7 +767,7 @@ describe("permission guard", () => {
     });
     await registry.emit("session_start", { reason: "startup" }, { cwd: root });
 
-    const result = await registry.getTool("bash").execute(
+    const result = await registry.getTool("shell").execute(
       "1",
       { command: "NODE_ENV=test DEBUG=pi-base npm test", workdir: "." },
       undefined,
@@ -773,11 +778,12 @@ describe("permission guard", () => {
     expect(result.isError).not.toBe(true);
     expect(prompts).toHaveLength(0);
   });
-  it("applies bash permission rules to commands after background separators", async () => {
+  it("applies shell permission rules to commands after background separators", async () => {
+    // Intent: commands after a background separator remain subject to shell permission rules.
     const root = await createTempWorkspace();
     await writeProjectSettings(root, {
       permission: {
-        bash: {
+        shell: {
           "*": "ask",
           "sleep *": "allow",
           "rm *": "deny",
@@ -792,7 +798,7 @@ describe("permission guard", () => {
     });
     await registry.emit("session_start", { reason: "startup" }, { cwd: root });
 
-    const result = await registry.getTool("bash").execute(
+    const result = await registry.getTool("shell").execute(
       "1",
       { command: "sleep 1 & rm -rf tmp", workdir: "." },
       undefined,
@@ -801,16 +807,17 @@ describe("permission guard", () => {
     );
 
     expect(result.isError).toBe(true);
-    expect(getText(result)).toContain("Permission denied for bash");
+    expect(getText(result)).toContain("Permission denied for shell");
   });
 
   it("applies command rules through static executable quoting, escaping, and paths", async () => {
+    // Intent: command authorization stays attached to shell invocations across quoting variants.
     // Intent: shell quote removal and executable paths are static; a deny rule for `rm *` must
     // still match them without requiring a full shell expansion engine.
     const root = await createTempWorkspace();
     await writeProjectSettings(root, {
       permission: {
-        bash: {
+        shell: {
           "*": "allow",
           "rm *": "deny",
         },
@@ -830,7 +837,7 @@ describe("permission guard", () => {
       ["escaped", "r\\m -rf tmp"],
       ["absolute", "/bin/rm -rf tmp"],
     ] as const) {
-      const result = await registry.getTool("bash").execute(
+      const result = await registry.getTool("shell").execute(
         toolCallId,
         { command, workdir: "." },
         undefined,
@@ -838,17 +845,18 @@ describe("permission guard", () => {
         { cwd: root },
       );
       expect(result.isError).toBe(true);
-      expect(getText(result)).toContain("Permission denied for bash");
+      expect(getText(result)).toContain("Permission denied for shell");
     }
   });
 
   it("asks for dynamic shell execution even when the visible wrapper is allowlisted", async () => {
+    // Intent: allowlisting the wrapper does not make dynamic shell command execution safe.
     // Intent: shell wrappers and command substitutions are unsupported lexical surfaces, so they
     // must ask unless an explicit rule denies the complete command string.
     const root = await createTempWorkspace();
     await writeProjectSettings(root, {
       permission: {
-        bash: {
+        shell: {
           "*": "ask",
           "rm *": "deny",
           "bash *": "allow",
@@ -872,7 +880,7 @@ describe("permission guard", () => {
     });
     await registry.emit("session_start", { reason: "startup" }, { cwd: root });
 
-    const wrapped = await registry.getTool("bash").execute(
+    const wrapped = await registry.getTool("shell").execute(
       "1",
       { command: "bash -c \"$REAL_BASH\"", workdir: "." },
       undefined,
@@ -881,7 +889,7 @@ describe("permission guard", () => {
     );
     expect(wrapped.isError).not.toBe(true);
 
-    const substitution = await registry.getTool("bash").execute(
+    const substitution = await registry.getTool("shell").execute(
       "2",
       { command: "echo \"$(rm -rf tmp)\"", workdir: "." },
       undefined,
@@ -891,7 +899,7 @@ describe("permission guard", () => {
     expect(substitution.isError).not.toBe(true);
     expect(prompts).toHaveLength(2);
 
-    const literal = await registry.getTool("bash").execute(
+    const literal = await registry.getTool("shell").execute(
       "3",
       { command: "echo '$(rm -rf tmp)'", workdir: "." },
       undefined,
@@ -901,7 +909,7 @@ describe("permission guard", () => {
     expect(literal.isError).not.toBe(true);
     expect(prompts).toHaveLength(2);
 
-    const denied = await registry.getTool("bash").execute(
+    const denied = await registry.getTool("shell").execute(
       "4",
       { command: "eval \"$NEXT_COMMAND\"", workdir: "." },
       undefined,
@@ -909,7 +917,7 @@ describe("permission guard", () => {
       { cwd: root },
     );
     expect(denied.isError).toBe(true);
-    expect(getText(denied)).toContain("Permission denied for bash");
+    expect(getText(denied)).toContain("Permission denied for shell");
     expect(prompts).toHaveLength(2);
   });
   it("asks for dynamic heredocs, substitutions, command heads, compounds, redirections, and launchers", async () => {
@@ -918,7 +926,7 @@ describe("permission guard", () => {
     const root = await createTempWorkspace();
     await writeProjectSettings(root, {
       permission: {
-        bash: {
+        shell: {
           "*": "ask",
           "rm *": "deny",
           "cat *": "allow",
@@ -945,7 +953,7 @@ describe("permission guard", () => {
     });
     await registry.emit("session_start", { reason: "startup" }, { cwd: root });
 
-    const literalHeredoc = await registry.getTool("bash").execute(
+    const literalHeredoc = await registry.getTool("shell").execute(
       "1",
       { command: "cat <<'EOF'\n$(rm -rf tmp)\nEOF", workdir: "." },
       undefined,
@@ -963,7 +971,7 @@ describe("permission guard", () => {
       ["6", "(rm -rf tmp)"],
       ["7", ">/dev/null rm -rf tmp"],
     ] as const) {
-      const result = await registry.getTool("bash").execute(
+      const result = await registry.getTool("shell").execute(
         toolCallId,
         { command, workdir: "." },
         undefined,
@@ -976,10 +984,11 @@ describe("permission guard", () => {
   });
 
   it("asks instead of guessing when bash surface syntax is malformed", async () => {
+    // Intent: malformed shell syntax prompts rather than bypassing command authorization.
     const root = await createTempWorkspace();
     await writeProjectSettings(root, {
       permission: {
-        bash: {
+        shell: {
           "*": "ask",
           "echo *": "allow",
         },
@@ -1000,7 +1009,7 @@ describe("permission guard", () => {
     });
     await registry.emit("session_start", { reason: "startup" }, { cwd: root });
 
-    const result = await registry.getTool("bash").execute(
+    const result = await registry.getTool("shell").execute(
       "1",
       { command: "echo 'unterminated", workdir: "." },
       undefined,
@@ -1009,7 +1018,7 @@ describe("permission guard", () => {
     );
 
     const deniedRoot = await createTempWorkspace();
-    await writeProjectSettings(deniedRoot, { permission: { bash: { "*": "deny" } } });
+    await writeProjectSettings(deniedRoot, { permission: { shell: { "*": "deny" } } });
     const deniedRegistry = createToolRegistry({ hasUI: true });
     deniedRegistry.setUI({ select: async () => "Yes" });
     piBaseExtension(deniedRegistry.pi as any);
@@ -1017,7 +1026,7 @@ describe("permission guard", () => {
       createBuiltInBashTool: () => ({ execute: async () => ({ content: [{ type: "text", text: "should not run" }] }) }),
     });
     await deniedRegistry.emit("session_start", { reason: "startup" }, { cwd: deniedRoot });
-    const denied = await deniedRegistry.getTool("bash").execute(
+    const denied = await deniedRegistry.getTool("shell").execute(
       "2",
       { command: "echo 'unterminated", workdir: "." },
       undefined,
@@ -1025,15 +1034,16 @@ describe("permission guard", () => {
       { cwd: deniedRoot },
     );
     expect(denied.isError).toBe(true);
-    expect(getText(denied)).toContain("Permission denied for bash");
+    expect(getText(denied)).toContain("Permission denied for shell");
     expect(result.isError).not.toBe(true);
     expect(prompts).toHaveLength(1);
     expect(prompts[0]).toContain("echo 'unterminated");
   });
 
   it("keeps permission summaries single-line and truncates the complete title", async () => {
+    // Intent: permission prompts for shell commands remain concise and bounded.
     const root = await createTempWorkspace();
-    await writeProjectSettings(root, { permission: { bash: "ask" } });
+    await writeProjectSettings(root, { permission: { shell: "ask" } });
 
     const prompts: string[] = [];
     const registry = createToolRegistry({ hasUI: true });
@@ -1061,7 +1071,7 @@ describe("permission guard", () => {
       "javac /tmp/TestDebug.java && java -cp /tmp TestDebug",
     ].join("\n");
 
-    const result = await registry.getTool("bash").execute(
+    const result = await registry.getTool("shell").execute(
       "1",
       { command: longCommand, workdir: "." },
       undefined,
@@ -1071,7 +1081,7 @@ describe("permission guard", () => {
 
     expect(result.isError).not.toBe(true);
     expect(prompts).toHaveLength(1);
-    expect(prompts[0]).toContain("Permission request: bash");
+    expect(prompts[0]).toContain("Permission request: shell");
     expect(prompts[0]).toContain("TestDebug");
     expect(prompts[0]).toContain("...");
     expect(prompts[0]).not.toContain("\n");

@@ -1,3 +1,4 @@
+// Intent: current subagent activity summaries display the public shell tool name.
 import { visibleWidth } from "@earendil-works/pi-tui";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import piBaseExtension from "../index.js";
@@ -37,7 +38,7 @@ describe("renderSubagentWidget", () => {
     // concurrent sibling branches remain unambiguous.
     const lines = renderSubagentWidget([
       node({ sessionId: "a", parentSessionId: "root", agentType: "planner", depth: 2, turns: 3, toolCount: 4, lastActivity: "✓ read src/a.ts", startedAt: 10 }),
-      node({ sessionId: "b", parentSessionId: "root", agentType: "builder", depth: 2, turns: 2, lastActivity: "→ bash npm test", startedAt: 20 }),
+      node({ sessionId: "b", parentSessionId: "root", agentType: "builder", depth: 2, turns: 2, lastActivity: "→ shell npm test", startedAt: 20 }),
       node({ sessionId: "b1", parentSessionId: "b", agentType: "builder-child", depth: 3, turns: 1, startedAt: 25 }),
       node({ sessionId: "a1", parentSessionId: "a", agentType: "planner-child", depth: 3, turns: 5, toolCount: 1, startedAt: 30 }),
       node({ sessionId: "c", agentType: "ignored", status: "done", startedAt: 5 }),
@@ -46,7 +47,7 @@ describe("renderSubagentWidget", () => {
       "⟳ subagents running (4)",
       "├─ planner - turns: 3 · tool calls: 4 · ✓ read src/a.ts",
       "│  └─ planner-child - turns: 5 · tool calls: 1",
-      "└─ builder - turns: 2 · tool calls: 0 · → bash npm test",
+      "└─ builder - turns: 2 · tool calls: 0 · → shell npm test",
       "   └─ builder-child - turns: 1 · tool calls: 0",
     ]);
   });

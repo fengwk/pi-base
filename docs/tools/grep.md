@@ -57,7 +57,7 @@ Plain mode always uses:
 --hidden
 ```
 
-Both plain and multiline searches ignore ripgrep configuration (`RIPGREP_CONFIG_PATH`), so ambient options cannot change the tool's regex, literal, case, or glob behavior. Use `bash` for searches that intentionally rely on a custom ripgrep configuration.
+Both plain and multiline searches ignore ripgrep configuration (`RIPGREP_CONFIG_PATH`), so ambient options cannot change the tool's regex, literal, case, or glob behavior. Use the `shell` tool for searches that intentionally rely on a custom ripgrep configuration.
 
 Additional flags per parameter:
 

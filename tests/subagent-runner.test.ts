@@ -1,3 +1,4 @@
+// Intent: task event accounting recognizes the renamed public shell tool without changing command payloads.
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   collectFromMessages,
@@ -684,7 +685,7 @@ describe("runSubagent", () => {
     const child: SubagentSession = {
       sessionId: "child-tool-idle",
       prompt: async () => {
-        listener?.({ type: "tool_execution_start", toolCallId: "call-bash", toolName: "bash", args: { command: "sleep 999" } });
+        listener?.({ type: "tool_execution_start", toolCallId: "call-shell", toolName: "shell", args: { command: "sleep 999" } });
         await new Promise<void>((_resolve, reject) => {
           rejectPrompt = reject;
         });
@@ -707,7 +708,7 @@ describe("runSubagent", () => {
       await vi.advanceTimersByTimeAsync(200);
       expect(child.abort).toHaveBeenCalledTimes(0);
 
-      listener?.({ type: "tool_execution_end", toolCallId: "call-bash", toolName: "bash", isError: false, result: { content: [{ type: "text", text: "done" }] } });
+      listener?.({ type: "tool_execution_end", toolCallId: "call-shell", toolName: "shell", isError: false, result: { content: [{ type: "text", text: "done" }] } });
       await vi.advanceTimersByTimeAsync(60);
       const result = await resultPromise;
       expect(child.abort).toHaveBeenCalledTimes(1);
