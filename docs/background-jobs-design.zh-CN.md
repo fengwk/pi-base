@@ -469,7 +469,7 @@ interface Job {
 **停止命令 job**
 
 1. 向进程组发送 SIGTERM，3 秒后发送 SIGKILL（`src/process-termination.ts`）。
-2. 进程组确认退出后，job 结束。
+2. 进程组确认退出后，job 结束。确认最多等待 5 秒：SIGKILL 之后仍未消失的只会是尚未被回收的僵尸进程（例如容器中没有回收进程的 init），不能让停止一直挂起。
 
 **停止子代理 job**
 
@@ -1034,7 +1034,7 @@ job 树显示在编辑器上方，取代现有的子代理组件（`src/subagent
 ┌ jb_…8d9e0f · shell · running 4m12s ───────────────┐
 │ $ npm run e2e -- --project=chromium               │
 │ workdir  ~/proj/app/packages/web                  │
-│ timeout  stops at 30m                             │
+│ timeout  stops at 14:32:10                        │
 │ log      /tmp/pi-base-jobs/…/jb_…8d9e0f.log       │
 │ ─ output (live) ───────────────────────────────── │
 │ ✓ auth.spec.ts (12)                               │
