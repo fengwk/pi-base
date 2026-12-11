@@ -85,16 +85,24 @@ describe("tool prompt loading", () => {
   });
 
   it("keeps edit and task parameter guidance in their schemas", () => {
-    // Intent: removing duplicated Parameters sections must not remove constraints needed to call the tools correctly.
+    // Intent: schema descriptions must match the current edit and async task contracts.
     const replacement = editSchema.properties.edits.items;
     expect(descriptionOf(replacement.properties.old_string)).toContain("non-empty");
     expect(descriptionOf(replacement.properties.old_string)).toContain("exactly once");
     expect(descriptionOf(replacement.properties.new_string)).toContain("may be empty");
 
-    expect(descriptionOf(taskSchema.properties.subagent_type)).toContain("<available_subagents>");
-    expect(descriptionOf(taskSchema.properties.prompt)).toContain("self-contained");
-    expect(descriptionOf(taskSchema.properties.max_turns)).toContain("current workspace's configured default");
-    expect(descriptionOf(taskSchema.properties.session_id)).toContain("<task id=");
+    expect(descriptionOf(taskSchema.properties.subagent_type)).toBe(
+      "A type from <available_subagents>. Required for a new subagent; with session_id, omit it to keep the current type.",
+    );
+    expect(descriptionOf(taskSchema.properties.prompt)).toBe(
+      "Instructions for a new subagent, or the new prompt for the subagent given by session_id.",
+    );
+    expect(descriptionOf(taskSchema.properties.max_turns)).toBe(
+      "Turn budget for this work; omit to use the configured default. When it is reached, the subagent wraps up and reports its progress. A steer restarts the count.",
+    );
+    expect(descriptionOf(taskSchema.properties.session_id)).toBe(
+      "Session ID (se_…) of an existing subagent, from the reply that dispatched it or from its <subagent_result>.",
+    );
   });
 
   it("explains snapshot edits and ordering without introducing another calling convention", () => {

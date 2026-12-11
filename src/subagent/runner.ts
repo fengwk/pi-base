@@ -22,19 +22,24 @@ import {
   type ExtensionContext,
   type ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
-import { AGENT_STATE_ENTRY, type AgentRuntimeConfig } from "../agent-support.js";
+import { AGENT_STATE_ENTRY, switchSubagentAgent, type AgentRuntimeConfig } from "../agent-support.js";
 import type { ContextFilePolicy } from "../pi-session.js";
 import { reportRuntimeWarning } from "../runtime-diagnostics.js";
 import { escapeXml } from "../xml.js";
 import { PI_BASE_MODULE_INSTANCE_MARKER, TASK_TOOL_NAME } from "./constants.js";
 import { DEPTH_ENTRY, ROOT_SESSION_ENTRY, readRootSessionId, rootSessionEntryData } from "./depth.js";
-import { subagentRegistry, type SubagentStatus } from "./registry.js";
+import { finishJob, startJob, stopOwnedJobs } from "../jobs/control.js";
+import { newJobId, sessionRef } from "../jobs/ids.js";
+import { JOB_STEER_MESSAGE } from "../jobs/records.js";
+import { jobTable, type SubagentJob } from "../jobs/registry.js";
+import { SteerQueue, STEER_CANCELLED, STEER_FAILED, steerText } from "./steer.js";
 
 export { PI_BASE_MODULE_INSTANCE_MARKER } from "./constants.js";
 export const PI_BASE_MODULE_INSTANCE_TOKEN = Object.freeze({});
 
 export interface RunResult {
   sessionId: string;
+  block?: string;
   state: "completed" | "error" | "cancelled";
   report?: string;
   /** Bounded text from an interrupted terminal response that did not contain tool calls. */
@@ -89,7 +94,10 @@ export interface SubagentViewSource {
 
 export interface SubagentSession {
   sessionId: string;
-  prompt: (text: string) => Promise<void>;
+  agentType?: string;
+  prompt: (text: string, onEntered: () => void, canEnter?: () => boolean) => Promise<void>;
+  setStepEnd?: (shouldEnd: () => boolean) => void;
+  switchAgent?: (agentType: string) => Promise<void>;
   /** Read the final report (last assistant text) and tool-use count after a prompt resolves. */
   collect: () => { report?: string; toolCount: number };
   /** Subscribe to child-session events for best-effort progress reporting. */
@@ -105,7 +113,7 @@ export interface SubagentSession {
 
 export interface SubagentSessionFactory {
   spawn: (params: { ctx: ExtensionContext; agentType: string; childDepth: number }) => Promise<SubagentSession>;
-  resume: (params: { ctx: ExtensionContext; sessionId: string; agentType: string; childDepth: number }) => Promise<SubagentSession>;
+  resume: (params: { ctx: ExtensionContext; sessionId: string; agentType?: string; childDepth: number; validateAgent?: (type: string) => void }) => Promise<SubagentSession>;
 }
 
 export interface SubagentProgressUpdate {
@@ -116,7 +124,9 @@ export interface SubagentProgressUpdate {
 }
 
 export interface RunSubagentArgs {
-  agentType: string;
+  agentType?: string;
+  onStarted?: (job: SubagentJob) => void;
+  validateAgent?: (type: string) => void;
   prompt: string;
   sessionId?: string;
   childDepth: number;
@@ -144,6 +154,7 @@ function formatDurationMs(value: number): string {
 }
 
 const liveHandles = new Map<string, SubagentSession>();
+const closingSessions = new Map<string, Promise<void>>();
 
 export function getLiveSubagentView(sessionId: string): SubagentViewSource | undefined {
   return liveHandles.get(sessionId)?.view;
@@ -286,39 +297,8 @@ export function getPersistedSubagentView(cwd: string, query: string): PersistedS
   };
 }
 
-function subtreeSessionIds(rootSessionId: string): string[] {
-  const nodes = subagentRegistry.all();
-  const childrenByParent = new Map<string, string[]>();
-  for (const node of nodes) {
-    const bucket = childrenByParent.get(node.parentSessionId);
-    if (bucket) bucket.push(node.sessionId);
-    else childrenByParent.set(node.parentSessionId, [node.sessionId]);
-  }
-  const ordered: string[] = [];
-  const queue = [rootSessionId];
-  const seen = new Set<string>();
-  while (queue.length > 0) {
-    const current = queue.shift()!;
-    if (seen.has(current)) continue;
-    seen.add(current);
-    ordered.push(current);
-    const children = childrenByParent.get(current) ?? [];
-    queue.push(...children);
-  }
-  return ordered;
-}
-
-async function abortSubagentTree(rootSessionId: string): Promise<void> {
-  const ids = subtreeSessionIds(rootSessionId);
-  await Promise.allSettled(ids.map(async (sessionId) => {
-    const handle = liveHandles.get(sessionId);
-    if (!handle) return;
-    await handle.abort();
-  }));
-}
-
 function cancelledByUserMessage(sessionId: string): string {
-  return `Cancelled by user. Session preserved as \`${sessionId}\`; resume later with \`session_id: "${sessionId}"\`.`;
+  return `Cancelled by user. Session preserved as \`${sessionRef(sessionId)}\`; resume later with \`session_id: "${sessionRef(sessionId)}"\`.`;
 }
 
 function waitForSubagentSession(promise: Promise<SubagentSession>, signal: AbortSignal | undefined): Promise<SubagentSession> {
@@ -353,10 +333,8 @@ function disposeLateSubagentSession(promise: Promise<SubagentSession>): void {
 }
 
 /**
- * Orchestrate one foreground delegation: spawn (or resume) a subagent session, track it in the
- * registry, await completion, and collect the report. Cancellation of the parent turn (signal)
- * fans out to the whole live subagent subtree rooted at this child. Returns the child session id
- * whenever one was created or provided so the caller can resume or inspect it after failure.
+ * Run a subagent to its first idle. Background callers use onStarted to return once the prompt
+ * enters the conversation, without waiting for disposal or the final receipt.
  */
 export async function runSubagent(
   ctx: ExtensionContext,
@@ -379,9 +357,14 @@ export async function runSubagent(
   let handle: SubagentSession;
   let sessionPromise: Promise<SubagentSession> | undefined;
   try {
+    const closing = args.sessionId && closingSessions.get(args.sessionId);
+    if (closing) {
+      await closing;
+      if (args.signal?.aborted) throw new Error("Operation aborted");
+    }
     sessionPromise = args.sessionId
-      ? Promise.resolve(factory.resume({ ctx, sessionId: args.sessionId, agentType: args.agentType, childDepth: args.childDepth }))
-      : Promise.resolve(factory.spawn({ ctx, agentType: args.agentType, childDepth: args.childDepth }));
+      ? Promise.resolve(factory.resume({ ctx, sessionId: args.sessionId, agentType: args.agentType, childDepth: args.childDepth, ...(args.validateAgent ? { validateAgent: args.validateAgent } : {}) }))
+      : Promise.resolve(factory.spawn({ ctx, agentType: args.agentType!, childDepth: args.childDepth }));
     handle = await waitForSubagentSession(sessionPromise, args.signal);
   } catch (error) {
     if (args.signal?.aborted) {
@@ -398,23 +381,41 @@ export async function runSubagent(
     return { sessionId: args.sessionId ?? "", state: "error", error: describeError(error) };
   }
 
-  subagentRegistry.upsert({
-    sessionId: handle.sessionId,
-    parentSessionId,
-    rootSessionId,
-    agentType: args.agentType,
-    depth: args.childDepth,
-    status: "running",
-    turns: 0,
-    toolCount: 0,
-    startedAt: Date.now(),
-  });
+  const job: SubagentJob | undefined = args.onStarted && {
+    id: newJobId(), kind: "subagent", ownerSessionId: parentSessionId, rootSessionId,
+    sessionId: handle.sessionId, agentType: handle.agentType ?? args.agentType!,
+    state: "running", turns: 0, toolCount: 0, startedAt: Date.now(), summary: args.prompt.split(/\r?\n/, 1)[0]!,
+  };
   liveHandles.set(handle.sessionId, handle);
-  try {
-    args.onRegistered?.(handle.sessionId);
-  } catch {
-    // Reservation/notification hooks are best-effort and must not fail the task.
-  }
+  let started = false;
+  let stopRequested = false;
+  let completion!: Promise<RunResult>;
+  let beginStop!: () => void;
+  const stoppingOwnWork = new Promise<void>((resolve) => { beginStop = resolve; });
+  let queue: SteerQueue | undefined;
+  let maxTurns = args.maxTurns;
+  let budgetStart = 0;
+  const startedPrompt = () => {
+    if (started || args.signal?.aborted) return;
+    started = true;
+    if (job) {
+      queue = new SteerQueue(job, (limit) => { maxTurns = limit; budgetStart = assistantTurns; }, () => !terminalAssistant && !idleTimedOut);
+      handle.setStepEnd?.(queue.switchPending);
+      startJob(job, {
+        async stop(reason) {
+          stopRequested = true;
+          queue!.stop(reason);
+          clearIdleTimer();
+          try { await handle.abort(); } catch { /* Collect and dispose even when abort rejects. */ }
+          beginStop();
+          const result = await completion;
+          return formatRunResult({ ...result, state: "cancelled", partialReport: result.partialReport || result.report }, args.prompt, job, queue!.delivered);
+        },
+      });
+      args.onStarted!(job);
+    }
+    try { args.onRegistered?.(handle.sessionId); } catch { /* Best-effort notification. */ }
+  };
 
   let idleTimedOut = false;
   let assistantTurns = 0;
@@ -426,7 +427,7 @@ export async function runSubagent(
   const publishProgress = (update: SubagentProgressUpdate): void => {
     const lastActivity = update.kind !== "assistant" ? update.text.replace(/\s+/g, " ").trim() : "";
     if (update.turns || update.toolCalls || lastActivity) {
-      subagentRegistry.update(handle.sessionId, {
+      if (job) jobTable.updateSubagent(job.id, {
         turns: assistantTurns,
         toolCount: toolCalls,
         ...(lastActivity ? { lastActivity } : {}),
@@ -440,9 +441,10 @@ export async function runSubagent(
       idleTimer = undefined;
     }
   };
+  let waiting = jobTable.isWaiting(handle.sessionId);
   const resetIdleTimer = () => {
     clearIdleTimer();
-    if (activeToolCalls > 0) return;
+    if (waiting || activeToolCalls > 0 || stopRequested || cancellationRequested) return;
     if (args.idleTimeoutMs === undefined || args.idleTimeoutMs < 1) return;
     idleTimer = setTimeout(() => {
       idleTimedOut = true;
@@ -458,11 +460,18 @@ export async function runSubagent(
     }, args.idleTimeoutMs);
     idleTimer.unref?.();
   };
+  const unsubscribeWaiting = args.idleTimeoutMs ? jobTable.onChange(() => {
+    const now = jobTable.isWaiting(handle.sessionId);
+    if (waiting === now) return;
+    waiting = now;
+    resetIdleTimer();
+  }) : undefined;
   const maybeQueueFinishReminder = (assistantToolCalls: number) => {
     if (assistantToolCalls < 1) return;
     if (typeof handle.steer !== "function") return;
-    if (args.maxTurns === undefined || args.maxTurns < 1) return;
-    const turnsPastLimit = assistantTurns - args.maxTurns;
+    if (maxTurns === undefined || maxTurns < 1) return;
+    const budgetTurns = assistantTurns - budgetStart;
+    const turnsPastLimit = budgetTurns - maxTurns;
     if (turnsPastLimit < 0 || turnsPastLimit % MAX_TURNS_REMINDER_INTERVAL !== 0) return;
     if (lastFinishReminderTurn === assistantTurns) return;
     lastFinishReminderTurn = assistantTurns;
@@ -470,12 +479,12 @@ export async function runSubagent(
     publishProgress({
       kind: "status",
       text: repeated
-        ? `turn limit still exceeded (${assistantTurns}/${args.maxTurns}); asking subagent for an updated phase report`
-        : `turn limit reached (${assistantTurns}/${args.maxTurns}); asking subagent for a phase report`,
+        ? `turn limit still exceeded (${budgetTurns}/${maxTurns}); asking subagent for an updated phase report`
+        : `turn limit reached (${budgetTurns}/${maxTurns}); asking subagent for a phase report`,
     });
     try {
       const repeatContext = repeated
-        ? `\n\nThis is a repeated reminder. You are ${turnsPastLimit} successful assistant turns past the limit (${assistantTurns}/${args.maxTurns}). Return an updated phase report now.`
+        ? `\n\nThis is a repeated reminder. You are ${turnsPastLimit} successful assistant turns past the limit (${budgetTurns}/${maxTurns}). Return an updated phase report now.`
         : "";
       void Promise.resolve(handle.steer(`${MAX_TURNS_FINISH_PROMPT}${repeatContext}`)).catch(() => undefined);
     } catch {
@@ -485,6 +494,7 @@ export async function runSubagent(
 
   publishProgress({ kind: "status", text: `started ${args.agentType} session ${handle.sessionId}` });
   const activeToolArgs = new Map<string, string>();
+  let lastReport: string | undefined;
   let terminalAssistant: {
     stopReason: "error" | "aborted" | "length";
     errorMessage?: string;
@@ -500,6 +510,7 @@ export async function runSubagent(
       && message.stopReason !== "length"
     ) {
       terminalAssistant = undefined;
+      if (toolCallCountFromContent(message.content) === 0) lastReport = rawTextFromContent(message.content) || lastReport;
       return;
     }
     const errorMessage = typeof message.errorMessage === "string" ? message.errorMessage.trim() : "";
@@ -513,6 +524,10 @@ export async function runSubagent(
     };
   };
   const unsubscribeProgress = handle.subscribe?.((event) => {
+    if (queue && isRecord(event)) {
+      const entry = event.type === "entry_appended" ? event.entry : event.type === "message_end" ? event.message : undefined;
+      if (isRecord(entry) && entry.customType === JOB_STEER_MESSAGE) queue.acknowledge(entry.details);
+    }
     recordTerminalAssistant(event);
     if (isToolExecutionStartEvent(event)) activeToolCalls += 1;
     else if (isToolExecutionEndEvent(event)) activeToolCalls = Math.max(0, activeToolCalls - 1);
@@ -529,94 +544,121 @@ export async function runSubagent(
     cancellationRequested = true;
     clearIdleTimer();
     publishProgress({ kind: "status", text: "cancel requested by user; aborting active subagent tree" });
-    void abortSubagentTree(handle.sessionId);
+    void stopOwnedJobs(handle.sessionId, "owner_stopped").finally(() => handle.abort()).catch(() => undefined);
   };
   const onAbort = () => {
-    requestCancellation();
+    if (!started || !job) requestCancellation();
   };
   args.signal?.addEventListener("abort", onAbort, { once: true });
-  try {
-    if (args.signal?.aborted) {
-      requestCancellation();
-      const failure = cancelledByUserMessage(handle.sessionId);
-      publishProgress({ kind: "status", text: "cancelled" });
-      finish(handle.sessionId, "cancelled", safeToolCount(handle));
-      return {
-        sessionId: handle.sessionId,
-        state: "cancelled",
-        error: failure,
-      };
+  const complete = async (result: RunResult): Promise<RunResult> => {
+    if (job?.state === "stopping") await stoppingOwnWork;
+    queue?.close(result.state === "error" ? STEER_FAILED : STEER_CANCELLED);
+    const receipt = formatRunResult(result, args.prompt, job, queue?.delivered);
+    // End the job before yielding: a later call is a resume, not a steer into a closed queue.
+    // The resumed session cannot bind until the old instance has finished shutting down.
+    const closing = Promise.resolve().then(async () => {
+      try { await handle.dispose(); } catch { /* Cleanup is best effort. */ }
+      liveHandles.delete(handle.sessionId);
+      closingSessions.delete(handle.sessionId);
+    });
+    closingSessions.set(handle.sessionId, closing);
+    if (job && started) finishJob(job.id, result.state === "completed" ? "completed" : "failed", receipt);
+    await closing;
+    return { ...result, block: receipt };
+  };
+  const run = async (): Promise<RunResult> => {
+    try {
+      if (args.signal?.aborted) {
+        requestCancellation();
+        const failure = cancelledByUserMessage(handle.sessionId);
+        publishProgress({ kind: "status", text: "cancelled" });
+        return complete({ sessionId: handle.sessionId, state: "cancelled", error: failure });
+      }
+      resetIdleTimer();
+      await handle.prompt(args.prompt, startedPrompt, () => !args.signal?.aborted && !idleTimedOut);
+      if (!started && job && !args.signal?.aborted) throw new Error("Subagent prompt did not enter the conversation.");
+      while (queue && job?.state === "running" && !idleTimedOut && !terminalAssistant) {
+        const steer = queue.peek();
+        if (!steer) break;
+        const previousType = job.agentType;
+        const switchedTo = steer.agentType && steer.agentType !== previousType ? steer.agentType : undefined;
+        const canEnter = () => queue!.peek() === steer && job.state === "running" && !idleTimedOut;
+        if (switchedTo) {
+          if (!handle.switchAgent) throw new Error("Subagent does not support switching agents.");
+          await handle.switchAgent(switchedTo);
+          jobTable.updateSubagent(job.id, { agentType: switchedTo });
+          if (!canEnter()) {
+            if (job.state === "running") {
+              await handle.switchAgent(previousType);
+              jobTable.updateSubagent(job.id, { agentType: previousType });
+            }
+            continue;
+          }
+        }
+        let entered = false;
+        await handle.prompt(steerText(steer.prompt), () => {
+          entered = true;
+          if (canEnter()) queue!.accept(steer, switchedTo);
+        }, canEnter);
+        if (!entered && job.state === "running") {
+          if (canEnter()) throw new Error("Steer prompt did not enter the conversation.");
+          if (switchedTo && handle.switchAgent) {
+            await handle.switchAgent(previousType);
+            jobTable.updateSubagent(job.id, { agentType: previousType });
+          }
+        }
+      }
+      clearIdleTimer();
+      if (stopRequested || job?.state === "stopping" || (!job || !started) && args.signal?.aborted) {
+        const failure = cancelledByUserMessage(handle.sessionId);
+        publishProgress({ kind: "status", text: "cancelled" });
+        return complete({ sessionId: handle.sessionId, state: "cancelled", error: failure,
+          ...(terminalAssistant?.partialReport || lastReport ? { partialReport: terminalAssistant?.partialReport ?? lastReport } : {}) });
+      }
+      if (idleTimedOut) throw new Error("idle timeout watchdog triggered");
+      if (terminalAssistant?.stopReason === "error" || terminalAssistant?.stopReason === "length") {
+        const failure = terminalAssistant.errorMessage || (
+          terminalAssistant.stopReason === "length"
+            ? "Subagent assistant response was truncated before completion."
+            : "Subagent assistant message terminated with error."
+        );
+        publishProgress({ kind: "status", text: `error: ${failure}` });
+        return complete({ sessionId: handle.sessionId, state: "error", error: failure,
+          ...(terminalAssistant.partialReport ? { partialReport: terminalAssistant.partialReport } : {}) });
+      }
+      if (terminalAssistant?.stopReason === "aborted") {
+        const failure = terminalAssistant.errorMessage || 'Subagent assistant message ended with stopReason "aborted".';
+        publishProgress({ kind: "status", text: "cancelled" });
+        return complete({ sessionId: handle.sessionId, state: "cancelled", error: failure,
+          ...(terminalAssistant.partialReport ? { partialReport: terminalAssistant.partialReport } : {}) });
+      }
+      const { report, toolCount } = handle.collect();
+      publishProgress({ kind: "status", text: "completed" });
+      if (job) jobTable.updateSubagent(job.id, { toolCount: Math.max(toolCalls, toolCount) });
+      return complete({ sessionId: handle.sessionId, state: "completed", report });
+    } catch (error) {
+      clearIdleTimer();
+      const cancelled = stopRequested || job?.state === "stopping" || ((!job || !started) && !!args.signal?.aborted);
+      const failure = idleTimedOut
+        ? `idle timeout after ${formatDurationMs(args.idleTimeoutMs ?? 0)} without assistant/session progress`
+        : cancelled
+          ? cancelledByUserMessage(handle.sessionId)
+          : describeError(error);
+      if (!idleTimedOut) {
+        publishProgress({ kind: "status", text: cancelled ? "cancelled" : `error: ${failure}` });
+      }
+      const partialReport = terminalAssistant?.partialReport ?? (cancelled ? lastReport : undefined);
+      return complete({ sessionId: handle.sessionId, state: cancelled ? "cancelled" : "error", error: failure,
+        ...(partialReport ? { partialReport } : {}) });
+    } finally {
+      clearIdleTimer();
+      args.signal?.removeEventListener("abort", onAbort);
+      unsubscribeProgress?.();
+      unsubscribeWaiting?.();
     }
-    resetIdleTimer();
-    await handle.prompt(args.prompt);
-    clearIdleTimer();
-    if (args.signal?.aborted) {
-      const failure = cancelledByUserMessage(handle.sessionId);
-      publishProgress({ kind: "status", text: "cancelled" });
-      finish(handle.sessionId, "cancelled", safeToolCount(handle));
-      return {
-        sessionId: handle.sessionId,
-        state: "cancelled",
-        error: failure,
-        ...(terminalAssistant?.partialReport ? { partialReport: terminalAssistant.partialReport } : {}),
-      };
-    }
-    if (idleTimedOut) throw new Error("idle timeout watchdog triggered");
-    if (terminalAssistant?.stopReason === "error" || terminalAssistant?.stopReason === "length") {
-      const failure = terminalAssistant.errorMessage || (
-        terminalAssistant.stopReason === "length"
-          ? "Subagent assistant response was truncated before completion."
-          : "Subagent assistant message terminated with error."
-      );
-      publishProgress({ kind: "status", text: `error: ${failure}` });
-      finish(handle.sessionId, "error", safeToolCount(handle));
-      return {
-        sessionId: handle.sessionId,
-        state: "error",
-        error: failure,
-        ...(terminalAssistant.partialReport ? { partialReport: terminalAssistant.partialReport } : {}),
-      };
-    }
-    if (terminalAssistant?.stopReason === "aborted") {
-      const failure = terminalAssistant.errorMessage || 'Subagent assistant message ended with stopReason "aborted".';
-      publishProgress({ kind: "status", text: "cancelled" });
-      finish(handle.sessionId, "cancelled", safeToolCount(handle));
-      return {
-        sessionId: handle.sessionId,
-        state: "cancelled",
-        error: failure,
-        ...(terminalAssistant.partialReport ? { partialReport: terminalAssistant.partialReport } : {}),
-      };
-    }
-    const { report, toolCount } = handle.collect();
-    publishProgress({ kind: "status", text: "completed" });
-    finish(handle.sessionId, "done", toolCount);
-    return { sessionId: handle.sessionId, state: "completed", report };
-  } catch (error) {
-    clearIdleTimer();
-    const cancelled = args.signal?.aborted ?? false;
-    const failure = idleTimedOut
-      ? `idle timeout after ${formatDurationMs(args.idleTimeoutMs ?? 0)} without assistant/session progress`
-      : cancelled
-        ? cancelledByUserMessage(handle.sessionId)
-        : describeError(error);
-    if (!idleTimedOut) {
-      publishProgress({ kind: "status", text: cancelled ? "cancelled" : `error: ${failure}` });
-    }
-    finish(handle.sessionId, cancelled ? "cancelled" : "error", safeToolCount(handle));
-    return {
-      sessionId: handle.sessionId,
-      state: cancelled ? "cancelled" : "error",
-      error: failure,
-      ...(terminalAssistant?.partialReport ? { partialReport: terminalAssistant.partialReport } : {}),
-    };
-  } finally {
-    clearIdleTimer();
-    args.signal?.removeEventListener("abort", onAbort);
-    unsubscribeProgress?.();
-    liveHandles.delete(handle.sessionId);
-    await Promise.resolve(handle.dispose()).catch(() => undefined);
-  }
+  };
+  completion = run();
+  return completion;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -730,18 +772,6 @@ function formatProgressEvent(event: unknown, activeToolArgs: Map<string, string>
   return undefined;
 }
 
-function finish(sessionId: string, status: SubagentStatus, toolCount: number): void {
-  subagentRegistry.update(sessionId, { status, toolCount, endedAt: Date.now() });
-}
-
-function safeToolCount(handle: SubagentSession): number {
-  try {
-    return handle.collect().toolCount;
-  } catch {
-    return 0;
-  }
-}
-
 function describeError(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
@@ -754,19 +784,21 @@ function boundedPartialReport(report: string): string {
 }
 
 /** Format the tool result the delegating agent sees (report/error + session id for resume). */
-export function formatRunResult(result: RunResult): string {
-  const id = escapeXml(result.sessionId);
-  if (result.state === "completed") {
-    const report = escapeXml(result.report ?? "(no textual report produced)");
-    return `<task id="${id}" state="completed">\n<task_result>\n${report}\n</task_result>\n</task>`;
+export function formatRunResult(result: RunResult, prompt = "", job?: SubagentJob, steers: string[] = []): string {
+  const state = result.state === "error" ? "failed" : result.state;
+  const block = (tag: string, text: string) => `<${tag}>\n${escapeXml(text)}\n</${tag}>`;
+  const id = result.sessionId ? sessionRef(result.sessionId) : "";
+  const lines = [`<subagent_result${job ? ` job_id="${escapeXml(job.id)}"` : ""} session_id="${escapeXml(id)}" state="${state}">`,
+    block("task", prompt), ...steers.map((text) => block("steer", text))];
+  if (state === "completed") lines.push(block("result", result.report ?? "(no textual report produced)"));
+  else {
+    if (result.error || state === "failed") lines.push(block("error", result.error ?? state));
+    if (result.partialReport) lines.push(block("partial_result", boundedPartialReport(result.partialReport)));
   }
-  const state = escapeXml(result.state);
-  const error = escapeXml(result.error ?? result.state);
-  const partialReport = result.partialReport ? boundedPartialReport(result.partialReport) : "";
-  const partialBlock = partialReport
-    ? `\n<task_partial_result>\n${escapeXml(partialReport)}\n</task_partial_result>`
-    : "";
-  return `<task id="${id}" state="${state}">\n<task_error>${error}</task_error>${partialBlock}\n</task>`;
+  const detached = job && jobTable.detachedVisibleTo(job.sessionId).filter((proc) => proc.startedAt >= job.startedAt);
+  if (detached?.length) lines.push(block("detached", detached.map((proc) =>
+    `- ${proc.id} PID ${proc.pid}: \`${proc.command}\`. Output: ${proc.outputPath}`).join("\n")));
+  return [...lines, "</subagent_result>"].join("\n");
 }
 
 // ---------------------------------------------------------------------------
@@ -1027,6 +1059,7 @@ export function createRealSubagentFactory(options: RealSubagentFactoryOptions = 
   const build = async (
     sm: SessionManager,
     sessionId: string,
+    agentType: string,
     ctx: ExtensionContext,
     runtime: ResolvedAgentRuntime,
     contextFilePolicy: ContextFilePolicy | undefined,
@@ -1086,9 +1119,45 @@ export function createRealSubagentFactory(options: RealSubagentFactoryOptions = 
       await dispose().catch(() => undefined);
       throw error;
     }
+    let shouldEnd: (() => boolean) | undefined;
+    const finishTurn = session.agent.finishTurn;
+    session.agent.finishTurn = async (input, signal) => {
+      const end = shouldEnd?.();
+      const decision = await finishTurn?.call(session.agent, input, signal);
+      return end || shouldEnd?.() ? { action: "end" } : decision || undefined;
+    };
     return {
       sessionId,
-      prompt: (text: string) => session.prompt(text),
+      agentType,
+      setStepEnd: (check) => { shouldEnd = check; },
+      switchAgent: (type) => switchSubagentAgent(sessionId, type),
+      async prompt(text, onEntered, canEnter) {
+        // Pi prepares prompts asynchronously (model/auth, compaction, extension hooks). Check
+        // withdrawal again at the actual handoff to the agent, not just before preflight.
+        const agent = session.agent;
+        const prompt = agent.prompt;
+        const withdrawn = new Error("Subagent prompt withdrawn before entering the conversation.");
+        const guardedPrompt: typeof prompt = (...args) => {
+          agent.prompt = prompt;
+          if (canEnter && !canEnter()) throw withdrawn;
+          return prompt.apply(agent, args);
+        };
+        if (canEnter) agent.prompt = guardedPrompt;
+        const unsubscribe = session.subscribe((event) => {
+          if (event.type === "message_end" && event.message.role === "user") {
+            unsubscribe();
+            onEntered?.();
+          }
+        });
+        try {
+          await session.prompt(text, { expandPromptTemplates: false });
+        } catch (error) {
+          if (error !== withdrawn) throw error;
+        } finally {
+          if (agent.prompt === guardedPrompt) agent.prompt = prompt;
+          unsubscribe();
+        }
+      },
       collect: () => collectFromMessages(session.messages as unknown as RuntimeMessage[]),
       subscribe: (listener: (event: unknown) => void) => liveView.source.subscribe(listener),
       view: liveView.source,
@@ -1103,21 +1172,27 @@ export function createRealSubagentFactory(options: RealSubagentFactoryOptions = 
       const runtime = resolveAgentRuntime(ctx, agentType, options);
       const contextFilePolicy = options.getContextFilePolicy?.(ctx);
       const sm = SessionManager.create(ctx.cwd, subagentSessionDir(ctx.cwd));
-      return build(sm, sm.getSessionId(), ctx, runtime, contextFilePolicy, () => {
+      return build(sm, sm.getSessionId(), agentType, ctx, runtime, contextFilePolicy, () => {
         sm.appendCustomEntry(AGENT_STATE_ENTRY, { name: agentType });
         sm.appendCustomEntry(DEPTH_ENTRY, { depth: childDepth });
         const rootSessionId = readRootSessionId(ctx);
         if (rootSessionId) sm.appendCustomEntry(ROOT_SESSION_ENTRY, rootSessionEntryData(rootSessionId));
       });
     },
-    async resume({ ctx, sessionId, agentType, childDepth }) {
-      const runtime = resolveAgentRuntime(ctx, agentType, options);
+    async resume({ ctx, sessionId, agentType, childDepth, validateAgent }) {
       const contextFilePolicy = options.getContextFilePolicy?.(ctx);
       const path = findSubagentSessionPath(ctx.cwd, sessionId);
       if (!path) throw new Error(`subagent session "${sessionId}" not found`);
       const sm = SessionManager.open(path, dirname(path));
+      if (!agentType) {
+        const entry = sm.getBranch().slice().reverse().find((item) => item.type === "custom" && item.customType === AGENT_STATE_ENTRY);
+        if (entry?.type === "custom" && isRecord(entry.data) && typeof entry.data.name === "string") agentType = entry.data.name;
+        if (agentType) validateAgent?.(agentType);
+      }
+      if (!agentType) throw new Error(`subagent session "${sessionId}" has no recorded agent type`);
+      const runtime = resolveAgentRuntime(ctx, agentType, options);
       const hasExistingMessages = sm.buildSessionContext().messages.length > 0;
-      return build(sm, sm.getSessionId(), ctx, runtime, contextFilePolicy, () => {
+      return build(sm, sm.getSessionId(), agentType, ctx, runtime, contextFilePolicy, () => {
         // Last agent-state/depth/model/thinking entries win when resuming in a new delegation layer.
         sm.appendCustomEntry(AGENT_STATE_ENTRY, { name: agentType });
         sm.appendCustomEntry(DEPTH_ENTRY, { depth: childDepth });

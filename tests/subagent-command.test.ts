@@ -20,6 +20,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { AGENT_STATE_ENTRY } from "../src/agent-support.js";
 import { registerSubagentCommand } from "../src/subagent/command.js";
 import { subagentRegistry } from "../src/subagent/registry.js";
+import { jobTable, type SubagentJob } from "../src/jobs/registry.js";
 import {
   runSubagent,
   subagentSessionDir,
@@ -78,6 +79,21 @@ function captureCommand(): Command {
   } as never);
   if (!command) throw new Error("subagent command was not registered");
   return command;
+}
+
+// Intent: command tests provide their view-model record explicitly; runner jobs use the new job-table contract.
+function seedSubagentNode(job: SubagentJob, depth = 2): void {
+  subagentRegistry.upsert({
+    sessionId: job.sessionId,
+    parentSessionId: job.ownerSessionId,
+    rootSessionId: job.rootSessionId,
+    agentType: job.agentType,
+    depth,
+    status: "running",
+    turns: job.turns,
+    toolCount: job.toolCount,
+    startedAt: job.startedAt,
+  });
 }
 
 function createContext(
@@ -145,7 +161,10 @@ async function createPersistedSession(cwd: string, sessionId: string, userMessag
   session.appendThinkingLevelChange("max");
 }
 
-afterEach(() => subagentRegistry.clear());
+afterEach(() => {
+  subagentRegistry.clear();
+  jobTable.removeForRoot("root");
+});
 
 describe("/subagent", () => {
   it("always selects before opening a running session", async () => {
@@ -166,7 +185,10 @@ describe("/subagent", () => {
     };
     const child: SubagentSession = {
       sessionId: "child-live",
-      prompt: () => pendingPrompt,
+      prompt: (_text, onEntered) => {
+        onEntered();
+        return pendingPrompt;
+      },
       collect: () => ({ report: "done", toolCount: 0 }),
       view: source,
       abort: vi.fn(),
@@ -174,7 +196,12 @@ describe("/subagent", () => {
     };
     const runPromise = runSubagent(
       { cwd: "/tmp/work", sessionManager: { getSessionId: () => "root", getEntries: () => [] } } as never,
-      { agentType: "explorer", prompt: "inspect", childDepth: 2 },
+      {
+        agentType: "explorer",
+        prompt: "inspect",
+        childDepth: 2,
+        onStarted: (job) => seedSubagentNode(job),
+      },
       { spawn: async () => child, resume: async () => child },
     );
     await Promise.resolve();
@@ -457,7 +484,10 @@ describe("/subagent", () => {
     };
     const child: SubagentSession = {
       sessionId: "volatile-child",
-      prompt: () => pendingPrompt,
+      prompt: (_text, onEntered) => {
+        onEntered();
+        return pendingPrompt;
+      },
       collect: () => ({ report: "done", toolCount: 0 }),
       view: source,
       abort: vi.fn(),
@@ -465,7 +495,12 @@ describe("/subagent", () => {
     };
     const runPromise = runSubagent(
       { cwd, sessionManager: { getSessionId: () => "root", getEntries: () => [] } } as never,
-      { agentType: "explorer", prompt: "inspect", childDepth: 2 },
+      {
+        agentType: "explorer",
+        prompt: "inspect",
+        childDepth: 2,
+        onStarted: (job) => seedSubagentNode(job),
+      },
       { spawn: async () => child, resume: async () => child },
     );
     await Promise.resolve();
@@ -585,7 +620,10 @@ describe("/subagent", () => {
       };
       const child: SubagentSession = {
         sessionId: "race-child",
-        prompt: () => pendingPrompt,
+        prompt: (_text, onEntered) => {
+          onEntered();
+          return pendingPrompt;
+        },
         collect: () => ({ report: "done", toolCount: 0 }),
         view: source,
         abort: vi.fn(),
@@ -593,7 +631,18 @@ describe("/subagent", () => {
       };
       const runPromise = runSubagent(
         { cwd, sessionManager: { getSessionId: () => "root", getEntries: () => [] } } as never,
-        { agentType: "explorer", prompt: "inspect", childDepth: 2 },
+        {
+          agentType: "explorer",
+          prompt: "inspect",
+          childDepth: 2,
+          onStarted: (job) => seedSubagentNode(job),
+          // Intent: keep the command's existing view-model transition under test, independent of job storage.
+          onProgress: (update) => {
+            if (update.kind === "status" && update.text === "completed") {
+              subagentRegistry.update("race-child", { status: "done" });
+            }
+          },
+        },
         { spawn: async () => child, resume: async () => child },
       );
       await Promise.resolve();

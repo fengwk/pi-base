@@ -50,6 +50,7 @@ describe("subagent native builtin configuration", () => {
     { disabled: ["mcp"], codemode: true, search: true, mcp: false },
     { disabled: ["codemode", "tool-search"], codemode: false, search: false, mcp: true },
   ])("uses real loader settings: disabled=$disabled", async ({ disabled, codemode, search, mcp }) => {
+    // Intent: exercise configured child tools with the required prompt-entry callback and verify disabled builtins stay absent.
     // Only persistent pi-base identity is a stand-in. Factory, settings, loader, SDK
     // session, MCP transport and tool execution are real; provider is deterministic/offline.
     root = await mkdtemp(join(tmpdir(), "pi-subagent-builtins-"));
@@ -121,7 +122,7 @@ describe("subagent native builtin configuration", () => {
       } as never,
       agentType: "worker", childDepth: 1,
     });
-    await child.prompt("probe");
+    await child.prompt("probe", () => {});
     const declared = requests[0].messages.flatMap((message) => message.role === "system" ? message.toolsAdded ?? [] : []);
     expect(declared.some((tool) => tool.name === "codemode")).toBe(codemode);
     expect(declared.some((tool) => tool.name === toolName)).toBe(mcp);
@@ -145,7 +146,7 @@ describe("subagent native builtin configuration", () => {
     expect(child.collect()).toEqual({ report: "done", toolCount: mcp ? 1 : 0 });
     if (mcp && codemode) {
       // Registration alone is insufficient: execute the enabled sandbox against direct MCP.
-      await child.prompt("probe-codemode");
+      await child.prompt("probe-codemode", () => {});
       const result = child.view!.getMessages().filter((message) => message.role === "toolResult").at(-1);
       expect(result).toMatchObject({ toolName: "codemode", isError: false });
       expect(JSON.stringify(result?.content)).toContain("native-codemode");

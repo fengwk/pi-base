@@ -6,10 +6,17 @@ import {
   type SubagentSession,
   type SubagentSessionFactory,
 } from "../src/subagent/runner.js";
-import { subagentRegistry, type SubagentNode } from "../src/subagent/registry.js";
+import { subagentRegistry } from "../src/subagent/registry.js";
+import { jobTable } from "../src/jobs/registry.js";
+import { getSteerQueue } from "../src/subagent/steer.js";
+import { stopJobs } from "../src/jobs/control.js";
 import { DEPTH_ENTRY, ROOT_SESSION_ENTRY, rootSessionEntryData } from "../src/subagent/depth.js";
 
-afterEach(() => subagentRegistry.clear());
+afterEach(() => {
+  subagentRegistry.clear();
+  jobTable.removeForRoot("parent");
+  jobTable.removeForRoot("root-session");
+});
 
 interface CapturedTool {
   name: string;
@@ -36,7 +43,7 @@ function ctx(sessionId = "parent", depth?: number, rootSessionId?: string): neve
 function fakeFactory(onSpawn?: (childDepth: number) => void): SubagentSessionFactory {
   const make = (id: string): SubagentSession => ({
     sessionId: id,
-    prompt: async () => undefined,
+    prompt: async (_text, onEntered) => { onEntered(); },
     collect: () => ({ report: "ok", toolCount: 0 }),
     abort: vi.fn(),
     dispose: vi.fn(),
@@ -95,12 +102,12 @@ describe("task tool", () => {
     expect(text(result)).toContain("not allowed");
   });
 
-  it("delegates a valid task and returns the completed envelope", async () => {
+  it("dispatches a valid task in the background", async () => {
     const tool = registerAndCapture(baseDeps());
     const result = await tool.execute("1", { subagent_type: "worker", prompt: "go" }, undefined, undefined, ctx());
     expect(result.isError).toBeFalsy();
-    expect(text(result)).toContain('id="spawned"');
-    expect(text(result)).toContain("state=\"completed\"");
+    expect(text(result)).toContain("Dispatched to new subagent se_spawned as job jb_");
+    expect(text(result)).toContain("Its report arrives in a <subagent_result> message");
   });
 
   it("returns interrupted assistant text together with the terminal error", async () => {
@@ -114,7 +121,8 @@ describe("task tool", () => {
           listener = next;
           return () => undefined;
         },
-        prompt: async () => {
+        prompt: async (_text, onEntered) => {
+          onEntered();
           listener?.({
             type: "message_end",
             message: {
@@ -133,11 +141,12 @@ describe("task tool", () => {
     };
     const tool = registerAndCapture(baseDeps({ factory }));
 
-    const result = await tool.execute("1", { subagent_type: "worker", prompt: "go" }, undefined, undefined, ctx());
+    const result = await tool.execute("1/nested", { subagent_type: "worker", prompt: "go" }, undefined, undefined, ctx());
 
     expect(result.isError).toBe(true);
-    expect(text(result)).toContain("<task_error>provider moderation failed</task_error>");
-    expect(text(result)).toContain("<task_partial_result>\nusable partial findings\n</task_partial_result>");
+    expect(text(result)).toContain('state="failed"');
+    expect(text(result)).toContain("<error>\nprovider moderation failed\n</error>");
+    expect(text(result)).toContain("<partial_result>\nusable partial findings\n</partial_result>");
   });
 
   it("refreshes the Agent catalog before validating and resuming a task", async () => {
@@ -150,7 +159,7 @@ describe("task tool", () => {
         calls.push("resume");
         return {
           sessionId,
-          prompt: async () => undefined,
+          prompt: async (_text, onEntered) => { onEntered(); },
           collect: () => ({ report: "ok", toolCount: 0 }),
           abort: vi.fn(),
           dispose: vi.fn(),
@@ -179,6 +188,7 @@ describe("task tool", () => {
     );
 
     expect(result.isError).toBeFalsy();
+    expect(text(result)).toContain("Resumed the subagent as new job");
     expect(calls).toEqual(["refresh", "allowlist", "exists", "resume"]);
   });
 
@@ -187,7 +197,7 @@ describe("task tool", () => {
     const getMaxTurns = vi.fn(() => 7);
     const tool = registerAndCapture(baseDeps({ getMaxTurns }));
     expect(getMaxTurns).not.toHaveBeenCalled();
-    expect(tool.parameters.properties.max_turns.description).toContain("current workspace's configured default");
+    expect(tool.parameters.properties.max_turns.description).toContain("configured default");
     expect(tool.parameters.properties.max_turns.description).not.toMatch(/Defaults to \d+/);
   });
 
@@ -197,7 +207,7 @@ describe("task tool", () => {
     // must not grow the removed duplicate back.
     const tool = registerAndCapture(baseDeps());
     expect(tool.description).toContain("such as `X + Y + Z`");
-    expect(tool.description).toContain("delegate each with a separate `task` call");
+    expect(tool.description).toContain("into separate `task` calls");
     expect(tool.description).not.toContain("All calls must be emitted in the same assistant turn");
   });
 
@@ -210,7 +220,8 @@ describe("task tool", () => {
         let listener: ((event: unknown) => void) | undefined;
         return {
           sessionId: "child-budget",
-          prompt: async () => {
+          prompt: async (_text, onEntered) => {
+            onEntered();
             listener?.({ type: "message_end", message: { role: "assistant", content: [{ type: "toolCall" }] } });
             listener?.({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "report" }] } });
           },
@@ -229,11 +240,11 @@ describe("task tool", () => {
     const getMaxTurns = vi.fn(() => 2);
     const tool = registerAndCapture(baseDeps({ getMaxTurns, factory }));
 
-    await tool.execute("configured", { subagent_type: "worker", prompt: "go" }, undefined, undefined, ctx());
+    await tool.execute("configured/nested", { subagent_type: "worker", prompt: "go" }, undefined, undefined, ctx());
     expect(getMaxTurns).toHaveBeenCalledExactlyOnceWith("/tmp/work");
     expect(steer).not.toHaveBeenCalled();
 
-    await tool.execute("override", { subagent_type: "worker", prompt: "go", max_turns: 1 }, undefined, undefined, ctx());
+    await tool.execute("override/nested", { subagent_type: "worker", prompt: "go", max_turns: 1 }, undefined, undefined, ctx());
     expect(steer).toHaveBeenCalledWith(expect.stringContaining("phase report"));
   });
 
@@ -256,7 +267,7 @@ describe("task tool", () => {
         { lastComponent: undefined },
       ),
     );
-    expect(call).toContain("task worker");
+    expect(call).toContain("task new worker");
     expect(call).toContain("--max-turns 3");
     expect(call).not.toContain("--description");
     expect(call).toContain("line 1");
@@ -419,7 +430,7 @@ describe("task tool", () => {
     expect(rendered).not.toContain("draft &amp; findings");
   });
 
-  it("keeps child progress out of task partial updates while updating the registry", async () => {
+  it("keeps child progress out of task partial updates", async () => {
     // Intent: live counters belong to the registry-backed widget/overlay, not the historical task block.
     let listener: ((event: unknown) => void) | undefined;
     const factory: SubagentSessionFactory = {
@@ -429,7 +440,8 @@ describe("task tool", () => {
           listener = fn;
           return () => undefined;
         },
-        prompt: async () => {
+        prompt: async (_text, onEntered) => {
+          onEntered();
           listener?.({ type: "tool_execution_start", toolCallId: "call-1", toolName: "read", args: { path: "src/a.ts" } });
           listener?.({ type: "tool_execution_end", toolCallId: "call-1", toolName: "read", isError: false, result: { content: [{ type: "text", text: "path: src/a.ts\n1|alpha" }] } });
           listener?.({ type: "message_end", message: { role: "assistant", content: [{ type: "toolCall" }] } });
@@ -440,7 +452,7 @@ describe("task tool", () => {
       }),
       resume: async ({ sessionId }) => ({
         sessionId,
-        prompt: async () => undefined,
+        prompt: async (_text, onEntered) => { onEntered(); },
         collect: () => ({ report: "ok", toolCount: 0 }),
         abort: vi.fn(),
         dispose: vi.fn(),
@@ -448,15 +460,137 @@ describe("task tool", () => {
     };
     const updates: string[] = [];
     const tool = registerAndCapture(baseDeps({ factory }));
-    const result = await tool.execute("1", { subagent_type: "worker", prompt: "go" }, undefined, (partial) => updates.push(text(partial)), ctx());
+    const result = await tool.execute("1/nested", { subagent_type: "worker", prompt: "go" }, undefined, (partial) => updates.push(text(partial)), ctx());
     expect(result.isError).toBeFalsy();
     expect(updates).toEqual([]);
-    expect(subagentRegistry.get("child-progress")).toMatchObject({
-      status: "done",
-      turns: 1,
-      toolCount: 1,
-      lastActivity: "completed",
+    expect(text(result)).toContain('state="completed"');
+  });
+
+  it("delivers a queued steer after the original prompt ends and switches agent before entering it", async () => {
+    let releaseInitial!: () => void;
+    const initialGate = new Promise<void>((resolve) => { releaseInitial = resolve; });
+    let promptCount = 0;
+    const received: string[] = [];
+    const switched = vi.fn(async () => undefined);
+    const factory: SubagentSessionFactory = {
+      spawn: async () => ({
+        sessionId: "steer-child",
+        prompt: async (value, onEntered) => {
+          onEntered();
+          if (promptCount++ === 0) await initialGate;
+          else received.push(value);
+        },
+        switchAgent: switched,
+        collect: () => ({ report: "final report", toolCount: 0 }),
+        abort: vi.fn(),
+        dispose: vi.fn(),
+      }),
+      resume: async () => { throw new Error("unused"); },
+    };
+    const tool = registerAndCapture(baseDeps({
+      getActiveAgentSubagents: () => ["worker", "other"],
+      factory,
+    }));
+
+    const dispatched = await tool.execute("dispatch", { subagent_type: "worker", prompt: "original" }, undefined, undefined, ctx());
+    expect(text(dispatched)).toContain("Dispatched to new subagent se_steer-child");
+    const job = jobTable.currentSubagentJob("steer-child")!;
+    const queue = getSteerQueue(job.id)!;
+    const steer = tool.execute("steer", { subagent_type: "other", prompt: "new direction", session_id: "steer-child" }, undefined, undefined, ctx());
+    for (let i = 0; i < 20 && !queue.peek(); i++) await Promise.resolve();
+    expect(queue.peek()).toBeDefined();
+    releaseInitial();
+
+    const result = await steer;
+    expect(result.isError).toBeFalsy();
+    expect(text(result)).toContain("has received this prompt");
+    expect(switched).toHaveBeenCalledExactlyOnceWith("other");
+    expect(received).toEqual([expect.stringContaining("new direction")]);
+    expect(queue.delivered).toEqual(["new direction"]);
+  });
+
+  it("withdraws a queued steer when its caller is interrupted before delivery", async () => {
+    let releaseInitial!: () => void;
+    const initialGate = new Promise<void>((resolve) => { releaseInitial = resolve; });
+    const factory: SubagentSessionFactory = {
+      spawn: async () => ({
+        sessionId: "withdraw-child",
+        prompt: async (_value, onEntered) => { onEntered(); await initialGate; },
+        collect: () => ({ report: "done", toolCount: 0 }),
+        abort: vi.fn(),
+        dispose: vi.fn(),
+      }),
+      resume: async () => { throw new Error("unused"); },
+    };
+    const tool = registerAndCapture(baseDeps({ factory }));
+    await tool.execute("dispatch", { subagent_type: "worker", prompt: "original" }, undefined, undefined, ctx());
+    const job = jobTable.currentSubagentJob("withdraw-child")!;
+    const queue = getSteerQueue(job.id)!;
+    const controller = new AbortController();
+    const steer = tool.execute("steer", { subagent_type: "worker", prompt: "withdraw me", session_id: "withdraw-child" }, controller.signal, undefined, ctx());
+    for (let i = 0; i < 20 && !queue.peek(); i++) await Promise.resolve();
+    controller.abort();
+    const result = await steer;
+    expect(result.isError).toBe(true);
+    expect(text(result)).toContain("interrupted before the steer was delivered");
+    expect(queue.delivered).toEqual([]);
+    releaseInitial();
+  });
+
+  it("withdraws queued steers as not delivered when the child fails before continuation", async () => {
+    let releaseInitial!: () => void;
+    const initialGate = new Promise<void>((_resolve, reject) => {
+      releaseInitial = () => reject(new Error("prompt failed"));
     });
+    const factory: SubagentSessionFactory = {
+      spawn: async () => ({
+        sessionId: "failed-steer-child",
+        prompt: async (_value, onEntered) => { onEntered(); await initialGate; },
+        collect: () => ({ report: "unused", toolCount: 0 }),
+        abort: vi.fn(),
+        dispose: vi.fn(),
+      }),
+      resume: async () => { throw new Error("unused"); },
+    };
+    const tool = registerAndCapture(baseDeps({ factory }));
+    await tool.execute("dispatch", { subagent_type: "worker", prompt: "original" }, undefined, undefined, ctx());
+    const job = jobTable.currentSubagentJob("failed-steer-child")!;
+    const queue = getSteerQueue(job.id)!;
+    const steer = tool.execute("steer", { subagent_type: "worker", prompt: "pending", session_id: "failed-steer-child" }, undefined, undefined, ctx());
+    for (let i = 0; i < 20 && !queue.peek(); i++) await Promise.resolve();
+    releaseInitial();
+    const result = await steer;
+    expect(result.isError).toBe(true);
+    expect(text(result)).toContain("failed before receiving this prompt");
+    expect(queue.delivered).toEqual([]);
+  });
+
+  it("withdraws queued steers when the running job is stopped", async () => {
+    let releaseInitial!: () => void;
+    const initialGate = new Promise<void>((resolve) => { releaseInitial = resolve; });
+    const aborted = vi.fn(() => releaseInitial());
+    const factory: SubagentSessionFactory = {
+      spawn: async () => ({
+        sessionId: "stopped-steer-child",
+        prompt: async (_value, onEntered) => { onEntered(); await initialGate; },
+        collect: () => ({ report: "unused", toolCount: 0 }),
+        abort: aborted,
+        dispose: vi.fn(),
+      }),
+      resume: async () => { throw new Error("unused"); },
+    };
+    const tool = registerAndCapture(baseDeps({ factory }));
+    await tool.execute("dispatch", { subagent_type: "worker", prompt: "original" }, undefined, undefined, ctx());
+    const job = jobTable.currentSubagentJob("stopped-steer-child")!;
+    const queue = getSteerQueue(job.id)!;
+    const steer = tool.execute("steer", { subagent_type: "worker", prompt: "pending", session_id: "stopped-steer-child" }, undefined, undefined, ctx());
+    for (let i = 0; i < 20 && !queue.peek(); i++) await Promise.resolve();
+    await stopJobs([job.id], "user", "jobs_panel");
+    const result = await steer;
+    expect(result.isError).toBe(true);
+    expect(text(result)).toContain("user stopped the subagent");
+    expect(queue.delivered).toEqual([]);
+    expect(aborted).toHaveBeenCalled();
   });
 
   it("passes childDepth = parent depth + 1", async () => {
@@ -469,24 +603,18 @@ describe("task tool", () => {
 
   it("enforces the per-session concurrency cap for new spawns", async () => {
     // Intent: a session running maxConcurrency subagents must reject further new delegations.
-    const running = (id: string): SubagentNode => ({
-      sessionId: id,
-      parentSessionId: "parent",
-      rootSessionId: "parent",
-      agentType: "worker",
-      depth: 2,
-      status: "running",
-      turns: 0,
-      toolCount: 0,
-      startedAt: 0,
+    const running = (id: string) => ({
+      id: `${id}-job`, kind: "subagent" as const, sessionId: id, ownerSessionId: "parent",
+      rootSessionId: "parent", agentType: "worker", state: "running" as const,
+      turns: 0, toolCount: 0, startedAt: 0, summary: id,
     });
-    subagentRegistry.upsert(running("r1"));
-    subagentRegistry.upsert(running("r2"));
+    jobTable.add(running("r1"));
+    jobTable.add(running("r2"));
     const tool = registerAndCapture(baseDeps({ getMaxConcurrency: () => 2 }));
     const result = await tool.execute("1", { subagent_type: "worker", prompt: "go" }, undefined, undefined, ctx());
     expect(result.isError).toBe(true);
     expect(text(result)).toBe(
-      "Error: Task was not started: direct subagent concurrency limit reached (2/2 running or starting). Retry this task in a later delegation batch.",
+      "Task was not started: direct subagent concurrency limit reached (2/2 running or starting). Retry after one of them reports back.",
     );
   });
 
@@ -501,14 +629,14 @@ describe("task tool", () => {
     const factory: SubagentSessionFactory = {
       spawn: async () => ({
         sessionId: `spawned-${++nextId}`,
-        prompt: async () => promptGate,
+        prompt: async (_text, onEntered) => { onEntered(); await promptGate; },
         collect: () => ({ report: "ok", toolCount: 0 }),
         abort: vi.fn(),
         dispose: vi.fn(),
       }),
       resume: async ({ sessionId }) => ({
         sessionId,
-        prompt: async () => promptGate,
+        prompt: async (_text, onEntered) => { onEntered(); await promptGate; },
         collect: () => ({ report: "ok", toolCount: 0 }),
         abort: vi.fn(),
         dispose: vi.fn(),
@@ -531,7 +659,7 @@ describe("task tool", () => {
 
   it("applies maxConcurrency to resumed subagent sessions too", async () => {
     // Intent: resume should consume the same concurrency budget as a new child run.
-    subagentRegistry.upsert({ sessionId: "other", parentSessionId: "parent", rootSessionId: "parent", agentType: "worker", depth: 2, status: "running", turns: 0, toolCount: 0, startedAt: 0 });
+    jobTable.add({ id: "other-job", kind: "subagent", sessionId: "other", ownerSessionId: "parent", rootSessionId: "parent", agentType: "worker", state: "running", turns: 0, toolCount: 0, startedAt: 0, summary: "other" });
     const tool = registerAndCapture(baseDeps({ getMaxConcurrency: () => 1 }));
     const result = await tool.execute("1", { subagent_type: "worker", prompt: "go", session_id: "resume-me" }, undefined, undefined, ctx());
     expect(result.isError).toBe(true);
@@ -541,22 +669,16 @@ describe("task tool", () => {
   it("enforces maxTotalConcurrency across the whole root delegation tree", async () => {
     // Intent: nested delegation must respect the root-wide total cap even when the current parent
     // still has free direct-child capacity.
-    subagentRegistry.upsert({
-      sessionId: "sibling-child",
-      parentSessionId: "sibling-parent",
-      rootSessionId: "root-session",
-      agentType: "worker",
-      depth: 2,
-      status: "running",
-      turns: 0,
-      toolCount: 0,
-      startedAt: 0,
+    jobTable.add({
+      id: "sibling-job", kind: "subagent", sessionId: "sibling-child", ownerSessionId: "sibling-parent",
+      rootSessionId: "root-session", agentType: "worker", state: "running", turns: 0, toolCount: 0,
+      startedAt: 0, summary: "sibling",
     });
     const tool = registerAndCapture(baseDeps({ getMaxConcurrency: () => 10, getMaxTotalConcurrency: () => 1 }));
     const result = await tool.execute("1", { subagent_type: "worker", prompt: "go" }, undefined, undefined, ctx("nested-parent", 2, "root-session"));
     expect(result.isError).toBe(true);
     expect(text(result)).toBe(
-      "Error: Task was not started: total subagent concurrency limit reached (1/1 running or starting across this delegation tree). Retry after other delegated work completes.",
+      "Task was not started: total subagent concurrency limit reached (1/1 running or starting across this delegation tree). Retry after other delegated work reports back.",
     );
   });
 
@@ -571,14 +693,14 @@ describe("task tool", () => {
     const factory: SubagentSessionFactory = {
       spawn: async () => ({
         sessionId: `spawned-total-${++nextId}`,
-        prompt: async () => promptGate,
+        prompt: async (_text, onEntered) => { onEntered(); await promptGate; },
         collect: () => ({ report: "ok", toolCount: 0 }),
         abort: vi.fn(),
         dispose: vi.fn(),
       }),
       resume: async ({ sessionId }) => ({
         sessionId,
-        prompt: async () => promptGate,
+        prompt: async (_text, onEntered) => { onEntered(); await promptGate; },
         collect: () => ({ report: "ok", toolCount: 0 }),
         abort: vi.fn(),
         dispose: vi.fn(),
@@ -597,7 +719,7 @@ describe("task tool", () => {
     expect(r2.isError).not.toBe(true);
     expect(r3.isError).toBe(true);
     expect(text(r3)).toBe(
-      "Error: Task was not started: total subagent concurrency limit reached (2/2 running or starting across this delegation tree). Retry after other delegated work completes.",
+      "Task was not started: total subagent concurrency limit reached (2/2 running or starting across this delegation tree). Retry after other delegated work reports back.",
     );
   });
 
@@ -616,7 +738,7 @@ describe("task tool", () => {
         await resumeGate;
         return {
           sessionId,
-          prompt: async () => undefined,
+          prompt: async (_text, onEntered) => { onEntered(); },
           collect: () => ({ report: "ok", toolCount: 0 }),
           abort: vi.fn(),
           dispose: vi.fn(),
@@ -626,20 +748,21 @@ describe("task tool", () => {
     const tool = registerAndCapture(baseDeps({ factory }));
 
     const first = tool.execute("1", { subagent_type: "worker", prompt: "go-a", session_id: "same" }, undefined, undefined, ctx());
-    const second = await tool.execute("2", { subagent_type: "worker", prompt: "go-b", session_id: "same" }, undefined, undefined, ctx());
+    const second = tool.execute("2/nested", { subagent_type: "worker", prompt: "go-b", session_id: "same" }, undefined, undefined, ctx());
 
-    expect(second.isError).toBe(true);
-    expect(text(second)).toContain("currently running");
     expect(resumeCalls).toBe(1);
     releaseResume();
     expect((await first).isError).not.toBe(true);
+    const secondResult = await second;
+    expect(secondResult.isError).toBe(true);
+    expect(text(secondResult)).toContain("currently running");
   });
 
   it("refuses to resume a session that is currently running", async () => {
     // Intent: prevent double-driving one subagent session (P13).
-    subagentRegistry.upsert({ sessionId: "s1", parentSessionId: "parent", rootSessionId: "parent", agentType: "worker", depth: 2, status: "running", turns: 0, toolCount: 0, startedAt: 0 });
+    jobTable.add({ id: "s1-job", kind: "subagent", sessionId: "s1", ownerSessionId: "parent", rootSessionId: "parent", agentType: "worker", state: "running", turns: 0, toolCount: 0, startedAt: 0, summary: "running" });
     const tool = registerAndCapture(baseDeps());
-    const result = await tool.execute("1", { subagent_type: "worker", prompt: "go", session_id: "s1" }, undefined, undefined, ctx());
+    const result = await tool.execute("1/nested", { subagent_type: "worker", prompt: "go", session_id: "s1" }, undefined, undefined, ctx());
     expect(result.isError).toBe(true);
     expect(text(result)).toContain("currently running");
   });
