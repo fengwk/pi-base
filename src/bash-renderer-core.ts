@@ -160,11 +160,11 @@ function bashPromptReplacements(): Record<string, string> {
 }
 
 export function loadBashDescription(): string {
-  return loadToolDescription("bash", bashPromptReplacements());
+  return loadToolDescription("shell", bashPromptReplacements());
 }
 
 export function loadBashPromptSnippet(): string {
-  return loadToolPromptSnippet("bash", bashPromptReplacements());
+  return loadToolPromptSnippet("shell", bashPromptReplacements());
 }
 
 export function buildHostShellOptionsFor(options: { platform: RuntimePlatform; shellPath: string | undefined }): BashToolOptions | undefined {
@@ -217,8 +217,8 @@ export function buildBashRenderText(result: any, renderOptions: any, theme: any,
   }
 
   const cwd = resolveToCwd(String(context?.args?.workdir ?? "."), context?.cwd ?? process.cwd());
-  const collapsedLines = resolveCollapsedResultLines("bash", undefined, context, collapsedLinesResolver) ?? 20;
-  const maxCollapsedChars = resolveCollapsedResultMaxChars("bash", undefined, context, maxCharsResolver);
+  const collapsedLines = resolveCollapsedResultLines("shell", undefined, context, collapsedLinesResolver) ?? 20;
+  const maxCollapsedChars = resolveCollapsedResultMaxChars("shell", undefined, context, maxCharsResolver);
   const text = (context.lastComponent as Text | undefined) ?? new Text("", 0, 0);
   text.setText(withLeadingResultNewline(formatBashResultText(result, renderOptions, theme, { ...context, state }, collapsedLines, maxCollapsedChars)));
   return { text, collapsedLines, maxCollapsedChars, cwd, state };

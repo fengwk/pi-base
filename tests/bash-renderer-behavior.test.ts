@@ -1,3 +1,4 @@
+// Intent: renderer registration and output behavior follow the public shell tool name.
 import { describe, expect, it } from "vitest";
 import { registerBashRendererTool } from "../src/bash-renderer.js";
 import { createToolRegistry } from "./helpers.js";
@@ -6,14 +7,15 @@ function render(component: any): string {
   return component.render(200).join("\n");
 }
 
-describe("bash renderer behavior", () => {
+describe("shell renderer behavior", () => {
   it("renders concise calls without default workdir noise and with timeout", () => {
+    // Intent: the renamed shell tool keeps its concise call summary and timeout display.
     const registry = createToolRegistry();
     registerBashRendererTool(registry.pi as any, {
       createBuiltInBashTool: () => ({ execute: async () => ({ content: [{ type: "text", text: "ok" }] }) }),
     });
 
-    const tool = registry.getTool("bash");
+    const tool = registry.getTool("shell");
     const rendered = render(tool.renderCall({ timeout_seconds: 9 }, {} as any, { lastComponent: undefined }));
     expect(rendered).toContain("$ <missing-command>");
     expect(rendered).toContain("timeout 9s");
@@ -21,6 +23,7 @@ describe("bash renderer behavior", () => {
   });
 
   it("falls back to the pi-base renderer when an injected builtin renderer throws", () => {
+    // Intent: shell rendering retains the fallback when Pi's supplied renderer fails.
     const registry = createToolRegistry();
     registerBashRendererTool(registry.pi as any, {
       createBuiltInBashTool: () => ({ execute: async () => ({ content: [{ type: "text", text: "ok" }] }) }),
@@ -31,7 +34,7 @@ describe("bash renderer behavior", () => {
       }),
     });
 
-    const tool = registry.getTool("bash");
+    const tool = registry.getTool("shell");
     const rendered = render(tool.renderResult(
       { content: [{ type: "text", text: "line-1\nline-2" }] },
       { expanded: false, isPartial: false },
@@ -44,12 +47,13 @@ describe("bash renderer behavior", () => {
   });
 
   it("shows elapsed timing in partial renders and final timing in completed renders", () => {
+    // Intent: shell result rendering continues to show elapsed and final execution timing.
     const registry = createToolRegistry();
     registerBashRendererTool(registry.pi as any, {
       createBuiltInBashTool: () => ({ execute: async () => ({ content: [{ type: "text", text: "ok" }] }) }),
     });
 
-    const tool = registry.getTool("bash");
+    const tool = registry.getTool("shell");
     const state: any = { startedAt: Date.now() - 1200 };
     const partial = render(tool.renderResult(
       { content: [{ type: "text", text: "running" }] },
@@ -75,7 +79,7 @@ describe("bash renderer behavior", () => {
       createBuiltInBashTool: () => ({ execute: async () => ({ content: [{ type: "text", text: "ok" }] }) }),
       getCollapsedResultLines: () => 0,
     });
-    const tool = registry.getTool("bash");
+    const tool = registry.getTool("shell");
     const output = Array.from({ length: 12 }, (_, index) => `error-${index + 1}`).join("\n");
     const context = {
       lastComponent: undefined,
@@ -108,10 +112,11 @@ describe("bash renderer behavior", () => {
   });
 
   it("shows upstream full-output storage failures even with the Bash preview disabled", () => {
+    // Intent: the shell result warning presents upstream storage failures outside the preview.
     // Pi 1.6.1 includes the reason in its footer and details. Show it once, outside the preview.
     const registry = createToolRegistry();
     registerBashRendererTool(registry.pi as any, { getCollapsedResultLines: () => 0 });
-    const tool = registry.getTool("bash");
+    const tool = registry.getTool("shell");
     const storageError = "ENOSPC: no space left on device";
     const warning = `Could not save the full output: ${storageError}`;
     const result = {
@@ -138,7 +143,7 @@ describe("bash renderer behavior", () => {
       createBuiltInBashTool: () => ({ execute: async () => ({ content: [{ type: "text", text: "ok" }] }) }),
       getCollapsedResultLines: () => 0,
     });
-    const tool = registry.getTool("bash");
+    const tool = registry.getTool("shell");
     const rendered = render(tool.renderResult(
       { content: [{ type: "text", text: "command failed" }] },
       { expanded: false, isPartial: false },

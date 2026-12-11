@@ -1,3 +1,4 @@
+// Intent: current compression settings use shell, while historical bash transcript entries remain readable.
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
@@ -281,21 +282,22 @@ describe("context compression", () => {
   // Intent: provider gating first narrows the allowlist, then disabledProviders may still
   // veto a provider even if it was explicitly enabled.
   it("shouldApplyContextCompression honors enabledProviders first, then disabledProviders", () => {
-    const disabledOnly = { tools: ["bash"], disabledProviders: ["xai"] };
+    // Intent: provider gating evaluates the current configured shell tool name consistently.
+    const disabledOnly = { tools: ["shell"], disabledProviders: ["xai"] };
     expect(shouldApplyContextCompression(disabledOnly, "xai")).toBe(false);
     expect(shouldApplyContextCompression(disabledOnly, "XAI")).toBe(false);
     expect(shouldApplyContextCompression(disabledOnly, "openai")).toBe(true);
 
-    const enabledOnly = { tools: ["bash"], enabledProviders: ["openai", "google"] };
+    const enabledOnly = { tools: ["shell"], enabledProviders: ["openai", "google"] };
     expect(shouldApplyContextCompression(enabledOnly, "openai")).toBe(true);
     expect(shouldApplyContextCompression(enabledOnly, "OPENAI")).toBe(true);
     expect(shouldApplyContextCompression(enabledOnly, "xai")).toBe(false);
 
-    const enabledEmpty = { tools: ["bash"], enabledProviders: [] };
+    const enabledEmpty = { tools: ["shell"], enabledProviders: [] };
     expect(shouldApplyContextCompression(enabledEmpty, "openai")).toBe(false);
     expect(shouldApplyContextCompression(enabledEmpty, "xai")).toBe(false);
 
-    const enabledAndDisabled = { tools: ["bash"], enabledProviders: ["openai", "xai"], disabledProviders: ["xai"] };
+    const enabledAndDisabled = { tools: ["shell"], enabledProviders: ["openai", "xai"], disabledProviders: ["xai"] };
     expect(shouldApplyContextCompression(enabledAndDisabled, "openai")).toBe(true);
     expect(shouldApplyContextCompression(enabledAndDisabled, "xai")).toBe(false);
 
@@ -303,14 +305,15 @@ describe("context compression", () => {
   });
 
   // Intent: age-based masking must hide old tool output while keeping recent rounds for working context.
-  it("masks older configured tool outputs after enough assistant turns", async () => {
+  it.each(["shell", "bash"] as const)("masks %s transcript output using current shell compression settings", async (toolName) => {
+    // Intent: shell is the current configured name and bash remains a readable historical transcript name.
     const root = await createTempWorkspace();
     await mkdir(join(root, ".pi"), { recursive: true });
     await writeFile(
       join(root, ".pi", "pi-base.json"),
       JSON.stringify({
         contextCompression: {
-          tools: ["bash"],
+          tools: ["shell"],
           retainedUserMessageRounds: 1,
           retainedAssistantTurns: 1,
         },
@@ -327,7 +330,7 @@ describe("context compression", () => {
     };
     const messages = [
       userMessage("round-1"),
-      ...toolExchange("bash", "bash-1", bashArgs, bashResult),
+      ...toolExchange(toolName, `${toolName}-1`, bashArgs, bashResult),
       assistantTextMessage("done-1"),
       userMessage("round-2"),
       assistantTextMessage("done-2"),

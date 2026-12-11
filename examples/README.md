@@ -36,8 +36,8 @@ These files together form a ready-to-load global configuration. If a file with t
 | Field | Example value | Behavior |
 |------|--------|------|
 | `defaultAgent` | `jiji` | Selects `jiji` when a new session has no persisted Agent and none is specified via `--agent` |
-| `permission` | Reads and searches are allowed; file modifications ask; Bash asks by default | Git status, diff, log, and show commands are allowed directly; other Bash commands go through permission confirmation |
-| `render` | 10 lines by default, 20 for Bash, up to 4000 characters | Controls the visible range of collapsed tool results |
+| `permission` | Reads and searches are allowed; file modifications ask; `shell` asks by default | Git status, diff, log, and show commands are allowed directly; other `shell` commands go through permission confirmation |
+| `render` | 10 lines by default, 20 for `shell`, up to 4000 characters | Controls the visible range of collapsed tool results |
 | `subagent.maxDepth` | `3` | The root session depth is 1 and the maximum delegation depth is 3 |
 | `subagent.maxConcurrency` | `4` | Each parent runs at most 4 direct children concurrently |
 | `subagent.maxTotalConcurrency` | `8` | At most 8 Subagents run concurrently in the same root delegation tree |
@@ -201,7 +201,7 @@ Two independent mechanisms are supported:
 - `anchorHygiene: true`: after a file is subsequently modified successfully, replaces earlier successful `read` and `edit` results for the same path.
 - A non-empty `tools`: applies age compression to the listed tools. `retainedUserMessageRounds` and `retainedAssistantTurns` together define the age threshold at which results enter compression scope, with default values of `2` and `4` respectively.
 
-Tool errors, user messages, assistant messages, and tool call arguments are never replaced. Once enabled, the model must re-read files or re-run tools when it needs details from old output; re-running commands with side effects such as Bash may be unsafe. Therefore, enable it only in long sessions with heavy tool output that have already shown context pressure.
+Tool errors, user messages, assistant messages, and tool call arguments are never replaced. Once enabled, the model must re-read files or re-run tools when it needs details from old output; re-running commands with side effects through `shell` may be unsafe. Therefore, enable it only in long sessions with heavy tool output that have already shown context pressure.
 
 Optional configuration:
 
@@ -209,7 +209,7 @@ Optional configuration:
 {
   "contextCompression": {
     "anchorHygiene": true,
-    "tools": ["read", "grep", "find", "bash", "edit", "write"],
+    "tools": ["read", "grep", "find", "shell", "edit", "write"],
     "retainedUserMessageRounds": 2,
     "retainedAssistantTurns": 4,
     "enabledProviders": ["openai"]

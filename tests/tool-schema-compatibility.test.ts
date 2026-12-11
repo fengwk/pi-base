@@ -1,3 +1,4 @@
+// Intent: the public shell tool keeps the command/workdir/timeout_seconds schema contract.
 import { validateToolArguments } from "@earendil-works/pi-ai";
 import { describe, expect, it } from "vitest";
 import piBaseExtension from "../index.js";
@@ -21,7 +22,7 @@ describe("tool schemas with Pi's argument validator", () => {
     ["read", { path: "example.ts" }],
     ["write", { path: "example.ts", content: "text" }],
     ["edit", { path: "example.ts", edits: [{ old_string: "old", new_string: "new" }] }],
-    ["bash", { command: "pwd" }],
+    ["shell", { command: "pwd" }],
     ["grep", { pattern: "text", path: "." }],
     ["find", { pattern: "*.ts", path: "." }],
     ["lsp_goto_definition", { path: "example.ts", line: 1 }],
@@ -32,6 +33,7 @@ describe("tool schemas with Pi's argument validator", () => {
     ["get_goal", {}],
     ["update_goal", { status: "complete", reason: "Verification passed." }],
   ])("accepts the registered %s JSON Schema", (name, args) => {
+    // Intent: the shell schema is validated through Pi's public host API like every registered tool.
     expect(validate(name, args)).toEqual(args);
   });
 

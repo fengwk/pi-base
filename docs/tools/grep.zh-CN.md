@@ -57,7 +57,7 @@
 --hidden
 ```
 
-普通和多行搜索都忽略 ripgrep 配置（`RIPGREP_CONFIG_PATH`），避免环境选项改变工具的正则、literal、大小写或 glob 语义。需要主动使用自定义 ripgrep 配置时，通过 `bash` 执行。
+普通和多行搜索都忽略 ripgrep 配置（`RIPGREP_CONFIG_PATH`），避免环境选项改变工具的正则、literal、大小写或 glob 语义。需要主动使用自定义 ripgrep 配置时，通过 `shell` 工具执行。
 
 可按参数增加：
 

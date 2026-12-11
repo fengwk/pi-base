@@ -11,7 +11,7 @@
 - [`read`](read.zh-CN.md)
 - [`grep`](grep.zh-CN.md)
 - [`find`](find.zh-CN.md)
-- [`bash`](bash.zh-CN.md)
+- [`shell`](shell.zh-CN.md)
 - [`edit`](edit.zh-CN.md)
 - [`write`](write.zh-CN.md)
 

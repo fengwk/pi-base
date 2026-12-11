@@ -321,7 +321,7 @@ export function registerPermissionGuard(
     const target = describeTarget(event.toolName, event.input, ctx.cwd, loaded, platform);
     const globalRules = getToolPermissionRules(permission, "*");
     const toolRules = getToolPermissionRules(permission, event.toolName);
-    const action = event.toolName === "bash" && typeof event.input.command === "string"
+    const action = event.toolName === "shell" && typeof event.input.command === "string"
       ? evaluateBashRules(event.input.command, globalRules, toolRules)
       : evaluateRules(target, globalRules, toolRules);
 

@@ -1,3 +1,4 @@
+// Intent: the shared workdir contract includes the model-facing shell tool.
 import { describe, expect, it } from "vitest";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -11,6 +12,7 @@ function requiredParams(tool: any): string[] {
 
 describe("workdir defaults", () => {
   it("declares workdir as optional for all cwd-scoped tools", () => {
+    // Intent: the shell tool shares the optional working-directory contract with other cwd-scoped tools.
     const registry = createToolRegistry();
     piBaseExtension(registry.pi as any);
 
@@ -18,7 +20,7 @@ describe("workdir defaults", () => {
       "read",
       "grep",
       "find",
-      "bash",
+      "shell",
       "edit",
       "write",
       "lsp_goto_definition",

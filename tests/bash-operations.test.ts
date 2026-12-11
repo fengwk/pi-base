@@ -1,3 +1,4 @@
+// Intent: shell operations preserve existing execution behavior and cap only foreground waits on live descendants.
 import { constants as osConstants } from "node:os";
 import { getShellConfig } from "@earendil-works/pi-coding-agent";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -128,6 +129,55 @@ describe("createGracefulBashOperations", () => {
 
     expect(result.exitCode).toBe(0);
     expect(Buffer.concat(chunks).toString("utf8")).toBe("stdin-transport");
+  });
+
+  it.skipIf(process.platform === "win32").each([
+    { name: "quiet sleeping descendant", command: "sleep 30 & echo done; echo __PI_SHELL_PID__=$$; echo __PI_DESC_PID__=$!" },
+    { name: "chatty descendant", command: "(while :; do echo tick; sleep 0.05; done) & echo done; echo __PI_SHELL_PID__=$$; echo __PI_DESC_PID__=$!" },
+  ])("returns after the foreground cap while the $name remains live", async ({ command }) => {
+    // Intent: real descendant processes reproduce inherited stdout/stderr handles; cleanup must kill the group even after the shell exits.
+    const operations = createGracefulBashOperations({ shellPath: "/bin/sh", maxPostExitWaitMs: 1_000 });
+    const chunks: Buffer[] = [];
+    const startedAt = Date.now();
+    const pending = operations.exec(command, process.cwd(), {
+      onData: (chunk) => chunks.push(Buffer.from(chunk)),
+      timeout: 10,
+    });
+    let deadline: NodeJS.Timeout | undefined;
+    let result: Awaited<typeof pending> | undefined;
+    let shellPid: number | undefined;
+    let descendantPid: number | undefined;
+    try {
+      result = await Promise.race([
+        pending,
+        new Promise<never>((_resolve, reject) => {
+          deadline = setTimeout(() => reject(new Error("shell foreground wait exceeded 2 seconds")), 2_000);
+        }),
+      ]);
+      clearTimeout(deadline);
+      const output = Buffer.concat(chunks).toString("utf8");
+      shellPid = Number(output.match(/__PI_SHELL_PID__=(\d+)/)?.[1]);
+      descendantPid = Number(output.match(/__PI_DESC_PID__=(\d+)/)?.[1]);
+      expect(result.exitCode).toBe(0);
+      expect(output).toContain("done");
+      expect(Number.isInteger(shellPid) && shellPid > 0).toBe(true);
+      expect(Number.isInteger(descendantPid) && descendantPid > 0).toBe(true);
+      expect(Date.now() - startedAt).toBeLessThan(2_000);
+      expect(() => process.kill(descendantPid!, 0)).not.toThrow();
+    } finally {
+      if (deadline) clearTimeout(deadline);
+      const finalOutput = Buffer.concat(chunks).toString("utf8");
+      shellPid ??= Number(finalOutput.match(/__PI_SHELL_PID__=(\d+)/)?.[1]);
+      descendantPid ??= Number(finalOutput.match(/__PI_DESC_PID__=(\d+)/)?.[1]);
+      if (shellPid && Number.isInteger(shellPid)) {
+        try { process.kill(-shellPid, "SIGTERM"); } catch { /* the group may have exited between the assertion and cleanup */ }
+        try { process.kill(-shellPid, "SIGKILL"); } catch { /* group cleanup is best-effort after SIGTERM */ }
+      }
+      if (descendantPid && Number.isInteger(descendantPid)) {
+        try { process.kill(descendantPid, "SIGKILL"); } catch { /* it may already have exited */ }
+      }
+      await pending.catch(() => undefined);
+    }
   });
 
   it("passes commands only through the host-selected environment variable in env mode", async () => {

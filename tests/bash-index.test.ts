@@ -1,3 +1,4 @@
+// Intent: shell is the public model-facing tool name while the native executable remains host-selected.
 import { describe, expect, it } from "vitest";
 import { mkdir, rm, writeFile } from "node:fs/promises";
 import { readFile } from "node:fs/promises";
@@ -15,7 +16,7 @@ function registerMockTool(registry: ReturnType<typeof createToolRegistry>, name:
   });
 }
 
-describe("bash tool and index", () => {
+describe("shell tool and index", () => {
   it("describes shell selection and host shell startup options", () => {
     expect(describeShellFor({ platform: "linux", shellPath: "/bin/bash" })).toBe("bash");
     expect(describeShellFor({ platform: "linux", shellPath: "/bin/zsh" })).toBe("zsh");
@@ -34,7 +35,17 @@ describe("bash tool and index", () => {
     expect(buildHostShellOptionsFor({ platform: "linux", shellPath: "/bin/fish" })).toBeUndefined();
   });
 
-  it("maps timeout_seconds to builtin bash timeout", async () => {
+  it("registers the public tool as shell with a shell label", () => {
+    // Intent: the model-facing name and displayed label must both match the replacement name.
+    const registry = createToolRegistry();
+    registerBashRendererTool(registry.pi as any);
+    const tool = registry.getTool("shell");
+    expect(tool.name).toBe("shell");
+    expect(tool.label).toBe("shell");
+  });
+
+  it("maps timeout_seconds to the Pi shell timeout", async () => {
+    // Intent: the renamed public tool forwards its timeout parameter to Pi's shell executor.
     const registry = createToolRegistry();
     let seenParams: any;
     registerBashRendererTool(registry.pi as any, {
@@ -46,12 +57,13 @@ describe("bash tool and index", () => {
       }),
     });
 
-    const result = await registry.getTool("bash").execute("1", { command: "npm test", workdir: ".", timeout_seconds: 30 }, undefined, undefined, { cwd: process.cwd() });
+    const result = await registry.getTool("shell").execute("1", { command: "npm test", workdir: ".", timeout_seconds: 30 }, undefined, undefined, { cwd: process.cwd() });
     expect(getText(result)).toBe("ok");
     expect(seenParams).toEqual({ command: "npm test", timeout: 30 });
   });
 
-  it("applies the default bash timeout when timeout_seconds is omitted", async () => {
+  it("applies the default shell timeout when timeout_seconds is omitted", async () => {
+    // Intent: shell calls without an explicit timeout retain the established default.
     const registry = createToolRegistry();
     let seenParams: any;
     registerBashRendererTool(registry.pi as any, {
@@ -63,12 +75,13 @@ describe("bash tool and index", () => {
       }),
     });
 
-    const result = await registry.getTool("bash").execute("1", { command: "npm test", workdir: "." }, undefined, undefined, { cwd: process.cwd() });
+    const result = await registry.getTool("shell").execute("1", { command: "npm test", workdir: "." }, undefined, undefined, { cwd: process.cwd() });
     expect(getText(result)).toBe("ok");
     expect(seenParams).toEqual({ command: "npm test", timeout: 120 });
   });
 
-  it("defaults bash workdir to the current cwd", async () => {
+  it("defaults shell workdir to the current cwd", async () => {
+    // Intent: omitted workdir resolves to the current session working directory.
     const registry = createToolRegistry();
     let seenCwd: string | undefined;
     registerBashRendererTool(registry.pi as any, {
@@ -77,13 +90,14 @@ describe("bash tool and index", () => {
         return { execute: async () => ({ content: [{ type: "text", text: "ok" }] }) };
       },
     });
-    const result = await registry.getTool("bash").execute("1", { command: "pwd" }, undefined, undefined, { cwd: process.cwd() });
+    const result = await registry.getTool("shell").execute("1", { command: "pwd" }, undefined, undefined, { cwd: process.cwd() });
     expect(result.isError).not.toBe(true);
     expect(getText(result)).toBe("ok");
     expect(seenCwd).toBe(process.cwd());
   });
 
-  it("surfaces bash execution errors", async () => {
+  it("surfaces shell execution errors", async () => {
+    // Intent: executor failures remain visible as tool errors after the rename.
     const registry = createToolRegistry();
     registerBashRendererTool(registry.pi as any, {
       createBuiltInBashTool: () => ({
@@ -92,27 +106,29 @@ describe("bash tool and index", () => {
         },
       }),
     });
-    const result = await registry.getTool("bash").execute("1", { command: "bad", workdir: "." }, undefined, undefined, { cwd: process.cwd() });
+    const result = await registry.getTool("shell").execute("1", { command: "bad", workdir: "." }, undefined, undefined, { cwd: process.cwd() });
     expect(result.isError).toBe(true);
     expect(getText(result)).toContain("boom");
   });
 
-  it("executes through the default builtin bash tool", async () => {
+  it("executes through the default Pi shell tool", async () => {
+    // Intent: the public shell tool delegates commands to Pi's default implementation.
     const registry = createToolRegistry();
     registerBashRendererTool(registry.pi as any);
-    const result = await registry.getTool("bash").execute("1", { command: "pwd", workdir: "." }, undefined, undefined, { cwd: process.cwd() });
+    const result = await registry.getTool("shell").execute("1", { command: "pwd", workdir: "." }, undefined, undefined, { cwd: process.cwd() });
     expect(result.isError).not.toBe(true);
     expect(getText(result)).toContain(process.cwd());
   });
 
-  it("executes through the default builtin bash tool in an explicit workdir", async () => {
+  it("executes through the default Pi shell tool in an explicit workdir", async () => {
+    // Intent: explicit working directories are preserved through the shell wrapper.
     const sessionCwd = await createTempWorkspace();
     const requestedCwd = join(sessionCwd, "requested-workdir");
     await mkdir(requestedCwd);
     const registry = createToolRegistry();
     registerBashRendererTool(registry.pi as any);
     try {
-      const result = await registry.getTool("bash").execute(
+      const result = await registry.getTool("shell").execute(
         "1",
         { command: "pwd", workdir: requestedCwd },
         undefined,
@@ -132,7 +148,8 @@ describe("bash tool and index", () => {
     }
   });
 
-  it("truncates huge bash output and saves the full output to a temp file", async () => {
+  it("truncates huge shell output and saves the full output to a temp file", async () => {
+    // Intent: shell output truncation retains a recoverable path to the complete result.
     const registry = createToolRegistry();
     piBaseExtension(registry.pi as any);
     registerBashRendererTool(registry.pi as any, {
@@ -140,7 +157,7 @@ describe("bash tool and index", () => {
         execute: async () => ({ content: [{ type: "text", text: Array.from({ length: 2505 }, (_, index) => `line-${index + 1}`).join("\n") }] }),
       }),
     });
-    const result = await registry.getTool("bash").execute("1", { command: "huge", workdir: "." }, undefined, undefined, { cwd: process.cwd() });
+    const result = await registry.getTool("shell").execute("1", { command: "huge", workdir: "." }, undefined, undefined, { cwd: process.cwd() });
     const text = getText(result);
     expect(text).toContain("The tool call succeeded but the output was truncated");
     const outputPath = result.details?.truncation?.outputPath;
@@ -149,7 +166,8 @@ describe("bash tool and index", () => {
     expect(saved).toContain("line-2505");
   });
 
-  it("uses the built-in bash result renderer when available", () => {
+  it("uses the Pi-provided renderer for shell results", () => {
+    // Intent: the wrapper defers to Pi's renderer when no pi-base override is configured.
     const registry = createToolRegistry();
     registerBashRendererTool(registry.pi as any, {
       createBuiltInBashTool: () => ({ execute: async () => ({ content: [{ type: "text", text: "ok" }] }) }),
@@ -161,7 +179,7 @@ describe("bash tool and index", () => {
       }),
     });
 
-    const tool = registry.getTool("bash");
+    const tool = registry.getTool("shell");
     const rendered = tool.renderResult(
       { content: [{ type: "text", text: "line-1\nline-2" }] },
       { expanded: false, isPartial: false },
@@ -172,7 +190,8 @@ describe("bash tool and index", () => {
     expect(rendered).toContain("builtin bash renderer");
   });
 
-  it("uses the pi-base bash result renderer when collapsed result lines are configured", () => {
+  it("uses the pi-base shell result renderer when collapsed result lines are configured", () => {
+    // Intent: configured collapsed previews select pi-base's shell result renderer.
     const registry = createToolRegistry();
     registerBashRendererTool(registry.pi as any, {
       createBuiltInBashTool: () => ({ execute: async () => ({ content: [{ type: "text", text: "ok" }] }) }),
@@ -185,7 +204,7 @@ describe("bash tool and index", () => {
       getCollapsedResultLines: () => 0,
     });
 
-    const tool = registry.getTool("bash");
+    const tool = registry.getTool("shell");
     const rendered = tool.renderResult(
       { content: [{ type: "text", text: "line-1\nline-2\nline-3" }] },
       { expanded: false, isPartial: false },
@@ -199,13 +218,14 @@ describe("bash tool and index", () => {
     expect(rendered).toContain("3 earlier lines");
   });
 
-  it("adds a leading blank line to bash result text", () => {
+  it("adds a leading blank line to shell result text", () => {
+    // Intent: expanded shell output retains the renderer's leading-line layout.
     const registry = createToolRegistry();
     registerBashRendererTool(registry.pi as any, {
       createBuiltInBashTool: () => ({ execute: async () => ({ content: [{ type: "text", text: "ok" }] }) }),
     });
 
-    const tool = registry.getTool("bash");
+    const tool = registry.getTool("shell");
     const lines = tool.renderResult(
       { content: [{ type: "text", text: "line-1\nline-2" }] },
       { expanded: false, isPartial: false },
@@ -217,14 +237,15 @@ describe("bash tool and index", () => {
     expect(lines[1]).toContain("line-1");
   });
 
-  it("adds a leading blank line to collapsed bash result text", () => {
+  it("adds a leading blank line to collapsed shell result text", () => {
+    // Intent: collapsed shell output retains the renderer's leading-line layout.
     const registry = createToolRegistry();
     registerBashRendererTool(registry.pi as any, {
       createBuiltInBashTool: () => ({ execute: async () => ({ content: [{ type: "text", text: "ok" }] }) }),
       getCollapsedResultLines: () => 0,
     });
 
-    const tool = registry.getTool("bash");
+    const tool = registry.getTool("shell");
     const lines = tool.renderResult(
       { content: [{ type: "text", text: "line-1\nline-2\nline-3" }] },
       { expanded: false, isPartial: false },
@@ -236,13 +257,14 @@ describe("bash tool and index", () => {
     expect(lines[1]).toContain("3 earlier lines");
   });
 
-  it("tracks bash execution timing state from renderCall", () => {
+  it("tracks shell execution timing state from renderCall", () => {
+    // Intent: shell render state records execution start time for elapsed-time display.
     const registry = createToolRegistry();
     registerBashRendererTool(registry.pi as any, {
       createBuiltInBashTool: () => ({ execute: async () => ({ content: [{ type: "text", text: "ok" }] }) }),
     });
 
-    const tool = registry.getTool("bash");
+    const tool = registry.getTool("shell");
     const state: any = {};
     tool.renderCall(
       { command: "pwd", workdir: ".", timeout_seconds: 5 },
@@ -254,13 +276,14 @@ describe("bash tool and index", () => {
     expect(state.endedAt).toBeUndefined();
   });
 
-  it("shows 20 trailing lines in collapsed bash results", () => {
+  it("shows 20 trailing lines in collapsed shell results", () => {
+    // Intent: default collapsed shell output keeps the latest twenty lines visible.
     const registry = createToolRegistry();
     registerBashRendererTool(registry.pi as any, {
       createBuiltInBashTool: () => ({ execute: async () => ({ content: [{ type: "text", text: "ok" }] }) }),
     });
 
-    const tool = registry.getTool("bash");
+    const tool = registry.getTool("shell");
     const output = Array.from({ length: 30 }, (_, index) => `line-${index + 1}`).join("\n");
     const rendered = tool.renderResult(
       { content: [{ type: "text", text: output }] },
@@ -275,14 +298,15 @@ describe("bash tool and index", () => {
     expect(rendered).toContain("earlier lines");
   });
 
-  it("supports zero-line collapsed bash previews when configured", () => {
+  it("supports zero-line collapsed shell previews when configured", () => {
+    // Intent: a zero-line configuration hides all output lines but reports the hidden count.
     const registry = createToolRegistry();
     registerBashRendererTool(registry.pi as any, {
       createBuiltInBashTool: () => ({ execute: async () => ({ content: [{ type: "text", text: "ok" }] }) }),
       getCollapsedResultLines: () => 0,
     });
 
-    const tool = registry.getTool("bash");
+    const tool = registry.getTool("shell");
     const output = Array.from({ length: 30 }, (_, index) => `line-${index + 1}`).join("\n");
     const rendered = tool.renderResult(
       { content: [{ type: "text", text: output }] },
@@ -296,13 +320,14 @@ describe("bash tool and index", () => {
     expect(rendered).toContain("30 earlier lines");
   });
 
-  it("renders built-in bash truncation metadata without duplicating the upstream footer", () => {
+  it("renders Pi shell truncation metadata without duplicating the upstream footer", () => {
+    // Intent: shell truncation metadata replaces rather than duplicates Pi's inline footer.
     const registry = createToolRegistry();
     registerBashRendererTool(registry.pi as any, {
       createBuiltInBashTool: () => ({ execute: async () => ({ content: [{ type: "text", text: "ok" }] }) }),
     });
 
-    const tool = registry.getTool("bash");
+    const tool = registry.getTool("shell");
     const outputPath = "/tmp/pi-bash-output.log";
     const rendered = tool.renderResult(
       {
@@ -323,13 +348,14 @@ describe("bash tool and index", () => {
     expect(rendered).toContain("Truncated: showing 1 of 100 lines");
   });
 
-  it("renders byte-limit bash truncation warnings", () => {
+  it("renders byte-limit shell truncation warnings", () => {
+    // Intent: byte-based truncation remains identified in the shell result display.
     const registry = createToolRegistry();
     registerBashRendererTool(registry.pi as any, {
       createBuiltInBashTool: () => ({ execute: async () => ({ content: [{ type: "text", text: "ok" }] }) }),
     });
 
-    const tool = registry.getTool("bash");
+    const tool = registry.getTool("shell");
     const rendered = tool.renderResult(
       {
         content: [{ type: "text", text: "line-1\nline-2" }],
@@ -346,13 +372,14 @@ describe("bash tool and index", () => {
     expect(rendered).toContain("limit");
   });
 
-  it("starts and clears bash elapsed-time refresh intervals", () => {
+  it("starts and clears shell elapsed-time refresh intervals", () => {
+    // Intent: partial shell results refresh elapsed time and completed results stop the timer.
     const registry = createToolRegistry();
     registerBashRendererTool(registry.pi as any, {
       createBuiltInBashTool: () => ({ execute: async () => ({ content: [{ type: "text", text: "ok" }] }) }),
     });
 
-    const tool = registry.getTool("bash");
+    const tool = registry.getTool("shell");
     const state: any = { startedAt: Date.now() };
     const context: any = {
       lastComponent: undefined,
@@ -371,6 +398,7 @@ describe("bash tool and index", () => {
   });
 
   it("repairs lost isError flags in tool_result handlers", async () => {
+    // Intent: result error inference recognizes failures emitted by the renamed shell tool.
     const registry = createToolRegistry();
     piBaseExtension(registry.pi as any);
 
@@ -394,18 +422,19 @@ describe("bash tool and index", () => {
     });
     expect(editResult.isError).toBe(true);
 
-    const bashResult = await registry.emit("tool_result", {
-      toolName: "bash",
+    const shellResult = await registry.emit("tool_result", {
+      toolName: "shell",
       toolCallId: "3",
       input: { command: "false", workdir: "." },
       content: [{ type: "text", text: "Error: (no output)\n\nCommand exited with code 1" }],
       details: undefined,
       isError: false,
     });
-    expect(bashResult.isError).toBe(true);
+    expect(shellResult.isError).toBe(true);
   });
 
   it("enables the default base tool set and create_goal and injects the tool usage section", async () => {
+    // Intent: the default model-visible loadout and guidance expose shell as the command tool.
     const registry = createToolRegistry();
     piBaseExtension(registry.pi as any);
     await registry.emit("session_start", { reason: "startup" });
@@ -413,7 +442,7 @@ describe("bash tool and index", () => {
       "read",
       "grep",
       "find",
-      "bash",
+      "shell",
       "edit",
       "write",
       "lsp_goto_definition",
@@ -452,6 +481,7 @@ describe("bash tool and index", () => {
   });
 
   it("falls back to the default tool set and create_goal when only retired task was active", async () => {
+    // Intent: fallback tool loadouts include the renamed public shell tool.
     const registry = createToolRegistry();
     registry.pi.setActiveTools(["task"]);
     piBaseExtension(registry.pi as any);
@@ -460,7 +490,7 @@ describe("bash tool and index", () => {
       "read",
       "grep",
       "find",
-      "bash",
+      "shell",
       "edit",
       "write",
       "lsp_goto_definition",

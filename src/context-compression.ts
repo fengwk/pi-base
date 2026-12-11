@@ -259,7 +259,7 @@ function shouldMarkMutationPathsDirty(toolName: string): boolean {
 
 function placeholderForToolName(toolName: string): string {
   if (toolName === "write" || toolName === "edit") return WRITE_EDIT_OUTPUT_PLACEHOLDER;
-  if (toolName === "bash") return BASH_OUTPUT_PLACEHOLDER;
+  if (toolName === "shell") return BASH_OUTPUT_PLACEHOLDER;
   return GENERIC_TOOL_OUTPUT_PLACEHOLDER;
 }
 
@@ -317,7 +317,8 @@ export function applyContextCompressionToMessages<T extends ToolResultMessageLik
     if (!call) continue;
     // Errors stay visible, and a failed edit/write does not invalidate older file context.
     if (message.isError === true) continue;
-    const toolName = call.toolName;
+    // Apply shell compression rules to calls recorded before the rename, too.
+    const toolName = call.toolName === "bash" ? "shell" : call.toolName;
     const paths = resolveInputPaths(call.input, cwd);
     const skillRead = toolName === "read" && paths.some((candidate) => isSkillReadPath(candidate, skillRoots));
 

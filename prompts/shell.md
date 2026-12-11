@@ -3,7 +3,7 @@ Run build, test, git, package-manager, move/copy, and external CLI commands.
 Shell: ${shell}
 
 Usage:
-- Use `bash` for commands, not as the default way to read, search, or edit repository files.
+- Use `shell` for commands, not as the default way to read, search, or edit repository files.
 - `workdir` defaults to the agent's current working directory. If `workdir` is provided, the command runs from that directory. Prefer `workdir` over embedding `cd ... &&` inside `command` when you need a different directory.
 - Commands run in a shell environment intended to be close to the user's terminal.
 - Long-running commands (e.g. builds, tests, large migrations, `mvn`, `gradle`, `docker build`) must explicitly pass a larger `timeout_seconds` if they may exceed the default.
@@ -13,9 +13,9 @@ Usage:
 - Use a temporary directory outside the repository for downloads, generated artifacts, temporary clones, and other non-target side effects unless the user explicitly wants files created in the project.
 
 Examples:
-- `bash({ command: "npm test", workdir: "packages/web" })`
-- `bash({ command: "mvn -q test", workdir: "services/java", timeout_seconds: 120 })`
-- `bash({ command: "git status --short" })`
-- `bash({ command: "mkdir -p build && cp \"source file.txt\" build/", workdir: "packages/app" })`
-- `bash({ command: "mv src/old.ts src/archive/old.ts", workdir: "services/api" })`
-- `bash({ command: "cp \"source file.txt\" \"target file.txt\"", workdir: "/tmp/anydir" })`
+- `shell({ command: "npm test", workdir: "packages/web" })`
+- `shell({ command: "mvn -q test", workdir: "services/java", timeout_seconds: 120 })`
+- `shell({ command: "git status --short" })`
+- `shell({ command: "mkdir -p build && cp \"source file.txt\" build/", workdir: "packages/app" })`
+- `shell({ command: "mv src/old.ts src/archive/old.ts", workdir: "services/api" })`
+- `shell({ command: "cp \"source file.txt\" \"target file.txt\"", workdir: "/tmp/anydir" })`

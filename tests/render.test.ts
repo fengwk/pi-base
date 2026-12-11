@@ -1,3 +1,4 @@
+// Intent: render defaults and per-tool lookups use shell while preserving generic fallbacks.
 import { visibleWidth } from "@earendil-works/pi-tui";
 import { describe, expect, it } from "vitest";
 import { renderRawResult, renderStreamingCallText, resolveCollapsedResultLines, resolveToolPatternValue, shortenHomePath } from "../src/render.js";
@@ -192,10 +193,11 @@ describe("render helpers", () => {
   });
 
   it("uses internal collapsed line defaults and falls back to wildcard", () => {
+    // Intent: shell receives the established built-in collapsed line default.
     expect(resolveCollapsedResultLines("read", undefined, undefined)).toBe(10);
     expect(resolveCollapsedResultLines("grep", undefined, undefined)).toBe(15);
     expect(resolveCollapsedResultLines("write", undefined, undefined)).toBe(10);
-    expect(resolveCollapsedResultLines("bash", undefined, undefined)).toBe(20);
+    expect(resolveCollapsedResultLines("shell", undefined, undefined)).toBe(20);
     expect(resolveCollapsedResultLines("find", undefined, undefined)).toBe(20);
     expect(resolveCollapsedResultLines("lsp_goto_definition", undefined, undefined)).toBe(20);
   });

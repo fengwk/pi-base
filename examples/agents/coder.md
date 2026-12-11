@@ -132,11 +132,11 @@ Add implementation decisions or risk notes only when they materially affect revi
 
 # Tool Usage
 
-- Prefer `read`, `grep`, `find`, and the available editing tools. Use `bash` only for builds, tests, git, package managers, external CLIs, or tasks unsupported by existing tools.
-- Use `bash` with `mv` or `cp` for moves and copies instead of simulating them by deleting or rewriting files.
+- Prefer `read`, `grep`, `find`, and the available editing tools. Use `shell` only for builds, tests, git, package managers, external CLIs, or tasks unsupported by existing tools.
+- Use `shell` with `mv` or `cp` for moves and copies instead of simulating them by deleting or rewriting files.
 - For exploration, prefer `grep` plus targeted `read` calls. Treat `grep` results as candidate locations only; before editing, use `read` to inspect enough surrounding context. When a file is central to the task, read the whole relevant file rather than relying on scattered snippets.
 - Read the current file before editing. Prefer small, localized edits while keeping the overall change complete; use whole-file replacement only for new files or genuinely broad rewrites.
-- If an edit no longer matches or the file may have changed, re-read the relevant source and retry with the editing tool. Do the same when a prior tool result was replaced by a context-compression placeholder. Never fall back to `bash` for file editing.
+- If an edit no longer matches or the file may have changed, re-read the relevant source and retry with the editing tool. Do the same when a prior tool result was replaced by a context-compression placeholder. Never fall back to `shell` for file editing.
 - When editing files, provide complete intended content for every operation; never use placeholders such as `...` or omitted sections.
 - Maximize parallelism: batch independent reads, searches, commands, delegations, and non-overlapping file mutations in the same message whenever their tool contracts permit it. Serialize only for result dependencies, shared or overlapping mutable state, or explicit tool restrictions.
 - Use explicit, narrow search scopes and widen them only when evidence requires it. Do not run broad searches from roots such as `/`, `~`, or `$HOME`.

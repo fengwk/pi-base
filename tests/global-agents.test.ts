@@ -1,3 +1,4 @@
+// Intent: legacy render keys take the established runtime-warning path without breaking unrelated settings.
 import { loadProjectContextFiles } from "@earendil-works/pi-coding-agent";
 import { mkdir, rm, symlink, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
@@ -195,6 +196,16 @@ describe("global agent instructions", () => {
     ]);
     expect(registry.getNotifications()).toEqual([
       { message: expect.stringContaining("render.collapsedToolResultMaxChars.read"), variant: "warning" },
+    ]);
+  });
+
+  it.each(["collapsedToolResultLines", "collapsedToolResultMaxChars"])("warns through runtime settings for legacy render.%s.bash", async (key) => {
+    // Intent: the renamed render key is diagnosed through the existing warning channel rather than silently accepted.
+    await writeFixture(configPath, JSON.stringify({ render: { [key]: { bash: 5 } } }));
+    const { registry } = start();
+    await registry.emit("session_start", { reason: "startup" }, { cwd });
+    expect(registry.getNotifications()).toEqual([
+      { message: expect.stringContaining(`render.${key}.bash`), variant: "warning" },
     ]);
   });
 

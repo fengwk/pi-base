@@ -59,7 +59,7 @@ const BASE_TOOL_NAMES = [
   "read",
   "grep",
   "find",
-  "bash",
+  "shell",
   "edit",
   "write",
   "lsp_goto_definition",

@@ -1,8 +1,8 @@
 <p align="center">
-  🌐 <a href="bash.md">English</a> · <a href="bash.zh-CN.md">简体中文</a>
+  🌐 <a href="shell.md">English</a> · <a href="shell.zh-CN.md">简体中文</a>
 </p>
 
-# `bash`
+# `shell`
 
 [← 工具索引](README.zh-CN.md) · [公共架构](../architecture.zh-CN.md)
 
@@ -15,8 +15,8 @@
 - 注册：[`src/bash-renderer-register.ts`](../../src/bash-renderer-register.ts)
 - 子进程适配：[`src/bash-operations.ts`](../../src/bash-operations.ts)
 - 调用/结果渲染：[`src/bash-renderer-core.ts`](../../src/bash-renderer-core.ts)
-- Schema：[`src/schemas/bash.ts`](../../src/schemas/bash.ts)
-- Prompt：[`prompts/bash.md`](../../prompts/bash.md)
+- Schema：[`src/schemas/shell.ts`](../../src/schemas/shell.ts)
+- Prompt：[`prompts/shell.md`](../../prompts/shell.md)
 
 ## 参数
 
@@ -30,13 +30,13 @@
 
 ```text
 解析 workdir
-  -> 取得 cwd-scoped Bash tool
+  -> 取得 cwd-scoped `shell` tool
   -> timeout_seconds 映射为上游 timeout
   -> getShellConfig
   -> spawn shell
   -> stdout/stderr -> onData
   -> exit / timeout / abort
-  -> Bash renderer
+  -> `shell` renderer
 ```
 
 注册层复用 `@earendil-works/pi-coding-agent` 的 Bash tool contract，但注入本地 `createGracefulBashOperations`，以统一进程树终止和 inherited stdio 处理。
@@ -60,13 +60,13 @@ Windows 使用平台默认 shell 配置。
 - stdout 和 stderr 都进入同一 `onData` 流。
 - abort 和 timeout 都终止进程树。
 - timeout 先触发 terminate，并可由通用 terminator 升级为强制 kill。
-- 子进程退出后清理 timer、AbortSignal listener 和 stdio handle。
+- shell 退出后，工具最多再等一秒接收剩余输出。如果后代进程仍持有管道，后续输出会被丢弃，但不会关闭管道，也不会阻止 Pi 退出。
 
 实现依赖 [`src/process-termination.ts`](../../src/process-termination.ts) 与内部 `waitForChildProcess` helper。
 
 ## Permission
 
-Bash 不按路径匹配，而是先经过 [`src/bash-command-analyzer.ts`](../../src/bash-command-analyzer.ts)。
+`shell` 工具不按路径匹配，而是先经过 [`src/bash-command-analyzer.ts`](../../src/bash-command-analyzer.ts)。
 
 Analyzer 按以下顶层分隔符拆分命令：
 
@@ -84,7 +84,7 @@ Analyzer 识别引号、重定向和 heredoc。`command`、`env`、`exec`、`noh
 
 ## 结果与渲染
 
-Bash renderer：
+`shell` renderer：
 
 - 流式状态显示 elapsed time。
 - 完成状态显示 total duration。

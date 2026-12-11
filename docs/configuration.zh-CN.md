@@ -6,6 +6,8 @@
 
 完整示例见 [`examples/pi-base.json`](../examples/pi-base.json)。
 
+> **迁移说明：** `bash` 工具已改名为 `shell`（不提供别名）。请将 `permission.bash` 改为 `permission.shell`，将 `toolModels.bash` 改为 `toolModels.shell`，将 `render.collapsedToolResultLines.bash` 和 `render.collapsedToolResultMaxChars.bash` 改为对应的 `shell` 键，并将 `contextCompression.tools` 和 Agent `tools` 列表中的 `bash` 改为 `shell`。
+
 ## 配置文件
 
 | 作用域 | 路径 |
@@ -143,7 +145,7 @@ Server 字段：
     "*": "allow",
     "edit": "ask",
     "write": "ask",
-    "bash": {
+    "shell": {
       "*": "ask",
       "git status*": "allow"
     }
@@ -160,7 +162,7 @@ Server 字段：
 - 相对项目根的路径。
 - 绝对路径。
 
-Bash 使用静态命令分析；无法保守分析且未明确 deny 的命令会退回 `ask`。
+`shell` 工具使用静态命令分析；无法保守分析且未明确 deny 的命令会退回 `ask`。
 
 Permission 用于防误操作，不是安全沙箱。
 
@@ -177,7 +179,7 @@ Permission 用于防误操作，不是安全沙箱。
     },
     "collapsedToolResultMaxChars": {
       "*": 10000,
-      "bash": 4000
+      "shell": 4000
     }
   }
 }
@@ -315,7 +317,7 @@ Agent 策略和 session 行为见[原生 MCP 工具](tools/mcp.zh-CN.md)，
 {
   "contextCompression": {
     "anchorHygiene": true,
-    "tools": ["read", "grep", "find", "bash", "edit", "write"],
+    "tools": ["read", "grep", "find", "shell", "edit", "write"],
     "retainedUserMessageRounds": 2,
     "retainedAssistantTurns": 4,
     "enabledProviders": ["openai"],

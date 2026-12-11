@@ -1,3 +1,4 @@
+// Intent: shell output gets current normalization while persisted Pi/bash output still survives legacy handling.
 import { describe, expect, it } from "vitest";
 import { mkdir, mkdtemp, readFile, rm, stat, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -189,8 +190,9 @@ describe("tool output truncation", () => {
   });
 
   it("respects already-truncated upstream output without writing pi-base-truncation files", async () => {
+    // Intent: shell truncation processing preserves Pi's existing output path without rewriting it.
     const preview = "line-1\nline-2\n[Showing lines 1001-3000 of 3000. Full output: /tmp/pi-bash-demo.log]";
-    const truncated = await applyUnifiedOutputTruncation("bash", {
+    const truncated = await applyUnifiedOutputTruncation("shell", {
       content: [{ type: "text", text: preview }],
       details: { source: "pi-builtin-bash" },
     } as any);
@@ -226,7 +228,7 @@ describe("tool output truncation", () => {
     // lines, so structured metadata must preserve the true upstream full-output path.
     const outputPath = "/tmp/pi-bash-long-line.log";
     const preview = `${"x".repeat(60 * 1024)}\n\n[Showing last 50KB of line 1 (line is 60KB). Full output: ${outputPath}]`;
-    const truncated = await applyUnifiedOutputTruncation("bash", {
+    const truncated = await applyUnifiedOutputTruncation("shell", {
       content: [{ type: "text", text: preview }],
       details: {
         fullOutputPath: outputPath,
@@ -253,10 +255,11 @@ describe("tool output truncation", () => {
   });
 
   it("keeps the Bash storage failure reason when replacing an oversized upstream footer", async () => {
+    // Intent: shell footer replacement preserves storage errors in model-visible output.
     // The downstream text is what the model sees after pi-base replaces the host footer.
     const storageError = "ENOSPC: no space left on device";
     const preview = `${"x".repeat(50 * 1024)}\n\n[Showing last 50KB of line 1. Could not save the full output: ${storageError}]`;
-    const hook = await applyUnifiedOutputTruncation("bash", {
+    const hook = await applyUnifiedOutputTruncation("shell", {
       content: [{ type: "text", text: preview }],
       details: { fullOutputError: storageError, truncation: { truncated: true, truncatedBy: "bytes" } },
     });

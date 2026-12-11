@@ -1,3 +1,4 @@
+// Intent: lifecycle replacement exposes shell while continuing to hide Pi's native bash builtin.
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
@@ -78,7 +79,7 @@ describe("index lifecycle behavior", () => {
     try {
       await mkdir(join(agentDir, "agents"), { recursive: true });
       const toolPolicy = policy === "explicit"
-        ? "tools: [read, bash, ls, powershell, mcp__demo__echo, codemode, tool_search, future_builtin]\n"
+        ? "tools: [read, shell, ls, powershell, mcp__demo__echo, codemode, tool_search, future_builtin]\n"
         : "";
       await writeFile(join(agentDir, "agents", "native.md"), `---\nname: native\n${toolPolicy}---\nNative tools.\n`, "utf8");
       const registry = createToolRegistry({ cwd: root });
@@ -92,7 +93,7 @@ describe("index lifecycle behavior", () => {
       piBaseExtension(registry.pi as any);
       await registry.runCommand("agent", "native", { cwd: root });
       expect(registry.getActiveTools()).toEqual(expect.arrayContaining([
-        "read", "bash", "mcp__demo__echo", "codemode", "tool_search", "future_builtin",
+        "read", "shell", "mcp__demo__echo", "codemode", "tool_search", "future_builtin",
       ]));
       expect(registry.getActiveTools()).not.toContain("ls");
       expect(registry.getActiveTools()).not.toContain("powershell");

@@ -1,3 +1,4 @@
+// Intent: post-exit cancellation remains bounded for the shell tool when descendants hold stdio open.
 import { EventEmitter } from "node:events";
 import { PassThrough } from "node:stream";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -15,7 +16,7 @@ vi.mock("@earendil-works/pi-coding-agent", async (importOriginal) => ({
 
 const drain = () => new Promise<void>((resolve) => setImmediate(() => setImmediate(resolve)));
 
-describe.skipIf(process.platform === "win32")("bash post-exit cancellation", () => {
+describe.skipIf(process.platform === "win32")("shell post-exit cancellation", () => {
   beforeEach(() => {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
   });

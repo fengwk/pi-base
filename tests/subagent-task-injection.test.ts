@@ -1,3 +1,4 @@
+// Intent: delegated task prompts receive the public shell tool in their selected loadout.
 import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -111,7 +112,7 @@ describe("task tool injection", () => {
     const rawOptions = {
       cwd: root,
       customPrompt: "Pi-loaded preamble.",
-      selectedTools: ["bash"],
+      selectedTools: ["shell"],
       sections: { existing_extension: "Existing extension." },
     };
     const result = await registry.emit(
@@ -195,7 +196,7 @@ describe("task tool injection", () => {
     const registry = createToolRegistry({ model: defaultModel, models: [defaultModel] });
     piBaseExtension(registry.pi as never);
     await registry.runCommand("agent", "orchestrator", { cwd: root });
-    const rawOptions = { cwd: root, selectedTools: ["task", "bash"] };
+    const rawOptions = { cwd: root, selectedTools: ["task", "shell"] };
     const blocked = await registry.emit("before_agent_start", { systemPromptOptions: rawOptions }, { cwd: root });
     expect(blocked.systemPromptOptions.selectedTools).not.toContain("task");
     expect(buildSystemPromptSections(blocked.systemPromptOptions).subagents).toBeUndefined();
