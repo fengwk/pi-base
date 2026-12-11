@@ -4,13 +4,19 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   createAgentSession, DefaultResourceLoader, ModelRuntime, SessionManager, SettingsManager, VERSION,
-  type AgentSession, type ContextEvent, type CustomMessageEntryDraft, type ExtensionAPI,
+  type AgentSession, type ContextEvent, type CustomMessageEntryDraft, type ExtensionAPI, type ExtensionContext,
 } from "@earendil-works/pi-coding-agent";
 import {
   createAssistantMessageEventStream, getSystemMessageText, type AssistantMessage, type TranscriptContext,
 } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
 import manifest from "../package.json";
+import { finishJob, startJob, stopJobs } from "../src/jobs/control.js";
+import { addHoldVeto, addInputSource, detachSession, hasPendingJobWake, sendToSession, wakeSession } from "../src/jobs/delivery.js";
+import { newJobId } from "../src/jobs/ids.js";
+import { registerJobSupport } from "../src/jobs/index.js";
+import { JOB_RESULT_MESSAGE } from "../src/jobs/records.js";
+import { jobTable, type ShellJob, type StopReason } from "../src/jobs/registry.js";
 
 // Pins the Pi host behaviors that docs/background-jobs-design.zh-CN.md builds on. Each test names
 // the design section that depends on it: if one fails after a Pi upgrade, revisit that section
@@ -30,9 +36,11 @@ interface Harness {
 
 let root: string | undefined;
 let active: AgentSession | undefined;
+const cleanups: Array<() => void | Promise<void>> = [];
 
 afterEach(async () => {
   try {
+    for (const cleanup of cleanups.splice(0)) await cleanup();
     if (active) {
       try {
         await active.abort();
@@ -52,7 +60,9 @@ const USAGE = {
   cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
 };
 
-async function setup(steps: Step[], probe: (pi: ExtensionAPI) => void = () => undefined): Promise<Harness> {
+async function setup(
+  steps: Step[], probe: (pi: ExtensionAPI) => void = () => undefined, mode?: ExtensionContext["mode"],
+): Promise<Harness> {
   expect(VERSION).toBe(manifest.devDependencies["@earendil-works/pi-coding-agent"]);
   root = await mkdtemp(join(tmpdir(), "pi-boundary-contract-"));
   const cwd = join(root, "project");
@@ -135,7 +145,7 @@ async function setup(steps: Step[], probe: (pi: ExtensionAPI) => void = () => un
   });
   const errors: unknown[] = [];
   active.extensionRunner.onError((error) => errors.push(error));
-  await active.bindExtensions({});
+  await active.bindExtensions({ mode });
   afterEachErrors = errors;
   return { session: active, pi: api!, requests };
 }
@@ -428,5 +438,213 @@ describe("Pi boundary contract for background jobs", () => {
     const summaryIndex = texts.findIndex((text) => text.includes("SUMMARY-TEXT"));
     expect(summaryIndex).toBeGreaterThanOrEqual(0);
     expect(texts[summaryIndex + 1]).toContain("SNAPSHOT-REMINDER");
+  });
+});
+
+function registerDeliveryProbe(pi: ExtensionAPI): void {
+  registerJobSupport(pi);
+  pi.on("session_start", (_event, ctx) => {
+    const id = ctx.sessionManager.getSessionId();
+    cleanups.unshift(() => {
+      detachSession(id);
+      jobTable.removeForRoot(id);
+    });
+  });
+}
+
+function receipt(sessionId: string, text: string, wake = true): void {
+  sendToSession(sessionId, { text, customType: JOB_RESULT_MESSAGE, endedJobIds: [] }, { wake });
+}
+
+function jobTool(pi: ExtensionAPI, run: (job: ShellJob) => void | Promise<void> = () => {}) {
+  let job: ShellJob | undefined;
+  const stopReasons: StopReason[] = [];
+  pi.registerTool({
+    name: "start_test_job", label: "Start job", description: "Records a test job.", parameters: Type.Object({}),
+    async execute(_toolCallId, _params, _signal, _onUpdate, ctx) {
+      const id = newJobId();
+      const sessionId = ctx.sessionManager.getSessionId();
+      job = { id, kind: "shell", state: "running", ownerSessionId: sessionId, rootSessionId: sessionId,
+        startedAt: 0, summary: "test job", command: "test", workdir: ctx.cwd, pid: 1, outputPath: "", deadlineAt: 0 };
+      startJob(job, { stop: async (reason) => { stopReasons.push(reason); return "STOPPED TEST JOB"; } });
+      const current = job;
+      cleanups.unshift(async () => { await stopJobs([id], "model"); });
+      await run(current);
+      return { content: [{ type: "text", text: "Job registered" }], details: { job: { id, kind: "shell", summary: job.summary } } };
+    },
+  });
+  return { get job() { return job!; }, stopReasons };
+}
+
+const jobSteps: Step[] = [{ toolCall: "start_test_job" }, { text: "First answer" }, { text: "Handled receipt" }];
+
+function sessionId(h: Harness): string {
+  return h.session.sessionManager.getSessionId();
+}
+
+describe("background job delivery with a real Pi session", () => {
+  it("queues a receipt during tool execution and persists it after the tool result", async () => {
+    // Intent: even a job that finishes before its start tool returns is delivered at turn_end, after its start record.
+    const entered = gate();
+    const release = gate();
+    cleanups.push(release.open);
+    let tool!: ReturnType<typeof jobTool>;
+    const h = await setup(jobSteps.slice(0, 2), (pi) => {
+      registerDeliveryProbe(pi);
+      tool = jobTool(pi, async () => { entered.open(); await release.wait; });
+    });
+    const run = h.session.prompt("go");
+    await entered.wait;
+    expect(finishJob(tool.job.id, "completed", "FINISHED DURING TOOL")).toBe(true);
+    expect(customEntries(h.session, JOB_RESULT_MESSAGE)).toHaveLength(0);
+    release.open();
+    await run;
+    const [result, input] = lastMessages(h.requests[1]!, 2);
+    expect(result?.role).toBe("toolResult");
+    expect(input?.text).toContain("FINISHED DURING TOOL");
+    expect(customEntries(h.session, JOB_RESULT_MESSAGE)).toEqual([
+      expect.objectContaining({ details: expect.objectContaining({ endedJobIds: [tool.job.id] }) }),
+    ]);
+  });
+
+  it("wakes an idle TUI session only for a wake receipt", async () => {
+    // Intent: idle delivery distinguishes append from wake and drops receipts for missing starts or detached sessions.
+    const h = await setup([{ text: "first" }, { text: "woken" }], registerDeliveryProbe, "tui");
+    await h.session.prompt("go");
+    sendToSession(sessionId(h), {
+      text: "INVALID START", customType: JOB_RESULT_MESSAGE, endedJobIds: [newJobId()],
+    }, { wake: true });
+    expect(customEntries(h.session, JOB_RESULT_MESSAGE)).toHaveLength(0);
+    expect(h.session.isIdle).toBe(true);
+    receipt(sessionId(h), "IDLE QUIET", false);
+    expect(customEntries(h.session, JOB_RESULT_MESSAGE)).toHaveLength(1);
+    expect(h.session.isIdle).toBe(true);
+    receipt(sessionId(h), "IDLE WAKE");
+    await expect.poll(() => h.requests.length).toBe(2);
+    await expect.poll(() => h.session.isIdle).toBe(true);
+    expect(lastMessages(h.requests[1]!, 2).map(({ text }) => text)).toEqual([
+      expect.stringContaining("IDLE QUIET"), expect.stringContaining("IDLE WAKE"),
+    ]);
+    await h.session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
+    receipt(sessionId(h), "SHUT DOWN", false);
+    expect(customEntries(h.session, JOB_RESULT_MESSAGE)).toHaveLength(2);
+  });
+
+  it("holds print settlement until a natural receipt and co-delivers input drafts", async () => {
+    // Intent: waiting is visible, and a wake drains both receipt and input-source drafts into the same run.
+    let tool!: ReturnType<typeof jobTool>;
+    let source: CustomMessageEntryDraft[] = [];
+    const h = await setup(jobSteps, (pi) => { registerDeliveryProbe(pi); tool = jobTool(pi); });
+    const id = sessionId(h);
+    cleanups.push(addInputSource((owner) => owner === id ? source.splice(0) : []));
+    const run = h.session.prompt("go");
+    await expect.poll(() => jobTable.isWaiting(id)).toBe(true);
+    expect(h.session.isIdle).toBe(false);
+    expect(h.requests).toHaveLength(2);
+    source.push(draft("probe-source", "HOLD INPUT SOURCE"));
+    expect(finishJob(tool.job.id, "completed", "HOLD RECEIPT")).toBe(true);
+    await run;
+    expect(h.requests).toHaveLength(3);
+    expect(lastMessages(h.requests[2]!, 2).map(({ text }) => text)).toEqual([
+      expect.stringContaining("HOLD RECEIPT"), expect.stringContaining("HOLD INPUT SOURCE"),
+    ]);
+    expect(customEntries(h.session, "probe-source")).toHaveLength(1);
+    expect(jobTable.isWaiting(id)).toBe(false);
+  });
+
+  it("re-evaluates a waiting session on wakeSession and releases without a request when vetoed", async () => {
+    // Intent: a pending type switch does not consume input or launch an extra request in the old run.
+    const h = await setup(jobSteps, (pi) => { registerDeliveryProbe(pi); jobTool(pi); });
+    const id = sessionId(h);
+    let veto = false;
+    cleanups.push(addHoldVeto((session) => session === id && veto));
+    const run = h.session.prompt("go");
+    await expect.poll(() => jobTable.isWaiting(id)).toBe(true);
+    veto = true;
+    wakeSession(id);
+    await run;
+    expect(jobTable.isWaiting(id)).toBe(false);
+    expect(h.requests).toHaveLength(2);
+  });
+
+  it("releases a stopping subagent's hold and writes its child receipt without another request", async () => {
+    // Intent: an owner stop avoids the Pi abort deadlock and leaves a persisted child receipt for resume.
+    const h = await setup(jobSteps, (pi) => { registerDeliveryProbe(pi); jobTool(pi); });
+    const id = sessionId(h);
+    const parent = newJobId();
+    startJob({ id: parent, sessionId: id, kind: "subagent", state: "running", ownerSessionId: "parent",
+      rootSessionId: id, startedAt: 0, summary: "test agent", agentType: "probe", turns: 0, toolCount: 0 },
+    { stop: async () => {
+      await h.session.abort();
+      expect(customEntries(h.session, JOB_RESULT_MESSAGE)).toEqual([
+        expect.objectContaining({ details: expect.objectContaining({ reason: "owner_stopped" }) }),
+      ]);
+      return "agent stopped";
+    } });
+    cleanups.unshift(async () => { if (jobTable.get(parent)?.state === "running") finishJob(parent, "failed", "cleanup"); });
+    const run = h.session.prompt("go");
+    await expect.poll(() => jobTable.isWaiting(id)).toBe(true);
+    await stopJobs([parent], "user", "jobs_panel");
+    await run;
+    expect(h.requests).toHaveLength(2);
+    expect(jobTable.isWaiting(id)).toBe(false);
+  });
+
+  for (const signal of ["SIGTERM", "SIGHUP"] as const) {
+    it(`stops all trees on ${signal} only while a finite session holds`, async () => {
+      // Intent: process-wide shutdown covers nonholding owners, and never changes SIGINT behavior.
+      const modes = { SIGTERM: process.listenerCount("SIGTERM"), SIGHUP: process.listenerCount("SIGHUP"),
+        SIGINT: process.listenerCount("SIGINT") };
+      let tool!: ReturnType<typeof jobTool>;
+      const h = await setup(jobSteps, (pi) => { registerDeliveryProbe(pi); tool = jobTool(pi); }, "json");
+      const outsider = newJobId();
+      const outsiderReasons: StopReason[] = [];
+      startJob({ id: outsider, kind: "shell", state: "running", ownerSessionId: "other session", rootSessionId: outsider,
+        startedAt: 0, summary: "other job", command: "test", workdir: "", pid: 1, outputPath: "", deadlineAt: 0 },
+      { stop: async (reason) => { outsiderReasons.push(reason); return "STOPPED OUTSIDER"; } });
+      cleanups.push(async () => { await stopJobs([outsider], "model"); jobTable.removeForRoot(outsider); });
+      const run = h.session.prompt("go");
+      await expect.poll(() => jobTable.isWaiting(sessionId(h))).toBe(true);
+      expect(process.listenerCount("SIGTERM")).toBe(modes.SIGTERM + 1);
+      expect(process.listenerCount("SIGHUP")).toBe(modes.SIGHUP + 1);
+      expect(process.listenerCount("SIGINT")).toBe(modes.SIGINT);
+      expect(process.emit(signal)).toBe(true);
+      await run;
+      expect(tool.stopReasons).toEqual(["session_closed"]);
+      expect(outsiderReasons).toEqual(["session_closed"]);
+      expect(h.requests).toHaveLength(2);
+      expect(customEntries(h.session, JOB_RESULT_MESSAGE)).toEqual([
+        expect.objectContaining({ details: expect.objectContaining({ reason: "session_closed", cause: "quit" }) }),
+      ]);
+      for (const [name, count] of Object.entries(modes)) expect(process.listenerCount(name)).toBe(count);
+    });
+  }
+
+  it("merges turn and late-settlement inputs with any existing boundary entries", async () => {
+    // Intent: a source and receipts arriving after the turn boundary do not replace other handlers' entries or get lost.
+    let before = 0;
+    let id = "";
+    const wakePendingAtSettle: boolean[] = [];
+    const source = [draft("probe-source", "TURN INPUT SOURCE")];
+    cleanups.push(addInputSource((owner) => owner === id ? source.splice(0) : []));
+    const h = await setup([{ text: "first" }, { text: "turn input processed" }, { text: "before processed" }, { text: "settled processed" }], (pi) => {
+      pi.on("session_start", (_event, ctx) => { id = ctx.sessionManager.getSessionId(); });
+      pi.on("turn_end", (event) => event.turnIndex === 0 && source.length
+        ? { entries: [...event.entries, draft("probe-earlier", "EARLIER TURN ENTRY")], continue: true } : undefined);
+      pi.on("agent_before_settle", (_event, ctx) => { if (++before === 1) receipt(ctx.sessionManager.getSessionId(), "BEFORE SETTLE"); });
+      // Queue after the core's before-settle check, but before Pi changes to idle.
+      registerDeliveryProbe(pi);
+      pi.on("agent_before_settle", () => { if (before === 2) receipt(id, "AT SETTLED"); });
+      pi.on("agent_settled", () => { wakePendingAtSettle.push(hasPendingJobWake(id)); });
+    }, "print");
+    await h.session.prompt("go");
+    expect(h.requests).toHaveLength(4);
+    expect(lastMessages(h.requests[1]!, 2).map(({ text }) => text)).toEqual([
+      expect.stringContaining("EARLIER TURN ENTRY"), expect.stringContaining("TURN INPUT SOURCE"),
+    ]);
+    expect(lastMessages(h.requests[2]!, 1)[0]?.text).toContain("BEFORE SETTLE");
+    expect(lastMessages(h.requests[3]!, 1)[0]?.text).toContain("AT SETTLED");
+    expect(wakePendingAtSettle).toEqual([true, false]);
+    expect(customEntries(h.session, JOB_RESULT_MESSAGE)).toHaveLength(2);
   });
 });

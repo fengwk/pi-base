@@ -126,6 +126,29 @@ describe("goal support", () => {
     expect(latestGoal(registry)).toMatchObject({ status: "active", tokensUsed: 17 });
   });
 
+  it("defers automatic continuation while the session owns unfinished jobs", async () => {
+    // Intent: a goal must not compete with active background jobs, and the last receipt run
+    // gets the ordinary settled-time continuation decision once no jobs remain.
+    let unfinishedJobs = true;
+    const checkedSessions: string[] = [];
+    const registry = createToolRegistry();
+    registerGoalSupport(registry.pi as never, {
+      hasUnfinishedJobs: (sessionId) => {
+        checkedSessions.push(sessionId);
+        return unfinishedJobs;
+      },
+    });
+    await registry.runCommand("goal", "Wait for the background work");
+
+    await finishAgentRun(registry);
+    expect(registry.getMessageSends().filter((send) => send.message.details?.kind === "continuation")).toHaveLength(0);
+
+    unfinishedJobs = false;
+    await finishAgentRun(registry);
+    expect(registry.getMessageSends().filter((send) => send.message.details?.kind === "continuation")).toHaveLength(1);
+    expect(checkedSessions).toEqual(["test-session", "test-session"]);
+  });
+
   it("steers a user-set goal without scheduling continuation during an active run", async () => {
     // Intent: the active agent receives the new objective immediately instead of waiting for a
     // future continuation, while no duplicate triggerTurn is launched mid-run.

@@ -44,6 +44,7 @@ export interface GoalSupportHandle {
 export interface GoalSupportOptions {
   /** Restricts durable goal mode to sessions owned by the primary agent. */
   isSessionSupported?: (ctx: ExtensionContext) => boolean;
+  hasUnfinishedJobs?: (sessionId: string) => boolean;
 }
 
 interface ContextMessageShape {
@@ -148,6 +149,7 @@ export function registerGoalSupport(pi: ExtensionAPI, options: GoalSupportOption
   const startContinuation = (ctx: ExtensionContext): void => {
     clearContinuationTimer();
     if (!goal || goal.status !== "active" || !ctx.isIdle()) return;
+    if (options.hasUnfinishedJobs?.(ctx.sessionManager.getSessionId())) return;
     emitControlMessage("continuation", goal, { triggerTurn: true });
   };
 
