@@ -273,7 +273,10 @@ task({
      - Pi 在这一步的工具结果全部写入后才触发 `turn_end`，之后才读取下一条输入（`pi-core:agent-loop.js:184-191`）。
      - 因此 steer 不会插在工具调用和工具结果之间。
    - **子代理停在 `agent_before_settle` 等待 job 时。** 立即唤醒并写入。
+   - **子代理的一次运行刚好结束时。** runner 在运行结束后先检查队列，再决定是否结束 job，两步在同一段同步代码中完成。队列不为空就以这些 steer 开始下一次运行，仍属于当前 job。
 3. 写入后，父代理的 `task` 调用返回 Steered。
+
+写入边界 `entries` 时必须追加到 `event.entries` 后面再返回：Pi 用每个处理函数返回的列表整体替换当前列表（`pi:core/extensions/runner.js:774-818`），只返回自己的条目会丢掉其他扩展写入的内容。
 
 每次 steer 只有一种结果：
 
@@ -282,7 +285,8 @@ task({
 | 送达 | 输入已写入子代理对话 | `Steered job …` |
 | 撤回 | 写入前，父代理的调用被中止（如 Esc）。父代理被中止时，它的 job 都会停止，所以目标子代理也会一起停止（§8.3） | `Your turn was interrupted before the steer was delivered …` |
 | 未送达 | 写入前，子代理失败、被用户停止或被取消 | `Not delivered …` |
-| 转为 resume | 子代理已错过最后一个写入时机，正在汇报 | `Resumed the subagent as new job …` |
+
+- **没有“转为 resume”这种结果。** 上面第 2 步的第三个时机保证了这一点：job 只在 steer 队列为空时结束；结束之后，子代理已是 idle，新的调用本来就走 resume。
 
 - **为什么撤回是可靠的：**
   - 输入在写入前一直留在 pi-base 自己的队列里，不进入 Pi 的 steer 队列。
@@ -328,7 +332,7 @@ task({
 - **保持软上限语义。**
   - 达到上限时提醒子代理汇报。
   - 之后每多出 5 个由工具驱动的回合，再提醒一次（`src/subagent/runner.ts:461-484`）。
-- **提醒改为在一步结束时写入**，使用与 steer 相同的写入机制。
+- **提醒沿用现有方式**：通过 Pi 的 steer 队列送达。它只在工具驱动的一步之后触发，此时运行一定会继续，送达时机与 steer 相同，不需要改。
 - **提醒文本保留 `prompts/subagent-max-turns.md`**，只增加一句后台 job 的说明（§10.8）。
 
 **嵌套调用**
@@ -382,7 +386,7 @@ jobs({ action: "cancel", ids: string[] })
 
 ### 7.1 写入时机
 
-回执、steer 和 `max_turns` 提醒，只在以下时机写入接收方的对话：
+回执和 steer 只在以下时机写入接收方的对话：
 
 | 接收方此刻的状态 | 写入方式 |
 |---|---|
@@ -400,7 +404,7 @@ jobs({ action: "cancel", ids: string[] })
 | TUI 主会话 | 运行结束，进入 waiting | 开启新运行；若主代理正在运行，在它这一步结束时写入 |
 | RPC 主会话 | 同 TUI | 同 TUI |
 | print、json 主会话 | 运行不结束，停在 `agent_before_settle` 等待 | 写入后继续运行；全部 job 结束后运行才结束，pi 随后退出 |
-| 子代理会话 | 同 print、json | 同 print、json |
+| 子代理会话（扩展模式为 Pi 默认的 `print`，`pi:core/agent-session.js:197`） | 同 print、json | 同 print、json |
 | 嵌套调用 | 不进入后台（§5.1、§5.2） | — |
 
 - **print、json 不用异步唤醒。**
@@ -470,7 +474,7 @@ interface Job {
 **停止子代理 job**
 
 1. 标记为 stopping。不再接受新的 steer，未送达的 steer 以“未送达”结束。
-2. 并行停止它启动的全部 job，并等待它们结束。这一步同时会结束它在 `agent_before_settle` 中的等待。
+2. 并行停止它启动的全部 job，并等待它们结束。这一步同时会结束它在 `agent_before_settle` 中的等待；因为它已被标记为 stopping，等待返回时不要求继续运行。
 3. 中止子会话当前的运行（`session.abort()`）。
 4. 把第 2 步产生的回执写入子会话，原因为“所属代理被停止”，不唤醒子代理。以后 resume 它时，它能看到这些回执。
 5. 收集部分报告并标记为结束，然后按停止原因决定是否给所属会话发回执（§8.2）。
@@ -1122,8 +1126,7 @@ interface PendingSteer {
 type SteerOutcome =
   | { kind: "delivered"; switchedTo?: string }
   | { kind: "withdrawn" }
-  | { kind: "not_delivered"; cause: "failed" | "stopped_by_user" | "cancelled" }
-  | { kind: "resumed"; jobId: JobId };
+  | { kind: "not_delivered"; cause: "failed" | "stopped_by_user" | "cancelled" };
 
 interface JobTable {
   get(id: JobId): Job | DetachedProcess | undefined;
@@ -1249,7 +1252,7 @@ ID 规则：
 | `src/internal/pi-coding-agent-utils.ts` | `waitForChildProcess` 增加选项：shell 退出后最多等 1 秒，返回后继续读取并丢弃输出 |
 | `src/bash-operations.ts` | 进程组登记到守护进程；提供写日志文件和 detach 的启动方式 |
 | `src/subagent/task-tool.ts` | 三种调用、直接回复、steer 等待、ID 解析、嵌套调用时同步、并发提示文本；界面渲染继续解析旧的 `<task id=…>` 格式（`:157-177`） |
-| `src/subagent/runner.ts` | 后台运行、steer 队列与撤回、包装 `finishTurn` 以切换类型、idle 时汇报、新回执格式、waiting 期间暂停空闲看门狗（`:437-460`）、`max_turns` 提醒改为在一步结束时写入、递归停止 |
+| `src/subagent/runner.ts` | 后台运行、steer 队列与撤回、包装 `finishTurn` 以切换类型、idle 时汇报、新回执格式、waiting 期间暂停空闲看门狗（`:437-460`）、递归停止 |
 | `src/subagent/schema.ts` | `subagent_type` 改为可选；更新参数说明 |
 | `src/subagent/registry.ts` | 由 Job 表取代；会话面板改为读取 Job 表 |
 | `src/subagent/widget.ts`、`src/subagent/command.ts`、`src/subagent/session-panel.ts` | job 树、`/jobs`、`/subagent` 别名 |
@@ -1301,7 +1304,7 @@ ID 规则：
 
 - **范围：**
   - 后台子代理、三种直接回复、子代理回执。
-  - steer 队列与撤回、切换类型、转为 resume。
+  - steer 队列与撤回、切换类型。
   - 嵌套汇报、子代理的递归停止。
   - 统一的 job 树、`/subagent` 别名。
   - `task.md`、`task-system.md`、`max_turns` 提醒和子代理汇报说明。
@@ -1326,7 +1329,7 @@ ID 规则：
 | detach | 父进程退出后子进程仍在运行；1 秒内退出时返回退出码；取消后进程组被终止 |
 | job 结束与取消同时发生 | 只有一个最终状态；模型取消时没有回执 |
 | 运行中到达的回执 | 在这一步结束时写入，不在工具调用和结果之间 |
-| steer 的四种结果 | 送达、撤回、未送达、转为 resume，直接回复分别正确 |
+| steer 的三种结果，以及运行结束瞬间到达的 steer | 送达、撤回、未送达的直接回复分别正确；运行结束时队列中的 steer 开始同一 job 的下一次运行 |
 | 切换类型 | 运行在这一步结束；新运行使用新的模型、工具和提示；只有一条回执 |
 | 丢失检测 | §9.2 的每个时机各提醒一次；名单为空时不提醒；不重复提醒 |
 | 运行中途自动压缩 | 压缩后的第一次模型调用就包含压缩提醒 |
@@ -1377,7 +1380,7 @@ ID 规则：
 
 | 风险 | 影响 | 应对 |
 |---|---|---|
-| 依赖 Pi 1.9.1 的边界行为：`turn_end` 和 `agent_before_settle` 写入的 `entries`、`ctx.signal` 在 settle 阶段为空、包装 `finishTurn` | 升级 Pi 后，送达、steer 或切换类型可能失效 | 对这些行为编写测试；升级 Pi 时必须通过。如果无法包装 `finishTurn`，改为在当前运行结束时切换类型 |
+| 依赖 Pi 1.9.1 的边界行为：`turn_end` 和 `agent_before_settle` 写入的 `entries`、`ctx.signal` 在 settle 阶段为空、包装 `finishTurn` | 升级 Pi 后，送达、steer 或切换类型可能失效 | 这些行为由 `tests/pi-boundary-contract.test.ts` 固定，升级 Pi 时必须通过。如果无法包装 `finishTurn`，改为在当前运行结束时切换类型 |
 | 模型仍可能轮询，或用 `&` 启动服务 | 浪费回合，或进程不受管理 | 用真实模型检查后再调整文本；`jobs list` 的说明明确不要用它等待 |
 | `&` 启动的进程在 shell 退出 1 秒后才输出 | 这部分输出不计入结果 | 已作为有意的取舍写入说明 |
 | 后台子代理在用户做其他事时请求授权 | 弹窗打断用户 | 与现在并行子代理的行为相同 |
