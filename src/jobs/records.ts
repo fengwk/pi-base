@@ -1,6 +1,8 @@
 // Session records the background-jobs design relies on (docs/background-jobs-design.zh-CN.md §9.1, §12).
 // Reminders find lost jobs by matching these records on the current branch, so their shape is a contract.
 
+import type { JobOutcome, StopCause, StopReason } from "./registry.js";
+
 /** Custom message carrying a receipt: `<shell_result>` or `<subagent_result>` blocks (§10.6). */
 export const JOB_RESULT_MESSAGE = "pi-base-job-result";
 /** Custom message carrying a lost-job or compaction reminder (§10.7). */
@@ -30,6 +32,20 @@ export interface JobEndDetails {
   endedJobIds: string[];
 }
 
+export interface JobResultSummary {
+  id: string;
+  kind: "shell" | "subagent";
+  outcome: JobOutcome;
+  summary: string;
+}
+
+/** `details` of a receipt (`JOB_RESULT_MESSAGE`). `reason` and `cause` are absent for natural ends. */
+export interface JobResultDetails extends JobEndDetails {
+  jobs: JobResultSummary[];
+  reason?: StopReason;
+  cause?: StopCause;
+}
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
@@ -47,6 +63,21 @@ export function readJobStart(details: unknown): JobStartRecord | undefined {
 export function readEndedJobIds(details: unknown): string[] {
   if (!isRecord(details) || !Array.isArray(details.endedJobIds)) return [];
   return details.endedJobIds.filter((id): id is string => typeof id === "string");
+}
+
+const OUTCOMES: ReadonlySet<string> = new Set(["completed", "failed", "timed_out", "cancelled"]);
+
+/** The per-job summaries of a receipt, for one-line rendering; empty when absent or malformed. */
+export function readJobResults(details: unknown): JobResultSummary[] {
+  if (!isRecord(details) || !Array.isArray(details.jobs)) return [];
+  return details.jobs.flatMap((job): JobResultSummary[] => {
+    if (!isRecord(job)) return [];
+    const { id, kind, outcome, summary } = job;
+    if (typeof id !== "string" || typeof summary !== "string") return [];
+    if (kind !== "shell" && kind !== "subagent") return [];
+    if (typeof outcome !== "string" || !OUTCOMES.has(outcome)) return [];
+    return [{ id, kind, outcome: outcome as JobOutcome, summary }];
+  });
 }
 
 /** Wraps harness-authored text for the model (§10). */

@@ -4,6 +4,8 @@ export type JobState = "running" | "stopping" | "ended";
 export type JobOutcome = "completed" | "failed" | "timed_out" | "cancelled";
 /** Why a job is stopped; decides whether and where its receipt is written (design §8.2). */
 export type StopReason = "model" | "user" | "owner_stopped" | "session_closed" | "branch_left";
+/** What triggered a `user` or `session_closed` stop; picks the receipt's first line (design §10.6). */
+export type StopCause = "turn_aborted" | "jobs_panel" | "quit" | "switch" | "fork" | "reload";
 
 interface JobBase {
   readonly id: string;

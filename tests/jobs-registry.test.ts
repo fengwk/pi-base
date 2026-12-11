@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { isJobId, newJobId, parseSessionRef, sessionRef, shortId } from "../src/jobs/ids.js";
-import { readEndedJobIds, readJobStart, systemReminder } from "../src/jobs/records.js";
+import { readEndedJobIds, readJobResults, readJobStart, systemReminder } from "../src/jobs/records.js";
 import { JobTable, type DetachedProcess, type ShellJob, type SubagentJob } from "../src/jobs/registry.js";
 
 let clock = 1_000;
@@ -138,6 +138,13 @@ describe("job session records", () => {
     expect(readJobStart(undefined)).toBeUndefined();
     expect(readEndedJobIds({ endedJobIds: ["jb_1", 7, "jb_2"] })).toEqual(["jb_1", "jb_2"]);
     expect(readEndedJobIds({ endedJobIds: "jb_1" })).toEqual([]);
+    expect(readJobResults({
+      endedJobIds: ["jb_1"],
+      jobs: [
+        { id: "jb_1", kind: "shell", outcome: "failed", summary: "npm test" },
+        { id: "jb_2", kind: "shell", outcome: "exploded", summary: "x" },
+      ],
+    })).toEqual([{ id: "jb_1", kind: "shell", outcome: "failed", summary: "npm test" }]);
     expect(systemReminder("body")).toBe("<system_reminder>\nbody\n</system_reminder>");
   });
 });
