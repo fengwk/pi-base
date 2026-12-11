@@ -1,0 +1,55 @@
+// Session records the background-jobs design relies on (docs/background-jobs-design.zh-CN.md §9.1, §12).
+// Reminders find lost jobs by matching these records on the current branch, so their shape is a contract.
+
+/** Custom message carrying a receipt: `<shell_result>` or `<subagent_result>` blocks (§10.6). */
+export const JOB_RESULT_MESSAGE = "pi-base-job-result";
+/** Custom message carrying a lost-job or compaction reminder (§10.7). */
+export const JOB_REMINDER_MESSAGE = "pi-base-job-reminder";
+/** Custom message carrying a steer inside the subagent session (§10.8). */
+export const JOB_STEER_MESSAGE = "pi-base-job-steer";
+/** Custom entry, outside the model context, holding a compaction reminder snapshot (§9.3). */
+export const JOB_SNAPSHOT_ENTRY = "pi-base-job-snapshot";
+
+export type JobRecordKind = "shell" | "subagent" | "detached";
+
+export interface JobStartRecord {
+  id: string;
+  kind: JobRecordKind;
+  summary: string;
+  /** Subagent session ID (without `se_`) for subagent jobs. */
+  sessionId?: string;
+}
+
+/** `details` of a direct reply that started a job: the job's start record. */
+export interface JobStartDetails {
+  job: JobStartRecord;
+}
+
+/** `details` of a receipt, a `jobs cancel` reply, or a lost-job reminder: the jobs it ends. */
+export interface JobEndDetails {
+  endedJobIds: string[];
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+/** The start record in a tool result's `details`, if any. */
+export function readJobStart(details: unknown): JobStartRecord | undefined {
+  if (!isRecord(details) || !isRecord(details.job)) return undefined;
+  const { id, kind, summary, sessionId } = details.job;
+  if (typeof id !== "string" || typeof summary !== "string") return undefined;
+  if (kind !== "shell" && kind !== "subagent" && kind !== "detached") return undefined;
+  return { id, kind, summary, ...(typeof sessionId === "string" ? { sessionId } : {}) };
+}
+
+/** Job IDs ended by a record's `details`; empty when it is not an end record. */
+export function readEndedJobIds(details: unknown): string[] {
+  if (!isRecord(details) || !Array.isArray(details.endedJobIds)) return [];
+  return details.endedJobIds.filter((id): id is string => typeof id === "string");
+}
+
+/** Wraps harness-authored text for the model (§10). */
+export function systemReminder(text: string): string {
+  return `<system_reminder>\n${text}\n</system_reminder>`;
+}
