@@ -19,7 +19,9 @@ import {
   visibleWidth,
 } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
-import type { SubagentNode } from "./registry.js";
+import type { JobTable } from "../jobs/registry.js";
+import { JOB_REMINDER_MESSAGE, JOB_RESULT_MESSAGE, JOB_STEER_MESSAGE } from "../jobs/records.js";
+import { createJobMessageComponent } from "../jobs/ui/messages.js";
 import type {
   SubagentActiveTool,
   SubagentAssistantMessage,
@@ -28,7 +30,36 @@ import type {
   SubagentViewSource,
 } from "./runner.js";
 
+type CustomMessage = Extract<SubagentViewMessage, { role: "custom" }>;
+
 const PANEL_MARGIN_ROWS = 2;
+
+class ExpandableJobMessageComponent implements Component {
+  private child: Component | undefined;
+
+  constructor(
+    private readonly customType: string,
+    private readonly content: CustomMessage["content"],
+    private readonly details: unknown,
+    private expanded: boolean,
+  ) {
+    this.child = createJobMessageComponent(customType, content, details, expanded);
+  }
+
+  setExpanded(expanded: boolean): void {
+    if (this.expanded === expanded) return;
+    this.expanded = expanded;
+    this.child = createJobMessageComponent(this.customType, this.content, this.details, expanded);
+  }
+
+  render(width: number): string[] {
+    return [...(this.child?.render(width) ?? [])];
+  }
+
+  invalidate(): void {
+    this.child?.invalidate?.();
+  }
+}
 
 function historicalToolDefinition(name: string): ToolDefinition {
   // A definition selects the SDK's expandable default renderer, without replacing its
@@ -97,8 +128,9 @@ export class SubagentSessionPanel implements Component {
   private readonly done: () => void;
   private readonly sessionId: string;
   private readonly source: SubagentViewSource;
-  private readonly getNode: () => SubagentNode | undefined;
+  private readonly jobTable: Pick<JobTable, "currentSubagentJob" | "isWaiting" | "onChange">;
   private readonly viewportKeybindings: SubagentViewportKeybindings;
+  private readonly jobMessageComponents = new Set<ExpandableJobMessageComponent>();
   private readonly transcript = new Container();
   private readonly pendingTools = new Map<string, ToolExecutionComponent>();
   private readonly toolComponents = new Set<ToolExecutionComponent>();
@@ -110,7 +142,7 @@ export class SubagentSessionPanel implements Component {
   private lastViewportHeight = 1;
   private closed = false;
   private readonly unsubscribeSession: () => void;
-  private readonly unsubscribeRegistry: () => void;
+  private readonly unsubscribeJobTable: () => void;
 
   constructor(options: {
     tui: TUI;
@@ -119,8 +151,7 @@ export class SubagentSessionPanel implements Component {
     done: () => void;
     sessionId: string;
     source: SubagentViewSource;
-    getNode: () => SubagentNode | undefined;
-    subscribeRegistry: (listener: () => void) => () => void;
+    jobTable: Pick<JobTable, "currentSubagentJob" | "isWaiting" | "onChange">;
     viewportKeybindings?: SubagentViewportKeybindings;
   }) {
     this.tui = options.tui;
@@ -129,12 +160,12 @@ export class SubagentSessionPanel implements Component {
     this.done = options.done;
     this.sessionId = options.sessionId;
     this.source = options.source;
-    this.getNode = options.getNode;
+    this.jobTable = options.jobTable;
     this.viewportKeybindings = options.viewportKeybindings ?? EMPTY_VIEWPORT_KEYBINDINGS;
     this.rebuildFromSnapshot();
     const unsubscribeSession = this.source.subscribe((event) => this.handleSessionEvent(event));
     try {
-      this.unsubscribeRegistry = options.subscribeRegistry(() => this.tui.requestRender());
+      this.unsubscribeJobTable = this.jobTable.onChange(() => this.tui.requestRender());
       this.unsubscribeSession = unsubscribeSession;
     } catch (error) {
       unsubscribeSession();
@@ -162,6 +193,21 @@ export class SubagentSessionPanel implements Component {
     if (!text) return;
     if (this.transcript.children.length > 0) this.transcript.addChild(new Spacer(1));
     this.transcript.addChild(new UserMessageComponent(text, getMarkdownTheme(), 0));
+  }
+
+  private addJobMessage(message: Extract<SubagentViewMessage, { role: "custom" }>): void {
+    if (message.customType !== JOB_STEER_MESSAGE
+      && message.customType !== JOB_RESULT_MESSAGE
+      && message.customType !== JOB_REMINDER_MESSAGE) return;
+    const component = new ExpandableJobMessageComponent(
+      message.customType,
+      message.content,
+      message.details,
+      this.toolsExpanded,
+    );
+    this.jobMessageComponents.add(component);
+    if (this.transcript.children.length > 0) this.transcript.addChild(new Spacer(1));
+    this.transcript.addChild(component);
   }
 
   private addAssistantMessage(message: SubagentAssistantMessage): void {
@@ -215,6 +261,7 @@ export class SubagentSessionPanel implements Component {
     this.transcript.clear();
     this.pendingTools.clear();
     this.toolComponents.clear();
+    this.jobMessageComponents.clear();
     for (const message of this.source.getMessages()) {
       if (message.role === "user") {
         this.addUserMessage(message);
@@ -222,6 +269,8 @@ export class SubagentSessionPanel implements Component {
         this.addAssistantMessage(message);
       } else if (message.role === "toolResult") {
         this.applyToolResultMessage(message);
+      } else if (message.role === "custom") {
+        this.addJobMessage(message);
       }
     }
 
@@ -260,6 +309,8 @@ export class SubagentSessionPanel implements Component {
       } else if (event.message.role === "assistant") {
         this.streamingComponent = new AssistantMessageComponent(event.message, false, getMarkdownTheme(), "Thinking...", 0);
         this.transcript.addChild(this.streamingComponent);
+      } else if (event.message.role === "custom") {
+        this.addJobMessage(event.message);
       }
     } else if (event.type === "message_update" && event.message.role === "assistant") {
       if (!this.streamingComponent) {
@@ -384,6 +435,7 @@ export class SubagentSessionPanel implements Component {
     if (this.keybindings.matches(data, "app.tools.expand")) {
       this.toolsExpanded = !this.toolsExpanded;
       for (const component of this.toolComponents) component.setExpanded(this.toolsExpanded);
+      for (const component of this.jobMessageComponents) component.setExpanded(this.toolsExpanded);
       this.tui.requestRender();
     }
   }
@@ -407,16 +459,18 @@ export class SubagentSessionPanel implements Component {
     this.lastMaxScroll = maxScroll;
     this.lastViewportHeight = viewportHeight;
 
-    const node = this.getNode();
-    const status = node?.status ?? this.source.status ?? "finished";
-    const agentType = node?.agentType ?? this.source.agentType ?? "unknown";
-    const turns = node?.turns ?? this.source.turns ?? 0;
-    const toolCount = node?.toolCount ?? this.source.toolCount ?? 0;
+    const job = this.jobTable.currentSubagentJob(this.sessionId);
+    const waiting = this.jobTable.isWaiting(this.sessionId);
+    const status = waiting ? "waiting" : job?.state ?? this.source.status ?? "finished";
+    const agentType = job?.agentType ?? this.source.agentType ?? "unknown";
+    const turns = job?.turns ?? this.source.turns ?? 0;
+    const toolCount = job?.toolCount ?? this.source.toolCount ?? 0;
     const model = this.source.getModel?.();
     const modelLabel = model ? ` · ${model.provider}/${model.modelId}` : "";
     const thinkingLevel = this.source.getThinkingLevel?.();
     const thinkingLabel = thinkingLevel ? ` · thinking: ${thinkingLevel}` : "";
-    const title = ` subagent ${agentType} · ${status}${modelLabel}${thinkingLabel} · turns: ${turns} · tool calls: ${toolCount} `;
+    const activity = job?.lastActivity?.replace(/\s+/g, " ").trim();
+    const title = ` subagent ${agentType} · ${status}${modelLabel}${thinkingLabel} · turns: ${turns} · tool calls: ${toolCount}${activity ? ` · ${activity}` : ""} `;
     const visible = contentLines.slice(this.scrollTop, this.scrollTop + viewportHeight);
     while (visible.length < viewportHeight) visible.push("");
 
@@ -431,6 +485,6 @@ export class SubagentSessionPanel implements Component {
     if (this.closed) return;
     this.closed = true;
     this.unsubscribeSession();
-    this.unsubscribeRegistry();
+    this.unsubscribeJobTable();
   }
 }

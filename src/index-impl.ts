@@ -45,7 +45,9 @@ import {
   type SubagentPermissionHost,
 } from "./subagent/permission-host.js";
 import { createRealSubagentFactory } from "./subagent/runner.js";
-import { subagentRegistry } from "./subagent/registry.js";
+import { stopJobs } from "./jobs/control.js";
+import { stopDetached } from "./jobs/shell-jobs.js";
+import { registerJobsCommand } from "./jobs/ui/command.js";
 import { mountJobsWidget } from "./jobs/ui/widget.js";
 import { registerJobMessageRenderers } from "./jobs/ui/messages.js";
 import { registerSubagentTaskTool } from "./subagent/task-tool.js";
@@ -382,7 +384,11 @@ export default function piBaseExtension(pi: ExtensionAPI, options: PiBaseExtensi
     },
   });
   registerResumeAllCommand(pi, (ctx) => contextFilePolicy(ctx)?.agentDir);
-  registerSubagentCommand(pi);
+  const openJobs = registerJobsCommand(pi, {
+    stopJobs: (ids) => stopJobs(ids, "user", "jobs_panel"),
+    stopDetached,
+  });
+  registerSubagentCommand(pi, openJobs);
   registerJobMessageRenderers(pi);
   // Every root owns the process-local diagnostic relay for its child tree. A UI-owning root also
   // hosts subagent permission prompts and the live tree widget.
@@ -450,9 +456,6 @@ export default function piBaseExtension(pi: ExtensionAPI, options: PiBaseExtensi
     if (ownsRegisteredUi && unsubscribeWidget) {
       unsubscribeWidget();
       unsubscribeWidget = null;
-    }
-    if (shutdownRootSessionId !== null) {
-      subagentRegistry.removeForRoot(shutdownRootSessionId);
     }
   });
 

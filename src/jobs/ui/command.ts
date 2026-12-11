@@ -1,7 +1,7 @@
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import type { KeybindingsManager, OverlayHandle } from "@earendil-works/pi-tui";
 import { isRootSession, readRootSessionId } from "../../subagent/depth.js";
-import { subagentRegistry } from "../../subagent/registry.js";
+import { jobTable } from "../registry.js";
 import { getLiveSubagentView, getPersistedSubagentView } from "../../subagent/runner.js";
 import { SubagentSessionPanel, type SubagentViewportKeybindings } from "../../subagent/session-panel.js";
 import { createCommandPanel } from "./command-panel.js";
@@ -33,11 +33,11 @@ function captureViewport(keybindings: KeybindingsManager) {
   };
 }
 
-export function registerJobsCommand(pi: Pick<ExtensionAPI, "registerCommand">, actions: JobsStopActions): void {
+export function registerJobsCommand(pi: Pick<ExtensionAPI, "registerCommand">, actions: JobsStopActions) {
   let open = false;
-  pi.registerCommand("jobs", {
+  const command = {
     description: "View and manage background jobs",
-    async handler(_args, ctx) {
+    async handler(_args: string, ctx: ExtensionCommandContext): Promise<void> {
       if (!ctx.hasUI || ctx.mode !== "tui" || !isRootSession(ctx)) {
         ctx.ui.notify("/jobs requires the root interactive UI.", "warning");
         return;
@@ -83,8 +83,7 @@ export function registerJobsCommand(pi: Pick<ExtensionAPI, "registerCommand">, a
               }
               return new SubagentSessionPanel({
                 tui, theme, keybindings, done: close, sessionId, source,
-                getNode: () => subagentRegistry.get(sessionId),
-                subscribeRegistry: (listener) => subagentRegistry.onChange(listener),
+                jobTable,
                 viewportKeybindings: viewport?.bindings,
               });
             },
@@ -104,5 +103,7 @@ export function registerJobsCommand(pi: Pick<ExtensionAPI, "registerCommand">, a
         open = false;
       }
     },
-  });
+  };
+  pi.registerCommand("jobs", command);
+  return (ctx: ExtensionCommandContext) => command.handler("", ctx);
 }

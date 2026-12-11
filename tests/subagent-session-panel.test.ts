@@ -4,6 +4,7 @@ import { Type } from "typebox";
 import { describe, expect, it, vi } from "vitest";
 import type { SubagentViewMessage, SubagentViewSource } from "../src/subagent/runner.js";
 import { SubagentSessionPanel, type SubagentViewportKeybindings } from "../src/subagent/session-panel.js";
+import { JOB_REMINDER_MESSAGE, JOB_RESULT_MESSAGE, JOB_STEER_MESSAGE } from "../src/jobs/records.js";
 
 initTheme("dark", false);
 
@@ -16,7 +17,17 @@ function createHarness(
   const listeners = new Set<(event: AgentSessionEvent) => void>();
   const requestRender = vi.fn();
   const done = vi.fn();
-  const unsubscribeRegistry = vi.fn();
+  const unsubscribeJobTable = vi.fn();
+  const currentJob = {
+    id: "job-1", kind: "subagent", sessionId: "child-1", ownerSessionId: "root", rootSessionId: "root",
+    startedAt: 1, summary: "inspect", state: "running", agentType: "explorer", turns: 1, toolCount: 1,
+  };
+  let waiting = false;
+  const jobTable = {
+    currentSubagentJob: (sessionId: string) => sessionId === "child-1" ? currentJob : undefined,
+    isWaiting: (sessionId: string) => sessionId === "child-1" && waiting,
+    onChange: () => unsubscribeJobTable,
+  };
   const source: SubagentViewSource = {
     cwd: "/tmp/work",
     getModel: () => ({ provider: "minimax-cn", modelId: "MiniMax-M3" }),
@@ -52,25 +63,15 @@ function createHarness(
     done,
     sessionId: "child-1",
     source,
-    getNode: () => ({
-      sessionId: "child-1",
-      parentSessionId: "root",
-      rootSessionId: "root",
-      agentType: "explorer",
-      depth: 2,
-      status: "running",
-      turns: 1,
-      toolCount: 1,
-      startedAt: 1,
-    }),
-    subscribeRegistry: () => unsubscribeRegistry,
+    jobTable: jobTable as never,
     viewportKeybindings,
   });
   return {
     panel,
     done,
     requestRender,
-    unsubscribeRegistry,
+    unsubscribeJobTable,
+    setWaiting(value: boolean) { waiting = value; },
     emit(event: AgentSessionEvent) {
       for (const listener of listeners) listener(event);
     },
@@ -194,6 +195,47 @@ describe("SubagentSessionPanel", () => {
     expect(output).toContain("read");
     expect(output).not.toContain("├─");
     expect(harness.requestRender).toHaveBeenCalled();
+  });
+
+  it("renders job steer, result, and reminder messages from history and live events with expansion", () => {
+    // Intent: job-specific transcript messages use the same renderer in persisted and live views.
+    const history = [JOB_STEER_MESSAGE, JOB_RESULT_MESSAGE, JOB_REMINDER_MESSAGE].map((customType) => ({
+      role: "custom", customType, content: `history-${customType}-full`, display: true, details: undefined, timestamp: 1,
+    })) as never;
+    const harness = createHarness(history, {}, undefined, 40);
+    try {
+      const collapsed = harness.panel.render(150).join("\n");
+      for (const customType of [JOB_STEER_MESSAGE, JOB_RESULT_MESSAGE, JOB_REMINDER_MESSAGE]) {
+        expect(collapsed).toContain(`history-${customType}-full`);
+      }
+      harness.emit({
+        type: "message_start",
+        message: {
+          role: "custom", customType: JOB_STEER_MESSAGE, content: "live-steer-full", display: true,
+          details: undefined, timestamp: 2,
+        },
+      } as never);
+      expect(harness.panel.render(150).join("\n")).toContain("live-steer-full");
+      harness.panel.handleInput("expand");
+      const expanded = harness.panel.render(150).join("\n");
+      expect(expanded).toContain("history-pi-base-job-steer-full");
+      expect(expanded).toContain("live-steer-full");
+    } finally {
+      harness.panel.dispose();
+    }
+  });
+
+  it("shows waiting while retaining live job progress", () => {
+    // Intent: the shared job table is authoritative for progress, with waiting represented in the title.
+    const harness = createHarness();
+    try {
+      harness.setWaiting(true);
+      const output = harness.panel.render(150).join("\n");
+      expect(output).toContain("subagent explorer · waiting");
+      expect(output).toContain("turns: 1 · tool calls: 1");
+    } finally {
+      harness.panel.dispose();
+    }
   });
 
   it("replays completed parallel tools when opened while a sibling is still running", () => {
@@ -326,7 +368,7 @@ describe("SubagentSessionPanel", () => {
     harness.panel.invalidate();
     harness.panel.dispose();
     harness.panel.dispose();
-    expect(harness.unsubscribeRegistry).toHaveBeenCalledTimes(1);
+    expect(harness.unsubscribeJobTable).toHaveBeenCalledTimes(1);
   });
 
   it("stops following the tail while scrolling and cleans up on close", () => {
@@ -350,7 +392,7 @@ describe("SubagentSessionPanel", () => {
     expect(harness.done).toHaveBeenCalledTimes(1);
 
     harness.panel.dispose();
-    expect(harness.unsubscribeRegistry).toHaveBeenCalledTimes(1);
+    expect(harness.unsubscribeJobTable).toHaveBeenCalledTimes(1);
   });
 
   it("uses configured fullscreen viewport keys for page and edge navigation", () => {

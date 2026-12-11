@@ -21,7 +21,7 @@ export function renderJobsWidget(
   width: number,
 ): string[] {
   if (!jobs.length && !detached.length) return [];
-  const lines = [`⟳ ${jobs.length} jobs running`];
+  const lines = [`⟳ ${jobs.length} job${jobs.length === 1 ? "" : "s"} running`];
   const rows = visibleRows(jobs, detached.length);
   for (const { job, prefix, childCount } of rows) {
     const elapsed = duration(job.startedAt, now);

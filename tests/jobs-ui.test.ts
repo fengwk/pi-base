@@ -4,6 +4,8 @@ import { initTheme, type ExtensionAPI, type ExtensionCommandContext, type Theme 
 import { type Component, type KeybindingsManager, type TUI, visibleWidth } from "@earendil-works/pi-tui";
 import { afterEach, expect, it, vi } from "vitest";
 import piBaseExtension from "../index.js";
+import { startJob } from "../src/jobs/control.js";
+import { stopDetached as stopDetachedProcess } from "../src/jobs/shell-jobs.js";
 import { jobTable, type DetachedProcess, type ShellJob, type SubagentJob } from "../src/jobs/registry.js";
 import { JOB_REMINDER_MESSAGE, JOB_RESULT_MESSAGE, JOB_STEER_MESSAGE } from "../src/jobs/records.js";
 import { registerJobsCommand } from "../src/jobs/ui/command.js";
@@ -15,6 +17,10 @@ vi.mock("../src/subagent/runner.js", async (importOriginal) => ({
   ...await importOriginal<typeof import("../src/subagent/runner.js")>(),
   getLiveSubagentView: vi.fn(),
   getPersistedSubagentView: vi.fn(),
+}));
+vi.mock("../src/jobs/shell-jobs.js", async (importOriginal) => ({
+  ...await importOriginal<typeof import("../src/jobs/shell-jobs.js")>(),
+  stopDetached: vi.fn(async () => {}),
 }));
 initTheme("dark", false);
 const rootId = "test-session";
@@ -73,11 +79,11 @@ it("wires the root widget, polls only for visible shells and cleans up on shutdo
   expect(registry.getWidget(JOBS_WIDGET_KEY)).toBeUndefined();
   jobTable.add(agent());
   vi.advanceTimersByTime(50);
-  expect(registry.getWidget(JOBS_WIDGET_KEY)?.[0]).toBe("⟳ 1 jobs running");
+  expect(registry.getWidget(JOBS_WIDGET_KEY)?.[0]).toBe("⟳ 1 job running");
   expect(vi.getTimerCount()).toBe(0);
   jobTable.add(shell({ outputPath }));
   vi.advanceTimersByTime(49);
-  expect(registry.getWidget(JOBS_WIDGET_KEY)?.[0]).toBe("⟳ 1 jobs running");
+  expect(registry.getWidget(JOBS_WIDGET_KEY)?.[0]).toBe("⟳ 1 job running");
   vi.advanceTimersByTime(1);
   expect(registry.getWidget(JOBS_WIDGET_KEY)?.join("\n")).toContain("· first");
   await writeFile(outputPath, "previous\nnew line\n");
@@ -92,7 +98,7 @@ it("wires the root widget, polls only for visible shells and cleans up on shutdo
   expect(registry.getWidget(JOBS_WIDGET_KEY)).toBeUndefined();
 });
 
-function harness() {
+function harness(registeredHandler?: Parameters<ExtensionAPI["registerCommand"]>[1]["handler"]) {
   const stopJobs = vi.fn(async (_ids: string[]) => {});
   const stopDetached = vi.fn(async (_id: string) => {});
   const confirm = vi.fn(async () => true);
@@ -107,7 +113,7 @@ function harness() {
   const tui = { mode: "regular", terminal: { rows: 30 }, requestRender } as unknown as TUI;
   const theme = { fg: (_color: string, text: string) => text } as Theme;
   let panel!: Component & { dispose(): void };
-  const finished = handler("", {
+  const finished = (registeredHandler ?? handler)("", {
     hasUI: true, mode: "tui", cwd: "/work", sessionManager: { getSessionId: () => rootId, getEntries: () => [] },
     ui: { confirm, notify: vi.fn(), custom: (factory: (t: TUI, th: Theme, k: KeybindingsManager, done: () => void) => typeof panel,
       options: { onHandle: (handle: { setHidden: typeof setHidden }) => void }) => new Promise<void>((resolve) => {
@@ -118,6 +124,48 @@ function harness() {
   return { finished, stopJobs, stopDetached, confirm, setHidden, requestRender,
     press: (key: string) => panel.handleInput?.(key), render: () => panel.render(100).join("\n"), close: () => panel.dispose() };
 }
+
+it("registers /jobs and shares its real stop actions with bare /subagent", async () => {
+  // Intent: exercise both registered entry points, the core jobs_panel receipt, and the detached stop binding.
+  const cwd = await createTempWorkspace();
+  const registry = createToolRegistry();
+  piBaseExtension(registry.pi as never);
+  const stop = vi.fn(async () => "cancelled result");
+  const job = shell();
+  const sessionManager = {
+    getSessionId: () => rootId,
+    getBranch: () => [{ type: "message", message: { role: "toolResult", details: { job } } }],
+    getEntries: () => [],
+  };
+  await registry.emit("session_start", { reason: "startup" }, { cwd, sessionManager });
+  startJob(job, { stop });
+  jobTable.addDetached(detached);
+  const jobs = harness(registry.getCommand("jobs").handler);
+  try {
+    expect(jobs.render()).toContain("▸ $ npm test");
+    jobs.press("x");
+    await vi.waitFor(() => expect(jobTable.get("jb_123456")?.outcome).toBe("cancelled"));
+    expect(stop).toHaveBeenCalledExactlyOnceWith("user");
+    expect(registry.getMessages()).toContainEqual(expect.objectContaining({
+      customType: JOB_RESULT_MESSAGE,
+      details: expect.objectContaining({ reason: "user", cause: "jobs_panel" }),
+    }));
+    jobs.press("\x1b");
+    await jobs.finished;
+
+    const alias = harness(registry.getCommand("subagent").handler);
+    try {
+      expect(alias.render()).toContain("▸ $ npm run dev");
+      alias.press("x");
+      expect(stopDetachedProcess).toHaveBeenCalledExactlyOnceWith(detached.id);
+      alias.press("\x1b");
+      await alias.finished;
+    } finally { alias.close(); }
+  } finally {
+    jobs.close();
+    await registry.emit("session_shutdown", { reason: "quit" }, { cwd });
+  }
+});
 
 it("moves through the tree and confirms only child and bulk stops", async () => {
   // Intent: x targets the selection, X targets only jobs, and declining leaves callbacks untouched.
@@ -162,7 +210,7 @@ it("moves through the tree and confirms only child and bulk stops", async () => 
 it.each(["live", "persisted"] as const)("opens the %s subagent view on Enter", async (kind) => {
   // Intent: prefer the live source and look up the persisted session only when it is unavailable.
   const source: SubagentViewSource = {
-    cwd: "/work", agentType: `${kind} agent`, getMessages: () => [], getStreamingMessage: () => undefined,
+    cwd: "/work", agentType: `${kind} agent`, getMessages: () => [{ role: "user", content: `${kind} transcript`, timestamp: 0 }], getStreamingMessage: () => undefined,
     getActiveTools: () => [], getCompletedTools: () => [], getModel: () => undefined, getThinkingLevel: () => undefined,
     getToolDefinition: () => undefined, subscribe: () => () => {},
   };
@@ -172,7 +220,10 @@ it.each(["live", "persisted"] as const)("opens the %s subagent view on Enter", a
   const ui = harness();
   try {
     ui.press("\r");
-    expect(ui.render()).toContain(`${kind} agent`);
+    expect(ui.render()).toContain(`${kind} transcript`);
+    expect(ui.render()).toContain("explorer · running · turns: 2 · tool calls: 3 · reading files");
+    jobTable.setWaiting("child", true);
+    expect(ui.render()).toContain("explorer · waiting");
     expect(getLiveSubagentView).toHaveBeenCalledExactlyOnceWith("child");
     if (kind === "live") expect(getPersistedSubagentView).not.toHaveBeenCalled();
     else expect(getPersistedSubagentView).toHaveBeenCalledExactlyOnceWith("/work", "child");
@@ -221,6 +272,7 @@ it("registers receipt, reminder and steer summaries with expanded text", () => {
   const jobs = ["completed", "failed", "timed_out"].map((outcome) => ({ id: "jb_123456", kind: "shell", summary: "npm test", outcome }));
   expect(render(JOB_RESULT_MESSAGE, false, { jobs })).toEqual(["✓ …123456 npm test completed", "✗ …123456 npm test failed", "✗ …123456 npm test timed out"]);
   expect(render(JOB_RESULT_MESSAGE, false, { reason: "user", jobs })).toEqual(["■ you stopped 3 jobs"]);
+  expect(render(JOB_RESULT_MESSAGE, false, { reason: "user", jobs: jobs.slice(0, 1) })).toEqual(["■ you stopped 1 job"]);
   expect(render(JOB_REMINDER_MESSAGE)).toEqual(["ℹ first line"]);
   const steer = "New input from the delegating agent for your current task:\n\nfirst line\nsecond line";
   expect(render(JOB_STEER_MESSAGE, false, undefined, steer)).toEqual(["↪ steer from parent: first line"]);

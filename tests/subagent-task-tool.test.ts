@@ -6,14 +6,12 @@ import {
   type SubagentSession,
   type SubagentSessionFactory,
 } from "../src/subagent/runner.js";
-import { subagentRegistry } from "../src/subagent/registry.js";
 import { jobTable } from "../src/jobs/registry.js";
 import { getSteerQueue } from "../src/subagent/steer.js";
 import { stopJobs } from "../src/jobs/control.js";
 import { DEPTH_ENTRY, ROOT_SESSION_ENTRY, rootSessionEntryData } from "../src/subagent/depth.js";
 
 afterEach(() => {
-  subagentRegistry.clear();
   jobTable.removeForRoot("parent");
   jobTable.removeForRoot("root-session");
 });

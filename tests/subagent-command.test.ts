@@ -14,13 +14,11 @@ import {
   type TUI,
   TUI_KEYBINDINGS,
   TuiAltScreen,
-  visibleWidth,
 } from "@earendil-works/pi-tui";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { AGENT_STATE_ENTRY } from "../src/agent-support.js";
 import { registerSubagentCommand } from "../src/subagent/command.js";
-import { subagentRegistry } from "../src/subagent/registry.js";
-import { jobTable, type SubagentJob } from "../src/jobs/registry.js";
+import { jobTable } from "../src/jobs/registry.js";
 import {
   runSubagent,
   subagentSessionDir,
@@ -70,30 +68,15 @@ class TestTerminal implements Terminal {
   }
 }
 
-function captureCommand(): Command {
+function captureCommand(openJobs: (ctx: ExtensionCommandContext) => Promise<void> = async () => undefined): Command {
   let command: Command | undefined;
   registerSubagentCommand({
     registerCommand(_name: string, value: unknown) {
       command = value as Command;
     },
-  } as never);
+  } as never, openJobs);
   if (!command) throw new Error("subagent command was not registered");
   return command;
-}
-
-// Intent: command tests provide their view-model record explicitly; runner jobs use the new job-table contract.
-function seedSubagentNode(job: SubagentJob, depth = 2): void {
-  subagentRegistry.upsert({
-    sessionId: job.sessionId,
-    parentSessionId: job.ownerSessionId,
-    rootSessionId: job.rootSessionId,
-    agentType: job.agentType,
-    depth,
-    status: "running",
-    turns: job.turns,
-    toolCount: job.toolCount,
-    startedAt: job.startedAt,
-  });
 }
 
 function createContext(
@@ -162,14 +145,14 @@ async function createPersistedSession(cwd: string, sessionId: string, userMessag
 }
 
 afterEach(() => {
-  subagentRegistry.clear();
   jobTable.removeForRoot("root");
 });
 
 describe("/subagent", () => {
-  it("always selects before opening a running session", async () => {
-    // Intent: bare /subagent has one selector path regardless of the number of running children.
-    const command = captureCommand();
+  it("routes bare /subagent to the injected jobs UI", async () => {
+    // Intent: bare /subagent delegates to the injected jobs UI without opening a viewer overlay.
+    const openJobs = vi.fn(async () => undefined);
+    const command = captureCommand(openJobs);
     let releasePrompt = (): void => undefined;
     const pendingPrompt = new Promise<void>((resolve) => {
       releasePrompt = resolve;
@@ -200,15 +183,12 @@ describe("/subagent", () => {
         agentType: "explorer",
         prompt: "inspect",
         childDepth: 2,
-        onStarted: (job) => seedSubagentNode(job),
+        onStarted: () => undefined,
       },
       { spawn: async () => child, resume: async () => child },
     );
     await Promise.resolve();
     await Promise.resolve();
-    subagentRegistry.update("child-live", {
-      lastActivity: `→ task ${JSON.stringify({ subagent_type: "explorer", prompt: "x".repeat(200) })}`,
-    });
 
     const originalBindings = {
       "tui.altScreen.pageUp": ["pageUp", "ctrl+alt+u"],
@@ -260,17 +240,7 @@ describe("/subagent", () => {
           "tui.altScreen.top": [],
           "tui.altScreen.bottom": [],
         });
-        const selectorLines = component.render(60);
-        const selectorOutput = selectorLines.join("\n");
-        expect(selectorLines).toHaveLength(9);
-        expect(selectorLines.every((line) => visibleWidth(line) <= 60)).toBe(true);
-        expect(selectorOutput).toContain("View subagent");
-        expect(selectorOutput).toContain("explorer · running");
-        expect(selectorOutput).toContain("…");
-        expect(selectorOutput).not.toContain("subagent explorer · running");
-        for (const key of ["j", "k", "down", "up"]) component.handleInput?.(key);
-        component.handleInput?.("\n");
-        expect(component.render(80).join("\n")).toContain("subagent explorer · running");
+        expect(component.render(60)).toBeDefined();
         activeBindings = {
           ...activeBindings,
           "tui.altScreen.pageUp": "alt+pageUp",
@@ -288,15 +258,9 @@ describe("/subagent", () => {
     const notifications: string[] = [];
     try {
       await command.handler("", createContext("/tmp/work", custom, notifications));
-      expect(overlayOptions).toMatchObject({
-        overlay: true,
-        overlayOptions: {
-          width: "100%",
-          maxHeight: "100%",
-          anchor: "bottom-center",
-          margin: { top: 1, right: 0, bottom: 1, left: 0 },
-        },
-      });
+      expect(openJobs).toHaveBeenCalledTimes(1);
+      expect(openJobs).toHaveBeenCalledWith(expect.objectContaining({ cwd: "/tmp/work" }));
+      expect(overlayOptions).toBeUndefined();
       expect(notifications).toEqual([]);
       expect(child.abort).not.toHaveBeenCalled();
       expect(child.dispose).not.toHaveBeenCalled();
@@ -437,15 +401,12 @@ describe("/subagent", () => {
     }
   });
 
-  it("restores fullscreen bindings if session panel construction fails", async () => {
-    // Intent: constructor-side keybinding changes must not survive a downstream subscription failure.
+  it("opens persisted sessions without a legacy registry subscription", async () => {
+    // Intent: the migrated panel is independent of the removed subagent registry.
     const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
     const agentDir = await createTempWorkspace();
     const cwd = await createTempWorkspace();
     process.env.PI_CODING_AGENT_DIR = agentDir;
-    const onChange = vi.spyOn(subagentRegistry, "onChange").mockImplementationOnce(() => {
-      throw new Error("registry subscription failed");
-    });
     try {
       await createPersistedSession(cwd, "broken-child");
       const originalBindings = {
@@ -454,13 +415,13 @@ describe("/subagent", () => {
       } as const;
       const keybindings = new KeybindingsManager(TUI_KEYBINDINGS, originalBindings);
       const custom = async (factory: OverlayFactory): Promise<void> => {
-        expect(() => renderOverlay(factory, { keybindings })).toThrow("registry subscription failed");
+        const component = renderOverlay(factory, { keybindings });
+        component.dispose?.();
         expect(keybindings.getUserBindings()).toEqual(originalBindings);
       };
 
       await captureCommand().handler("broken-child", createContext(cwd, custom, []));
     } finally {
-      onChange.mockRestore();
       if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
       else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
     }
@@ -499,7 +460,7 @@ describe("/subagent", () => {
         agentType: "explorer",
         prompt: "inspect",
         childDepth: 2,
-        onStarted: (job) => seedSubagentNode(job),
+        onStarted: () => undefined,
       },
       { spawn: async () => child, resume: async () => child },
     );
@@ -551,9 +512,10 @@ describe("/subagent", () => {
     expect(notifications).toEqual(['Subagent "volatile-child" is no longer available.']);
   });
 
-  it("rejects unsupported contexts and reports empty or missing selections without opening an overlay", async () => {
-    // Intent: command validation should remain side-effect free when no view can be opened.
-    const command = captureCommand();
+  it("routes a bare command to jobs and rejects unsupported or missing selections", async () => {
+    // Intent: bare invocation delegates to jobs, while invalid contexts and explicit missing IDs stay local.
+    const openJobs = vi.fn(async () => undefined);
+    const command = captureCommand(openJobs);
     const notifications: string[] = [];
     const custom = vi.fn(async () => undefined);
     const nonInteractive = {
@@ -567,11 +529,37 @@ describe("/subagent", () => {
     await command.handler("missing", createContext("/tmp/work", custom, notifications));
 
     expect(custom).not.toHaveBeenCalled();
+    expect(openJobs).toHaveBeenCalledTimes(1);
     expect(notifications).toEqual([
       "/subagent requires the root interactive UI.",
-      "No running subagents are available to view.",
       'Subagent "missing" was not found.',
     ]);
+  });
+
+  it("opens the uniquely matching persisted session by prefix", async () => {
+    // Intent: direct prefixes resolve a single persisted session without requiring a live job record.
+    const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
+    const agentDir = await createTempWorkspace();
+    const cwd = await createTempWorkspace();
+    process.env.PI_CODING_AGENT_DIR = agentDir;
+    try {
+      await createPersistedSession(cwd, "persisted-prefix-target");
+      const custom = async (factory: OverlayFactory): Promise<void> => {
+        const component = renderOverlay(factory);
+        try {
+          const output = component.render(120).join("\n");
+          expect(output).toContain("session persisted-prefix-target");
+          expect(output).toContain("finished report");
+        } finally {
+          component.dispose?.();
+        }
+      };
+
+      await captureCommand().handler("persisted-prefix", createContext(cwd, custom, []));
+    } finally {
+      if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+      else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
+    }
   });
 
   it("reports ambiguous persisted session prefixes", async () => {
@@ -597,8 +585,8 @@ describe("/subagent", () => {
     }
   });
 
-  it("opens the persisted transcript when a selected running session finishes", async () => {
-    // Intent: selector and explicit-id entry share the same live-to-persisted resolution path.
+  it("opens a live session directly by its exact session id", async () => {
+    // Intent: exact live-job resolution opens the session panel without an intermediate selector.
     const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
     const agentDir = await createTempWorkspace();
     const cwd = await createTempWorkspace();
@@ -635,13 +623,7 @@ describe("/subagent", () => {
           agentType: "explorer",
           prompt: "inspect",
           childDepth: 2,
-          onStarted: (job) => seedSubagentNode(job),
-          // Intent: keep the command's existing view-model transition under test, independent of job storage.
-          onProgress: (update) => {
-            if (update.kind === "status" && update.text === "completed") {
-              subagentRegistry.update("race-child", { status: "done" });
-            }
-          },
+          onStarted: () => undefined,
         },
         { spawn: async () => child, resume: async () => child },
       );
@@ -653,15 +635,12 @@ describe("/subagent", () => {
       const custom = async (factory: OverlayFactory): Promise<void> => {
         const component = renderOverlay(factory);
         try {
-          expect(component.render(80).join("\n")).toContain("explorer · running");
+          const initial = component.render(80).join("\n");
+          expect(initial).toContain("subagent explorer · running");
+          expect(initial).toContain("session race-child");
           releasePrompt();
           await runPromise;
-          expect(component.render(80).join("\n")).toContain("explorer · done");
-          component.handleInput?.("\n");
-          const output = component.render(80).join("\n");
-          expect(output).toContain("subagent explorer · done · actual-provider/actual-model · thinking: max");
-          expect(output).toContain("finished report");
-          expect(output).toContain("session race-child");
+          expect(component.render(80).join("\n")).toContain("session race-child");
         } finally {
           releasePrompt();
           await runPromise;
@@ -669,7 +648,7 @@ describe("/subagent", () => {
         }
       };
 
-      await command.handler("", createContext(cwd, custom, notifications));
+      await command.handler("race-child", createContext(cwd, custom, notifications));
       expect(notifications).toEqual([]);
       expect(child.dispose).toHaveBeenCalledTimes(1);
     } finally {
