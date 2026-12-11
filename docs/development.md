@@ -168,6 +168,8 @@ Coverage thresholds:
 Test conventions:
 
 - Use [`tests/helpers.ts`](../tests/helpers.ts) to create temporary workspaces and a mock Pi registry.
+- Use [`tests/support/offline-session.ts`](../tests/support/offline-session.ts) to exercise real Pi sessions offline with a scripted local provider.
+- On Pi upgrades, [`tests/pi-boundary-contract.test.ts`](../tests/pi-boundary-contract.test.ts) must pass: it checks the Pi session behavior the background-jobs design relies on.
 - Write the test intent as a short comment.
 - Test temp files go in the system temp directory.
 - Do not depend on the developer's HOME, fixed checkout paths, or global configuration.

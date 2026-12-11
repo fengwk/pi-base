@@ -14,12 +14,12 @@ Pi
   -> piBaseExtension(pi, options)
      -> 加载运行时配置
      -> 注册基础工具
-     -> 注册 Agent / Goal / Notify
+     -> 注册 Agent / 后台任务支持 / Goal / Notify
      -> 注册 Subagent / Permission
      -> 注册生命周期钩子（与 Pi 原生 MCP 协同）
 ```
 
-`package.json` 通过 `pi.extensions` 指向 `index.ts`。扩展本身不启动独立进程；所有能力都挂载到当前 Pi session。
+`package.json` 通过 `pi.extensions` 指向 `index.ts`。扩展在 Pi 进程内运行，能力挂载到当前 session。POSIX 上的后台 shell 任务可使用独立的守护进程。
 
 ## 初始化顺序
 
@@ -33,13 +33,15 @@ Pi
    - `grep`
    - `find`
    - `shell`
+   - `jobs`
    - `edit`
    - `write`
    - 三个 LSP 工具
 5. 注册 Markdown Agent 和 `--agent` flag。
-6. 注册 Goal、Notify 和 Subagent（MCP 工具由 Pi 内置 MCP 扩展通过 `~/.pi/agent/mcp.json` 原生提供）。
-7. 注册 Permission guard、`/yolo`、`/resume-all`、`/subagent`。
-8. 注册 context compression、provider request 和统一 `tool_result` 钩子。
+6. 注册后台任务支持（`src/jobs/index.ts`）：shutdown、回执送达、生命周期和提醒钩子。
+7. 注册 Goal、Notify 和 Subagent（MCP 工具由 Pi 内置 MCP 扩展通过 `~/.pi/agent/mcp.json` 原生提供）。
+8. 注册 Permission guard、`/yolo`、`/resume-all`、`/subagent`。
+9. 注册 context compression、provider request 和统一 `tool_result` 钩子。
 
 注册顺序受以下依赖约束：Goal 的 settled handler 先于 Notify；Permission 复用 Notify 的 permission 回调；Subagent 在 Agent catalog 可提供 allowlist 后注册。
 
@@ -52,6 +54,8 @@ Pi
 | [`src/runtime-settings.ts`](../src/runtime-settings.ts) | 按 cwd 缓存运行时配置和 YOLO 状态 |
 | [`src/agent-support.ts`](../src/agent-support.ts) | Markdown Agent 加载、切换、工具与 skill allowlist |
 | [`src/subagent/`](../src/subagent/) | `task`、session 创建/恢复、并发、权限中继和 UI |
+| [`src/jobs/`](../src/jobs/) | ID 与进程内任务表（`ids`、`registry`）、会话记录（`records`）、启停控制（`control`）、回执送达（`delivery`）、生命周期和提醒（`lifecycle`、`reminders`）、命令执行和进程清理（`shell-jobs`、`guardian`）、`jobs` 工具（`jobs-tool`） |
+| `src/jobs/ui/`（独立界面切片） | 任务树和管理面板，见[设计 §11](background-jobs-design.zh-CN.md#11-界面) |
 | [`src/goal/`](../src/goal/) | 持久化 Goal、预算、自动续跑和控制工具 |
 | [`src/lsp/`](../src/lsp/) | LSP discovery、client pool 和工具实现 |
 | [`src/permission.ts`](../src/permission.ts) | 工具调用权限匹配和确认 |
@@ -99,6 +103,15 @@ pi-base 决定普通会话的默认提示词，沿用 Pi 的结构化渲染。Ag
 在 `before_agent_start` 和 `turn_start` 根据当前注册状态同步 Agent 工具选择，
 而非依赖初次 MCP 连接完成回调。
 
+### 后台任务
+
+- 每个 session 在 `session_start` 接入回执送达机制。送达前根据当前分支的启动记录校验回执。
+- `turn_end` 把排队的回执追加到当前 turn，并可请求继续运行。`agent_before_settle` 可让 `print` 或 `json` 模式的 session 等待自己未结束的任务，包括以 `print` 模式运行的 Subagent session。在 TUI 和 RPC 中，`agent_settled` 送达待处理回执，并可安排下一轮；之后到达的回执也可唤醒空闲 session。
+- 根 session 中止运行时停止自己拥有的任务；停止 Subagent 时先停止其子任务。切换、fork、reload 或退出等触发 `session_shutdown` 时，先停止该 session 拥有的任务，再解除回执绑定。`/tree` 停止在目标分支中没有启动记录的任务。这些生命周期事件不会停止 detach 进程。
+- 启动 session 或执行 `/tree` 时，检查还有未结束记录、但运行时已不再跟踪的受管任务；下一次 `before_agent_start` 仍找不到这些任务时添加提醒。压缩时可保存任务和可见 detach 进程的快照；重建上下文时可在压缩摘要后插入对应提醒。
+
+见[后台任务设计记录](background-jobs-design.zh-CN.md)（中文）。
+
 ### `tool_call`
 
 pi-base Markdown Agent 执行 guard 在工具调用入口检查授权，包括封装工具内的
@@ -136,7 +149,8 @@ tool result
 | `/agent [name]` | 选择或切换 Markdown Agent；`/agent default` 恢复内置默认 Agent | [Markdown Agent](agents.zh-CN.md) |
 | `/goal ...` | 创建、查看、暂停、恢复或结束长期 Goal | [Goal tools](tools/goal-tools.zh-CN.md) |
 | `/mcp` | 管理 Pi 原生 MCP server、查看工具、重连、OAuth 登录/退出以及切换 exposure | [MCP 动态工具](tools/mcp.zh-CN.md) |
-| `/subagent [id-or-prefix]` | 在 root TUI 中查看运行中的 Subagent session | [`task`](tools/task.zh-CN.md) |
+| `/jobs`（独立界面切片） | 在 root TUI 中查看和停止后台任务或 detach 进程 | [设计 §11.2](background-jobs-design.zh-CN.md#112-jobs) |
+| `/subagent [id-or-prefix]` | 在 root TUI 中查看 Subagent session。接入新界面后，不带参数时打开 `/jobs`，指定 ID 仍直接打开 Subagent 视图 | [设计 §11.2](background-jobs-design.zh-CN.md#112-jobs) |
 | `/yolo` | 切换当前运行时的 Permission bypass，不写回配置 | [配置参考](configuration.zh-CN.md#yolo) |
 | `/resume-all` | 在当前 Agent 目录下跨项目选择会话；显式指定扁平会话目录时只列该目录 | [`src/resume-all.ts`](../src/resume-all.ts) |
 
@@ -199,7 +213,7 @@ Markdown Agent 工具选择在 `before_agent_start` / `turn_start` 同步，
 
 ### Subagent
 
-`task` 只在当前 Agent 声明非空 `subagents` 且 depth 未达到上限时注入。
+`task` 只在当前 Agent 声明非空 `subagents` 且 depth 未达到上限时注入。直接调用 `task` 时，启动或恢复的 Subagent 在后台运行；嵌套工具调用（如通过 code mode）会等待结果。最终工具集包含 `shell` 或 `task` 时自动加入 `jobs`。
 
 子 session 按自身 settings 和注册状态解析原生工具，不复制父 session 的 active-tool 列表。子 Agent 的显式 allowlist 仍然生效；省略 `tools` 时保留当前默认策略。
 
@@ -217,7 +231,8 @@ Pi 1.2.0 中，用户提示和空闲时自定义消息的 `triggerTurn` 启动�
 |------|--------|
 | 配置 cache | 进程内，按 cwd |
 | LSP manager | 进程内 client pool |
-| Subagent registry | 进程内 |
+| 任务表 | 进程内，按所属 session 和 root tree 跟踪任务 |
+| 任务启动和结束记录、压缩快照 | Session entries |
 | Agent state | session entry |
 | Goal state | root session entry |
 | YOLO | 运行时 cwd 配置快照 |

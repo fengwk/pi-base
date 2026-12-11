@@ -14,12 +14,12 @@ Pi
   -> piBaseExtension(pi, options)
      -> Load runtime configuration
      -> Register base tools
-     -> Register Agent / Goal / Notify
+     -> Register Agent / job support / Goal / Notify
      -> Register Subagent / Permission
      -> Register lifecycle hooks (integrating with Pi native MCP)
 ```
 
-`package.json` points to `index.ts` via `pi.extensions`. The extension itself does not start a separate process; all capabilities are mounted onto the current Pi session.
+`package.json` points to `index.ts` via `pi.extensions`. The extension runs inside Pi and mounts its capabilities onto the current session. Background shell jobs can use a separate process guardian on POSIX.
 
 ## Initialization order
 
@@ -33,13 +33,15 @@ Pi
    - `grep`
    - `find`
    - `shell`
+   - `jobs`
    - `edit`
    - `write`
    - three LSP tools
 5. Register the Markdown Agents and the `--agent` flag.
-6. Register Goal, Notify, and Subagent (MCP tools are provided natively by Pi via `~/.pi/agent/mcp.json`).
-7. Register the Permission guard, `/yolo`, `/resume-all`, and `/subagent`.
-8. Register context compression, provider request, and the unified `tool_result` hooks.
+6. Register background-job support (`src/jobs/index.ts`): shutdown, delivery, lifecycle, and reminder hooks.
+7. Register Goal, Notify, and Subagent (MCP tools are provided natively by Pi via `~/.pi/agent/mcp.json`).
+8. Register the Permission guard, `/yolo`, `/resume-all`, and `/subagent`.
+9. Register context compression, provider request, and the unified `tool_result` hooks.
 
 Registration order is constrained by the following dependencies: Goal's settled handler is registered before Notify; Permission reuses Notify's permission callback; Subagent is registered after the Agent catalog can provide allowlists.
 
@@ -52,6 +54,8 @@ Registration order is constrained by the following dependencies: Goal's settled 
 | [`src/runtime-settings.ts`](../src/runtime-settings.ts) | Per-cwd cached runtime configuration and YOLO state |
 | [`src/agent-support.ts`](../src/agent-support.ts) | Markdown Agent loading, switching, and tool and skill allowlists |
 | [`src/subagent/`](../src/subagent/) | `task`, session creation/resumption, concurrency, permission relay, and UI |
+| [`src/jobs/`](../src/jobs/) | IDs and the process-wide table (`ids`, `registry`), transcript records (`records`), start/stop control (`control`), receipt delivery (`delivery`), lifecycle and reminders (`lifecycle`, `reminders`), shell execution and process cleanup (`shell-jobs`, `guardian`), and the `jobs` tool (`jobs-tool`) |
+| `src/jobs/ui/` (separate UI slice) | Job tree and management panels; see [design §11](background-jobs-design.zh-CN.md#11-界面) |
 | [`src/goal/`](../src/goal/) | Persistent Goals, budget, auto-resume, and control tools |
 | [`src/lsp/`](../src/lsp/) | LSP discovery, client pool, and tool implementations |
 | [`src/permission.ts`](../src/permission.ts) | Tool call permission matching and confirmation |
@@ -99,6 +103,15 @@ Extensions can still contribute other sections before or after this hook. An exp
 Synchronize the Agent's tool selection with current registrations at
 `before_agent_start` and `turn_start`. This is not an initial-MCP-connection callback.
 
+### Background jobs
+
+- Each session attaches to job delivery on `session_start`. Receipts are checked against the current branch's start records before delivery.
+- `turn_end` appends queued receipts to the turn and may request another turn. `agent_before_settle` can hold a `print` or `json` run, including Subagent sessions in `print` mode, while it owns unfinished jobs. In TUI and RPC, `agent_settled` flushes pending receipts and can schedule another turn; receipts arriving later can also wake an idle session.
+- A root run abort stops its owned jobs; stopping a Subagent stops its child jobs first. `session_shutdown` stops owned jobs before detaching delivery, including on switch, fork, reload, or quit. `/tree` stops jobs whose start records are absent from the destination branch. Detached processes are not stopped by these lifecycle events.
+- On session start and `/tree`, lost-job detection finds unfinished managed jobs no longer tracked by the runtime. The next `before_agent_start` adds a reminder if they are still missing. Compaction can save a snapshot of jobs and visible detached processes; context reconstruction can insert its reminder after the compaction summary.
+
+See the [background jobs design record](background-jobs-design.zh-CN.md) (in Chinese).
+
 ### tool_call
 
 The pi-base Markdown Agent execution guard checks authorization at the tool-call
@@ -137,7 +150,8 @@ The implementation is in [`src/tool-result.ts`](../src/tool-result.ts), [`src/to
 | `/agent [name]` | Select or switch the Markdown Agent; `/agent default` restores the built-in default Agent | [Markdown Agents](agents.md) |
 | `/goal ...` | Create, view, pause, resume, or end a long-term Goal | [Goal tools](tools/goal-tools.md) |
 | `/mcp` | Manage Pi native MCP servers, inspect tools, reconnect, OAuth sign-in, and toggle exposure | [MCP tools](tools/mcp.md) |
-| `/subagent [id-or-prefix]` | View running Subagent sessions in the root TUI | [`task`](tools/task.md) |
+| `/jobs` (separate UI slice) | View and stop background jobs or detached processes in the root TUI | [Design §11.2](background-jobs-design.zh-CN.md#112-jobs) |
+| `/subagent [id-or-prefix]` | View Subagent sessions in the root TUI. With the new UI, no argument opens `/jobs`; an ID still opens the Subagent view directly | [Design §11.2](background-jobs-design.zh-CN.md#112-jobs) |
 | `/yolo` | Toggle the current runtime's Permission bypass without writing back to configuration | [Configuration reference](configuration.md#yolo) |
 | `/resume-all` | Pick a session across projects in the current Agent directory, or from the explicitly configured flat session directory | [`src/resume-all.ts`](../src/resume-all.ts) |
 
@@ -201,7 +215,7 @@ See [Native MCP tools](tools/mcp.md) for names, configuration, and the call chai
 
 ### Subagent
 
-`task` is injected only when the current Agent declares a non-empty `subagents` and the depth has not reached the limit.
+`task` is injected only when the current Agent declares a non-empty `subagents` and the depth has not reached the limit. Direct `task` calls start or resume Subagents as background jobs; nested tool calls (such as through code mode) wait for the result. The final tool set automatically includes `jobs` when it includes `shell` or `task`.
 
 Child sessions resolve native tools from their own settings and registrations, not a copied parent active-tool list. The child Agent's explicit allowlist still applies; omitted `tools` preserves the current default policy.
 
@@ -219,7 +233,8 @@ Pi 1.2.0 runs both user prompts and idle custom `triggerTurn` starts through `be
 |-------|-------|
 | Configuration cache | In-process, per cwd |
 | LSP manager | In-process client pool |
-| Subagent registry | In-process |
+| Job table | In-process; jobs tracked by owner session and root tree |
+| Job start/end records and compaction snapshots | Session entries |
 | Agent state | session entry |
 | Goal state | root session entry |
 | YOLO | Runtime cwd configuration snapshot |

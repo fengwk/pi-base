@@ -294,9 +294,9 @@ Agent 策略和 session 行为见[原生 MCP 工具](tools/mcp.zh-CN.md)，
 | 字段 | 默认 | 说明 |
 |------|------|------|
 | `maxDepth` | `2` | root depth 为 1；达到上限不注入 `task` |
-| `maxConcurrency` | `10` | 单父 session 的并发 child 上限 |
-| `maxTotalConcurrency` | 未启用 | 整棵 delegation tree 并发上限 |
-| `idleTimeoutMs` | 未启用 | 无 session 活动时的 timeout |
+| `maxConcurrency` | `10` | 单个父 session 直接拥有的运行中或等待中的 Subagent job 数量上限 |
+| `maxTotalConcurrency` | 未启用 | 整棵 root delegation tree 中运行中或等待中的 Subagent job 数量上限 |
+| `idleTimeoutMs` | 未启用 | 无 session 活动时的超时；Subagent 等待自己的 job 时暂停计时 |
 | `modelMaxRetries` | 继承 Pi `retry.maxRetries` | 每个 delegated session 的模型调用自动重试上限；设为 `0` 可禁用 |
 | `maxTurns` | `50` | 默认 soft-stop turn 预算 |
 

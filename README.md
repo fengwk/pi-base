@@ -19,18 +19,21 @@ More and more people inject large numbers of rules and tools into agents, believ
 | `read` | Read text, directories, and supported images |
 | `grep` | Search for content in files or directories |
 | `find` | Find files and directories by glob |
-| `shell` | Run builds, tests, Git, and other commands |
+| `shell` | Replaces `bash`; runs commands in the foreground, in the background, or detached |
 | `edit` | Precisely replace existing text |
 | `write` | Create new files or rewrite entire files |
 | `lsp_goto_definition` | Look up symbol definitions |
 | `lsp_workspace_symbols` | Search workspace symbols |
 | `lsp_java_decompile` | Decompile external Java classes in the JDTLS workspace |
-| `task` | Create or resume Subagent sessions |
+| `task` | Start, resume, or steer Subagents; direct delegations run in the background |
+| `jobs` | List or cancel jobs; automatically added when `shell` or `task` is available |
 | `create_goal` | Create a persistent Goal |
 | `get_goal` | Read Goal status |
 | `update_goal` | Mark a Goal as complete or blocked |
 
 All models use `edit` and `write` as the default file modification tools. Explicitly configured Agent tools are used as declared; use the `shell` tool to delete or move files.
+
+Run long commands as background jobs with `shell` (`background: true`), or delegate with a direct `task` call. The session can keep working and receives job results automatically. Detached commands (`detach: true`) do not send completion results.
 
 See the [tool documentation](docs/tools/README.md) for parameters and usage boundaries.
 
@@ -65,7 +68,7 @@ Ready-to-copy global configuration and Agent examples are in [`examples`](exampl
 - Declare delegable Agents in an Agent's `subagents` to enable [`task`](docs/tools/task.md).
 - Configure MCP servers in `~/.pi/agent/mcp.json` or `.pi/mcp.json` to use [native MCP tools](docs/tools/mcp.md) (named `mcp__server__tool`, managed via `/mcp` or `pi mcp`; see the [MCP Migration Guide](docs/mcp-migration.md)).
 - Use `/goal <objective>` to create persistent, pausable, and resumable [Goals](docs/tools/goal-tools.md).
-- Use `/mcp`, `/subagent`, and `/goal status` to view runtime status.
+- Use `/mcp` and `/goal status` to view runtime status, and `/subagent [id-or-prefix]` to view Subagent sessions in the root TUI. The [jobs UI design](docs/background-jobs-design.zh-CN.md#112-jobs) specifies `/jobs` for viewing and stopping background work, with `/subagent` as an alias; that UI wiring is pending on this branch.
 
 ## Notes
 

@@ -36,12 +36,12 @@ Copy-Item examples/agents/*.md "$HOME/.pi/agent/agents/"
 | 字段 | 示例值 | 行为 |
 |------|--------|------|
 | `defaultAgent` | `jiji` | 全新 session 没有持久化 Agent 且未通过 `--agent` 指定时选择 `jiji` |
-| `permission` | 读取和搜索允许；文件修改询问；`shell` 默认询问 | Git 状态、diff、log 和 show 命令直接允许，其他 `shell` 命令进入权限确认 |
+| `permission` | 读取、搜索和 `jobs` 允许；文件修改询问；`shell` 默认询问 | Git 状态、diff、log 和 show 命令直接允许，其他 `shell` 命令进入权限确认 |
 | `render` | 默认 10 行、`shell` 20 行、最多 4000 字符 | 控制折叠工具结果的可见范围 |
 | `subagent.maxDepth` | `3` | root session depth 为 1，最大委派深度为 3 |
-| `subagent.maxConcurrency` | `4` | 每个 parent 同时运行最多 4 个直接 child |
-| `subagent.maxTotalConcurrency` | `8` | 同一 root delegation tree 同时运行最多 8 个 Subagent |
-| `subagent.idleTimeoutMs` | `120000` | Subagent 连续 120 秒没有 session 活动时终止 |
+| `subagent.maxConcurrency` | `4` | 每个父 session 最多拥有 4 个运行中或等待中的直接 Subagent job |
+| `subagent.maxTotalConcurrency` | `8` | 同一 root delegation tree 最多有 8 个运行中或等待中的 Subagent job |
+| `subagent.idleTimeoutMs` | `120000` | Subagent 空闲 120 秒后终止；等待自己的 job 时暂停计时 |
 | `subagent.modelMaxRetries` | `2` | delegated session 的模型调用最多重试两次，不改变 Main Agent 的重试上限 |
 | `subagent.maxTurns` | `50` | 单次 `task` 未指定 `max_turns` 时使用 50 turn soft-stop 预算 |
 

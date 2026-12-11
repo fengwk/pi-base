@@ -36,12 +36,12 @@ These files together form a ready-to-load global configuration. If a file with t
 | Field | Example value | Behavior |
 |------|--------|------|
 | `defaultAgent` | `jiji` | Selects `jiji` when a new session has no persisted Agent and none is specified via `--agent` |
-| `permission` | Reads and searches are allowed; file modifications ask; `shell` asks by default | Git status, diff, log, and show commands are allowed directly; other `shell` commands go through permission confirmation |
+| `permission` | Reads, searches, and `jobs` are allowed; file modifications ask; `shell` asks by default | Git status, diff, log, and show commands are allowed directly; other `shell` commands go through permission confirmation |
 | `render` | 10 lines by default, 20 for `shell`, up to 4000 characters | Controls the visible range of collapsed tool results |
 | `subagent.maxDepth` | `3` | The root session depth is 1 and the maximum delegation depth is 3 |
-| `subagent.maxConcurrency` | `4` | Each parent runs at most 4 direct children concurrently |
-| `subagent.maxTotalConcurrency` | `8` | At most 8 Subagents run concurrently in the same root delegation tree |
-| `subagent.idleTimeoutMs` | `120000` | Terminates a Subagent after 120 seconds without session activity |
+| `subagent.maxConcurrency` | `4` | Each parent can have up to 4 direct Subagent jobs running or waiting |
+| `subagent.maxTotalConcurrency` | `8` | Up to 8 Subagent jobs can be running or waiting in the same root delegation tree |
+| `subagent.idleTimeoutMs` | `120000` | Terminates an idle Subagent after 120 seconds; the timer pauses while it waits for its own jobs |
 | `subagent.modelMaxRetries` | `2` | Retries a delegated session's model call at most twice while leaving the main Agent's retry limit unchanged |
 | `subagent.maxTurns` | `50` | Uses a 50-turn soft-stop budget when a `task` call does not specify `max_turns` |
 

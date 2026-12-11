@@ -4,6 +4,7 @@
     "read": "allow",
     "grep": "allow",
     "find": "allow",
+    "jobs": "allow",
     "edit": "ask",
     "write": "ask",
     "shell": {
