@@ -42,6 +42,7 @@ export interface GoalSupportHandle {
 }
 
 export interface GoalSupportOptions {
+  synchronizeTools?: (ctx: ExtensionContext) => void;
   /** Restricts durable goal mode to sessions owned by the primary agent. */
   isSessionSupported?: (ctx: ExtensionContext) => boolean;
   hasUnfinishedJobs?: (sessionId: string) => boolean;
@@ -101,7 +102,8 @@ export function registerGoalSupport(pi: ExtensionAPI, options: GoalSupportOption
   const goalRuntimeToolsEnabled = (): boolean =>
     sessionSupported && goal !== null && (goal.status === "active" || isBudgetWrapup());
 
-  const syncGoalTools = (): void => {
+  const syncGoalTools = (ctx: ExtensionContext): void => {
+    if (options.synchronizeTools) return options.synchronizeTools(ctx);
     const current = pi.getActiveTools();
     const hadCreateGoal = current.includes(CREATE_GOAL_TOOL_NAME);
     const next = current.filter((name) => !GOAL_TOOL_NAMES.includes(name as (typeof GOAL_TOOL_NAMES)[number]));
@@ -118,7 +120,7 @@ export function registerGoalSupport(pi: ExtensionAPI, options: GoalSupportOption
     const snapshot: GoalSnapshot = { goal, statusBarEnabled };
     pi.appendEntry(GOAL_STATE_ENTRY_TYPE, snapshot);
     updateStatus(ctx);
-    syncGoalTools();
+    syncGoalTools(ctx);
   };
 
   const setGoal = (ctx: ExtensionContext, next: GoalState | null): void => {
@@ -422,7 +424,7 @@ export function registerGoalSupport(pi: ExtensionAPI, options: GoalSupportOption
     },
   });
 
-  pi.on("session_start", (event, ctx) => {
+  const restoreGoal = (ctx: ExtensionContext, reason: string): void => {
     generation++;
     clearContinuationTimer();
     sessionSupported = isGoalSessionSupported(ctx);
@@ -436,7 +438,7 @@ export function registerGoalSupport(pi: ExtensionAPI, options: GoalSupportOption
       clearBudgetWrapup();
       clearOverflowRecovery();
       updateStatus(ctx);
-      syncGoalTools();
+      syncGoalTools(ctx);
       return;
     }
     const sessionManager = ctx.sessionManager as typeof ctx.sessionManager & {
@@ -453,18 +455,20 @@ export function registerGoalSupport(pi: ExtensionAPI, options: GoalSupportOption
     lastStopWasContextOverflow = false;
     clearBudgetWrapup();
     clearOverflowRecovery();
-    if (goal?.status === "active" && event.reason === "reload") {
+    if (goal?.status === "active" && reason === "reload") {
       setGoal(ctx, { ...goal, status: "paused", updatedAt: Date.now() });
       notify(ctx, `Goal paused after reload: ${truncateObjective(goal.objective)}\nUse /goal resume to continue.`);
       return;
     }
     updateStatus(ctx);
-    syncGoalTools();
-    if (goal?.status === "active") {
+    syncGoalTools(ctx);
+    if (goal?.status === "active" && reason !== "tree") {
       notify(ctx, `Goal restored: ${truncateObjective(goal.objective)}\nAutomatic continuation will resume; Esc pauses it.`);
       scheduleContinuation(ctx);
     }
-  });
+  };
+  pi.on("session_start", (event, ctx) => restoreGoal(ctx, event.reason));
+  pi.on("session_tree", (_, ctx) => restoreGoal(ctx, "tree"));
 
   pi.on("session_shutdown", () => {
     generation++;
@@ -567,7 +571,7 @@ export function registerGoalSupport(pi: ExtensionAPI, options: GoalSupportOption
     clearOverflowRecovery();
     if (budgetWrapupGoalId !== null) {
       clearBudgetWrapup();
-      syncGoalTools();
+      syncGoalTools(ctx);
     }
     if (!goal || goal.status !== "active") return;
     const finalRunOwnsGoal = finalRunGoalId === goal.id;

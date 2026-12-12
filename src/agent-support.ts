@@ -1,6 +1,6 @@
 import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { join } from "node:path";
-import type { Api, Model } from "@earendil-works/pi-ai";
+import { getCurrentTools, type Api, type Model } from "@earendil-works/pi-ai";
 import { formatSkillsForPrompt, getAgentDir, parseFrontmatter, type ExtensionAPI, type ExtensionContext, type Skill } from "@earendil-works/pi-coding-agent";
 import { reportRuntimeError, reportRuntimeWarning } from "./runtime-diagnostics.js";
 import { getStartToolGuidelines, setRequestPromptProjection } from "./pi-session.js";
@@ -20,13 +20,18 @@ const SYSTEM_PROMPT_FILE = "SYSTEM.md";
 const AGENT_SELECTOR_ITEM_MAX_COLUMNS = 120;
 const AGENT_COMPLETION_DESCRIPTION_MAX_COLUMNS = 96;
 const SUBAGENT_REPORT_GUIDANCE = "When your work is done and none of your background jobs are running, your last message is sent to the delegating agent as your report; it sees nothing else. Make that message complete and self-contained, not just an update on the latest step.";
-const subagentAgentSwitchHooks = new Map<string, (agentType: string) => Promise<void>>();
+type Rollback = () => Promise<void>;
+const subagentAgentSwitchHooks = new Map<string, (agentType: string) => Promise<Rollback>>();
 
 /** Switch the active agent for a live subagent session at its next run boundary. */
 export async function switchSubagentAgent(sessionId: string, agentType: string): Promise<void> {
+  await beginSubagentSwitch(sessionId, agentType);
+}
+
+export async function beginSubagentSwitch(sessionId: string, agentType: string): Promise<Rollback> {
   const hook = subagentAgentSwitchHooks.get(sessionId);
   if (!hook) throw new Error(`No active pi-base agent switch hook for subagent session ${sessionId}.`);
-  await hook(agentType);
+  return hook(agentType);
 }
 
 const VALID_THINKING_LEVELS = new Set<ReturnType<ExtensionAPI["getThinkingLevel"]>>([
@@ -105,6 +110,8 @@ export interface SubagentControls {
 }
 
 export interface AgentSupportHandle {
+  canDelegate: (ctx: ExtensionContext) => boolean;
+  synchronizeTools: (ctx: ExtensionContext) => void;
   /** Reload Agent definitions from disk before task-time validation and runtime resolution. */
   refreshAgentCatalog: (ctx: ExtensionContext) => void;
   /** Names the currently-active agent may delegate to (empty when it cannot delegate). */
@@ -131,6 +138,7 @@ export function registerAgentSupport(
     isToolActivatable?: (tool: RegisteredToolInfo) => boolean;
     /** Tools whose activation is controlled exclusively by getInjectedToolNames. */
     runtimeOwnedToolNames?: readonly string[];
+    defaultToolNames?: readonly string[];
     /** Runtime-owned tools injected after the agent's ordinary allowlist is applied. */
     getInjectedToolNames?: (hasExplicitToolPolicy: boolean) => readonly string[];
   },
@@ -141,21 +149,13 @@ export function registerAgentSupport(
   const emittedAllowlistWarnings = new Set<string>();
   const subagentControls = options.subagentControls;
 
-  // Add/remove the `task` delegation tool for the active agent: present only when the agent
-  // declares a non-empty `subagents` list and this session is still below maxDepth.
-  const applyTaskInjection = (tools: string[], agent: AgentDefinition, ctx: ExtensionContext): string[] => {
-    if (!subagentControls) return tools;
-    const withoutTask = tools.filter((name) => name !== subagentControls.taskToolName);
-    const registered = allRegisteredToolNames().includes(subagentControls.taskToolName);
-    const canDelegate =
-      registered &&
-      (agent.subagents?.length ?? 0) > 0 &&
-      subagentControls.readDepth(ctx) < subagentControls.getMaxDepth(ctx.cwd);
-    return canDelegate ? [...withoutTask, subagentControls.taskToolName] : withoutTask;
-  };
+  const runtimeOwned = new Set(options.runtimeOwnedToolNames);
+  if (subagentControls) runtimeOwned.add(subagentControls.taskToolName);
+  let implicitOrigin: readonly string[] | undefined;
+  let warnedMissingJobs = false;
 
   // System-prompt section listing the subagents the active agent may delegate to (name +
-  // description). Gated on `task` being active this turn — applyTaskInjection already encoded
+  // description). Gated on `task` being active this turn — the policy already encoded
   // the depth/subagents decision into the active tool set, so this stays a single source of truth.
   //
   // Mirrors opencode's <available_skills>/<available_references> pattern: a clear XML envelope
@@ -231,20 +231,9 @@ export function registerAgentSupport(
     reportRuntimeWarning(ctx, message, `pi-base agent warning: ${message}`);
   };
 
-  const allRegisteredToolNames = (): string[] => pi.getAllTools()
-    .filter((tool) => tool.exposure !== "hidden" && (options.isToolActivatable?.(tool) ?? true))
-    .map((tool) => tool.name);
-
-  // Declare ordinary tools and retain allowed codemode/deferred tools already loaded by native
-  // tool_search. Registration alone must not auto-declare them, and hidden tools never survive.
-  const declarableToolNames = (names: string[]): string[] => {
-    const active = new Set(pi.getActiveTools());
-    const declarable = new Set(pi.getAllTools()
-      .filter((tool) => tool.exposure !== "hidden"
-        && (tool.exposure === undefined || tool.exposure === "direct" || tool.exposure === "model-only" || active.has(tool.name)))
-      .map((tool) => tool.name));
-    return names.filter((name) => declarable.has(name));
-  };
+  const availableTools = () => pi.getAllTools()
+    .filter((tool) => tool.exposure !== "hidden" && (options.isToolActivatable?.(tool) ?? true));
+  const allRegisteredToolNames = () => availableTools().map((tool) => tool.name);
 
   const updateStatus = (ctx: ExtensionContext, agentName: string): void => {
     if (!ctx.hasUI) return;
@@ -258,63 +247,68 @@ export function registerAgentSupport(
     pi.appendEntry(AGENT_STATE_ENTRY, { name: agentName });
   };
 
-  const withJobs = (tools: string[]): string[] => {
-    if (!options.runtimeOwnedToolNames?.includes("jobs")) return tools;
-    const shouldInclude = (tools.includes("shell") || tools.includes("task")) && allRegisteredToolNames().includes("jobs");
-    if (shouldInclude === tools.includes("jobs")) return tools;
-    return shouldInclude ? [...tools, "jobs"] : tools.filter((name) => name !== "jobs");
-  };
-
   const resolveAgent = (name: string): AgentDefinition | undefined => {
     if (name === DEFAULT_AGENT_NAME) return catalog.byName.get(DEFAULT_AGENT_NAME);
     return catalog.byName.get(name);
   };
   const resolveActiveAgent = (): AgentDefinition | undefined => resolveAgent(activeAgentName) ?? catalog.byName.get(DEFAULT_AGENT_NAME);
-  const projectAgentTools = (agent: AgentDefinition, rules: ToolModelsConfig | undefined): string[] => {
-    const allToolNames = allRegisteredToolNames();
-    const runtimeOwnedToolNames = new Set(options.runtimeOwnedToolNames ?? []);
-    // Implicit agents inherit normal tools and receive runtime-owned tools through the dedicated
-    // injection hook. Explicit allowlists retain their ability to name a runtime-owned tool.
-    const eligibleToolNames = agent.tools === undefined
-      ? allToolNames.filter((name) => !runtimeOwnedToolNames.has(name))
-      : allToolNames.filter((name) => name !== "jobs" || !runtimeOwnedToolNames.has(name));
-    const validTools = filterKnownTools(agent.tools, eligibleToolNames);
-    // A model rule can add a registered ordinary tool without repeating it in the Agent list.
-    // Runtime-owned tools still require their own activation rules.
-    const managed = rules && agent.tools !== undefined
-      ? allToolNames.filter((name) => Object.hasOwn(rules, name) && !runtimeOwnedToolNames.has(name))
-      : [];
-    const injected = filterKnownTools(
-      [...(options.getInjectedToolNames?.(agent.tools !== undefined) ?? [])],
-      allToolNames,
-    );
-    return Array.from(new Set([...validTools, ...managed, ...injected]));
-  };
-  const resolveToolLoadout = (
-    agent: AgentDefinition,
-    ctx: ExtensionContext,
-    rules: ToolModelsConfig | undefined,
-    model = ctx.model,
-  ): string[] => withJobs(declarableToolNames(applyTaskInjection(projectAgentTools(agent, rules), agent, ctx))
-    .filter((name) => isToolAllowedForModel(rules, name, model)));
-
-  const synchronizeToolLoadout = (
-    ctx: ExtensionContext,
-    rules: ToolModelsConfig | undefined,
-    { modelOnly = false, model = ctx.model } = {},
-  ): void => {
-    const agent = resolveActiveAgent();
-    if (!agent) return;
-    // Switching models and implicit Agents only change the tools managed by toolModels.
-    const preserveUnmanaged = modelOnly || agent.tools === undefined;
-    const active = pi.getActiveTools();
-    const allowed = preserveUnmanaged && !rules ? active : resolveToolLoadout(agent, ctx, rules, model);
-    const next = withJobs(preserveUnmanaged && rules ? mergeModelToolSelection(active, allowed, rules) : allowed);
-    // Pi preserves the order of tools that remain active; policy synchronizes membership only.
-    const activeSet = new Set(active);
-    if (next.length !== active.length || next.some((name) => !activeSet.has(name))) {
-      pi.setActiveTools(next);
+  const toolPolicy = (agent: AgentDefinition, ctx: ExtensionContext, model = ctx.model, origin: readonly string[] = pi.getActiveTools()) => {
+    const rules = options.getToolModels?.(ctx.cwd);
+    const registered = new Map(availableTools().map((tool) => [tool.name, tool]));
+    const eligible = (name: string) => registered.has(name) && isToolAllowedForModel(rules, name, model);
+    const managed = (name: string) => rules && Object.hasOwn(rules, name);
+    const selected = agent.tools ?? origin;
+    const candidates = new Set(selected.filter((name) => !runtimeOwned.has(name)));
+    for (const name of registered.keys()) {
+      if (managed(name) && !runtimeOwned.has(name)) candidates.add(name);
     }
+    // Only create_goal permits explicit opt-in. Other Goal tools follow live session state.
+    const allowCreate = selected.includes("create_goal") || (!agent.tools &&
+      (managed("create_goal") || !options.defaultToolNames) && implicitOrigin?.includes("create_goal"));
+    const inject = options.getInjectedToolNames?.(!allowCreate) ?? [];
+    for (const name of inject) candidates.add(name);
+    if (subagentControls && agent.subagents?.length && subagentControls.readDepth(ctx) < subagentControls.getMaxDepth(ctx.cwd)) {
+      candidates.add(subagentControls.taskToolName);
+    }
+    // Native search can load deferred/codemode tools, but registration alone never declares them.
+    const declarable = (name: string) => {
+      const exposure = registered.get(name)?.exposure;
+      return !exposure || exposure === "direct" || exposure === "model-only" || origin.includes(name);
+    };
+    const declared = [...candidates].filter((name) => eligible(name) && declarable(name));
+    const needsJobs = runtimeOwned.has("jobs") && (declared.includes("shell") || declared.includes("task"));
+    if (needsJobs && eligible("jobs") && declarable("jobs")) {
+      // Keep the startup fallback's stable order; role changes append jobs after the chosen tools.
+      const position = !agent.tools && origin === options.defaultToolNames ? origin.indexOf("jobs") : -1;
+      declared.splice(position < 0 ? declared.length : position, 0, "jobs");
+    }
+    const callable = (name: string, nested = false) => {
+      if (!eligible(name) || (nested && registered.get(name)?.exposure === "model-only")) return false;
+      if (runtimeOwned.has(name)) return declared.includes(name);
+      // Implicit agents and native search may call allowed tools outside the direct declaration.
+      return !agent.tools || candidates.has(name);
+    };
+    return { declared, callable, rules, missingJobs: needsJobs && !declared.includes("jobs") };
+  };
+
+  const synchronizeTools = (ctx: ExtensionContext, agent = resolveActiveAgent(), model = ctx.model, origin: readonly string[] = pi.getActiveTools()) => {
+    if (!agent) return [];
+    const { declared, missingJobs } = toolPolicy(agent, ctx, model, origin);
+    if (missingJobs && !warnedMissingJobs) {
+      reportRuntimeWarning(ctx, "The jobs tool is unavailable. Check host tool exclusions; jobs cannot be listed or cancelled.");
+      warnedMissingJobs = true;
+    }
+    if (!sameTools(pi.getActiveTools(), declared)) pi.setActiveTools(declared);
+    return declared;
+  };
+
+  // Remember the host's implicit selection across an explicit role, not that role's allowlist.
+  const switchOrigin = (): readonly string[] => {
+    const current = pi.getActiveTools();
+    if (resolveActiveAgent()?.tools === undefined && (current.length || implicitOrigin)) implicitOrigin = current;
+    return implicitOrigin ?? availableTools()
+      .filter(({ exposure }) => !exposure || exposure === "direct" || exposure === "model-only")
+      .map(({ name }) => name);
   };
 
   const applyAgent = async (
@@ -330,6 +324,7 @@ export function registerAgentSupport(
       return false;
     }
 
+    const origin = applyOptions.notify ? switchOrigin() : implicitOrigin;
     const previousModel = ctx.model;
     const previousThinkingLevel = pi.getThinkingLevel();
     const previousTools = [...pi.getActiveTools()];
@@ -404,7 +399,7 @@ export function registerAgentSupport(
     }
 
     try {
-      pi.setActiveTools(resolveToolLoadout(agent, ctx, options.getToolModels?.(ctx.cwd), appliedModel ?? ctx.model));
+      synchronizeTools(ctx, agent, appliedModel ?? ctx.model, origin);
     } catch (error) {
       const activationMessage = error instanceof Error ? error.message : String(error);
       const rollbackFailures: string[] = [];
@@ -456,8 +451,7 @@ export function registerAgentSupport(
   };
 
   const pickAgentFromEntries = (ctx: ExtensionContext): { name: string; persisted: boolean; missingRequestedName?: string } => {
-    const entry = ctx.sessionManager
-      .getEntries()
+    const entry = (ctx.sessionManager.getBranch?.() ?? ctx.sessionManager.getEntries())
       .filter((item: { type: string; customType?: string }) => item.type === "custom" && item.customType === AGENT_STATE_ENTRY)
       .pop() as { data?: { name?: string } } | undefined;
     const requestedName = typeof entry?.data?.name === "string" ? entry.data.name.trim() : "";
@@ -546,18 +540,95 @@ export function registerAgentSupport(
     },
   });
 
-  pi.on("session_start", async (_event, ctx) => {
+  // Pi emits model_select inside setModel. A transaction installs its own loadout after thinking
+  // is settled, and rollback restores the exact snapshot rather than reapplying either role.
+  let switchingModel = false;
+  const setSwitchModel = async (model: Model<Api>) => {
+    switchingModel = true;
+    try { return await pi.setModel(model); } finally { switchingModel = false; }
+  };
+
+  const beginSwitch = async (ctx: ExtensionContext, name: string): Promise<Rollback> => {
+    const previous = {
+      catalog, activeAgentName, implicitOrigin, model: ctx.model,
+      thinking: pi.getThinkingLevel(), tools: [...pi.getActiveTools()],
+    };
+    let modelAttempted = false;
+    let persisted = false;
+    let restored = false;
+    const rollback = async () => {
+      if (restored) return;
+      catalog = previous.catalog;
+      activeAgentName = previous.activeAgentName;
+      implicitOrigin = previous.implicitOrigin;
+      const errors: unknown[] = [];
+      if (modelAttempted && previous.model) {
+        try {
+          if (!await setSwitchModel(previous.model)) throw new Error("Unable to restore model");
+        } catch (error) { errors.push(error); }
+      }
+      try {
+        if (pi.getThinkingLevel() !== previous.thinking) pi.setThinkingLevel(previous.thinking);
+        if (pi.getThinkingLevel() !== previous.thinking) throw new Error("Unable to restore thinking level");
+      } catch (error) { errors.push(error); }
+      try {
+        if (!sameTools(pi.getActiveTools(), previous.tools)) pi.setActiveTools(previous.tools);
+        if (!sameTools(pi.getActiveTools(), previous.tools)) throw new Error("Unable to restore tools");
+      } catch (error) { errors.push(error); }
+      try { if (persisted) persistActiveAgent(activeAgentName); } catch (error) { errors.push(error); }
+      try { updateStatus(ctx, activeAgentName); } catch (error) { errors.push(error); }
+      if (errors.length) throw new AggregateError(errors, `Rollback failed: ${errors.join("; ")}`);
+      restored = true;
+    };
+    try {
+      const origin = switchOrigin();
+      const nextCatalog = loadAgentCatalog(catalogAgentDir);
+      const agent = nextCatalog.byName.get(name);
+      if (!agent) throw new Error(`Unknown agent "${name}".`);
+      let targetModel = previous.model;
+      if (agent.model) {
+        const ref = `${agent.model.provider}/${agent.model.modelId}`;
+        const model = findModel(ctx, agent.model);
+        if (!model) throw new Error(`Model ${ref} not found.`);
+        if (!previous.model) throw new Error("Previous model is unavailable for rollback.");
+        modelAttempted = true;
+        if (!await setSwitchModel(model)) {
+          // Pi returns false before attempting a model change when auth is absent.
+          modelAttempted = false;
+          throw new Error(`No auth configured for ${ref}.`);
+        }
+        targetModel = model;
+      }
+      if (agent.thinkingLevel !== undefined) {
+        pi.setThinkingLevel(agent.thinkingLevel);
+        if (pi.getThinkingLevel() !== agent.thinkingLevel) throw new Error(`Could not apply thinking level ${agent.thinkingLevel}.`);
+      }
+      const expected = synchronizeTools(ctx, agent, targetModel, origin);
+      if (!sameTools(pi.getActiveTools(), expected)) throw new Error(`Could not apply tools for agent "${name}".`);
+      catalog = nextCatalog;
+      activeAgentName = name;
+      updateStatus(ctx, name);
+      persistActiveAgent(name);
+      persisted = true;
+      return rollback;
+    } catch (error) {
+      try { await rollback(); } catch (failure) {
+        throw new AggregateError([error, failure], `${error}. ${failure}`);
+      }
+      throw error;
+    }
+  };
+
+  pi.on("session_start", async (event, ctx) => {
     const sessionId = ctx.sessionManager.getSessionId();
-    subagentAgentSwitchHooks.set(sessionId, async (agentType) => {
-      const nextCatalog = refreshCatalog(ctx);
-      warnDiagnostics(ctx, nextCatalog.diagnostics);
-      const applied = await safeApplyAgent(agentType, ctx, {
-        persist: true,
-        notify: false,
-        policy: { applyModel: true, applyThinking: true },
-      });
-      if (!applied) throw new Error(`Could not switch subagent session ${sessionId} to agent "${agentType}".`);
-    });
+    subagentAgentSwitchHooks.set(sessionId, (name) => beginSwitch(ctx, name));
+    const active = pi.getActiveTools();
+    const available = new Set(allRegisteredToolNames());
+    const usable = active.filter((name) => available.has(name));
+    if (event.reason !== "reload" || !implicitOrigin || !resolveActiveAgent()?.tools) {
+      implicitOrigin = options.defaultToolNames && (!active.length || (usable.length === 1 && usable[0] === subagentControls?.taskToolName))
+        ? options.defaultToolNames : usable;
+    }
     const nextCatalog = refreshCatalog(ctx);
     warnDiagnostics(ctx, nextCatalog.diagnostics);
     const requested = pickAgentFromEntries(ctx);
@@ -580,7 +651,7 @@ export function registerAgentSupport(
         }
       }
       activeAgentName = DEFAULT_AGENT_NAME;
-      synchronizeToolLoadout(ctx, options.getToolModels?.(ctx.cwd), { modelOnly: true });
+      synchronizeTools(ctx, resolveActiveAgent(), ctx.model, implicitOrigin);
       updateStatus(ctx, DEFAULT_AGENT_NAME);
       return;
     }
@@ -594,28 +665,29 @@ export function registerAgentSupport(
     }
   });
 
+  pi.on("session_tree", (_, ctx) => {
+    refreshCatalog(ctx);
+    activeAgentName = pickAgentFromEntries(ctx).name;
+    updateStatus(ctx, activeAgentName);
+    synchronizeTools(ctx);
+  });
+
   pi.on("model_select", (event, ctx) => {
-    synchronizeToolLoadout(ctx, options.getToolModels?.(ctx.cwd), { modelOnly: true, model: event.model });
+    if (!switchingModel) synchronizeTools(ctx, resolveActiveAgent(), event.model);
   });
 
   // MCP's native startup waiter runs before this extension's before_agent_start. Re-read the
   // registry there and each turn, including discoveries that finished after the startup timeout.
-  pi.on("turn_start", (_event, ctx) => synchronizeToolLoadout(ctx, options.getToolModels?.(ctx.cwd)));
+  pi.on("turn_start", (_event, ctx) => { synchronizeTools(ctx); });
 
   pi.on("tool_call", (event, ctx) => {
     // These policies run independently of permission checks, even in YOLO mode or nested calls.
-    const rules = options.getToolModels?.(ctx.cwd);
-    if (!isToolAllowedForModel(rules, event.toolName, ctx.model)) {
+    const agent = resolveActiveAgent();
+    const policy = agent && toolPolicy(agent, ctx);
+    if (policy?.callable(event.toolName, !!event.parentToolCallId)) return;
+    if (!isToolAllowedForModel(policy?.rules, event.toolName, ctx.model)) {
       const model = ctx.model ? `model "${ctx.model.provider}/${ctx.model.id}"` : "a session without a selected model";
       return { block: true, reason: `Tool "${event.toolName}" is not allowed for ${model} by toolModels.` };
-    }
-    const agent = resolveActiveAgent();
-    const tool = pi.getAllTools().find((item) => item.name === event.toolName);
-    if (agent && tool && !(event.parentToolCallId && tool.exposure === "model-only")
-      && (event.toolName === "jobs" && options.runtimeOwnedToolNames?.includes("jobs")
-        ? withJobs(pi.getActiveTools()).includes("jobs")
-        : applyTaskInjection(projectAgentTools(agent, rules), agent, ctx).includes(event.toolName))) {
-      return;
     }
     return { block: true, reason: `Agent "${activeAgentName}" is not allowed to call tool "${event.toolName}".` };
   });
@@ -630,12 +702,13 @@ export function registerAgentSupport(
       ?? (configuredPrompt?.trim() ? configuredPrompt : DEFAULT_SYSTEM_PROMPT);
     promptOptions.sections.cwd = escapeXml(promptOptions.cwd.replace(/\\/g, "/"));
 
-    const rules = options.getToolModels?.(ctx.cwd);
-    synchronizeToolLoadout(ctx, rules);
+    synchronizeTools(ctx);
     const activeTools = pi.getActiveTools();
     if (activeAgent) {
-      if (activeAgent.tools !== undefined) promptOptions.selectedTools = [...activeTools];
-      else if (rules) promptOptions.selectedTools = mergeModelToolSelection(promptOptions.selectedTools, activeTools, rules);
+      // Preserve earlier extensions' ordinary selection when no Agent or runtime policy owns it.
+      if (activeAgent.tools || runtimeOwned.size || options.getToolModels?.(ctx.cwd)) {
+        promptOptions.selectedTools = [...activeTools];
+      }
       warnUnknownAllowlistEntries(ctx, activeAgent, "skills", promptOptions.skills.map((skill) => skill.name));
       promptOptions.skills = skillsRenderableInPrompt(filterVisibleSkills(promptOptions.skills, activeAgent.skills));
     }
@@ -656,7 +729,6 @@ export function registerAgentSupport(
         ...promptOptions.promptGuidelines,
       ]);
     };
-    promptOptions.selectedTools = withJobs(promptOptions.selectedTools);
     const declaredTools = promptOptions.selectedTools.filter((name) => !promptOptions.hiddenTools.includes(name));
     // Pi handles declared read/bash itself, but does not recognize shell as a skill reader.
     if (promptOptions.sections.skills === undefined
@@ -677,6 +749,21 @@ export function registerAgentSupport(
     for (const name of ownedSections) promptOptions.sections[name] = initialSections[name];
 
     setRequestPromptProjection(ctx, (messages) => {
+      // Host exclusions can remove jobs without removing the tools whose descriptions reference it.
+      // Project only the provider copy: Pi retains the original definitions for history and reload.
+      if (runtimeOwned.has("jobs") && !getCurrentTools(messages).some(({ name }) => name === "jobs")) {
+        messages = messages.map((message) => {
+          if (message.role !== "system" || !message.toolsAdded) return message;
+          return { ...message, toolsAdded: message.toolsAdded.map((tool) => {
+            if (tool.name !== "shell" && tool.name !== "task") return tool;
+            const description = tool.description
+              .replace(/; cancel it with `jobs`[^\n]*/g, ".")
+              .replace(/, and job IDs with `jobs`/g, "")
+              .replace(/^- .*`jobs`.*$/gm, "").trim();
+            return { ...tool, description: `${description}\n- Job listing and cancellation are unavailable in this session.` };
+          }) };
+        });
+      }
       // Later start hooks can edit the shared options, including setting a forced prompt.
       if (promptOptions.forceSystemPrompt !== undefined) return messages;
       return projectToolPromptSections(messages, (names, current) => {
@@ -706,6 +793,11 @@ export function registerAgentSupport(
   });
 
   return {
+    synchronizeTools: (ctx) => { synchronizeTools(ctx); },
+    canDelegate: (ctx) => {
+      const agent = resolveActiveAgent();
+      return !!agent && !!subagentControls && toolPolicy(agent, ctx).callable(subagentControls.taskToolName);
+    },
     refreshAgentCatalog: (ctx: ExtensionContext) => {
       const nextCatalog = refreshCatalog(ctx);
       warnDiagnostics(ctx, nextCatalog.diagnostics);
@@ -824,10 +916,9 @@ function isFullwidthCodePoint(codePoint: number): boolean {
   return false;
 }
 
-function filterKnownTools(toolNames: string[] | undefined, allToolNames: string[]): string[] {
-  if (toolNames === undefined) return [...allToolNames];
-  const known = new Set(allToolNames);
-  return toolNames.filter((toolName) => known.has(toolName));
+function sameTools(active: string[], expected: string[]): boolean {
+  const names = new Set(active);
+  return active.length === expected.length && expected.every((name) => names.has(name));
 }
 
 function isToolAllowedForModel(rules: ToolModelsConfig | undefined, name: string, model: Model<Api> | undefined): boolean {
@@ -835,12 +926,6 @@ function isToolAllowedForModel(rules: ToolModelsConfig | undefined, name: string
   if (!model) return false;
   const modelName = `${model.provider}/${model.id}`;
   return rules[name].some((pattern) => matchesNamePattern(pattern, modelName));
-}
-
-/** Replace only model-managed tools, preserving the user's selection of everything else. */
-function mergeModelToolSelection(selection: readonly string[], allowed: readonly string[], rules: ToolModelsConfig): string[] {
-  const pending = new Set(allowed.filter((name) => Object.hasOwn(rules, name)));
-  return [...selection.filter((name) => !Object.hasOwn(rules, name) || pending.delete(name)), ...pending];
 }
 
 function filterVisibleSkills(skills: Skill[], allowedSkillNames: string[] | undefined): Skill[] {

@@ -1,0 +1,112 @@
+import { mkdir, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { getCurrentSystemMessage, getCurrentTools } from "@earendil-works/pi-ai";
+import { initTheme, SessionManager } from "@earendil-works/pi-coding-agent";
+import { Type } from "typebox";
+import { expect, it, vi } from "vitest";
+import { AGENT_STATE_ENTRY, beginSubagentSwitch } from "../src/agent-support.js";
+import { createGoalState, GOAL_STATE_ENTRY_TYPE } from "../src/goal/state.js";
+import piBaseExtension from "../src/index-impl.js";
+import { setup } from "./support/offline-session.js";
+
+initTheme("dark", false);
+
+it.each([false, true])("reconciles historical declarations before the next provider request (explicit=%s)", async (explicit) => {
+  // Intent: real Pi installs the old system loadout before session_tree; neither it nor the abandoned role grants authority.
+  const { session, requests, pi } = await setup([{ text: "ok" }], (api) => {
+    api.on("session_start", async (_, ctx) => {
+      const dir = join(ctx.cwd, "..", "agent", "agents");
+      await mkdir(dir);
+      await writeFile(join(dir, "reader.md"), `---\nname: reader\n${explicit ? "tools: [read]\n" : ""}---\nREADER ROLE`);
+      await writeFile(join(dir, "parent.md"), "---\nname: parent\ntools: [shell]\nsubagents: [reader]\n---\nPARENT ROLE");
+    });
+    piBaseExtension(api);
+  }, "tui");
+  const sm = session.sessionManager;
+  sm.appendCustomEntry(AGENT_STATE_ENTRY, { name: "reader" });
+  sm.appendCustomEntry(GOAL_STATE_ENTRY_TYPE, { goal: { ...createGoalState("old", null), status: "paused" }, statusBarEnabled: true });
+  sm.appendMessage({ role: "system", content: [], timestamp: Date.now(),
+    toolsAdded: ["bash", "task", "jobs", "read", "get_goal", "update_goal"].map((name) => ({ name, description: name, parameters: Type.Object({}) })),
+  });
+  const target = sm.appendCustomMessageEntry("checkpoint", "checkpoint", true);
+  sm.appendCustomEntry(GOAL_STATE_ENTRY_TYPE, { goal: createGoalState("active", null), statusBarEnabled: true });
+  const active = sm.appendCustomMessageEntry("checkpoint", "active", true);
+  await session.prompt("/agent parent");
+  expect(pi.getActiveTools()).toContain("task");
+  await session.navigateTree(active);
+  expect(pi.getActiveTools()).toEqual(expect.arrayContaining(["get_goal", "read", "update_goal"]));
+  await session.navigateTree(target);
+  const activeTools = pi.getActiveTools();
+  if (explicit) expect(activeTools).toEqual(["read"]);
+  await session.prompt("after tree");
+  const names = getCurrentTools(requests[0].messages).map((tool) => tool.name);
+  expect(names.sort()).toEqual(activeTools.sort());
+  expect(names).toContain("read");
+  for (const retired of ["bash", "task", "get_goal", "update_goal"]) expect(names).not.toContain(retired);
+  expect(names.includes("jobs")).toBe(names.includes("shell"));
+  expect(JSON.stringify(requests[0].messages)).toContain("READER ROLE");
+  await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
+});
+
+it("rolls back a real model change and persisted Agent selection", async () => {
+  // Intent: Pi emits model_select during setModel and resets thinking; reversal must restore the actual pre-switch state.
+  const { session, pi } = await setup([{ text: "seeded" }], (api) => {
+    api.registerProvider("switch-test", {
+      api: "openai-completions", apiKey: "local-test-only", baseUrl: "http://invalid.local",
+      models: [{ id: "other", name: "Other", reasoning: true, input: ["text"], contextWindow: 10000,
+        maxTokens: 1000, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } }],
+    });
+    api.on("session_start", async (_, ctx) => {
+      const dir = join(ctx.cwd, "..", "agent", "agents");
+      await mkdir(dir);
+      await writeFile(join(dir, "other.md"), "---\nname: other\nmodel: switch-test/other\nthinkingLevel: high\ntools: [shell]\n---\nOTHER ROLE");
+    });
+    piBaseExtension(api);
+  }, "print", { persistedSession: true });
+  const sm = session.sessionManager;
+  await session.prompt("seed");
+  pi.setActiveTools(["read"]);
+  const rollback = await beginSubagentSwitch(sm.getSessionId(), "other");
+  expect(session.model?.id).toBe("other");
+  expect(pi.getThinkingLevel()).toBe("high");
+  expect(pi.getActiveTools().sort()).toEqual(["jobs", "shell"]);
+  await rollback();
+  expect(session.model?.id).toBe("fake");
+  expect(pi.getThinkingLevel()).toBe("off");
+  expect(pi.getActiveTools()).toEqual(["read"]);
+  const reopened = SessionManager.open(sm.getSessionFile()!);
+  expect(reopened.getBranch().filter((e) => e.type === "custom" && e.customType === AGENT_STATE_ENTRY).at(-1))
+    .toMatchObject({ data: { name: "default" } });
+  await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
+});
+
+it.each([false, true])("projects jobs rules and preserves permission checks (excluded=%s)", async (excluded) => {
+  // Intent: simulate Pi omitting an excluded definition, and inspect the final provider-facing prompt.
+  const { session, requests } = await setup([{ text: "ok" }], (api) => {
+    api.on("session_start", async (_, ctx) => {
+      await mkdir(join(ctx.cwd, ".pi"));
+      await writeFile(join(ctx.cwd, ".pi", "pi-base.json"), JSON.stringify({ permission: { jobs: "deny" } }));
+    });
+    const register = api.registerTool.bind(api);
+    const spy = vi.spyOn(api, "registerTool").mockImplementation((tool) => {
+      if (!excluded || tool.name !== "jobs") register(tool);
+    });
+    piBaseExtension(api);
+    spy.mockRestore();
+  }, "tui");
+  await session.prompt("list");
+  const messages = requests[0].messages;
+  const tools = getCurrentTools(messages);
+  expect(tools.some(({ name }) => name === "jobs")).toBe(!excluded);
+  const rules = getCurrentSystemMessage(messages)?.sections?.rules ?? "";
+  expect(rules.includes("<system_reminder>")).toBe(!excluded);
+  if (excluded) {
+    const shell = tools.find(({ name }) => name === "shell");
+    expect(shell?.description).not.toContain("`jobs`");
+    expect(shell?.description).toContain("keeps running after this session ends");
+  } else {
+    const denied = await session.extensionRunner.emitToolCall({ type: "tool_call", toolName: "jobs", toolCallId: "test", input: { action: "list" } });
+    expect(denied).toMatchObject({ block: true, reason: expect.stringContaining("Permission denied for jobs") });
+  }
+  await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
+});

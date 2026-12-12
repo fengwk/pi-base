@@ -87,10 +87,6 @@ function isReplacedBuiltinTool(tool: RegisteredToolInfo): boolean {
   return tool.sourceInfo?.source === "builtin" && REPLACED_BUILTIN_TOOL_NAMES.has(tool.name);
 }
 
-function resolveReplacedBuiltinToolNames(pi: Pick<ExtensionAPI, "getAllTools">): ReadonlySet<string> {
-  return new Set(pi.getAllTools().filter(isReplacedBuiltinTool).map((tool) => tool.name));
-}
-
 export interface PiBaseExtensionOptions {
   notify?: Omit<RegisterNotifySupportOptions, "isGoalActive" | "hasUnfinishedJobs">;
   /** Optional context policy for SDK hosts whose custom resource loader does not expose one. */
@@ -255,29 +251,6 @@ export default function piBaseExtension(pi: ExtensionAPI, options: PiBaseExtensi
       resolverFactory.clear();
     }
     reportRuntimeSettingsWarnings(ctx.cwd, (message) => reportRuntimeWarning(ctx, message));
-    const activeTools = pi.getActiveTools();
-    const defaultTools = [
-      ...BASE_TOOL_NAMES,
-      ...(goalToolsAvailableInSession ? [CREATE_GOAL_TOOL_NAME] : []),
-    ];
-    if (activeTools.length === 0) {
-      pi.setActiveTools(defaultTools);
-      return;
-    }
-
-    // Remove only basic host tools replaced/retired by pi-base. Preserve native
-    // MCP, codemode, discovery, and other builtin extensions.
-    // `task` is an extension tool and is handled separately: agent-support
-    // re-injects it only for agents that may delegate.
-    const builtinToolNames = resolveReplacedBuiltinToolNames(pi);
-    const withoutBuiltins = activeTools.filter((name) => !builtinToolNames.has(name));
-    const withoutTask = withoutBuiltins.filter((name) => name !== TASK_TOOL_NAME);
-    const preservedTools = withoutBuiltins.includes(TASK_TOOL_NAME)
-      ? (withoutTask.length > 0 ? withoutTask : defaultTools)
-      : withoutBuiltins;
-    if (preservedTools.length !== activeTools.length || preservedTools.some((name, index) => name !== activeTools[index])) {
-      pi.setActiveTools(preservedTools);
-    }
   });
   pi.on("session_shutdown", async (_event, ctx) => {
     resolverFactory.clear();
@@ -336,7 +309,8 @@ export default function piBaseExtension(pi: ExtensionAPI, options: PiBaseExtensi
     getSessionAgentDir: (ctx) => contextFilePolicy(ctx)?.agentDir,
     getToolModels: (cwd) => loadSettings(cwd).settings.toolModels,
     getStartupCliOverrides,
-    isToolActivatable: (tool) => !isReplacedBuiltinTool(tool),
+    defaultToolNames: [...BASE_TOOL_NAMES, "jobs", CREATE_GOAL_TOOL_NAME],
+    isToolActivatable: (tool) => !isReplacedBuiltinTool(tool) && tool.name !== "bash",
     runtimeOwnedToolNames: [...GOAL_TOOL_NAMES, "jobs"],
     getInjectedToolNames: (hasExplicitToolPolicy) =>
       goalToolsAvailableInSession
@@ -346,7 +320,9 @@ export default function piBaseExtension(pi: ExtensionAPI, options: PiBaseExtensi
   });
   registerJobSupport(pi);
   const hasJobWork = (sessionId: string) => hasUnfinishedJobs(sessionId) || hasPendingJobWake(sessionId);
-  goalHandle = registerGoalSupport(pi, { isSessionSupported: isRootSession, hasUnfinishedJobs: hasJobWork });
+  goalHandle = registerGoalSupport(pi, {
+    isSessionSupported: isRootSession, hasUnfinishedJobs: hasJobWork, synchronizeTools: agentHandle.synchronizeTools,
+  });
   // Register after goal support: its agent_settled handler must expose the final goal state before
   // notify decides whether a completed run is terminal or about to continue automatically.
   const notifyHooks = registerNotifySupport(pi, {

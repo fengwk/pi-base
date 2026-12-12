@@ -499,6 +499,7 @@ function sanitizeToolModelsConfig(value: unknown): ToolModelsConfig {
       throw new Error(`toolModels key ${JSON.stringify(toolName)} must be an exact, non-empty tool name.`);
     }
     if (toolName === "bash") throw new Error("toolModels.bash: the bash tool was renamed to shell; move these rules to toolModels.shell.");
+    if (toolName === "jobs") throw new Error("toolModels.jobs: jobs follows shell and task automatically. Configure toolModels.shell or toolModels.task, or use permission.jobs to restrict calls.");
     const path = `toolModels.${toolName}`;
     const normalized = requireStringArray(patterns, path).map((entry, index) => {
       const pattern = entry.trim();

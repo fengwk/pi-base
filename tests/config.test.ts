@@ -385,6 +385,16 @@ describe("pi-base config", () => {
     });
   });
 
+  it("rejects independent jobs model rules", async () => {
+    // Intent: never silently bypass an existing jobs restriction.
+    const root = await createTempWorkspace();
+    await mkdir(join(root, ".pi"));
+    await withTempGlobalSettings(async () => {
+      await writeFile(join(root, ".pi", "pi-base.json"), JSON.stringify({ toolModels: { jobs: [] } }));
+      expect(() => loadPiBaseSettings(root)).toThrow(/toolModels.jobs.*toolModels.shell.*toolModels.task.*permission.jobs/);
+    });
+  });
+
   it("merges toolModels by tool name and allows a project to disable a tool", async () => {
     // Intent: the project replaces one allowlist, not the whole map or just part of a list.
     const root = await createTempWorkspace();
