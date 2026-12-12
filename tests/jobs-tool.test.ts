@@ -1,9 +1,14 @@
 // Intent: jobs lists only accessible running work and cancels jobs/detached processes with branch-aware records.
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { startJob } from "../src/jobs/control.js";
+import { gate, setup } from "./support/offline-session.js";
+import { Type } from "typebox";
+import { registerJobDelivery } from "../src/jobs/delivery.js";
+import { registerJobReminders } from "../src/jobs/reminders.js";
+import { JOB_END_ENTRY, JOB_REMINDER_MESSAGE, JOB_RESULT_MESSAGE } from "../src/jobs/records.js";
+import { finishJobAfter, startJob } from "../src/jobs/control.js";
 import { sessionRef } from "../src/jobs/ids.js";
-import { jobTable, type DetachedProcess, type ShellJob, type SubagentJob } from "../src/jobs/registry.js";
+import { jobRegistry, type DetachedProcess, type ShellJob, type SubagentJob } from "../src/jobs/registry.js";
 import { registerJobsTool } from "../src/jobs/jobs-tool.js";
 import { stopDetached } from "../src/jobs/shell-jobs.js";
 
@@ -40,9 +45,9 @@ function detached(ownerSessionId: string, rootSessionId: string, id: string): De
   };
 }
 
-function tool() {
+function tool(appendEntry = vi.fn()) {
   let registered: any;
-  registerJobsTool({ registerTool(value: unknown) { registered = value; } } as unknown as ExtensionAPI);
+  registerJobsTool({ appendEntry, registerTool(value: unknown) { registered = value; } } as unknown as ExtensionAPI);
   return registered;
 }
 
@@ -62,8 +67,9 @@ async function execute(params: unknown, sessionId: string, branch: unknown[] = [
 
 afterEach(async () => {
   for (const root of roots.splice(0)) {
-    await Promise.all(jobTable.forRoot(root).map((job) => import("../src/jobs/control.js").then(({ stopJobs }) => stopJobs([job.id], "model"))));
-    jobTable.removeForRoot(root);
+    await Promise.all(jobRegistry.forRoot(root).map((job) => import("../src/jobs/control.js").then(({ stopJobs }) => stopJobs([job.id], "model"))));
+    jobRegistry.removeForRoot(root);
+    for (const process of jobRegistry.detachedForRoot(root)) jobRegistry.removeDetached(process.id);
   }
   vi.mocked(stopDetached).mockClear();
 });
@@ -78,9 +84,9 @@ describe("jobs tool", () => {
     const process = detached(child, root, "jb_detached");
     startJob(shellJob, { stop: async () => "stopped" });
     startJob(agent, { stop: async () => "stopped" });
-    jobTable.setWaiting(child, true);
+    jobRegistry.setWaiting(child, true);
     startJob(shell(child, root, "jb_child-shell"), { stop: async () => "stopped" });
-    jobTable.addDetached(process);
+    jobRegistry.addDetached(process);
 
     const result = await execute({ action: "list" }, root);
     expect(result.content[0].text).toBe([
@@ -101,7 +107,7 @@ describe("jobs tool", () => {
       "List or cancel your jobs (jb_ IDs): shell commands run with `background: true` or `detach: true`, and subagent work started with `task`. Detached processes started by your subagents are included.",
       "",
       "- Use `list` to see what is still running. Results arrive on their own, so do not call it repeatedly to wait.",
-      "- `cancel` stops the given jobs at once, and cancelled jobs send no result. Cancelling a subagent's job also stops the background jobs that subagent started, but not its detached processes. The subagent keeps its session, so you can resume it with `task`.",
+      "- `cancel` requests a stop for all selected jobs at once. Its reply tells you which jobs it stopped and whether cleanup failed. Jobs stopped by this call send no separate result. If a job finished or timed out first, its own result still arrives. Stopping a subagent also stops its background jobs, but not its detached processes. You can resume its session with `task`.",
       "- To see a shell job's output so far, read the output file shown in its reply or in `list`.",
     ].join("\n"));
     expect(registered.promptGuidelines).toEqual([
@@ -116,7 +122,9 @@ describe("jobs tool", () => {
     const root = makeRoot();
     const command = shell(root, root, "jb_command");
     startJob(command, { stop: async () => `<shell_result job_id="${command.id}" state="cancelled">stopped</shell_result>` });
-    const commandResult = await execute({ action: "cancel", ids: [command.id] }, root);
+    const append = vi.fn();
+    const commandResult = await tool(append).execute("direct", { action: "cancel", ids: [command.id] }, undefined, undefined, context(root));
+    expect(append).not.toHaveBeenCalled();
     expect(commandResult.content[0].text).toBe(`- ${command.id}: cancelled.`);
     expect(commandResult.details.endedJobIds).toEqual([command.id]);
 
@@ -129,8 +137,8 @@ describe("jobs tool", () => {
     const result = await execute({ action: "cancel", ids: [agent.id] }, root);
     expect(result.content[0].text).toBe(`- ${agent.id}: cancelled, with 1 background job its subagent started. The subagent keeps its session; resume it with task if needed.`);
     expect(result.details.endedJobIds).toEqual(expect.arrayContaining([agent.id, childShell.id]));
-    expect(jobTable.get(agent.id)?.state).toBe("ended");
-    expect(jobTable.get(childShell.id)?.state).toBe("ended");
+    expect(agent.state).toBe("ended");
+    expect(childShell.state).toBe("ended");
 
     const nextChild = `${root}-next-child`;
     const nextAgent = subagent(root, root, "jb_next", nextChild);
@@ -144,25 +152,176 @@ describe("jobs tool", () => {
   it("cancels visible detached processes, reports finished jobs, and gives the stale-PID hint", async () => {
     const root = makeRoot();
     const active = detached(root, root, "jb_active-detached");
-    jobTable.addDetached(active);
+    jobRegistry.addDetached(active);
     const endedJob = shell(root, root, "jb_finished");
     startJob(endedJob, { stop: async () => "stopped" });
     const control = await import("../src/jobs/control.js");
     await control.stopJobs([endedJob.id], "model");
 
-    const startRecord = { type: "message", message: { role: "toolResult", details: { job: { id: "jb_old-detached", kind: "detached", summary: "npm run old", pid: 9876, outputPath: "/tmp/old.log" } } } };
-    const historicalStart = { type: "message", message: { role: "toolResult", details: { job: { id: "jb_historical", kind: "shell", summary: "npm test" } } } };
+    const startRecord = { type: "message", message: { role: "toolResult", toolName: "shell", details: { job: { id: "jb_old-detached", kind: "detached", summary: "npm run old", pid: 9876, outputPath: "/tmp/old.log" } } } };
+    const historicalStart = { type: "message", message: { role: "toolResult", toolName: "shell", details: { job: { id: "jb_historical", kind: "shell", summary: "npm test" } } } };
     // Receipts are custom_message entries in real sessions, not message entries.
-    const finishedRecord = { type: "custom_message", customType: "pi-base-job-result", details: { endedJobIds: ["jb_historical"] } };
-    const result = await execute({ action: "cancel", ids: [active.id, endedJob.id, "jb_historical", "jb_old-detached", "jb_missing"] }, root, [startRecord, historicalStart, finishedRecord]);
+    const finishedRecord = { type: "custom_message", customType: JOB_RESULT_MESSAGE, details: { endedJobIds: ["jb_historical"], jobs: [{ id: "jb_historical", kind: "shell", outcome: "completed", summary: "npm test" }] } };
+    const result = await execute({ action: "cancel", ids: [active.id, endedJob.id, "jb_historical", "jb_old-detached", "jb_missing"] }, root, [startRecord, historicalStart, finishedRecord,
+      { type: "message", message: { role: "toolResult", toolName: "shell", details: { job: endedJob } } },
+      { type: "message", message: { role: "toolResult", toolName: "jobs", details: { endedJobIds: [endedJob.id] } } },
+    ]);
     expect(result.content[0].text).toBe([
       `- ${active.id}: cancelled.`,
-      `- ${endedJob.id}: already finished; its result is delivered separately.`,
+      `- ${endedJob.id}: already cancelled. No result will follow.`,
       "- jb_historical: already finished; its result is delivered separately.",
       "- jb_old-detached: no longer tracked, because pi restarted or this session was forked after it started. It may still be running as PID 9876; check with `ps -p 9876` before stopping it.",
       "- jb_missing: not found among your running jobs.",
     ].join("\n"));
     expect(result.details.endedJobIds).toEqual([active.id]);
     expect(stopDetached).toHaveBeenCalledWith(active.id);
+  });
+
+  // Intent: resolve aliases and claim the entire selection before any cleanup can block.
+  it("stops siblings and detach concurrently, deduplicates aliases and keeps ordered partial errors", async () => {
+    const root = makeRoot();
+    const agent = subagent(root, root, "jb_parent", "private-child");
+    const child = shell(agent.sessionId, root, "jb_private");
+    const release = gate(), entered = gate();
+    const parentStop = vi.fn(async () => "done");
+    startJob(agent, { stop: parentStop });
+    startJob(child, { stop: async () => { entered.open(); await release.wait; return "done"; } });
+    const bad = shell(root, root, "jb_bad");
+    const stop = vi.fn(async () => { throw new Error("denied"); });
+    startJob(bad, { stop });
+    jobRegistry.addDetached(detached(root, root, "jb_service"));
+    vi.mocked(stopDetached).mockRejectedValueOnce(new Error("unconfirmed"));
+    const append = vi.fn();
+    const ids = [agent.id, "jb_service", child.id, sessionRef(agent.sessionId), bad.id, bad.id];
+    const pending = tool(append).execute("outer/1", { action: "cancel", ids }, undefined, undefined, context(root));
+    await entered.wait;
+    const concurrent = [bad.state, stop.mock.calls.length, vi.mocked(stopDetached).mock.calls.length];
+    const list = await execute({ action: "list" }, root);
+    release.open();
+    const result = await pending;
+    expect(concurrent).toEqual(["stopping", 1, 1]);
+    expect(list.content[0].text).toContain("(explorer), stopping");
+    expect(parentStop).toHaveBeenCalledTimes(1);
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text.split("\n")).toEqual([
+      expect.stringContaining("jb_parent: cancelled, with 1 background job"), expect.stringContaining("jb_service: could not confirm"),
+      "- jb_private: not found among your running jobs.", expect.stringContaining("jb_bad: could not confirm"),
+    ]);
+    expect(result.content[0].text).toContain("Check PID 123 and /tmp/jb_bad.log");
+    expect(result.details.endedJobIds).toEqual([child.id, agent.id, bad.id]);
+    expect(result.details.outcomes[bad.id]).toBe("failed");
+    expect(append).toHaveBeenCalledExactlyOnceWith(JOB_END_ENTRY, { reason: "model", endedJobIds: [agent.id, bad.id], outcomes: { jb_parent: "cancelled", jb_bad: "failed" } });
+  });
+
+  // Intent: a descendant failure is a risk, not permission to print its diagnostics.
+  it("reports parent cleanup failure without exposing descendant information", async () => {
+    const root = makeRoot();
+    startJob(subagent(root, root, "jb_parent", "child"), { stop: async () => "ok" });
+    startJob(shell("child", root, "jb_secret"), { stop: async () => { throw new Error("secret"); } });
+    const result = await execute({ action: "cancel", ids: ["jb_parent"] }, root);
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain("could not confirm");
+    expect(result.content[0].text).not.toMatch(/secret|123|\.log/);
+  });
+
+  // Intent: joining an earlier terminal claim does not write a second end record.
+  it.each(["timed_out", "completed", "failed", "cancelled"] as const)("honors earlier %s", async (outcome) => {
+    const root = makeRoot(), release = gate(), append = vi.fn();
+    const job = shell(root, root, "jb_early");
+    startJob(job, { stop: async () => { await release.wait; return "ok"; } });
+    const params = { action: "cancel", ids: [job.id] };
+    const first = outcome === "cancelled" ? execute(params, root) : finishJobAfter(job.id, outcome, async () => { await release.wait; return "ok"; });
+    const pending = tool(append).execute("outer/1", params, undefined, undefined, context(root));
+    const list = await execute({ action: "list" }, root);
+    release.open();
+    await first;
+    const result = await pending;
+    expect(list.content[0].text).toContain("shell, stopping");
+    expect(result.content[0].text).toContain(outcome === "cancelled" ? "already cancelled. No result will follow."
+      : outcome === "timed_out" ? "timed out before cancellation. Its result is delivered separately." : "its result is delivered separately.");
+    expect(result.details.endedJobIds).toEqual([]);
+    expect(append).not.toHaveBeenCalled();
+  });
+
+  // Intent: local starts gate history, and detached cleanup risk must remain visible.
+  it("distinguishes lost, unknown, failed cleanup and detached states", async () => {
+    const root = makeRoot();
+    jobRegistry.addDetached({ ...detached(root, root, "jb_stopping"), stopping: Promise.resolve() });
+    jobRegistry.addDetached({ ...detached(root, root, "jb_risk"), cleanupError: "denied" });
+    jobRegistry.addDetached(detached(makeRoot(), root, "jb_invisible"));
+    const list = await execute({ action: "list" }, root);
+    expect(list.content[0].text).toContain("jb_stopping PID 41235, stopping");
+    expect(list.content[0].text).toMatch(/jb_risk .*could not confirm/);
+    expect(list.content[0].text).not.toContain("invisible");
+    const result = await execute({ action: "cancel", ids: ["jb_lost", "jb_failed", "jb_invisible"] }, root, [
+      ...["jb_lost", "jb_failed"].map(id => ({ type: "message", message: { role: "toolResult", toolName: "shell", details: { job: shell(root, root, id) } } })),
+      { type: "custom_message", customType: JOB_REMINDER_MESSAGE, details: { endedJobIds: ["jb_lost"] } },
+      { type: "message", message: { role: "toolResult", toolName: "jobs", details: { endedJobIds: ["jb_failed", "jb_invisible"], outcomes: { jb_failed: "failed" } } } },
+    ]);
+    expect(result.content[0].text).toBe("- jb_lost: already ended. No further result is expected.\n- jb_failed: already ended. No further result is expected.\n- jb_invisible: not found among your running jobs.");
+    expect(stopDetached).not.toHaveBeenCalled();
+  });
+
+  // Intent: a second detached cancel joins the first stop without claiming another end.
+  it("joins an in-flight detached cancellation without another record", async () => {
+    const root = makeRoot(), append = vi.fn();
+    jobRegistry.addDetached({ ...detached(root, root, "jb_service"), stopping: Promise.resolve() });
+    const result = await tool(append).execute("outer/1", { action: "cancel", ids: ["jb_service"] }, undefined, undefined, context(root));
+    expect(result.content[0].text).toBe("- jb_service: already cancelled. No result will follow.");
+    expect(result.details.endedJobIds).toEqual([]);
+    expect(stopDetached).not.toHaveBeenCalled();
+    expect(append).not.toHaveBeenCalled();
+  });
+
+  // Intent: a failed append never retries a destructive operation.
+  it("reports unsaved nested metadata", async () => {
+    const root = makeRoot(), stop = vi.fn(async () => "done");
+    startJob(shell(root, root, "jb_one"), { stop });
+    const result = await tool(vi.fn(() => { throw new Error("disk"); })).execute("outer/1", { action: "cancel", ids: ["jb_one"] }, undefined, undefined, context(root));
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain("record was not saved");
+    expect(stop).toHaveBeenCalledTimes(1);
+  });
+
+  // Intent: Pi persists only the outer result. Reopen the session file and run the real reminder hooks.
+  it.each(["drops", "throws"])("keeps nested cancellation quiet when the outer tool %s", async (mode) => {
+    const stop = vi.fn(async () => "done");
+    const { session, requests } = await setup([{ toolCall: "shell" }, { toolCall: "outer" }, { text: "done" }, { text: "again" }], pi => {
+      registerJobsTool(pi);
+      registerJobDelivery(pi, async () => undefined);
+      registerJobReminders(pi);
+      pi.registerTool({
+        name: "shell", label: "shell", description: "start", parameters: Type.Object({}),
+        async execute(_id, _params, _signal, _update, ctx) {
+          const root = ctx.sessionManager.getSessionId();
+          roots.push(root);
+          startJob(shell(root, root, "jb_nested"), { stop });
+          return { content: [{ type: "text", text: "started" }], details: { job: { id: "jb_nested", kind: "shell", summary: "test" } } };
+        },
+      });
+      pi.registerTool({
+        name: "outer", label: "outer", description: "cancel", parameters: Type.Object({}),
+        async execute(_id, _params, _signal, _update, ctx) {
+          await ctx.executeTool("jobs", { action: "cancel", ids: ["jb_nested"] });
+          if (mode === "throws") throw new Error("outer failed");
+          return { content: [{ type: "text", text: "discarded" }], details: { unrelated: true } };
+        },
+      });
+    }, undefined, { persistedSession: true });
+    await session.prompt("go");
+    expect(stop).toHaveBeenCalledTimes(1);
+    const manager = session.sessionManager;
+    manager.setSessionFile(manager.getSessionFile()!);
+    await session.reload();
+    await session.prompt("again");
+    const branch = manager.getBranch();
+    expect(branch.filter(e => e.type === "custom_message" && [JOB_RESULT_MESSAGE, JOB_REMINDER_MESSAGE].includes(e.customType))).toEqual([]);
+    expect(branch.filter(e => e.type === "custom" && e.customType === JOB_END_ENTRY)).toMatchObject([
+      { data: { endedJobIds: ["jb_nested"], reason: "model", outcomes: { jb_nested: "cancelled" } } },
+    ]);
+    expect(branch.find(e => e.type === "message" && e.message.role === "toolResult" && e.message.toolName === "outer"))
+      .toMatchObject({ message: mode === "throws" ? { isError: true } : { details: { unrelated: true } } });
+    expect(requests).toHaveLength(4);
+    expect(JSON.stringify(requests)).not.toContain(JOB_END_ENTRY);
   });
 });

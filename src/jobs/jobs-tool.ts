@@ -1,10 +1,10 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { loadToolDescription, loadToolPromptSnippet } from "../tool-prompt.js";
 import { jobsSchema } from "../schemas/jobs.js";
-import { parseSessionRef, sessionRef } from "./ids.js";
-import { stopJobs } from "./control.js";
-import { readBranchJobRecords } from "./records.js";
-import { jobTable, type Job, type SubagentJob } from "./registry.js";
+import { isNestedCall, sessionRef } from "./ids.js";
+import { stopSelectedJobs } from "./control.js";
+import { JOB_END_ENTRY, JOB_RESULT_MESSAGE, readBranchJobRecords, readJobResults } from "./records.js";
+import { jobRegistry, type DetachedProcess, type Job, type JobOutcome, type ShellJob } from "./registry.js";
 import { stopDetached } from "./shell-jobs.js";
 
 const JOBS_GUIDELINE = "Messages wrapped in <system_reminder> come from the harness, not from the user. Never write such messages yourself.";
@@ -16,89 +16,154 @@ function age(startedAt: number, now: number): string {
 }
 
 function listJobs(sessionId: string): string {
-  const jobs = jobTable.owned(sessionId);
-  const detached = jobTable.detachedVisibleTo(sessionId);
+  const jobs = jobRegistry.owned(sessionId);
+  const detached = jobRegistry.detachedVisibleTo(sessionId);
   if (jobs.length === 0 && detached.length === 0) return "No jobs are running.";
 
   const now = Date.now();
   const lines = ["Jobs:"];
   for (const job of jobs) {
     if (job.kind === "shell") {
-      lines.push(`- ${job.id} shell, running ${age(job.startedAt, now)}: \`${job.summary}\`. Output: ${job.outputPath}`);
+      lines.push(`- ${job.id} shell, ${job.state} ${age(job.startedAt, now)}: \`${job.summary}\`. Output: ${job.outputPath}`);
       continue;
     }
-    const waiting = jobTable.isWaiting(job.sessionId);
-    const waitingJobs = waiting ? jobTable.owned(job.sessionId).length : 0;
-    const state = waiting ? `waiting for ${waitingJobs} ${waitingJobs === 1 ? "job" : "jobs"}` : "running";
+    const waiting = job.state === "running" && jobRegistry.isWaiting(job.sessionId);
+    const waitingJobs = waiting ? jobRegistry.owned(job.sessionId).length : 0;
+    const state = waiting ? `waiting for ${waitingJobs} ${waitingJobs === 1 ? "job" : "jobs"}` : job.state;
     lines.push(`- ${job.id} subagent ${sessionRef(job.sessionId)} (${job.agentType}), ${state}, ${age(job.startedAt, now)}: "${job.summary}"`);
   }
   if (detached.length > 0) {
     lines.push("Detached processes:");
     for (const process of detached) {
       const by = process.ownerSessionId === sessionId ? "" : `, started by subagent ${sessionRef(process.ownerSessionId)}`;
-      lines.push(`- ${process.id} PID ${process.pid}, running ${age(process.startedAt, now)}: \`${process.command.split(/\r?\n/, 1)[0]}\`${by}. Output: ${process.outputPath}`);
+      const state = process.stopping ? "stopping" : process.cleanupError ? "could not confirm shutdown; may still be running" : "running";
+      lines.push(`- ${process.id} PID ${process.pid}, ${state} ${age(process.startedAt, now)}: \`${process.command.split(/\r?\n/, 1)[0]}\`${by}. Output: ${process.outputPath}`);
     }
   }
   return lines.join("\n");
 }
 
-type BranchContext = Pick<ExtensionContext, "sessionManager">;
+function endedLine(id: string, outcome?: JobOutcome | "lost"): string {
+  switch (outcome) {
+    case "cancelled": return `- ${id}: already cancelled. No result will follow.`;
+    case "timed_out": return `- ${id}: timed out before cancellation. Its result is delivered separately.`;
+    case "completed":
+    case "failed": return `- ${id}: already finished; its result is delivered separately.`;
+    default: return `- ${id}: already ended. No further result is expected.`;
+  }
+}
 
-function notFoundLine(id: string, ownerSessionId: string, ctx: BranchContext): string {
-  const known = jobTable.get(id);
-  if (known?.ownerSessionId === ownerSessionId && known.state === "ended") return `- ${id}: already finished; its result is delivered separately.`;
-  const { starts, ended } = readBranchJobRecords(ctx.sessionManager.getBranch());
-  const record = starts.get(id);
-  if (record && ended.has(id)) return `- ${id}: already finished; its result is delivered separately.`;
+function historyLine(id: string, records: ReturnType<typeof readBranchJobRecords>, naturalFailures: Set<string>): string {
+  const record = records.starts.get(id);
+  if (record && records.ended.has(id)) {
+    const outcome = records.outcomes.get(id);
+    return endedLine(id, outcome === "failed" && !naturalFailures.has(id) ? undefined : outcome);
+  }
   if (record?.kind === "detached" && record.pid !== undefined) {
     return `- ${id}: no longer tracked, because pi restarted or this session was forked after it started. It may still be running as PID ${record.pid}; check with \`ps -p ${record.pid}\` before stopping it.`;
   }
   return `- ${id}: not found among your running jobs.`;
 }
 
-function cancelledLine(id: string, job: Job, endedIds: string[]): string {
+function cancelledLine(id: string, job: Job, children: number): string {
   if (job.kind !== "subagent") return `- ${id}: cancelled.`;
-  const children = Math.max(0, endedIds.length - 1);
-  if (children === 0) return `- ${id}: cancelled. The subagent keeps its session; resume it with task if needed.`;
-  return `- ${id}: cancelled, with ${children} background ${children === 1 ? "job" : "jobs"} its subagent started. The subagent keeps its session; resume it with task if needed.`;
+  const target = id === job.id ? "" : ` its running job ${job.id}`;
+  const count = children ? `, with ${children} background ${children === 1 ? "job" : "jobs"} its subagent started` : "";
+  return `- ${id}: cancelled${target}${count}. The subagent keeps its session; resume it with task if needed.`;
 }
 
-async function cancelJobs(ids: string[], ownerSessionId: string, ctx: BranchContext) {
+function cleanupFailure(id: string, target?: ShellJob | DetachedProcess): string {
+  if (target) {
+    return `- ${id}: could not confirm that the process group stopped. It may still be running. Check PID ${target.pid} and ${target.outputPath} before restarting it.`;
+  }
+  return `- ${id}: could not confirm that the subagent and its background jobs stopped. Check its session before resuming it.`;
+}
+
+async function cancelJobs(ids: string[], owner: string, ctx: ExtensionContext, nested?: ExtensionAPI) {
+  const branch = ctx.sessionManager.getBranch();
+  const records = readBranchJobRecords(branch);
+  // A failed model cleanup and a failed natural exit share an outcome, but only the latter has a receipt.
+  const naturalFailures = new Set<string>();
+  for (const entry of branch) {
+    if (entry.type !== "custom_message" || entry.customType !== JOB_RESULT_MESSAGE) continue;
+    if (!entry.details || typeof entry.details !== "object" || Object.hasOwn(entry.details, "reason")) continue;
+    for (const job of readJobResults(entry.details)) if (job.outcome === "failed") naturalFailures.add(job.id);
+  }
+
+  const owned = new Map<string, Job>();
+  for (const job of jobRegistry.owned(owner)) {
+    owned.set(job.id, job);
+    if (job.kind === "subagent") owned.set(sessionRef(job.sessionId), job);
+  }
+  const visible = new Map(jobRegistry.detachedVisibleTo(owner).map(process => [process.id, process]));
+  const selected = new Map<string, string>();
+  for (const id of ids) {
+    const key = owned.get(id)?.id ?? id;
+    if (!selected.has(key)) selected.set(key, id);
+  }
+
+  const keys = [...selected.keys()];
+  const detached = keys.flatMap(id => visible.get(id) ?? []);
+  const pending = stopSelectedJobs(keys.filter(id => owned.has(id)), "model");
+  const joining = new Set(detached.filter(process => process.stopping));
+  const services = detached.map(process => process.stopping ?? stopDetached(process.id));
+  const [managed, settled] = await Promise.all([pending, Promise.allSettled(services)]);
+  const results = new Map(managed.map(result => [result.id, result]));
+  const failedServices = new Set(detached.filter((_, index) => settled[index].status === "rejected"));
   const lines: string[] = [];
   const endedJobIds: string[] = [];
-  for (const id of [...new Set(ids)]) {
-    const owned = jobTable.owned(ownerSessionId);
-    const subagentRef = id.startsWith("se_") ? parseSessionRef(id) : undefined;
-    const job = subagentRef
-      ? owned.find((candidate): candidate is SubagentJob => candidate.kind === "subagent" && candidate.sessionId === subagentRef)
-      : owned.find((candidate) => candidate.id === id);
-    if (job) {
-      const stopped = await stopJobs([job.id], "model");
-      if (stopped.length > 0) {
-        endedJobIds.push(...stopped);
-        lines.push(subagentRef
-          ? `- ${id}: cancelled its running job ${job.id}. The subagent keeps its session; resume it with task if needed.`
-          : cancelledLine(id, job, stopped));
-      } else if (job.state === "ended") {
-        lines.push(`- ${id}: already finished; its result is delivered separately.`);
-      } else {
-        lines.push(notFoundLine(id, ownerSessionId, ctx));
+  const outcomes: Record<string, JobOutcome> = {};
+  let isError = false;
+  for (const [key, id] of selected) {
+    const job = owned.get(key);
+    const result = results.get(key);
+    const process = visible.get(key);
+    if (job && result) {
+      if (result.won) {
+        endedJobIds.push(...result.stoppedDescendantIds, key);
+        outcomes[key] = result.outcome;
       }
-      continue;
+      if (result.cleanup === "unconfirmed") {
+        isError = true;
+        const timeout = result.intent.kind === "timed_out" ? " It timed out before cancellation. Its result is delivered separately." : "";
+        lines.push(cleanupFailure(id, job.kind === "shell" ? job : undefined) + timeout);
+      } else if (result.won) {
+        lines.push(cancelledLine(id, job, result.stoppedDescendantIds.length));
+      } else {
+        lines.push(endedLine(id, result.outcome));
+      }
+    } else if (process) {
+      if (failedServices.has(process)) {
+        isError = true;
+        lines.push(cleanupFailure(id, process));
+      } else if (joining.has(process)) {
+        lines.push(endedLine(id, "cancelled"));
+      } else {
+        endedJobIds.push(key);
+        if (process.ownerSessionId === owner) outcomes[key] = "cancelled";
+        lines.push(`- ${id}: cancelled.`);
+      }
+    } else {
+      lines.push(historyLine(id, records, naturalFailures));
     }
+  }
 
-    const detached = jobTable.detachedVisibleTo(ownerSessionId).find((candidate) => candidate.id === id);
-    if (detached) {
-      await stopDetached(id);
-      endedJobIds.push(id);
-      lines.push(`- ${id}: cancelled.`);
-      continue;
+  const ownedIds = Object.keys(outcomes);
+  if (nested && ownedIds.length) {
+    try {
+      const leaf = branch.at(-1);
+      if (ctx.sessionManager.getSessionId() !== owner || (leaf && !ctx.sessionManager.getBranch().some(entry => entry.id === leaf.id))) {
+        throw new Error("The session branch changed.");
+      }
+      nested.appendEntry(JOB_END_ENTRY, { endedJobIds: ownedIds, reason: "model", outcomes });
+    } catch {
+      isError = true;
+      lines.push("The stop was executed, but its record was not saved.");
     }
-    lines.push(notFoundLine(id, ownerSessionId, ctx));
   }
   return {
-    content: [{ type: "text" as const, text: lines.join("\n") || "No jobs were specified." }],
-    details: { endedJobIds },
+    content: [{ type: "text" as const, text: lines.join("\n") }],
+    details: { endedJobIds, outcomes }, isError,
   };
 }
 
@@ -110,7 +175,7 @@ export function registerJobsTool(pi: ExtensionAPI): void {
     promptSnippet: loadToolPromptSnippet("jobs"),
     promptGuidelines: [JOBS_GUIDELINE],
     parameters: jobsSchema,
-    async execute(_toolCallId, params, _signal, _onUpdate, ctx: ExtensionContext) {
+    async execute(toolCallId, params, _signal, _onUpdate, ctx: ExtensionContext) {
       const sessionId = ctx.sessionManager.getSessionId?.() ?? "";
       if (params.action === "list") {
         return { content: [{ type: "text" as const, text: listJobs(sessionId) }], details: { endedJobIds: [] } };
@@ -118,7 +183,7 @@ export function registerJobsTool(pi: ExtensionAPI): void {
       if (!params.ids?.length) {
         return { content: [{ type: "text" as const, text: "Job IDs (jb_…) to cancel. Required for cancel." }], isError: true, details: { endedJobIds: [] } };
       }
-      return cancelJobs(params.ids, sessionId, ctx);
+      return cancelJobs(params.ids, sessionId, ctx, isNestedCall(toolCallId) ? pi : undefined);
     },
   });
 }
