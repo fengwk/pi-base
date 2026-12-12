@@ -1,6 +1,6 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { truncateToWidth } from "@earendil-works/pi-tui";
-import { jobTable, type DetachedProcess, type Job } from "../registry.js";
+import { jobRegistry, type DetachedProcess, type Job } from "../registry.js";
 import { duration, firstLine, jobTree } from "./format.js";
 import { readLogTail } from "./tail.js";
 
@@ -21,11 +21,15 @@ export function renderJobsWidget(
   width: number,
 ): string[] {
   if (!jobs.length && !detached.length) return [];
-  const lines = [`⟳ ${jobs.length} job${jobs.length === 1 ? "" : "s"} running`];
+  const stopping = jobs.filter((job) => job.state === "stopping").length;
+  const running = jobs.length - stopping;
+  const lines = [`⟳ ${running} job${running === 1 ? "" : "s"} running${stopping ? ` · ${stopping} stopping` : ""}`];
   const rows = visibleRows(jobs, detached.length);
   for (const { job, prefix, childCount } of rows) {
     const elapsed = duration(job.startedAt, now);
-    if (job.kind === "shell") {
+    if (job.state === "stopping") {
+      lines.push(`${prefix}${job.kind === "shell" ? `$ ${firstLine(job.command)}` : job.agentType} · stopping · ${elapsed}`);
+    } else if (job.kind === "shell") {
       const log = lastLogLine(job);
       lines.push(`${prefix}$ ${firstLine(job.command)} · ${elapsed}${log ? ` · ${log}` : ""}`);
     } else if (isWaiting(job.sessionId)) {
@@ -37,8 +41,12 @@ export function renderJobsWidget(
   }
   // As in the previous widget, the overflow marker is outside the ten-line content cap.
   if (rows.length < jobs.length) lines.push("... (widget truncated)");
-  if (detached.length) lines.push(`⧉ ${detached.length} detached process${detached.length === 1 ? "" : "es"} · /jobs to manage`);
-  return lines.map((line) => truncateToWidth(line, Math.max(0, width), "…"));
+  if (detached.length) {
+    const pending = detached.filter((entry) => entry.stopping).length;
+    const failed = detached.filter((entry) => !entry.stopping && entry.cleanupError).length;
+    lines.push(`⧉ ${detached.length} detached process${detached.length === 1 ? "" : "es"}${pending ? ` · ${pending} stopping` : ""}${failed ? ` · ${failed} stop unconfirmed` : ""} · /jobs to manage`);
+  }
+  return lines.map((line) => truncateToWidth(firstLine(line), Math.max(0, width), "…"));
 }
 
 export function mountJobsWidget(ui: Pick<ExtensionContext["ui"], "setWidget">, rootId: string): () => void {
@@ -46,8 +54,8 @@ export function mountJobsWidget(ui: Pick<ExtensionContext["ui"], "setWidget">, r
   let poll: ReturnType<typeof setTimeout> | undefined;
   let samples = new Map<string, { at: number; line: string | undefined }>();
   const render = () => {
-    const jobs = jobTable.forRoot(rootId);
-    const detached = jobTable.detachedForRoot(rootId);
+    const jobs = jobRegistry.forRoot(rootId);
+    const detached = jobRegistry.detachedForRoot(rootId);
     const now = Date.now();
     const logs = new Map(visibleRows(jobs, detached.length).flatMap(({ job }) => {
       if (job.kind !== "shell") return [];
@@ -56,14 +64,14 @@ export function mountJobsWidget(ui: Pick<ExtensionContext["ui"], "setWidget">, r
     }));
     samples = logs;
     ui.setWidget(JOBS_WIDGET_KEY, jobs.length || detached.length ? () => ({
-      render: (width) => renderJobsWidget(jobs, detached, (id) => jobTable.isWaiting(id), (job) => logs.get(job.id)?.line, now, width),
+      render: (width) => renderJobsWidget(jobs, detached, (id) => jobRegistry.isWaiting(id), (job) => logs.get(job.id)?.line, now, width),
       invalidate() {},
     }) : undefined);
     clearTimeout(poll);
     const nextPoll = Math.min(...Array.from(logs.values(), ({ at }) => at + 1000));
     poll = logs.size ? setTimeout(render, nextPoll - now) : undefined;
   };
-  const unsubscribe = jobTable.onChange(() => {
+  const unsubscribe = jobRegistry.onChange(() => {
     throttle ??= setTimeout(() => {
       throttle = undefined;
       render();

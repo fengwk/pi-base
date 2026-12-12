@@ -5,28 +5,29 @@ import { describe, expect, it, vi } from "vitest";
 import type { SubagentViewMessage, SubagentViewSource } from "../src/subagent/runner.js";
 import { SubagentSessionPanel, type SubagentViewportKeybindings } from "../src/subagent/session-panel.js";
 import { JOB_REMINDER_MESSAGE, JOB_RESULT_MESSAGE, JOB_STEER_MESSAGE } from "../src/jobs/records.js";
+import { draft, gate, setup } from "./support/offline-session.js";
 
 initTheme("dark", false);
 
 function createHarness(
   initialMessages: readonly SubagentViewMessage[] = [],
-  sourceOverrides: Partial<SubagentViewSource> = {},
+  sourceOverrides: Partial<ConstructorParameters<typeof SubagentSessionPanel>[0]["source"]> = {},
   viewportKeybindings?: SubagentViewportKeybindings,
   rows = 12,
 ) {
   const listeners = new Set<(event: AgentSessionEvent) => void>();
   const requestRender = vi.fn();
   const done = vi.fn();
-  const unsubscribeJobTable = vi.fn();
+  const unsubscribeJobRegistry = vi.fn();
   const currentJob = {
     id: "job-1", kind: "subagent", sessionId: "child-1", ownerSessionId: "root", rootSessionId: "root",
     startedAt: 1, summary: "inspect", state: "running", agentType: "explorer", turns: 1, toolCount: 1,
   };
   let waiting = false;
-  const jobTable = {
+  const jobRegistry = {
     currentSubagentJob: (sessionId: string) => sessionId === "child-1" ? currentJob : undefined,
     isWaiting: (sessionId: string) => sessionId === "child-1" && waiting,
-    onChange: () => unsubscribeJobTable,
+    onChange: () => unsubscribeJobRegistry,
   };
   const source: SubagentViewSource = {
     cwd: "/tmp/work",
@@ -63,14 +64,14 @@ function createHarness(
     done,
     sessionId: "child-1",
     source,
-    jobTable: jobTable as never,
+    jobRegistry: jobRegistry as never,
     viewportKeybindings,
   });
   return {
     panel,
     done,
     requestRender,
-    unsubscribeJobTable,
+    unsubscribeJobRegistry,
     setWaiting(value: boolean) { waiting = value; },
     emit(event: AgentSessionEvent) {
       for (const listener of listeners) listener(event);
@@ -79,6 +80,63 @@ function createHarness(
 }
 
 describe("SubagentSessionPanel", () => {
+  it("reconciles real boundary receipts, synchronous commits and ordinary custom messages", async () => {
+    // Intent: Pi commits a whole boundary before emitting each entry; repeated text is not an identity.
+    const reached = gate(), release = gate();
+    const { session } = await setup([{ text: "first-answer" }, { text: "next-answer" }], (pi) => {
+      pi.on("turn_end", (event) => event.turnIndex === 0 ? {
+        entries: [draft(JOB_RESULT_MESSAGE, "receipt\nexpanded-result"), draft(JOB_REMINDER_MESSAGE, "reminder")], continue: true,
+      } : undefined);
+    });
+    const refresh = new Set<() => void>();
+    const events: string[] = [];
+    const open = () => createHarness([], {
+      getMessages: () => session.messages,
+      subscribe: (listener) => session.subscribe((event) => {
+        if (event.type === "entry_appended" && event.entry.type === "custom_message") events.push(event.type);
+        if (event.type === "message_start" && event.message.role === "custom") events.push(event.type);
+        listener(event);
+      }),
+      subscribeRefresh(listener) { refresh.add(listener); return () => refresh.delete(listener); },
+    }, undefined, 80).panel;
+    const panel = open();
+    const original = session.agent.finishTurn!;
+    session.agent.finishTurn = async (turn, signal) => {
+      const result = await original.call(session.agent, turn, signal);
+      if (!session.messages.some((m) => m.role === "custom" && m.customType === JOB_STEER_MESSAGE)) {
+        reached.open();
+        await release.wait;
+        for (let i = 0; i < 2; i++) session.sessionManager.appendCustomMessageEntry(JOB_STEER_MESSAGE, "same-input", true);
+        session.refreshContext();
+        for (const listener of refresh) listener();
+      }
+      return result ?? undefined;
+    };
+    const run = session.prompt("initial-question");
+    try {
+      await reached.wait;
+      expect(events).toEqual(["entry_appended", "entry_appended"]);
+      expect(panel.render(120).join("\n").match(/receipt/g)).toHaveLength(1);
+      panel.handleInput("expand");
+      release.open();
+      await run;
+      expect(panel.render(120).join("\n").match(/same-input/g)).toHaveLength(2);
+      await session.sendCustomMessage({ customType: JOB_STEER_MESSAGE, content: "same-input", display: true });
+      expect(events.at(-1)).toBe("message_start");
+      const live = panel.render(120).join("\n");
+      for (const token of ["initial-question", "first-answer", "receipt", "expanded-result", "reminder", "next-answer"]) {
+        expect(live.split(token)).toHaveLength(2);
+      }
+      expect(live.match(/same-input/g)).toHaveLength(3);
+      const reopened = open();
+      try {
+        reopened.handleInput("expand");
+        expect(reopened.render(120).join("\n")).toBe(live);
+      } finally { reopened.dispose(); }
+    } finally { release.open(); panel.dispose(); await run; }
+    expect(refresh.size).toBe(0);
+  });
+
   it("renders the waiting hint without modifying the transcript render buffer", () => {
     // Pi may reuse an empty Container's render buffer between frames.
     const { panel } = createHarness();
@@ -368,7 +426,7 @@ describe("SubagentSessionPanel", () => {
     harness.panel.invalidate();
     harness.panel.dispose();
     harness.panel.dispose();
-    expect(harness.unsubscribeJobTable).toHaveBeenCalledTimes(1);
+    expect(harness.unsubscribeJobRegistry).toHaveBeenCalledTimes(1);
   });
 
   it("stops following the tail while scrolling and cleans up on close", () => {
@@ -392,7 +450,7 @@ describe("SubagentSessionPanel", () => {
     expect(harness.done).toHaveBeenCalledTimes(1);
 
     harness.panel.dispose();
-    expect(harness.unsubscribeJobTable).toHaveBeenCalledTimes(1);
+    expect(harness.unsubscribeJobRegistry).toHaveBeenCalledTimes(1);
   });
 
   it("uses configured fullscreen viewport keys for page and edge navigation", () => {

@@ -1,7 +1,19 @@
 import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
-import type { Job } from "../registry.js";
+import { stripVTControlCharacters } from "node:util";
+import type { DetachedProcess, Job } from "../registry.js";
 
-export const firstLine = (text: string): string => text.split(/\r?\n/, 1)[0] ?? "";
+export type DetachedEntry = DetachedProcess & { kind?: never };
+
+export function detachedState(entry: DetachedProcess): string {
+  if (entry.stopping) return "stopping";
+  return entry.cleanupError ? `stop unconfirmed: ${entry.cleanupError}` : "running";
+}
+
+export function plainText(text: string): string {
+  return stripVTControlCharacters(text).replace(/\t/g, "    ").replace(/[\x00-\x09\x0b-\x1f\x7f-\x9f]/g, "");
+}
+
+export const firstLine = (text: string): string => plainText(text.split("\n", 1)[0]);
 
 export function duration(start: number, now: number): string {
   const seconds = Math.max(0, Math.floor((now - start) / 1000));
@@ -38,9 +50,9 @@ export function jobTree(jobs: readonly Job[]) {
 }
 
 export function frame(width: number, title: string, body: readonly string[], footer: string): string[] {
-  if (width < 4) return [truncateToWidth(title, Math.max(0, width), "…")];
+  if (width < 4) return [truncateToWidth(firstLine(title), Math.max(0, width), "…")];
   const fit = (text: string, fill: string) => {
-    const clipped = truncateToWidth(text, width - 2, "…");
+    const clipped = truncateToWidth(firstLine(text), width - 2, "…");
     return clipped + fill.repeat(Math.max(0, width - 2 - visibleWidth(clipped)));
   };
   return [

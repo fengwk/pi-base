@@ -2,7 +2,7 @@ import type { ExtensionAPI, MessageEndEvent } from "@earendil-works/pi-coding-ag
 import { Text } from "@earendil-works/pi-tui";
 import { shortId } from "../ids.js";
 import { JOB_REMINDER_MESSAGE, JOB_RESULT_MESSAGE, JOB_STEER_MESSAGE, readJobResults } from "../records.js";
-import { firstLine } from "./format.js";
+import { firstLine, plainText } from "./format.js";
 
 type CustomMessage = Extract<MessageEndEvent["message"], { role: "custom" }>;
 
@@ -13,7 +13,7 @@ export function createJobMessageComponent(type: string, content: CustomMessage["
   if (!jobMessageTypes.includes(type)) return undefined;
   const text = typeof content === "string" ? content : content
     .flatMap((block) => block.type === "text" ? [block.text] : []).join("\n");
-  if (expanded) return new Text(text, 0, 0);
+  if (expanded) return new Text(plainText(text), 0, 0);
   const line = firstLine(text.replace(/^<system_reminder>\r?\n/, ""));
   if (type === JOB_REMINDER_MESSAGE) return new Text(`ℹ ${line}`, 0, 0);
   if (type === JOB_STEER_MESSAGE) {
@@ -23,10 +23,14 @@ export function createJobMessageComponent(type: string, content: CustomMessage["
   const results = readJobResults(details);
   if (!results.length) return new Text(line, 0, 0);
   if (details && typeof details === "object" && "reason" in details && details.reason === "user") {
-    return new Text(`■ you stopped ${results.length} job${results.length === 1 ? "" : "s"}`, 0, 0);
+    const stopped = results.filter(({ outcome }) => outcome === "cancelled").length;
+    const failed = results.filter(({ outcome }) => outcome === "failed").length;
+    const count = (n: number) => `${n} job${n === 1 ? "" : "s"}`;
+    const risk = failed ? ` · ${count(failed)} may still be running` : "";
+    return new Text(`■ you stopped ${count(stopped)}${risk}`, 0, 0);
   }
   return new Text(results.map(({ id, summary, outcome }) =>
-    `${outcome === "completed" ? "✓" : outcome === "cancelled" ? "■" : "✗"} ${shortId(id)} ${firstLine(summary)} ${resultLabels[outcome]}`,
+    `${outcome === "completed" ? "✓" : outcome === "cancelled" ? "■" : "✗"} jb_${firstLine(shortId(id))} ${firstLine(summary)} ${resultLabels[outcome]}`,
   ).join("\n"), 0, 0);
 }
 
