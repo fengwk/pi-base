@@ -1,6 +1,6 @@
 # 后台任务重构与修复方案（评审稿）
 
-**状态：待评审，尚未实施。** 评审对象为 pi-base `worktree/bg-jobs@968e209`，对照[原技术方案](background-jobs-design.zh-CN.md)和原稿 `c0074d9`。宿主验证基线：Pi 1.9.1、Node 22.23.5、Linux。下文的“原 §”指原技术方案；源码行号按 `968e209` 和该版本 Pi 的 `dist` 计。
+**状态：已按评审稿实施，发布验收未完成。** 原评审稿为 `1abee91`。§1–§11 保留评审时的判断与要求，不代表验收结果；实施后复审和未通过项见 §12。评审对象为 pi-base `worktree/bg-jobs@968e209`，对照[技术方案](background-jobs-design.zh-CN.md)和原稿 `c0074d9`。宿主验证基线：Pi 1.9.1、Node 22.23.5、Linux。下文的“原 §”指原技术方案；源码行号按 `968e209` 和该版本 Pi 的 `dist` 计。
 
 ## 1. 先看结论
 
@@ -463,4 +463,26 @@ toolModels.jobs: jobs follows shell and task automatically. Configure toolModels
 2. 合并候选执行 `npm run typecheck`、`npm run test:coverage`（含全量测试）、`git diff --check`。覆盖率门槛不降低；按矩阵核对行为，不能仅凭测试总数验收。
 3. 更新原方案状态、迁移说明和中英文工具文档，修复已删除的 `subagent-widget.test.ts` 链接。补一份独立迁移说明：`bash → shell`、Agent 工具列表、权限、渲染、压缩、模型规则和历史行为。
 4. 保留原 §17.3 的真实模型检查与原 §17.4 的手动 TUI 检查，限合成数据和获准的账号/额度；未执行时明确标为未验收。用户实际配置应与安装版本同步迁移，避免旧版失去权限规则。kk-studio 的 `<system_reminder>` 改名单独评审和提交，不混入 pi-base。
-5. 只有评审通过后才进入实施。当前不改原方案、功能代码、用户配置、Pi 或 kk-studio，不合入 main，不 push、不发布。
+5. 只有评审通过后才进入实施。评审阶段不改原方案、功能代码、用户配置、Pi 或 kk-studio，不合入 main，不 push、不发布。
+
+## 12. 实施后复审
+
+**原复现的七个 P1 问题均有修复和对应回归。仍不满足 T28 中“只有后台工作时 RPC abort 也应取消任务”的要求。** 本节按可观察结果列出证据，不把探针通过视为产品要求已满足。下表文件均在 `tests/` 下。
+
+| 验收项 | 复审结果和主要证据 |
+|---|---|
+| T01、T07 | 启动预留、释放屏障、并行恢复、晚到 factory、等待中的递归停止：`jobs-registry.test.ts`、`jobs-control.test.ts`、`subagent-task-tool.test.ts`、`subagent-async-integration.test.ts`。启动中的命令先中止并释放，再进入父会话 abort。 |
+| T02–T04 | Linux 真实进程组验证退出、超时与取消顺序，模拟信号失效验证未确认路径。批量取消与重复目标只停止一次：`shell-lifecycle.test.ts`、`jobs-control.test.ts`、`jobs-tool.test.ts`。Windows 只模拟 `taskkill`，未做真机验证。 |
+| T05–T06 | `permission-cancellation.test.ts` 用真实 SDK 调用和测试选择器验证授权取消与复用；`jobs-lifecycle.test.ts`、`jobs-outbox.test.ts` 验证切换顺序、旧会话回执、fork 文件和子实例释放。 |
+| T08–T10 | `jobs-outbox.test.ts`、`jobs-delivery.test.ts`、`jobs-reminders.test.ts`、`goal-runtime-integration.test.ts` 验证压缩、导航取消、首请求、替换草稿、有限重试、过期绑定及 Goal/通知。还修复了最后一条 assistant 正常结束后才收到 abort 时 Goal 多开一次运行的问题。 |
+| T11–T16 | `subagent-async-integration.test.ts`、`subagent-role-boundary.test.ts`、`subagent-task-tool.test.ts`、`subagent-runner.test.ts`、`agent-support-native-policy.test.ts` 验证写入、撤回、软预算、切换与权限。修复 Pi 缓存 `prepareRequest` 后重复消费同一输入，以及空闲超时在回执正文中误标为失败的问题。 |
+| T17–T18 | `jobs-tool.test.ts`、`jobs-outbox.test.ts` 验证真实嵌套取消后重开、重复取消和停止中状态。任务退出到回执真正写入之间的取消也按已排队结果回答。 |
+| T19–T22 | `shell-lifecycle.test.ts`、`fixtures/jobs-detach-reload.mjs`、`shell-jobs.test.ts` 等验证实际 loader 重载、进程存活、归属、日志读取字节数、UTF-8 和控制字符。会话换父和 fork 的管理权通过模拟归属链验证。 |
+| T23–T24 | `agent-support-native-policy.test.ts`、`agent-policy-tree.test.ts`、`config.test.ts` 等验证工具声明、执行校验、旧工具名和真实 `navigateTree` 后的 provider 请求。 |
+| T25–T27 | `jobs-ui.test.ts`、`subagent-command.test.ts`、`subagent-session-panel.test.ts` 验证实时更新和回放。`jobs-cli.test.ts` 还使用 Linux PTY 打开 `/jobs`，取消全部停止的确认框，进入详情，停止所选命令并返回编辑器。 |
+| T28–T29 | `jobs-cli.test.ts`、`jobs-guardian.test.ts` 验证活跃 RPC abort、RPC compact、两种 Esc、print/json 等待、信号及重开。**等待态 RPC 不通过**：Pi 1.9.1 的 `abort` 返回成功，worker 仍存活，放行后收到自然完成回执。该用例记录宿主现状，不是取消成功的测试。 |
+| T30（部分验证） | 并行委派、命令执行、detach、压缩续跑已分场景用离线 provider、SDK 和真实子进程验证。未执行原 §17.3 的真实模型偏好检查和原 §17.4 的完整手工 TUI 验收。 |
+
+**版本范围。** 开发基线 Pi 1.9.1 跑全量覆盖率。另在临时副本用缓存的 `pi-coding-agent`、`pi-agent-core`、`pi-ai`、`pi-tui` 1.2.0 验证宿主边界、子代理适配、发件箱、授权取消及 Goal/通知，5 个文件共 61 项通过。旧版在取消摘要的特定时机抛出 `AbortError`；两版都验证了随后回执实际送达。其余依赖部分沿用开发环境，不等于完整旧版依赖组合的认证。
+
+**发布前决定。** 保留 §5.4 的等待态 RPC 阻塞，除非另行决定缩小契约。不要拦截所有 `session.abort()` 来模拟显式 RPC 指令。用户配置与安装版本按[迁移说明](shell-migration.zh-CN.md)同步更新，kk-studio 的改名单独交付。
