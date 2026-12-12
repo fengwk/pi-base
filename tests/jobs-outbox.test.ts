@@ -4,6 +4,7 @@ import { VERSION, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { finishJob, finishJobAfter, startJob, stopJobs } from "../src/jobs/control.js";
 import { continueWithJobResults, detachSession, hasPendingJobWake, sendToSession } from "../src/jobs/delivery.js";
 import { newJobId } from "../src/jobs/ids.js";
+import { jobRegistry } from "../src/jobs/registry.js";
 import { registerJobSupport } from "../src/jobs/index.js";
 import { registerJobsTool } from "../src/jobs/jobs-tool.js";
 import { JOB_RESULT_MESSAGE, JOB_REMINDER_MESSAGE, JOB_SNAPSHOT_ENTRY } from "../src/jobs/records.js";
@@ -70,6 +71,36 @@ it.each(["success", "abort", "failure", "prompt"])("delivers across manual compa
   }
   expect(JSON.stringify(h.requests.at(-1))).toContain("DURING COMPACT");
   expect(h.requests.filter(r => JSON.stringify(r).includes("DURING COMPACT"))).toHaveLength(1);
+});
+
+it("defers a wake during the active-run abort at the start of manual compact", async () => {
+  // Intent: Pi reports an aborted Run before it emits compaction_start. Do not lose or prematurely wake its receipt.
+  const h = await fixture([{ block: true }, { text: "summary" }, { text: "after compact" }]);
+  const run = h.session.prompt("still working");
+  await expect.poll(() => h.requests.length).toBe(3);
+  h.pi.on("agent_settled", event => { if (event.aborted) finishJob(h.id, "completed", "ABORT GAP"); });
+  await h.session.compact();
+  await run;
+  await h.session.waitForIdle();
+  expect(h.requests).toHaveLength(5);
+  expect(JSON.stringify(h.requests[3])).not.toContain("ABORT GAP");
+  expect(JSON.stringify(h.requests[4])).toContain("ABORT GAP");
+  expect(h.results()).toMatchObject([{ details: { jobs: [{ outcome: "completed" }] } }]);
+});
+
+it("does not undo a prior interrupt on a later idle compact", async () => {
+  // Intent: compact itself neither arms nor disarms automatic delivery.
+  const h = await fixture([{ block: true }, { text: "summary" }, { text: "next" }]);
+  const run = h.session.prompt("interrupt");
+  await expect.poll(() => h.requests.length).toBe(3);
+  await h.session.abort();
+  await run;
+  await h.session.compact();
+  expect(finishJob(h.id, "timed_out", "QUIET TIMEOUT")).toBe(true);
+  await h.session.waitForIdle();
+  expect(h.requests).toHaveLength(4);
+  await h.session.prompt("read it");
+  expect(JSON.stringify(h.requests[4])).toContain("QUIET TIMEOUT");
 });
 
 it.each(["cancel", "abort", "replace"])("does not lose or leak results on navigation: %s", async (scenario) => {
@@ -186,10 +217,11 @@ it.each(["close", "abort"])("suppresses a natural winner during %s cleanup", asy
   const run = scenario === "abort" ? h.session.prompt("interrupt") : undefined;
   if (run) await expect.poll(() => h.requests.length).toBe(3);
   finishJobAfter(h.id, "completed", async () => { await release.wait; return "LATE WINNER"; });
+  const ending = jobRegistry.get(h.id)!.ending!.done;
   const stopping = run ? h.session.abort() : h.session.extensionRunner.emit({ type: "session_shutdown", reason: "reload" });
   if (run) await expect.poll(() => h.session.isIdle).toBe(true);
   release.open();
-  await Promise.all([run, stopping]);
+  await Promise.all([run, stopping, ending]);
   expect(h.results()).toMatchObject([{ content: expect.stringContaining("LATE WINNER") }]);
   expect(h.requests).toHaveLength(run ? 3 : 2);
 });

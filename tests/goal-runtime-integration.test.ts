@@ -202,19 +202,24 @@ async function setup(options: {
   return { requests, starts, filteredControls, errors, cwd };
 }
 
+function startBackgroundJob(cwd: string) {
+  const sm = session!.sessionManager;
+  const owner = sm.getSessionId();
+  const job = { id: newJobId(), kind: "shell" as const, summary: "offline probe" };
+  startJob({ ...job, ownerSessionId: owner, rootSessionId: owner, startedAt: Date.now(), state: "running",
+    command: job.summary, workdir: cwd, pid: 100, deadlineAt: 0, outputPath: "unused" }, { stop: async () => "stopped" });
+  sm.appendMessage({ role: "toolResult", toolName: "shell", toolCallId: "start", timestamp: Date.now(),
+    content: [{ type: "text", text: "started" }], details: { job }, isError: false });
+  return job;
+}
+
 describe("goal runtime compatibility with Pi starting messages", () => {
   it.each([true, false])("waits for the last job before goal continuation or desktop completion (goal: %s)", async seedActiveGoal => {
     // Intent: exercise the actual pi-base registration order and the deferred wake, not a stubbed job predicate.
     initTheme("dark", false);
     const notifications: string[] = [];
     const h = await setup({ seedActiveGoal, notifications, completeAt: count => seedActiveGoal && count === 2 });
-    const { sessionManager: sm } = session!;
-    const owner = sm.getSessionId();
-    const job = { id: newJobId(), kind: "shell" as const, summary: "offline probe" };
-    startJob({ ...job, ownerSessionId: owner, rootSessionId: owner, startedAt: Date.now(), state: "running",
-      command: job.summary, workdir: h.cwd, pid: 100, deadlineAt: 0, outputPath: "unused" }, { stop: async () => "stopped" });
-    sm.appendMessage({ role: "toolResult", toolName: "shell", toolCallId: "start", timestamp: Date.now(),
-      content: [{ type: "text", text: "started" }], details: { job }, isError: false });
+    const job = startBackgroundJob(h.cwd);
     await session!.prompt("finish independent work");
     expect(h.requests).toHaveLength(1);
     expect(notifications).toEqual([]);
@@ -238,6 +243,28 @@ describe("goal runtime compatibility with Pi starting messages", () => {
     expect(h.errors).toEqual([]);
     expect(h.starts).toHaveLength(1);
     expect(completedGoalStatus()).toBe("paused");
+  });
+
+  it("re-arms job wake on explicit /goal resume even when the goal must wait", async () => {
+    // Intent: resume cannot start a Run while a job is live, so the command itself must restore its wake.
+    initTheme("dark", false);
+    let abort: Promise<void> | undefined;
+    const h = await setup({ seedActiveGoal: true, notifications: [], completeAt: count => count === 2,
+      beforeSettle: () => { abort ??= session!.abort(); },
+    });
+    const job = startBackgroundJob(h.cwd);
+    await session!.prompt("interrupt");
+    await abort;
+    expect(completedGoalStatus()).toBe("paused");
+    await session!.prompt("/goal resume");
+    expect(completedGoalStatus()).toBe("active");
+    expect(h.requests).toHaveLength(1);
+    expect(finishJob(job.id, "completed", "GOAL RECEIPT")).toBe(true);
+    await session!.waitForIdle();
+    expect(h.errors).toEqual([]);
+    expect(h.requests).toHaveLength(3);
+    expect(contextText(h.requests[1])).toContain("GOAL RECEIPT");
+    expect(completedGoalStatus()).toBe("complete");
   });
 
   it("keeps exactly one control message per run and preserves the first goal_set guidance", async () => {

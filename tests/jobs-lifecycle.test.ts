@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { Type } from "typebox";
 import { join } from "node:path";
 import { AgentSessionRuntime, createAgentSessionFromServices, createAgentSessionServices, SessionManager, type ExtensionAPI, type ExtensionContext, type ExtensionUIContext } from "@earendil-works/pi-coding-agent";
-import { stopJobs, startJob } from "../src/jobs/control.js";
+import { finishJob, stopJobs, startJob } from "../src/jobs/control.js";
 import { sendToSession } from "../src/jobs/delivery.js";
 import { newJobId } from "../src/jobs/ids.js";
 import { registerJobSupport } from "../src/jobs/index.js";
@@ -85,34 +85,42 @@ function sessionId(h: Harness): string {
 }
 
 describe("background job lifecycle on real Pi sessions", () => {
-  it("stops owned jobs after a root turn is aborted, persists a receipt without starting another request, and notifies in UI mode", async () => {
-    // Intent: abort stops the root's jobs and persists the receipt without restarting even if another input was queued to wake.
+  it("keeps dispatched jobs on interrupt and delivers their results without restarting", async () => {
+    // Intent: an input during abort and a result after abort both survive until the user's next request.
     const stopCalls: Stop[] = [];
     const notifications: string[] = [];
     const uiOptions = { stopCalls, notifications };
-    const h = await setup([{ toolCall: "shell" }, { block: true }], (pi) => {
+    const h = await setup([{ toolCall: "shell" }, { block: true }, { text: "read results" }], (pi) => {
       registerLifecycleProbe(pi, uiOptions);
       pi.on("agent_end", (_event, ctx) => {
+        if (!ctx.signal?.aborted) return;
         sendToSession(ctx.sessionManager.getSessionId(), {
           customType: "probe-abort-input", text: "Queued during abort", endedJobIds: [],
         }, { wake: true });
       });
-    }, "tui", { uiContext: lifecycleUI(uiOptions) });
+    }, "tui", { uiContext: lifecycleUI(uiOptions), persistedSession: true });
     const run = h.session.prompt("start then interrupt");
     await expect.poll(() => h.requests.length).toBe(2);
+    const job = jobRegistry.owned(sessionId(h))[0]!;
     await h.session.abort();
     await run;
 
-    expect(stopCalls).toEqual([{ id: expect.stringMatching(/^jb_/), reason: "user" }]);
-    const [jobId] = stopCalls.map(({ id }) => id);
-    expect(customEntries(h.session, JOB_RESULT_MESSAGE)).toEqual([
-      expect.objectContaining({
-        details: expect.objectContaining({ endedJobIds: [jobId], reason: "user", cause: "turn_aborted" }),
-      }),
-    ]);
+    expect(stopCalls).toEqual([]);
+    expect(job.state).toBe("running");
+    expect(customEntries(h.session, JOB_RESULT_MESSAGE)).toEqual([]);
     expect(customEntries(h.session, "probe-abort-input")).toHaveLength(1);
+    expect(notifications).not.toContain("Stopped 1 background job.");
+    expect(finishJob(job.id, "completed", "AFTER INTERRUPT")).toBe(true);
+    await h.session.waitForIdle();
     expect(h.requests).toHaveLength(2);
-    expect(notifications).toEqual(["Stopped 1 background job."]);
+    const branch = SessionManager.open(h.session.sessionManager.getSessionFile()!).getBranch();
+    expect(branch.filter(e => e.type === "custom_message" && e.customType === JOB_RESULT_MESSAGE))
+      .toMatchObject([{ details: { endedJobIds: [job.id], jobs: [{ outcome: "completed" }] } }]);
+    await h.session.prompt("continue");
+    expect(h.requests).toHaveLength(3);
+    expect(JSON.stringify(h.requests[2])).toContain("Queued during abort");
+    expect(JSON.stringify(h.requests[2]).split("AFTER INTERRUPT")).toHaveLength(2);
+    expect(customEntries(h.session, JOB_RESULT_MESSAGE)).toHaveLength(1);
   });
 
   for (const [eventReason, cause] of [

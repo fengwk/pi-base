@@ -522,6 +522,7 @@ describe("task tool", () => {
   });
 
   it("withdraws a queued steer when its caller is interrupted before delivery", async () => {
+    // Intent: interrupting the caller withdraws only the uncommitted steer, not its target job.
     let releaseInitial!: () => void;
     const initialGate = new Promise<void>((resolve) => { releaseInitial = resolve; });
     const factory: SubagentSessionFactory = {
@@ -544,9 +545,10 @@ describe("task tool", () => {
     controller.abort();
     const result = await steer;
     expect(result.isError).toBe(true);
-    expect(text(result)).toContain("interrupted before the steer was delivered");
-    expect(queue.delivered).toEqual([]);
     releaseInitial();
+    expect(text(result)).toBe("Your turn was interrupted before the steer was delivered.");
+    expect(job.state).toBe("running");
+    expect(queue.delivered).toEqual([]);
   });
 
   it("withdraws queued steers as not delivered when the child fails before continuation", async () => {

@@ -51,7 +51,6 @@ describe("job stop control", () => {
   it("uses the prescribed introduction for each stop reason and cause", async () => {
     // Intent: every user/session-close stop receipt begins with the exact §10.6 line, including singular panel stops.
     const cases: Array<{ reason: StopReason; cause?: StopCause; intro: string }> = [
-      { reason: "user", cause: "turn_aborted", intro: "The run was interrupted, so these background jobs were stopped:" },
       { reason: "user", cause: "jobs_panel", intro: "The user stopped this background job:" },
       { reason: "owner_stopped", intro: "You were stopped, so these background jobs you started were stopped too:" },
       { reason: "session_closed", cause: "quit", intro: "pi is exiting and requested shutdown of these background jobs:" },
@@ -93,7 +92,7 @@ describe("job stop control", () => {
     const stop = vi.fn(async () => "stopped");
     startJob(job, { stop });
     await expect(stopJobs([job.id], "user")).rejects.toThrow("Invalid stop cause for user: missing.");
-    await expect(stopJobs([job.id], "session_closed", "turn_aborted")).rejects.toThrow("Invalid stop cause for session_closed: turn_aborted.");
+    await expect(stopJobs([job.id], "session_closed", "jobs_panel")).rejects.toThrow("Invalid stop cause for session_closed: jobs_panel.");
     expect(stop).not.toHaveBeenCalled();
     expect(job.state).toBe("running");
   });
@@ -108,12 +107,12 @@ describe("job stop control", () => {
     // The formatter uses job kind, not the opaque block text, to select the tip.
     startJob(agent, { stop: async () => "agent stopped" });
 
-    await stopJobs([shell.id, agent.id], "user", "turn_aborted");
+    await stopJobs([shell.id, agent.id], "user", "jobs_panel");
 
     expect(sendMessage).toHaveBeenCalledTimes(1);
     expect(sendMessage).toHaveBeenCalledWith({
       customType: JOB_RESULT_MESSAGE,
-      content: `<system_reminder>\nThe run was interrupted, so these background jobs were stopped:\n<shell_result id="${shell.id}" state="cancelled">shell stopped</shell_result>\nagent stopped\nTip: A stopped subagent keeps its session; resume it with task if you still need it.\n</system_reminder>`,
+      content: `<system_reminder>\nThe user stopped these background jobs:\n<shell_result id="${shell.id}" state="cancelled">shell stopped</shell_result>\nagent stopped\nTip: A stopped subagent keeps its session; resume it with task if you still need it.\n</system_reminder>`,
       display: true,
       details: {
         endedJobIds: [shell.id, agent.id],
@@ -122,7 +121,7 @@ describe("job stop control", () => {
           { id: agent.id, kind: "subagent", summary: agent.summary, outcome: "cancelled", durationMs: expect.any(Number), agentType: "explorer" },
         ],
         reason: "user",
-        cause: "turn_aborted",
+        cause: "jobs_panel",
       },
     }, { triggerTurn: false });
   });

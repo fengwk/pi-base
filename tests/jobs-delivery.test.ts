@@ -264,6 +264,58 @@ describe("background job delivery with a real Pi session", () => {
     expect(h.requests).toHaveLength(1);
   });
 
+  it("stays quiet through handled input, a discarded queue and unrelated custom runs", async () => {
+    // Intent: only a user message that actually enters the conversation re-arms the next automatic wake.
+    const h = await setup([{ block: true }, { text: "custom" }, { text: "reply" }, { text: "woken" }], pi => {
+      registerDeliveryProbe(pi);
+      pi.on("input", e => e.text === "handled" ? { action: "handled" } : undefined);
+    }, "rpc");
+    const id = sessionId(h);
+    const run = h.session.prompt("interrupt", { source: "rpc" });
+    await expect.poll(() => h.requests.length).toBe(1);
+    await h.session.abort();
+    await run;
+    await h.session.prompt("handled", { source: "rpc" });
+    await h.session.followUp("never sent", undefined, { source: "rpc" });
+    h.session.clearQueue();
+    receipt(id, "FIRST QUIET");
+    await h.session.waitForIdle();
+    expect(h.requests).toHaveLength(1);
+    await h.session.sendCustomMessage({ customType: "other", content: "ping", display: false }, { triggerTurn: true });
+    receipt(id, "SECOND QUIET");
+    await h.session.waitForIdle();
+    expect(h.requests).toHaveLength(2);
+    expect(hasPendingJobWake(id)).toBe(false);
+    await h.session.prompt("resume", { source: "rpc" });
+    const text = JSON.stringify(h.requests[2]);
+    expect(text).toContain("FIRST QUIET");
+    expect(text).toContain("SECOND QUIET");
+    receipt(id, "WAKE AGAIN");
+    await h.session.waitForIdle();
+    expect(h.requests).toHaveLength(4);
+    expect(JSON.stringify(h.requests[3].messages.at(-1))).toContain("WAKE AGAIN");
+  });
+
+  it("re-arms wake on a delivered user steer inside a custom run", async () => {
+    // Intent: queued user messages enter an existing Run without a second before_agent_start.
+    const release = gate();
+    cleanups.push(release.open);
+    const h = await setup([{ block: true }, { text: "custom", wait: release.wait }, { text: "steered" }, { text: "woken" }], registerDeliveryProbe, "tui");
+    const run = h.session.prompt("interrupt");
+    await expect.poll(() => h.requests.length).toBe(1);
+    await h.session.abort();
+    await run;
+    const custom = h.session.sendCustomMessage({ customType: "other", content: "ping", display: false }, { triggerTurn: true });
+    await expect.poll(() => h.requests.length).toBe(2);
+    await h.session.steer("new input");
+    release.open();
+    await custom;
+    expect(JSON.stringify(h.requests[2].messages.at(-1))).toContain("new input");
+    receipt(sessionId(h), "AFTER STEER");
+    await h.session.waitForIdle();
+    expect(JSON.stringify(h.requests[3].messages.at(-1))).toContain("AFTER STEER");
+  });
+
   for (const signal of ["SIGTERM", "SIGHUP"] as const) {
     it(`stops all trees on ${signal} only while a finite session holds`, async () => {
       // Intent: process-wide shutdown covers nonholding owners, and never changes SIGINT behavior.

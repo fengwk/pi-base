@@ -9,6 +9,7 @@ import { observePiSessions } from "../src/pi-session.js";
 import { registerJobSupport } from "../src/jobs/index.js";
 import { jobRegistry, type SubagentJob } from "../src/jobs/registry.js";
 import { getSteerQueue } from "../src/subagent/steer.js";
+import { registerSubagentTaskTool } from "../src/subagent/task-tool.js";
 import { getLiveSubagentView, runSubagent, type SubagentSessionFactory } from "../src/subagent/runner.js";
 import { cleanups, customEntries, draft, gate, setup } from "./support/offline-session.js";
 
@@ -264,6 +265,42 @@ describe("offline real-session async subagent integration", () => {
     expect(result.state).toBe("completed");
     expect(result.report).toBe("child finished");
     expect(result.block).toContain(`<subagent_result job_id="${job.id}"`);
+  });
+
+  it("keeps an accepted task running after a parent interrupt and saves its report quietly", async () => {
+    // Intent: exercise the real task signal, dispatch record, child request and parent's next model input.
+    const release = gate();
+    cleanups.push(release.open);
+    const child = await setup([{ text: "CHILD REPORT", wait: release.wait }], pi => {
+      registerDelivery(pi);
+      pi.on("turn_start", (_event, ctx) => { ctx.signal?.addEventListener("abort", release.open, { once: true }); });
+    }, "print");
+    const parent = await setup([
+      { toolCall: "task", args: { subagent_type: "worker", prompt: "work independently" } },
+      { block: true }, { text: "read report" },
+    ], pi => {
+      registerDelivery(pi);
+      registerSubagentTaskTool(pi, {
+        factory: factory(child.session, "worker"), refreshAgentCatalog: () => {},
+        getActiveAgentSubagents: () => ["worker"], hasAgent: name => name === "worker",
+        getMaxConcurrency: () => 2, getMaxTotalConcurrency: () => undefined,
+        getIdleTimeoutMs: () => undefined, getMaxTurns: () => 10,
+      });
+    }, "rpc");
+    const run = parent.session.prompt("dispatch");
+    await expect.poll(() => parent.requests.length).toBe(2);
+    const job = jobRegistry.currentSubagentJob(child.session.sessionManager.getSessionId())!;
+    await parent.session.abort();
+    await run;
+    expect(job.state).toBe("running");
+    expect(child.session.isStreaming).toBe(true);
+    release.open();
+    await expect.poll(() => job.outcome).toBe("completed");
+    await parent.session.waitForIdle();
+    expect(parent.requests).toHaveLength(2);
+    expect(customEntries(parent.session, "pi-base-job-result")).toMatchObject([{ details: { endedJobIds: [job.id] } }]);
+    await parent.session.prompt("read it", { source: "rpc" });
+    expect(JSON.stringify(parent.requests[2]).split("CHILD REPORT")).toHaveLength(2);
   });
 
   it("delivers a steer at the real child turn boundary and records it in the receipt", async () => {

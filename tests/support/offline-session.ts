@@ -14,7 +14,7 @@ import manifest from "../../package.json";
 
 export type Step =
   | { text: string; wait?: Promise<void> }
-  | { toolCall: string }
+  | { toolCall: string; args?: Record<string, unknown> }
   /** Never answers until the request is aborted. */
   | { block: true };
 
@@ -108,7 +108,7 @@ export async function setup(
       const message: AssistantMessage = "toolCall" in step
         ? {
           ...base, stopReason: "toolUse", timestamp: Date.now(),
-          content: [{ type: "toolCall", id: `call-${requests.length}`, name: step.toolCall, arguments: {} }],
+          content: [{ type: "toolCall", id: `call-${requests.length}`, name: step.toolCall, arguments: step.args ?? {} }],
         }
         : { ...base, stopReason: "stop", timestamp: Date.now(), content: [{ type: "text", text: step.text }] };
       stream.push({ type: "start", partial: message });
