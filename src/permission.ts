@@ -5,6 +5,7 @@ import { type LoadedPiBaseSettings, type PermissionAction, type PermissionConfig
 import { describeToolWorkdirForDisplay, expandHomePath, normalizeSlashes, resolveToolPath, resolveToolWorkdir } from "./path-utils.js";
 import { PI_BASE_PERMISSION_STATUS_KEY } from "./yolo-footer.js";
 import { loadRuntimePiBaseSettings, toggleRuntimeYolo } from "./runtime-settings.js";
+import { parseTimeoutSeconds } from "./timeout.js";
 import { askSubagentPermissionHost } from "./subagent/permission-host.js";
 
 const STATUS_KEY = PI_BASE_PERMISSION_STATUS_KEY;
@@ -225,14 +226,27 @@ function summarizePromptInput(input: unknown): string {
   return summaryEntries.length > 0 ? stringifyPromptArguments(Object.fromEntries(summaryEntries)) : "";
 }
 
+function shellMode(input: Record<string, unknown>): string {
+  if (input.detach) return "detach no timeout";
+  const mode = input.background ? "background" : "foreground";
+  try {
+    // Match shell execution defaults; leave invalid argument handling to the tool.
+    const seconds = parseTimeoutSeconds(input.timeout_seconds, "timeout_seconds", input.background ? 1800 : 120);
+    return `${mode} ${seconds}s`;
+  } catch {
+    return `${mode} invalid timeout`;
+  }
+}
+
 function buildPrompt(
   toolName: string,
-  input: unknown,
+  input: Record<string, unknown>,
   cwd: string,
 ): string {
   const summary = summarizePromptInput(input);
   const detail = summary ? ` ${summary}` : "";
-  return truncatePermissionLine(`Permission request: ${toolName}${detail}${getPromptWorkdirSuffix(input, cwd)}`);
+  const mode = toolName === "shell" ? ` [${shellMode(input)}]` : "";
+  return truncatePermissionLine(`Permission request: ${toolName}${mode}${detail}${getPromptWorkdirSuffix(input, cwd)}`);
 }
 
 function buildSettingsHint(loaded: LoadedPiBaseSettings): string {
@@ -310,6 +324,7 @@ export function registerPermissionGuard(
   });
 
   pi.on("tool_call", async (event, ctx) => {
+    const signal = ctx.signal;
     const loaded = loadSettings(ctx.cwd);
     const yoloEnabled = isYoloEnabled(ctx.cwd);
     updateYoloStatus(ctx, yoloEnabled);
@@ -329,6 +344,7 @@ export function registerPermissionGuard(
     if (action === "deny") {
       return { block: true, reason: buildDeniedReason(event.toolName, loaded) };
     }
+    if (signal?.aborted) throw new Error("Operation aborted");
     if (!ctx.hasUI) {
       // Only genuine subagent sessions (identified by resolveSubagentInfo) relay to the root
       // UI-host; any other headless session (e.g. print/CI top-level) blocks as before.
@@ -339,8 +355,9 @@ export function registerPermissionGuard(
           depth: info.depth,
           rootSessionId: info.rootSessionId,
           prompt: buildPrompt(event.toolName, event.input, ctx.cwd),
-          signal: (event as { signal?: AbortSignal }).signal,
+          signal,
         });
+        if (signal?.aborted) throw new Error("Operation aborted");
         if (decision !== null) {
           if (decision) return undefined;
           onPermissionRejected?.({ ctx });
@@ -350,16 +367,14 @@ export function registerPermissionGuard(
       return { block: true, reason: buildAskWithoutUiReason(event.toolName, loaded) };
     }
 
-    const signal = (event as { signal?: AbortSignal }).signal;
-    if (signal?.aborted) throw new Error("Operation aborted");
     await onPermissionAsked?.({ ctx });
-    if (signal?.aborted) throw new Error("Operation aborted");
     const choice = await selectPermissionChoice(
       ctx,
       buildPrompt(event.toolName, event.input, ctx.cwd),
       [ALLOW_LABEL, DENY_LABEL],
       signal,
     );
+    if (signal?.aborted) throw new Error("Operation aborted");
     if (choice === ALLOW_LABEL) return undefined;
     onPermissionRejected?.({ ctx });
     return { block: true, reason: buildRejectedReason(event.toolName) };

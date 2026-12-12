@@ -102,7 +102,7 @@ describe("permission guard", () => {
       { path: "src/never-written.ts", content: "export const unreachable = true;\n" },
       controller.signal,
       undefined,
-      { cwd: root },
+      { cwd: root, signal: controller.signal },
     );
     await selectStarted;
     expect(receivedSignal).toBe(controller.signal);
@@ -135,7 +135,7 @@ describe("permission guard", () => {
       { path: "src/never-written.ts", content: "export const unreachable = true;\n" },
       controller.signal,
       undefined,
-      { cwd: root },
+      { cwd: root, signal: controller.signal },
     );
 
     expect(controller.signal.aborted).toBe(false);
@@ -654,7 +654,29 @@ describe("permission guard", () => {
     );
     expect(npmResult.isError).not.toBe(true);
     expect(prompts).toHaveLength(1);
-    expect(prompts[0]).toBe("Permission request: shell npm test in .");
+    expect(prompts[0]).toBe("Permission request: shell [foreground 120s] npm test in .");
+  });
+
+  it.each([
+    [{ background: true }, "background 1800s"],
+    [{ background: true, timeout_seconds: "02.50" }, "background 2.5s"],
+    [{ timeout_seconds: 15 }, "foreground 15s"],
+    [{ detach: true }, "detach no timeout"],
+  ] as const)("shows effective shell limits before the command for %j", async (mode, label) => {
+    // Intent: mode and timeout survive truncation without changing command-based rules.
+    const cwd = await createTempWorkspace();
+    await writeProjectSettings(cwd, { permission: { shell: { "*": "ask", "git *": "allow" } } });
+    const prompts: string[] = [];
+    const registry = createToolRegistry({ hasUI: true, ui: {
+      select: async (title) => { prompts.push(title); return "Yes"; },
+    } });
+    piBaseExtension(registry.pi as Parameters<typeof piBaseExtension>[0]);
+    for (const command of ["git status", `echo ${"x".repeat(100)}`]) {
+      await registry.emit("tool_call", { toolName: "shell", input: { command, ...mode } }, { cwd });
+    }
+    expect(prompts).toHaveLength(1);
+    expect(prompts[0]).toContain(`shell [${label}] echo`);
+    expect(prompts[0]).toHaveLength(80);
   });
 
   it("asks for composite shell commands even when early segments are allowlisted", async () => {
