@@ -1,17 +1,20 @@
 import type { Static } from "typebox";
-import { defineTool, type AgentToolUpdateCallback, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { defineTool, type AgentToolUpdateCallback, type ExtensionAPI, type ExtensionContext, type Theme } from "@earendil-works/pi-coding-agent";
 import { Container, Spacer, Text } from "@earendil-works/pi-tui";
 import { TASK_TOOL_NAME } from "./constants.js";
 import { readDepth, readRootSessionId } from "./depth.js";
-import { jobTable, type SubagentJob } from "../jobs/registry.js";
-import { isJobId, parseSessionRef, sessionRef } from "../jobs/ids.js";
-import type { JobStartRecord } from "../jobs/records.js";
-import { getSteerQueue, STEER_CANCELLED } from "./steer.js";
+import { jobRegistry, type SubagentJob } from "../jobs/registry.js";
+import { isJobId, isNestedCall, parseSessionRef, sessionRef, shortId } from "../jobs/ids.js";
+import { plainText } from "../jobs/ui/format.js";
+import type { JobStartRecord, TaskAction } from "../jobs/records.js";
+import { getSteerQueue } from "./steer.js";
 import {
   formatRunResult,
   PI_BASE_MODULE_INSTANCE_MARKER,
   PI_BASE_MODULE_INSTANCE_TOKEN,
   runSubagent,
+  validSessionId,
+  waitForOpen,
   type RunResult,
   type SubagentSessionFactory,
 } from "./runner.js";
@@ -28,6 +31,7 @@ import {
 import { unescapeXml } from "../xml.js";
 
 export interface SubagentTaskToolDeps {
+  canDelegate?: (ctx: ExtensionContext) => boolean;
   /** Reloads Agent definitions so validation and runtime config use the current files on disk. */
   refreshAgentCatalog: (ctx: ExtensionContext) => void;
   /** Agents the currently-active agent may delegate to (its `subagents` allowlist). */
@@ -45,16 +49,18 @@ export interface SubagentTaskToolDeps {
 
 const TASK_PROMPT_SNIPPET = loadToolPromptSnippet(TASK_TOOL_NAME);
 const TASK_DEFAULT_COLLAPSED_RESULT_LINES = 10;
-const pendingSessionReservations = new Map<string, number>();
-const pendingRootReservations = new Map<string, number>();
-const pendingResumes = new Map<string, Promise<unknown>>();
+const refusal = {
+  interrupted: "Your turn was interrupted before the steer was delivered, and the subagent was stopped with it.",
+  failed: "Not delivered: the subagent failed before receiving this prompt, and its <subagent_result> reports the error. Resume it with task if you still need it.",
+  cancelled: "Not delivered: the subagent's job was cancelled before it received this prompt. Resume it with task if you still need it.",
+  stopped: "Not delivered: the user stopped the subagent before it received this prompt. Resume it with task if you still need it.",
+};
 const NOT_DISPATCHED = "Your turn was interrupted before the subagent started; nothing was dispatched.";
-const directCount = (id: string) => jobTable.owned(id).filter((job) => job.kind === "subagent").length;
-const rootCount = (id: string) => jobTable.forRoot(id).filter((job) => job.kind === "subagent").length;
 
 interface TaskToolDetails {
   result?: RunResult;
   job?: JobStartRecord;
+  taskAction?: TaskAction;
 }
 
 function reply(text: string, isError: boolean, details?: TaskToolDetails) {
@@ -73,11 +79,11 @@ function displayString(value: unknown): string {
   return typeof value === "string" ? value : "";
 }
 
-function paint(theme: any, color: string, text: string): string {
+function paint(theme: Theme, color: Parameters<Theme["fg"]>[0], text: string): string {
   return theme?.fg ? theme.fg(color, text) : text;
 }
 
-function title(theme: any, text: string): string {
+function title(theme: Theme, text: string): string {
   return theme?.bold ? paint(theme, "toolTitle", theme.bold(text)) : paint(theme, "toolTitle", text);
 }
 
@@ -89,10 +95,7 @@ function formatTaskCommand(params: { subagent_type?: unknown; max_turns?: unknow
   const agentType = readString(params.subagent_type);
   const maxTurns = params.max_turns;
   const sessionId = readString(params.session_id);
-  const active = sessionId && jobTable.currentSubagentJob(parseSessionRef(sessionId));
-  const action = sessionId
-    ? `${active ? "steer" : "resume"} ${sessionRef(sessionId)}${active && agentType && agentType !== active.agentType ? ` → ${agentType}` : ""}`
-    : `new ${agentType || "<missing-subagent_type>"}`;
+  const action = sessionId ? `se_${shortId(parseSessionRef(sessionId))}` : agentType || "<missing-subagent_type>";
   return `task ${action}${typeof maxTurns === "number" && Number.isInteger(maxTurns) && maxTurns > 0 ? ` --max-turns ${maxTurns}` : ""}`;
 }
 
@@ -102,7 +105,7 @@ function readOptionalPositiveInteger(value: unknown, name: string): number | und
   return value as number;
 }
 
-function dimBlock(text: string, theme: any): string {
+function dimBlock(text: string, theme: Theme): string {
   const body = text.length > 0 ? text : "<missing-prompt>";
   return body
     .split("\n")
@@ -110,43 +113,12 @@ function dimBlock(text: string, theme: any): string {
     .join("\n");
 }
 
-function countPendingSessionReservations(parentSessionId: string): number {
-  return pendingSessionReservations.get(parentSessionId) ?? 0;
-}
-
-function countPendingRootReservations(rootSessionId: string): number {
-  return pendingRootReservations.get(rootSessionId) ?? 0;
-}
-
-function tryReserveSessionSlot(
-  parentSessionId: string,
-  rootSessionId: string,
-  maxConcurrency: number,
-  maxTotalConcurrency: number | undefined,
-): (() => void) | undefined {
-  const running = directCount(parentSessionId);
-  const pending = countPendingSessionReservations(parentSessionId);
-  const directActive = running + pending;
-  if (directActive >= maxConcurrency) return undefined;
-
-  const totalRunning = rootCount(rootSessionId);
-  const totalPending = countPendingRootReservations(rootSessionId);
-  const totalActive = totalRunning + totalPending;
-  if (maxTotalConcurrency !== undefined && totalActive >= maxTotalConcurrency) return undefined;
-
-  pendingSessionReservations.set(parentSessionId, pending + 1);
-  pendingRootReservations.set(rootSessionId, totalPending + 1);
-  let released = false;
-  return () => {
-    if (released) return;
-    released = true;
-    const nextDirect = (pendingSessionReservations.get(parentSessionId) ?? 0) - 1;
-    if (nextDirect > 0) pendingSessionReservations.set(parentSessionId, nextDirect);
-    else pendingSessionReservations.delete(parentSessionId);
-    const nextTotal = (pendingRootReservations.get(rootSessionId) ?? 0) - 1;
-    if (nextTotal > 0) pendingRootReservations.set(rootSessionId, nextTotal);
-    else pendingRootReservations.delete(rootSessionId);
-  };
+function actionLabel(action: TaskAction): string {
+  const session = `se_${shortId(action.sessionId)}`;
+  const label = action.action === "dispatch" ? `⟳ dispatched ${action.agentType} · ${session}`
+    : action.action === "resume" ? `⟳ resumed ${session}`
+    : `↪ steered ${session}${action.previousType ? ` → ${action.agentType}` : ""}`;
+  return plainText(`${label} · jb_${shortId(action.jobId)}`);
 }
 
 function isTextContentItem(item: unknown): item is { type?: unknown; text?: unknown } {
@@ -198,13 +170,13 @@ function extractRunResult(result: unknown): RunResult | undefined {
   return undefined;
 }
 
-function renderTaskCall(args: Static<typeof taskSchema>, theme: any, lastComponent: unknown) {
+function renderTaskCall(args: Static<typeof taskSchema>, theme: Theme, lastComponent: unknown) {
   const text = lastComponent instanceof Text ? lastComponent : new Text("", 0, 0);
   const prompt = displayString(args?.prompt);
   text.setText([
-    title(theme, formatTaskCommand(args ?? {})),
+    title(theme, plainText(formatTaskCommand(args ?? {}))),
     "",
-    dimBlock(prompt, theme),
+    dimBlock(plainText(prompt), theme),
   ].join("\n"));
   return text;
 }
@@ -213,7 +185,7 @@ function renderTaskReportBody(
   report: string,
   expanded: boolean | undefined,
   isError: boolean,
-  theme: any,
+  theme: Theme,
   context: { cwd?: string } | undefined,
   deps: Pick<SubagentTaskToolDeps, "getCollapsedResultLines" | "getCollapsedResultMaxChars">,
 ): string {
@@ -261,13 +233,16 @@ function renderTaskReportBody(
 function renderFinalResult(
   result: unknown,
   expanded: boolean | undefined,
-  theme: any,
+  theme: Theme,
   isError: boolean | undefined,
   context: { cwd?: string } | undefined,
   deps: Pick<SubagentTaskToolDeps, "getCollapsedResultLines" | "getCollapsedResultMaxChars">,
 ) {
+  const action = (result as { details?: TaskToolDetails }).details?.taskAction;
+  if (action && !isError) return new Text(title(theme, actionLabel(action)), 0, 0);
   const parsed = extractRunResult(result);
-  const state = parsed?.state ?? (isError ? "error" : "completed");
+  if (!parsed && !isError) return new Text(plainText(textContent(result)), 0, 0);
+  const state = parsed?.state ?? "error";
   const sessionId = parsed?.sessionId;
   const fallbackError = textContent(result) || state;
   const report = state === "completed"
@@ -276,9 +251,9 @@ function renderFinalResult(
       ? `Error: ${parsed.error ?? fallbackError}\n\nPartial result (incomplete):\n${parsed.partialReport}`
       : (parsed?.error ?? fallbackError);
   const icon = state === "completed" ? paint(theme, "success", "✓") : paint(theme, "error", "✗");
-  const sessionSuffix = sessionId ? paint(theme, "muted", ` (${sessionId})`) : "";
+  const sessionSuffix = sessionId ? paint(theme, "muted", ` (se_${shortId(plainText(parseSessionRef(sessionId)))})`) : "";
   const header = `${icon} ${title(theme, `task ${state}`)}${sessionSuffix}`;
-  const body = renderTaskReportBody(report, expanded, state !== "completed", theme, context, deps);
+  const body = renderTaskReportBody(plainText(report), expanded, state !== "completed", theme, context, deps);
   const container = new Container();
   container.addChild(new Spacer(1));
   container.addChild(new Text(header, 0, 0));
@@ -319,12 +294,33 @@ export function registerSubagentTaskTool(pi: Pick<ExtensionAPI, "registerTool">,
       const agentType = readString(params?.subagent_type);
       const prompt = readString(params?.prompt);
       const ref = readString(params?.session_id);
-      if (isJobId(ref)) {
-        const job = jobTable.get(ref);
-        return reply(`session_id takes a subagent session ID (se_…), not a job ID.${job?.kind === "subagent" ? ` Job ${ref} belongs to subagent ${sessionRef(job.sessionId)}.` : ""}`, true);
-      }
+      const parentSessionId = ctx.sessionManager.getSessionId();
       const sessionId = ref ? parseSessionRef(ref) : undefined;
-      const nested = toolCallId.includes("/");
+      const nested = isNestedCall(toolCallId);
+      const validateAgent = (type: string, target?: string) => {
+        deps.refreshAgentCatalog(ctx);
+        jobRegistry.assertCanStart(parentSessionId);
+        if (ctx.sessionManager.getSessionId() !== parentSessionId || deps.canDelegate?.(ctx) === false) {
+          throw Error("The current agent is not allowed to delegate.");
+        }
+        const allowed = deps.getActiveAgentSubagents();
+        const available = formatAvailableAgents(allowed);
+        for (const name of new Set([type, target])) {
+          if (!name) continue;
+          if (!deps.hasAgent(name)) throw Error(`subagent_type "${name}" does not exist. Current available agents: ${available}.`);
+          if (!allowed.includes(name)) throw Error(`subagent_type "${name}" is not allowed. The current agent may delegate to: ${available}.`);
+        }
+      };
+      if (isJobId(ref)) {
+        const job = jobRegistry.get(ref);
+        let hint = "";
+        if (job?.kind === "subagent" && job.ownerSessionId === parentSessionId) {
+          try { validateAgent(job.agentType); hint = ` Job ${ref} belongs to subagent ${sessionRef(job.sessionId)}.`; }
+          catch { /* No metadata outside the current delegation policy. */ }
+        }
+        return reply(`session_id takes a subagent session ID (se_…), not a job ID.${hint}`, true);
+      }
+      if (params.session_id !== undefined && !validSessionId(sessionId ?? "")) return errorResult("Expected a full subagent session ID.");
 
       if (!agentType && !sessionId) return errorResult("`subagent_type` is required.");
       if (!prompt) return errorResult("`prompt` is required.");
@@ -335,84 +331,81 @@ export function registerSubagentTaskTool(pi: Pick<ExtensionAPI, "registerTool">,
         return errorResult((error as Error).message);
       }
 
-      deps.refreshAgentCatalog(ctx);
-      const allowed = deps.getActiveAgentSubagents();
-      const availableAgents = formatAvailableAgents(allowed);
-      const validateAgent = (type: string) => {
-        if (!deps.hasAgent(type)) throw new Error(`subagent_type "${type}" does not exist. Current available agents: ${availableAgents}.`);
-        if (!allowed.includes(type)) throw new Error(`subagent_type "${type}" is not allowed. The current agent may delegate to: ${availableAgents}.`);
-      };
-      try { if (agentType) validateAgent(agentType); }
-      catch (error) { return errorResult((error as Error).message); }
-      const maxTurns = requestedMaxTurns ?? deps.getMaxTurns(ctx.cwd);
-
-      const parentSessionId = ctx.sessionManager.getSessionId();
       const rootSessionId = readRootSessionId(ctx) || parentSessionId;
-      let releaseSessionReservation: (() => void) | undefined;
-      if (sessionId) {
-        while (pendingResumes.has(sessionId)) await pendingResumes.get(sessionId);
-        const existing = jobTable.currentSubagentJob(sessionId);
-        if (existing) {
+      const maxTurns = requestedMaxTurns ?? deps.getMaxTurns(ctx.cwd);
+      try {
+        while (sessionId) {
+          const existing = jobRegistry.currentSubagentJob(sessionId);
+          if (!existing) {
+            const busy = jobRegistry.busy(sessionId);
+            if (!busy) break;
+            if (jobRegistry.isWithin(parentSessionId, sessionId)) return errorResult("Cannot resume an active ancestor.");
+            await waitForOpen(busy, signal);
+            continue;
+          }
           if (existing.ownerSessionId !== parentSessionId) return reply(`Not delivered: subagent ${sessionRef(sessionId)} is working on a job started by another agent; only that agent can steer it.`, true);
+          if (existing.state === "stopping") return reply(`Task was not started: subagent ${sessionRef(sessionId)} is stopping. Resume it only after it has stopped.`, true);
           if (nested) return errorResult(`subagent session "${sessionId}" is currently running; cannot resume until it finishes.`);
+          const authorize = (source: string) => validateAgent(source, agentType);
+          try { authorize(existing.agentType); }
+          catch (error) { return reply(`Not delivered: ${(error as Error).message}`, true); }
           const queue = getSteerQueue(existing.id);
-          if (!queue) return reply(STEER_CANCELLED, true);
-          const steer = await queue.enqueue(prompt, agentType || undefined, maxTurns, signal);
-          return reply(steer.text, !steer.delivered);
+          if (!queue) return reply(refusal.cancelled, true);
+          const steer = await queue.enqueue(prompt, agentType || undefined, maxTurns, signal, authorize);
+          if (!steer.delivered) return reply(steer.error ? `Not delivered: ${steer.error}` : refusal[steer.reason], true);
+          const { action } = steer;
+          return reply(`Steered job ${action.jobId}: the running subagent has received this prompt and continues its current work with it${action.previousType ? `, now as ${action.agentType}` : ""}.\n` +
+            "It still reports once, in a <subagent_result> that lists its original task and every steer. Do not wait for it or poll it.", false, { taskAction: action });
         }
+        validateAgent(agentType);
+      } catch (error) {
+        return signal?.aborted ? reply(NOT_DISPATCHED, true) : errorResult((error as Error).message);
       }
       if (signal?.aborted) return reply(NOT_DISPATCHED, true);
       const childDepth = readDepth(ctx) + 1;
       const max = deps.getMaxConcurrency(ctx.cwd);
       const maxTotal = deps.getMaxTotalConcurrency(ctx.cwd);
-      const reservation = tryReserveSessionSlot(parentSessionId, rootSessionId, max, maxTotal);
-      if (!reservation) {
-        const directActive = directCount(parentSessionId) + countPendingSessionReservations(parentSessionId);
-        if (directActive >= max) {
-          return reply(`Task was not started: direct subagent concurrency limit reached (${directActive}/${max} running or starting). Retry after one of them reports back.`, true);
-        }
-        const totalActive = rootCount(rootSessionId) + countPendingRootReservations(rootSessionId);
+      const { direct: directActive, total: totalActive } = jobRegistry.counts(parentSessionId, rootSessionId);
+      if (directActive >= max) {
+        return reply(`Task was not started: direct subagent concurrency limit reached (${directActive}/${max} running or starting). Retry after one of them reports back.`, true);
+      }
+      if (maxTotal !== undefined && totalActive >= maxTotal) {
         return reply(`Task was not started: total subagent concurrency limit reached (${totalActive}/${maxTotal} running or starting across this delegation tree). Retry after other delegated work reports back.`, true);
       }
-      releaseSessionReservation = reservation;
       let onStarted!: (job: SubagentJob) => void;
       const started = new Promise<SubagentJob>((resolve) => { onStarted = resolve; });
       const run = runSubagent(
         ctx,
         {
           agentType: agentType || undefined,
-          ...(!agentType ? { validateAgent } : {}),
+          validateAgent,
           onStarted: nested ? undefined : onStarted,
           prompt,
           sessionId,
           childDepth,
           idleTimeoutMs: deps.getIdleTimeoutMs(ctx.cwd),
           maxTurns,
-          signal: signal ?? undefined,
-          onRegistered: nested ? undefined : () => {
-            releaseSessionReservation?.();
-            releaseSessionReservation = undefined;
-          },
+          signal,
         },
         deps.factory,
       );
-      const ready = nested ? run : Promise.race([started, run]);
-      if (sessionId) pendingResumes.set(sessionId, ready);
-      try {
-        const result = await ready;
-        if ("kind" in result) {
-          const { id, kind, summary, sessionId: childId, agentType: type } = result;
-          const text = sessionId
-            ? `Resumed the subagent as new job ${id}; it continues in its existing session, with its earlier context.\nIts report arrives in a new <subagent_result> message once it has finished. Do not wait for it or poll it.`
-            : `Dispatched to new subagent ${sessionRef(childId)} as job ${id}; it is now working in the background.\nIts report arrives in a <subagent_result> message once it has finished all its work, even if you end your turn first. Do not wait for it, poll it, or do its work yourself; continue with independent work, or end your turn if none remains.`;
-          return reply(text, false, { job: { id, kind, summary, sessionId: childId, agentType: type } });
-        }
-        if (nested) return reply(result.block ?? formatRunResult(result, prompt), result.state !== "completed", { result });
-        return result.state === "cancelled" ? reply(NOT_DISPATCHED, true) : errorResult(result.error ?? "Subagent did not start.");
-      } finally {
-        releaseSessionReservation?.();
-        if (sessionId) pendingResumes.delete(sessionId);
+      const ready = await Promise.race([
+        started.then(job => ({ tag: "started" as const, job })),
+        run.then(result => ({ tag: "finished" as const, result })),
+      ]);
+      if (ready.tag === "started") {
+        const { id, kind, summary, sessionId: childId, agentType: type } = ready.job;
+        const text = sessionId
+          ? `Resumed the subagent as new job ${id}; it continues in its existing session, with its earlier context.\nIts report arrives in a new <subagent_result> message once it has finished. Do not wait for it or poll it.`
+          : `Dispatched to new subagent ${sessionRef(childId)} as job ${id}; it is now working in the background.\nIts report arrives in a <subagent_result> message once it has finished all its work, even if you end your turn first. Do not wait for it, poll it, or do its work yourself; continue with independent work, or end your turn if none remains.`;
+        return reply(text, false, {
+          job: { id, kind, summary, sessionId: childId, agentType: type },
+          taskAction: { action: sessionId ? "resume" : "dispatch", jobId: id, sessionId: childId, agentType: type },
+        });
       }
+      const { result } = ready;
+      if (nested) return reply(result.block ?? formatRunResult(result, prompt), result.state !== "completed", { result });
+      return result.state === "cancelled" ? reply(NOT_DISPATCHED, true) : errorResult(result.error ?? "Subagent did not start.");
     },
   });
   Object.defineProperty(tool, PI_BASE_MODULE_INSTANCE_MARKER, { value: PI_BASE_MODULE_INSTANCE_TOKEN });

@@ -2,7 +2,7 @@ import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import piBaseExtension from "../index.js";
-import { jobTable } from "../src/jobs/registry.js";
+import { jobRegistry } from "../src/jobs/registry.js";
 import { createTempWorkspace, createToolRegistry, getText } from "./helpers.js";
 
 const runnerState = vi.hoisted(() => ({
@@ -58,7 +58,7 @@ beforeEach(() => {
   runnerState.prompts.length = 0;
   runnerState.disposed = 0;
   runnerState.release = undefined;
-  jobTable.removeForRoot("root-session");
+  jobRegistry.removeForRoot("root-session");
 });
 
 afterEach(() => {
@@ -66,7 +66,7 @@ afterEach(() => {
   else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
   if (previousGlobalSettingsPath === undefined) delete process.env.PI_BASE_GLOBAL_SETTINGS_PATH;
   else process.env.PI_BASE_GLOBAL_SETTINGS_PATH = previousGlobalSettingsPath;
-  jobTable.removeForRoot("root-session");
+  jobRegistry.removeForRoot("root-session");
 });
 
 describe("subagent integration", () => {
@@ -151,14 +151,14 @@ Return SLOW_DONE.
     });
     const jobId = result.details?.job?.id;
     expect(jobId).toBeTruthy();
-    expect(jobTable.get(jobId!)?.state).toBe("running");
-    expect(jobTable.currentSubagentJob("it-child-session")?.id).toBe(jobId);
+    expect(jobRegistry.get(jobId!)?.state).toBe("running");
+    expect(jobRegistry.currentSubagentJob("it-child-session")?.id).toBe(jobId);
     expect(runnerState.spawned).toEqual([{ agentType: "it-slowworker", childDepth: 2 }]);
     expect(runnerState.prompts).toEqual(["Run the slow worker integration check and return SLOW_DONE."]);
 
     runnerState.release!();
-    await expect.poll(() => jobTable.get(jobId!)?.state).toBe("ended");
+    await expect.poll(() => jobRegistry.get(jobId!)?.state).toBeUndefined();
     expect(runnerState.disposed).toBe(1);
-    expect(jobTable.currentSubagentJob("it-child-session")).toBeUndefined();
+    expect(jobRegistry.currentSubagentJob("it-child-session")).toBeUndefined();
   });
 });
