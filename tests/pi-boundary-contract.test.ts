@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { getSystemMessageText } from "@earendil-works/pi-ai";
-import type { ContextEvent } from "@earendil-works/pi-coding-agent";
+import { getCurrentTools, getSystemMessageText } from "@earendil-works/pi-ai";
+import { SessionManager, type ContextEvent } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { customEntries, draft, gate, lastMessages, setup } from "./support/offline-session.js";
 
@@ -141,6 +141,120 @@ describe("Pi boundary contract for background jobs", () => {
     expect(steer.text).toContain("New input from the delegating agent: switch");
     const system = h.requests[1].messages.filter((message) => message.role === "system").map(getSystemMessageText).join("\n");
     expect(system).toContain("SWITCHED ROLE PROMPT");
+  });
+
+  it.each([false, true])("can still withdraw after a later turn_end extension runs (withdraw=%s)", async (withdraw) => {
+    // Intent: a draft returned to Pi is not yet a committed entry; wait for the original handler.
+    const reached = gate(), release = gate();
+    const h = await setup([{ toolCall: "noop" }, { text: "done" }], (pi) => {
+      pi.on("turn_end", async (event) => {
+        if (event.turnIndex !== 0) return;
+        reached.open();
+        await release.wait;
+        return { entries: [...event.entries, draft("other", "OTHER-INPUT")] };
+      });
+    }, "print", { persistedSession: true });
+    const { agent, sessionManager } = h.session;
+    const original = agent.finishTurn!;
+    const input = new AbortController();
+    let pending = true;
+    agent.finishTurn = async (turn, signal) => {
+      const result = (await original.call(agent, turn, signal)) ?? undefined;
+      if (pending && !input.signal.aborted) {
+        pending = false;
+        sessionManager.appendCustomMessageEntry("probe", "LATE-INPUT", true);
+        h.session.refreshContext();
+        return { action: "continue" };
+      }
+      return result;
+    };
+    const run = h.session.prompt("initial");
+    await reached.wait;
+    if (withdraw) input.abort();
+    release.open();
+    await run;
+    const history = SessionManager.open(sessionManager.getSessionFile()!).getBranch();
+    expect(history.filter((entry) => entry.type === "custom_message" && entry.customType === "probe"))
+      .toHaveLength(withdraw ? 0 : 1);
+    expect(h.requests).toHaveLength(2);
+    const text = JSON.stringify(h.requests[1]);
+    expect(text).toContain("OTHER-INPUT");
+    expect(text.split("LATE-INPUT")).toHaveLength(withdraw ? 1 : 2);
+    if (!withdraw) expect(text.indexOf("OTHER-INPUT")).toBeLessThan(text.indexOf("LATE-INPUT"));
+  });
+
+  it.each([false, true])("can commit after the new system patch but before first request (withdraw=%s)", async (withdraw) => {
+    // Intent: rotating roles must not expose a placeholder, a withdrawn steer or user-before-system ordering.
+    const reached = gate(), release = gate();
+    let reentering = false;
+    const h = await setup([{ text: "first" }, { text: "after" }], (pi) => {
+      pi.on("before_agent_start", (event) => { event.systemPromptOptions.customPrompt = reentering ? "NEW ROLE" : "OLD ROLE"; });
+      pi.on("turn_start", async () => { if (reentering) { reached.open(); await release.wait; } });
+    }, "print", { persistedSession: true });
+    const { agent, sessionManager } = h.session;
+    await h.session.prompt("initial");
+    reentering = true;
+    h.session.setActiveToolsByName(["noop"]);
+    const prompt = agent.prompt, prepare = agent.prepareRequest!;
+    const input = new AbortController();
+    agent.prompt = function (messages) {
+      agent.prompt = prompt;
+      if (!Array.isArray(messages)) throw new Error("Expected prepared messages");
+      const rest = messages.filter((m) => m.role !== "custom" || m.customType !== "internal-token");
+      expect(rest).toHaveLength(messages.length - 1);
+      return agent.prompt(rest);
+    };
+    agent.prepareRequest = function (request, signal) {
+      agent.prepareRequest = prepare;
+      if (input.signal.aborted) {
+        agent.abort();
+        throw new Error("Operation aborted");
+      }
+      sessionManager.appendCustomMessageEntry("probe", "COMMITTED-INPUT", true);
+      h.session.refreshContext();
+      return prepare.call(agent, request, signal);
+    };
+    const run = h.session.sendCustomMessage({ customType: "internal-token", content: "", display: false }, { triggerTurn: true });
+    await reached.wait;
+    if (withdraw) input.abort();
+    release.open();
+    await run;
+    expect(h.requests).toHaveLength(withdraw ? 1 : 2);
+    const history = SessionManager.open(sessionManager.getSessionFile()!).getBranch();
+    expect(history.filter((e) => e.type === "custom_message").map((e) => e.customType)).toEqual(withdraw ? [] : ["probe"]);
+    if (withdraw) return;
+    const messages = h.requests[1].messages;
+    expect(getCurrentTools(messages).map((tool) => tool.name)).toEqual(["noop"]);
+    expect(JSON.stringify(messages)).toContain("NEW ROLE");
+    expect(JSON.stringify(messages.at(-1))).toContain("COMMITTED-INPUT");
+    expect(JSON.stringify(messages).split("COMMITTED-INPUT")).toHaveLength(2);
+  });
+
+  it("waitForIdle covers cancelled navigation and manual compaction outside agent runs", async () => {
+    // Intent: neither transition guarantees an agent_settled event for an idle outbox.
+    const reached = gate(), release = gate(), compact = gate();
+    const h = await setup([{ text: "a" }, { text: "b" }, { text: "summary", wait: compact.wait }], (pi) => {
+      pi.on("session_before_tree", async () => { reached.open(); await release.wait; return { cancel: true }; });
+    }, "tui");
+    await h.session.prompt("one");
+    const target = h.session.sessionManager.getLeafId()!;
+    await h.session.prompt("two");
+    const navigation = h.session.navigateTree(target);
+    await reached.wait;
+    const idle = h.session.waitForIdle();
+    release.open();
+    await Promise.all([navigation, idle]);
+    expect(h.session.isIdle).toBe(true);
+    const summarizing = h.session.compact();
+    try {
+      await expect.poll(() => h.requests.length).toBe(3);
+      expect(h.session.isIdle).toBe(false);
+    } finally {
+      const resumed = h.session.waitForIdle();
+      compact.open();
+      await Promise.all([resumed, summarizing]);
+    }
+    expect(h.session.isIdle).toBe(true);
   });
 
   it("pi.sendMessage starts a run while idle with triggerTurn, and only appends without it (§7.1)", async () => {
