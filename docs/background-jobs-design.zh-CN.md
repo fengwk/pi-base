@@ -1,6 +1,6 @@
 # 后台任务（Jobs）技术方案
 
-- 状态：pi-base 已在集成分支实现，**尚未完成发布验收**。原稿为 `c0074d9`；本次修正依据[重构评审稿](background-jobs-refactor.zh-CN.md)，见 §19。§17.2 的 RPC 等待态停止仍未满足，§17.3、§17.4 尚未完整执行。
+- 状态：pi-base 已在集成分支实现，**尚未完成发布验收**。原稿为 `c0074d9`。中断与停止已按用户确认的新语义分开（§7.2、§8.3、§19）；原验收缺口和变更依据见[重构评审稿](background-jobs-refactor.zh-CN.md) §12–§13。§17.3、§17.4 尚未完整执行。
 - 日期：2026-12-11
 - 基线：pi-base `4c6737d`；Pi `@earendil-works/pi-coding-agent` 1.9.1
 - 范围：
@@ -81,7 +81,8 @@
 
 **采纳的做法：**
 
-- **结果自动唤醒模型，不提供 `wait` 或 `poll`。** 与 OpenCode 和 AGY 相同。
+- **正常结束后，回执自动唤醒模型，不提供 `wait` 或 `poll`。**
+- **中断本次运行不等于取消后台工作。** 补充实测 AGY 1.5.30（本地模拟模型、真实终端）：Esc 停前台命令，不停已后台化的命令和子代理；中断后它们完成时不再自动发起请求，下一条用户消息带入结果。此处是该版本的实测行为，不是官方对后台任务的保证。
 - **只在模型显式要求时才转后台。** 与 OpenCode 的 `background: true` 相同。
 - **子代理始终在后台运行，空闲时汇报，嵌套时自下而上汇报。**
   - 这与 kk-studio 的 Join 语义一致：有未完成子线程的父线程处于 `WAITING`，子线程静止后才交出结果（`harness/runtime/.../ThreadSnapshot.java:128-195`）。
@@ -192,7 +193,7 @@ shell({
   - 效果：`cmd &` 会立即返回，后台进程在 pi 运行期间正常工作，和在终端里一样。
   - 代价：shell 退出 1 秒后才到达的输出不计入结果。普通命令退出时管道就会关闭，不受影响。
 - **`&` 启动的进程不受管理。**
-  - 它不是 job，Esc 和会话结束都不会停止它。
+  - 前台 shell 正常退出后，它不是 job，后续 Esc 和会话结束都不会停止它。
   - 如果前台命令超时或被 Esc 打断，它会随整个进程组一起被杀。
   - pi 退出后输出管道随之关闭，它之后再写输出时，通常会因 SIGPIPE 退出。
 
@@ -279,7 +280,7 @@ task({
 | 结果 | 条件 | 直接回复开头 |
 |---|---|---|
 | 送达 | 输入已写入子代理对话 | `Steered job …` |
-| 撤回 | 写入前，父代理的调用被中止（如 Esc）。父代理被中止时，它的 job 都会停止，所以目标子代理也会一起停止（§8.3） | `Your turn was interrupted before the steer was delivered …` |
+| 撤回 | 写入前，父代理的调用被中止（如 Esc）。仅撤回这条输入，已派发的子代理继续原工作（§8.3） | `Your turn was interrupted before the steer was delivered.` |
 | 未送达 | 写入前，子代理失败、被用户停止或被取消 | `Not delivered …` |
 
 - **没有“转为 resume”这种结果。** 上面第 2 步的第三个时机保证了这一点：job 只在 steer 队列为空时结束；结束之后，子代理已是 idle，新的调用本来就走 resume。
@@ -305,6 +306,7 @@ task({
    - `src/agent-support.ts` 的 `beginSubagentSwitch` 保存实际配置，应用模型、思考强度、工具和角色并记录选择。失败或输入在提交前撤回时回滚。
 3. **runner 以不含正文的唯一内部标记启动新运行。** 适配器在 `agent.prompt` 移除该标记，保留其他输入。角色指令生效后，首次 `prepareRequest` 才提交正文；后续工具步骤不重复提交。若 Pi 强制续跑旧角色，在发送请求前中止并报告冲突。
 
+- **撤回切换不丢原工作。** 若旧角色已为切换结束运行，但有未处理的工具结果或子任务回执，回滚后由原角色继续，保留原有的 `max_turns` 计数及应发的提醒。已有最终报告且没有新结果则不再请求模型。
 - **仍是同一个 job，最后只发一条回执。**
 - **直接回复在新运行开始后返回**，第一句末尾加上 `, now as <type>`。
 - **必须开始新运行的原因：**
@@ -373,7 +375,7 @@ jobs({ action: "cancel", ids: string[] })
   3. 如果 B 在 C 运行期间结束回复，B 只会进入 waiting，不会提前汇报。
 - **waiting 时运行停在哪里：**
   - 子代理，以及 print、json 模式的主代理：运行停在 `agent_before_settle`，回执或 steer 写入后继续。
-  - TUI 和 RPC 模式的主代理：本次运行已经结束，回执到达时开启新运行（§7.2）。
+  - TUI 和 RPC 模式的主代理：本次运行已经结束，正常情况下回执到达时开启新运行。中断后的唤醒暂停与 job 是否仍在运行无关（§7.2）。
 - **汇报内容：** 子代理进入 idle 时的最后一条 assistant 消息。子代理的系统提示中会说明这一点（§10.8）。
 
 ## 7. 消息送达
@@ -396,11 +398,19 @@ jobs({ action: "cancel", ids: string[] })
 
 | 会话 | 有未结束的 job 时回复结束 | 回执如何送达 |
 |---|---|---|
-| TUI 主会话 | 运行结束，进入 waiting | 开启新运行；若主代理正在运行，在它这一步结束时写入 |
+| TUI 主会话 | 运行结束，进入 waiting | 正常结束后开启新运行；中断后只写入。主代理仍在运行时，在它这一步结束时写入 |
 | RPC 主会话 | 同 TUI | 同 TUI |
 | print、json 主会话 | 运行不结束，停在 `agent_before_settle` 等待 | 写入后继续运行；全部 job 结束后运行才结束，pi 随后退出 |
 | 子代理会话（扩展模式为 Pi 默认的 `print`，`pi:core/agent-session.js:197`） | 同 print、json | 同 print、json |
 | 嵌套调用 | 不进入后台（§5.1、§5.2） | — |
+
+**主会话中断后，暂停的是自动唤醒，不是回执写入。**
+
+- 当前运行以中断结束后，已排队和后来到达的结果仍按 §7.1 各写一次。空闲时用 `triggerTurn: false`，运行中不因这些结果要求 `continue`。下次用户发消息时，已写入的结果随会话上下文送入请求，不再重发。子代理处理自己后代的回执不受影响。
+- 恢复以 Pi 交给会话的 `role: "user"` 消息为准，监听 `message_end`，包括 TUI/RPC prompt、`sendUserMessage()` 和实际送达的 steer、follow-up。`input` 发生在拦截和校验之前；消息只排队、被丢弃或被命令处理都不算送达。`before_agent_start` 也会被自定义消息触发，且不覆盖运行中送达的排队输入，不能用它无条件恢复。
+- 打开 `/jobs`、压缩、非用户自定义消息都不解除暂停。其他扩展仍可自行启动运行；这不是禁止模型读取历史。用户显式启动或恢复 Goal 另见 §7.5。暂停只属于当前会话绑定，解绑时丢弃。
+
+**不同模式的等待方式：**
 
 - **print、json 不用异步唤醒。**
   - 这两种模式在运行结束后就会退出（`pi:modes/print-mode.js:111-116`）。
@@ -437,12 +447,13 @@ jobs({ action: "cancel", ids: string[] })
   - SIGINT 保持 Node 的默认行为，即立即退出，遗留的进程组由守护进程清理。
   - pi-base 不监听 SIGINT，因为添加监听器会取消 Node 的默认退出。
 - **RPC：** 不在 `agent_before_settle` 中等待。RPC 的 `abort` 命令会直接 `await session.abort()`（`pi:modes/rpc/rpc-mode.js:350-351`），如果此时在等待，`abort` 会卡住。
-  - **未满足的原要求：** Pi 1.9.1 在仅剩后台 job 时，RPC `abort` 会成功返回，但没有可识别的中止事件；任务仍运行。手动压缩和会话释放也调用 `session.abort()`，不可一律拦截。完整支持需宿主提供带来源的显式中止事件（重构评审稿 §5.4）。
+  - 仅剩后台工作时没有活跃运行可中断。此时 RPC `abort` 成功返回，不影响 job 或自动唤醒。取消工作由 `jobs cancel` 和交互界面 `/jobs` 负责，不需要修改 Pi 宿主。
 - **其他等待：** 父代理等待 steer 使用工具调用的 `signal`。授权中继使用 `tool_call` 的 `ctx.signal`，排队中和已展示的请求都可中止。
 
 ### 7.5 与 goal 和通知的配合
 
 - **goal：** 有未结束工作、启动预留或待唤醒回执时不自动续跑，改由回执唤醒。收尾时即使最后一条 assistant 正常结束，`agent_settled.aborted` 也会暂停本次运行所负责的目标。
+- **恢复：** 普通用户消息只恢复回执唤醒，不重新激活暂停的 Goal。用户成功设置新 Goal、编辑活动目标或执行 `/goal resume` 时也恢复唤醒。`/goal resume` 必须先恢复唤醒再检查未完成工作，否则 Goal 和回执会互相等待。
 - **通知：** 主代理处于 waiting 时不发“会话完成”通知，与 goal 自动续跑时的处理一致（`src/notify.ts:107-112`）。
 
 ## 8. 停止与生命周期
@@ -474,7 +485,7 @@ kk-studio 采用相同的顺序：先收集整棵子树，再自下而上停止�
 | 原因 | 何时发生 | 回执 | 是否唤醒所属会话 |
 |---|---|---|---|
 | `model` | 模型调用 `jobs cancel` | 不发；`cancel` 的直接回复就是结束记录 | — |
-| `user` | 用户中止主代理的运行，或在 `/jobs` 中停止 job | 发送，`state="cancelled"`；同一次操作停止的 job 合为一条 | 所属会话是主会话时不唤醒；是仍在工作的子代理时唤醒 |
+| `user` | 用户在 `/jobs` 中停止 job | 发送，`state="cancelled"`；同一次操作停止的 job 合为一条 | 所属会话是主会话时不唤醒；是仍在工作的子代理时唤醒 |
 | `owner_stopped` | 所属子代理被停止 | 写入该子代理的会话 | 不唤醒 |
 | `session_closed` | `/new`、`/resume`、`/fork`、`/reload`、退出 | 在 `session_shutdown` 中写入原会话 | 不唤醒 |
 | `branch_left` | `/tree` 切换到不包含启动记录的位置 | 不写入，因为无法安全写入旧分支；回到旧分支时由提醒说明 | — |
@@ -482,8 +493,9 @@ kk-studio 采用相同的顺序：先收集整棵子树，再自下而上停止�
 | 出错 | 命令以非 0 退出码结束，或子代理失败 | `state="failed"`，附错误信息 | 唤醒 |
 | 完成 | 正常结束 | `state="completed"` | 唤醒 |
 
+- **表中的“唤醒”服从 §7.2。** 主会话暂停自动唤醒时，正常完成、超时和失败仍写入原本的结果，不改成取消。
 - **关闭会话时仍能写入原会话。**
-  - Pi 替换或关闭会话时，先调用 `abort()`，再触发 `session_shutdown`，最后才释放会话（`pi:core/agent-session-runtime.js:121-132,329-338`）。
+  - Pi 1.9.1 替换或关闭会话时，先调用 `abort()`，再触发 `session_shutdown`，最后才释放会话（`pi:core/agent-session-runtime.js:121-132,329-338`）。Pi 1.2.0 退出时可能先发 `session_shutdown`；此时先解除等待、取得停止权，再同时等待受管清理和仍在运行的根会话中止。
   - 触发 `session_shutdown` 时，旧会话及其会话管理器仍然有效。
 - **fork 时回执只写入原会话。**
   - 新会话文件在 `session_shutdown` 之前就已创建（`pi:core/agent-session-runtime.js:239-244`）。
@@ -494,9 +506,9 @@ kk-studio 采用相同的顺序：先收集整棵子树，再自下而上停止�
 
 | 事件 | job 的处理 | 是否先确认 |
 |---|---|---|
-| 主代理运行中按 Esc（RPC 中为 `abort`） | 停止当前运行和全部 job（`user`） | 否 |
-| 主代理没有运行时按 Esc | 不处理 job，保留 Pi 原有行为：双击 Esc 打开 `/tree` 或 fork 选择器（`pi:modes/interactive/interactive-mode.js:2594-2625`）。要停止 job 时使用 `/jobs` | — |
-| 在 `/jobs` 中停止 | 停止所选 job 及其子树（`user`） | 所选 job 下还有 job 时确认 |
+| 主代理运行中按 Esc 或 RPC `abort` | 中断本次运行及前台命令，撤回未提交的启动和 steer；已派发的 job 继续，暂停自动唤醒 | 否 |
+| 主代理空闲时按 Esc 或 RPC `abort` | 不改变 job 和唤醒状态。保留 Pi 原有快捷键（`pi:modes/interactive/interactive-mode.js:2594-2625`） | — |
+| 在 `/jobs` 中停止 | 停止所选 job 及其子树，或停止全部受管 job（`user`） | 所选 job 有子任务或执行全部停止时确认 |
 | 模型调用 `jobs cancel` | 停止所选 job 及其子树（`model`） | 否 |
 | `/new`、`/resume` | 停止当前会话的全部 job（`session_closed`） | 是（`session_before_switch`） |
 | `/fork` | 同上 | 是（`session_before_fork`） |
@@ -505,9 +517,9 @@ kk-studio 采用相同的顺序：先收集整棵子树，再自下而上停止�
 | pi 崩溃或被 `kill -9` | 守护进程终止已登记的进程组；子代理随 pi 进程一起结束 | — |
 
 - **detach 不随受管任务停止。** 仅在 `jobs cancel` 或 `/jobs` 中显式选中该进程时停止。
-- **如何判断用户中止了主代理：**
-  - 主会话的运行以中止结束时，`agent_settled` 事件带有 `aborted: true`。
-  - 该标志不能区分来源。已按运行中止停止的 job 不因后续 shutdown 重复停止或补发回执。主会话没有活跃运行时，RPC 限制见 §7.4。
+- **如何区分中断、压缩和关闭：**
+  - `agent_settled.aborted` 表示活跃运行被中断，不提供按键或调用来源。只用它控制本会话的自动唤醒，绝不据此认领 job 的终止原因。会话关闭的清理和回执由 `session_shutdown` 负责。
+  - 手动 `compact()` 先中断当前运行，之后才发出 `compaction_start`（`pi:core/agent-session.js:2377-2380`）。`src/pi-session.ts` 只在绑定的 TUI/RPC 根实例上观察 `compact()`，不包装 `abort()`。若压缩发起中断，回执留在发件箱，待压缩成功、取消或失败后按原唤醒状态重查。若进来时模型流已经收到中断信号，不把先前的中断归因于压缩。
 - **确认框：** 用 `ctx.ui.confirm` 列出将被停止的 job（§11.5）。用户取消时返回 `{ cancel: true }`。没有 UI 的模式不确认。
 
 ### 8.4 守护进程
@@ -573,7 +585,7 @@ kk-studio 采用相同的顺序：先收集整棵子树，再自下而上停止�
 | resume 上次异常中断的子代理 | 子会话的 `session_start` | 已停止 | 同上 |
 
 - **丢失名单为空时不提醒。**
-- **以下情况不需要提醒：** Esc、`/jobs`、`/new`、`/resume`、`/reload` 和正常退出。这些情况下回执已经写好，job 都有结束记录。
+- **中断不是丢失。** Esc 后原 job 仍受管理。`/jobs` 显式停止、`/new`、`/resume`、`/reload` 和正常退出则在原会话写结束记录，不需要额外提醒。
 - **提示用户：** 发现丢失的 job 时，立即用 `ctx.ui.notify` 提示用户。
 - **提醒模型：**
   - 不主动唤醒模型。
@@ -805,7 +817,7 @@ steer 同时切换了类型时，第一句末尾加 `, now as coder`。
 
 ```text
 Your turn was interrupted before the subagent started; nothing was dispatched.
-Your turn was interrupted before the steer was delivered, and the subagent was stopped with it.
+Your turn was interrupted before the steer was delivered.
 Not delivered: the subagent failed before receiving this prompt, and its <subagent_result> reports the error. Resume it with task if you still need it.
 Not delivered: the user stopped the subagent before it received this prompt. Resume it with task if you still need it.
 Not delivered: the subagent's job was cancelled before it received this prompt. Resume it with task if you still need it.
@@ -876,7 +888,7 @@ Task was not started: total subagent concurrency limit reached (12/12 running or
 
 ```text
 <system_reminder>
-The run was interrupted, so these background jobs were stopped:
+The user stopped these background jobs:
 <shell_result job_id="jb_…" state="cancelled">...</shell_result>
 <subagent_result job_id="jb_…" session_id="se_…" state="cancelled">...</subagent_result>
 Tip: A stopped subagent keeps its session; resume it with task if you still need it.
@@ -886,7 +898,6 @@ Tip: A stopped subagent keeps its session; resume it with task if you still need
 首行按停止原因替换：
 
 ```text
-The run was interrupted, so these background jobs were stopped:
 The user stopped this background job:
 The user stopped these background jobs:
 You were stopped, so these background jobs you started were stopped too:
@@ -1065,7 +1076,7 @@ job 树显示在编辑器上方，取代现有的子代理组件（`src/subagent
 Continue?
 ```
 
-- **按 Esc 停止 job 后：** 提示 `Stopped 3 background jobs.`
+- **中断后仍有受管 job：** 在 job 树首行追加 `· /jobs to manage · auto-wake paused until your next message`。恢复唤醒后移除提示，不显示已停止通知。
 - **发现丢失的 job 后：** 提示 `2 background jobs from earlier in this conversation are no longer running.`
 
 ## 12. 数据模型
@@ -1219,7 +1230,8 @@ ID 规则：
 | `src/subagent/command.ts`、`src/subagent/session-panel.ts` | `/subagent` 别名和实时视图；旧 `widget.ts` 由 `src/jobs/ui/widget.ts` 取代 |
 | `src/agent-support.ts` | 注入 `jobs`；在子会话中登记切换函数；加入子代理汇报说明；对遗留 `bash` 发出告警 |
 | `src/index-impl.ts` | 接线，以及 `session_start`、`session_shutdown`、`session_tree`、`session_before_*`、`session_compact`、`context`、`turn_end`、`agent_before_settle`、`agent_settled` 的处理 |
-| `src/goal/index.ts` | waiting 时不自动续跑 |
+| `src/pi-session.ts` | 绑定当前 SDK 会话，识别手动压缩发起的运行中断 |
+| `src/goal/index.ts` | waiting 时不自动续跑，用户显式激活目标时恢复回执唤醒 |
 | `src/notify.ts` | waiting 时不发完成通知 |
 | `src/context-compression.ts` | 跳过启动 job 的直接回复；识别 `shell` 和 `bash` |
 | `src/permission.ts`、`src/tool-result.ts`、`src/tool-output-core.ts`、`src/render.ts`、`src/config.ts` | 改名，以及遗留配置报错 |
@@ -1240,7 +1252,7 @@ ID 规则：
 3. **只在 §5.2 和 §7.1 规定的时机写入**，不插在工具调用和工具结果之间。
 4. **每次 steer 只有一种结果**（§5.2）。
 5. **所有等待都能被打断。** job 结束、被取消、有新输入（steer、回执、用户消息）或会话关闭时，等待都应结束。`agent_before_settle` 中的等待还要遵守 §7.4。
-6. **先停止 job，再中止会话。**
+6. **停止子代理时先停后代，再中止子会话。** 中断主运行不是停止 job 的操作。
 7. **主动终止必须确认受管进程组退出才算停止成功。** 不能确认时以清理失败结束管理操作；真正退出 Pi 时只记录请求（§8.1–8.2）。
 8. **释放并发名额、计时器和文件句柄。** 对未确认退出的进程保留必要的守护登记和被动探测；对未释放的子会话保留排他屏障。
 9. **模型取消的 job 不发回执。**
@@ -1302,13 +1314,14 @@ ID 规则：
 | 场景 | 预期 |
 |---|---|
 | A → B → C，B 在 C 运行期间结束回复 | B 处于 waiting；C 先汇报给 B，B 处理后再汇报给 A |
-| TUI：主代理 waiting 时回执到达 | 开启新运行；goal 不提前续跑；不发完成通知 |
+| TUI：主代理自然结束并 waiting 时回执到达 | 开启新运行；goal 不提前续跑；不发完成通知 |
 | print：有后台 job | 等全部 job 结束后才退出 |
 | print：等待期间收到 SIGTERM | 很快停止 job 并退出 |
-| RPC：活跃运行中 `abort` | 很快返回；job 被停止并写入回执 |
-| RPC：仅有后台 job 时 `abort` | 原要求同上。**未通过**：Pi 1.9.1 返回成功但任务仍运行；CLI 探针证明此限制，不代表功能验收通过 |
-| RPC：`compact` | 不误停后台任务，结束后结果正常送达 |
-| Esc | 当前运行和全部 job 停止；回执写入，不唤醒模型 |
+| 活跃时 Esc / RPC `abort` | 前台命令退出，已派发的后台 Shell、子代理和已登记的 detach 继续；受管任务完成后结果写入一次，不自动发起模型请求 |
+| 空闲时 Esc / RPC `abort` | 不改变后台工作或唤醒状态；自然结束后仍能自动唤醒 |
+| 中断后再发消息 | 首次用户请求带上已有结果，后续结果恢复自动唤醒；只打开面板、输入被拦截、清空队列或自定义启动均不解除暂停 |
+| `compact`（空闲、活跃、中断尚未收尾） | 压缩不停止任务，不改变原唤醒状态；压缩前排队和压缩中到达的结果都能送达 |
+| 撤回切换类型的 steer | 不提交已撤回输入；保留原角色处理工具结果和预算提醒，不误报失败 |
 | `/new`、`/fork`、`/tree` | 确认后切换；前两者写旧会话，fork 副本收到提醒；`/tree` 不将离开分支的结果写入新路径 |
 | 用 `kill -9` 结束 pi 进程 | 守护进程终止进程组；重新打开会话后收到提醒 |
 
@@ -1350,7 +1363,7 @@ ID 规则：
 
 ### 18.2 限制
 
-- **RPC 等待态：** Pi 1.9.1 不暴露独立的显式中止事件；详见 §7.4、§17.2。
+- **宿主事件的粒度：** Pi 不标记 `session.abort()` 的调用者。除已识别的手动压缩和会话关闭外，第三方直接中断活跃运行也会暂停自动唤醒；不会停止 job。`sendUserMessage()` 与用户输入在实际送达时同为 `user`，不同于普通扩展自定义消息。
 - **Windows：** 没有守护进程，pi 崩溃后 job 可能遗留；`taskkill` 使用模拟平台验证，未在 Windows 上实测。
 - **同一会话在两个 pi 进程中同时打开：** 两边的 job 互相看不到，提醒可能误报。现有子代理表也有这个限制。
 - **pi 退出时停止全部 job：** 这是有意的设计，不同于 OpenCode。
@@ -1386,7 +1399,7 @@ ID 规则：
     - 模型取消的 job 不发回执。
     - 离开分支时停止的 job 不写回执，回到该分支时由提醒说明。
     - 其他方式停止的 job 都写回执。
-13. **Esc：** 主代理运行中按 Esc，停止当前运行和全部 job。
+13. **中断与停止分离：** 原稿及 `dae8fe0` 的活跃中断会停止受管 job，且旧版等待态 RPC 取消要求未满足。经 AGY 1.5.30 实测和用户确认，改为 Esc / RPC `abort` 只中断当前运行，已派发的 job 继续，结果静默写入；空闲时不改变唤醒状态。停止入口统一为 `/jobs` 和 `jobs cancel`。
 14. **提醒：**
     - 依靠会话中的启动记录和结束记录判断。
     - 覆盖压缩、fork、切换分支和异常退出。

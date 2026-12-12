@@ -1,6 +1,6 @@
 # 后台任务重构与修复方案（评审稿）
 
-**状态：已按评审稿实施，发布验收未完成。** 原评审稿为 `1abee91`。§1–§11 保留评审时的判断与要求，不代表验收结果；实施后复审和未通过项见 §12。评审对象为 pi-base `worktree/bg-jobs@968e209`，对照[技术方案](background-jobs-design.zh-CN.md)和原稿 `c0074d9`。宿主验证基线：Pi 1.9.1、Node 22.23.5、Linux。下文的“原 §”指原技术方案；源码行号按 `968e209` 和该版本 Pi 的 `dist` 计。
+**状态：已按评审稿实施，发布验收未完成。** 原评审稿为 `1abee91`。§1–§11 保留原评审要求，§12 记录 `dae8fe0` 的验收结果。**中断语义已另行获批变更：以 §13 为准，替代 §1.1 D、§4–§5 中的中断即停止、§9.2 的中断停止文案和 T28 原停止要求。**评审对象为 pi-base `worktree/bg-jobs@968e209`，对照[技术方案](background-jobs-design.zh-CN.md)和原稿 `c0074d9`。宿主验证基线：Pi 1.9.1、Node 22.23.5、Linux。下文的“原 §”指原技术方案；源码行号按 `968e209` 和该版本 Pi 的 `dist` 计。
 
 ## 1. 先看结论
 
@@ -465,7 +465,7 @@ toolModels.jobs: jobs follows shell and task automatically. Configure toolModels
 4. 保留原 §17.3 的真实模型检查与原 §17.4 的手动 TUI 检查，限合成数据和获准的账号/额度；未执行时明确标为未验收。用户实际配置应与安装版本同步迁移，避免旧版失去权限规则。kk-studio 的 `<system_reminder>` 改名单独评审和提交，不混入 pi-base。
 5. 只有评审通过后才进入实施。评审阶段不改原方案、功能代码、用户配置、Pi 或 kk-studio，不合入 main，不 push、不发布。
 
-## 12. 实施后复审
+## 12. 实施后复审（历史候选 dae8fe0）
 
 **原复现的七个 P1 问题均有修复和对应回归。仍不满足 T28 中“只有后台工作时 RPC abort 也应取消任务”的要求。** 本节按可观察结果列出证据，不把探针通过视为产品要求已满足。下表文件均在 `tests/` 下。
 
@@ -485,4 +485,20 @@ toolModels.jobs: jobs follows shell and task automatically. Configure toolModels
 
 **版本范围。** 开发基线 Pi 1.9.1 跑全量覆盖率。另在临时副本用缓存的 `pi-coding-agent`、`pi-agent-core`、`pi-ai`、`pi-tui` 1.2.0 验证宿主边界、子代理适配、发件箱、授权取消及 Goal/通知，5 个文件共 61 项通过。旧版在取消摘要的特定时机抛出 `AbortError`；两版都验证了随后回执实际送达。其余依赖部分沿用开发环境，不等于完整旧版依赖组合的认证。
 
-**发布前决定。** 保留 §5.4 的等待态 RPC 阻塞，除非另行决定缩小契约。不要拦截所有 `session.abort()` 来模拟显式 RPC 指令。用户配置与安装版本按[迁移说明](shell-migration.zh-CN.md)同步更新，kk-studio 的改名单独交付。
+**当时的决定。** 保留 §5.4 的等待态 RPC 阻塞，直至另行决定变更契约。不拦截所有 `session.abort()` 来模拟显式 RPC 指令。用户配置与安装版本按[迁移说明](shell-migration.zh-CN.md)同步更新，kk-studio 的改名单独交付。
+
+## 13. 追加决策与复验：中断运行，不停止已派发的 Job
+
+**决策依据。** AGY 1.5.30 真实终端配合离线模型实测：按 Esc 停止前台命令，已在后台的 Shell 和子代理继续。主动中断后结果等用户再发消息，正常结束后仍会自动唤醒。用户确认 pi-base 采用这一交互，不再要求空闲 RPC `abort` 停止 Job。**旧 T28 的失败保留在 §12，新契约不再依赖 Pi 增加 RPC 事件。**
+
+**决定权。** 运行中断只改变当前绑定的唤醒策略，不再产生 `turn_aborted` 终止原因。`/jobs` 里的 `x` 停止选中项，`X` 停止全部受管工作，不含 detach。`jobs cancel`、会话关闭、分支离开、超时与递归停止的契约不变。中断不改写已提交的 steer，不撤销子代理已完成的工作。
+
+| 变更后验收点 | 复验方式与结果 |
+|---|---|
+| T28：活跃和空闲的 Esc / RPC `abort` | `jobs-cli.test.ts` 运行真实 Pi CLI、Linux PTY 和受控进程，核对模型请求、退出状态、会话文件。活跃中断终止前台命令，后台任务自然结束且回执只写一次，下一条用户消息才触发请求；空闲中断不阻止自动唤醒。RPC 另验证已登记的 detach 继续运行且无回执。 |
+| 子代理独立运行 | `subagent-async-integration.test.ts` 在真实父会话调用 `task` 后中断父请求，子代理仍可完成；原报告进入下一次用户请求。`subagent-role-boundary.test.ts` 还复现并修复了撤回切换时遗留未处理工具结果的问题：恢复原角色和预算提醒，不向新模型提交输入。 |
+| 用户输入与 Goal | `jobs-delivery.test.ts` 验证 `message_end` 的 `user` 消息，包括 `sendUserMessage()` 和已送达的 steer、follow-up。被拦截的输入、清空的队列、普通自定义运行不解除暂停。`goal-runtime-integration.test.ts` 验证显式设置和恢复 Goal 不会因等待 Job 而卡住。 |
+| 压缩和持久化 | `jobs-outbox.test.ts`、`jobs-cli.test.ts` 验证活跃、空闲和模型流正在响应中断时的压缩。`compact()` 自己触发的中断不改变唤醒策略；压缩前排队及中断收尾时到达的回执在压缩结束后重查。中断后的静默追加失败时只重试一次。 |
+| 关闭、界面与版本 | `jobs-lifecycle.test.ts` 验证退出不误记为用户取消；Pi 1.2.0 可在活跃运行结束前发出 quit，扩展须在解绑前等它结束。`jobs-ui.test.ts` 验证中断后的提示、恢复和停止选择；`jobs-cli.test.ts` 验证真实面板的选中停止与焦点恢复。 |
+
+**验证范围。** 沿用 §12 的临时副本方式，四个核心包使用 Pi 1.2.0，8 个定向文件共 103 项通过，包括原 5 个文件和 `jobs-delivery.test.ts`、`jobs-lifecycle.test.ts`、`subagent-role-boundary.test.ts`。Pi 仍不提供通用的 abort 来源，第三方直接中断活跃运行也会暂停回执唤醒。T30 的真实模型、完整手工 TUI 验收以及 Windows 真机验证仍未完成。

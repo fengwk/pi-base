@@ -108,7 +108,7 @@ pi-base 决定普通会话的默认提示词，沿用 Pi 的结构化渲染。Ag
 - 每个 session 在 `session_start` 接入回执送达机制。送达前根据当前分支的启动记录校验回执。
 - `turn_end` 把排队的回执追加到当前 turn，并可请求继续运行。`agent_before_settle` 可让 `print` 或 `json` 模式的 session 等待自己未结束的任务，包括以 `print` 模式运行的 Subagent session。在 TUI 和 RPC 中，正常运行结束后，待处理和后续到达的回执都可唤醒空闲的根会话。
 - [中断根会话的本次运行](tools/jobs.zh-CN.md#用户操作)时，`agent_settled` 暂停回执对根会话的自动唤醒，不停止已派发的任务。已排队和后续到达的回执仍各写入分支一次。空闲时按 Esc 或调用 RPC `abort` 不改变这一状态。手动压缩前的中断不会触发此暂停。
-- `user` 消息实际送达时的 `message_end` 会恢复后续回执的自动唤醒，排队的 steer 或 follow-up 也以实际送达为准。打开 `/jobs`、被拦截的输入和自定义触发均不生效。成功设置 Goal、编辑活动目标或恢复 Goal 也会恢复自动唤醒。普通消息不会恢复已暂停的 Goal；请用 `/goal resume`。
+- `user` 消息的 `message_end` 会恢复后续回执的自动唤醒，包括 Pi 的 `sendUserMessage()`，以及实际送达的 steer 和 follow-up。打开 `/jobs`、被拦截的输入和自定义触发均不生效。成功设置 Goal、编辑活动目标或恢复 Goal 也会恢复自动唤醒。普通消息不会恢复已暂停的 Goal；请用 `/goal resume`。
 - 每次绑定独享一个发件箱。交出草稿不算送达，以分支实际写入为准。手动压缩或导航后，在空闲时重新核对绑定和分支。Goal 和 Notify 将待唤醒的回执计入未完成工作。
 - 首个确认的终止原因生效，先停子任务再停父任务。切换、fork 或 reload 要等待受管任务清理，失败写入旧会话，不唤醒。只有真正退出 Pi 才能移交终止操作而不等待确认。`/tree` 停止在新路径上没有启动记录的任务。
 - 模型直接取消时通过 `details.endedJobIds` 记录结束。Pi 不单独保存嵌套工具结果，因此嵌套取消在返回前追加模型不可见的 `pi-base-job-end` 自定义条目（`reason: "model"`、本会话所属的已结束 ID 和结果）。两种路径都不额外发回执。
