@@ -1,15 +1,19 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { isRootSession } from "../subagent/depth.js";
+import { escapeXml } from "../xml.js";
+import { pendingJobIds } from "./delivery.js";
 import { sessionRef } from "./ids.js";
 import { runningDuration } from "./lifecycle.js";
 import { JOB_REMINDER_MESSAGE, JOB_SNAPSHOT_ENTRY, readBranchJobRecords, systemReminder, type JobStartRecord } from "./records.js";
-import { jobTable } from "./registry.js";
+import { jobRegistry } from "./registry.js";
 
-type LostTrigger = "fork" | "tree" | "restart";
+type LostTrigger = "fork" | "tree" | "restart" | "interrupted";
 
 function lostJobs(ctx: ExtensionContext): JobStartRecord[] {
   const { starts, ended } = readBranchJobRecords(ctx.sessionManager.getBranch());
-  const owned = new Set(jobTable.owned(ctx.sessionManager.getSessionId()).map(({ id }) => id));
-  return [...starts.values()].filter(({ id, kind }) => kind !== "detached" && !ended.has(id) && !owned.has(id));
+  const owned = new Set(jobRegistry.owned(ctx.sessionManager.getSessionId()).map(({ id }) => id));
+  const pending = pendingJobIds(ctx.sessionManager.getSessionId());
+  return [...starts.values()].filter(({ id, kind }) => kind !== "detached" && !ended.has(id) && !owned.has(id) && !pending.has(id));
 }
 
 function subagentLabel(sessionId?: string, agentType?: string): string {
@@ -19,19 +23,20 @@ function subagentLabel(sessionId?: string, agentType?: string): string {
 function lostText(trigger: LostTrigger, jobs: JobStartRecord[]): string {
   const intro = trigger === "fork" ? "This conversation was forked from another session."
     : trigger === "tree" ? "You moved to another point in this conversation."
+    : trigger === "interrupted" ? "This subagent session was interrupted unexpectedly."
     : "pi restarted after an unexpected exit.";
   const tip = trigger === "fork"
     ? "Tip: Jobs started before the fork stay with that session and will not report here. Rerun or resume only what you still need."
     : "Tip: Jobs marked stopped will not report. Rerun or resume only what you still need.";
-  return systemReminder([intro, tip, "Jobs:", ...jobs.map((job) => job.kind === "shell"
+  return systemReminder(escapeXml([intro, tip, "Jobs:", ...jobs.map((job) => job.kind === "shell"
     ? `- ${job.id} shell, stopped: \`${job.summary}\`${job.outputPath ? `. Output so far: ${job.outputPath}` : ""}`
     : `- ${job.id} ${subagentLabel(job.sessionId, job.agentType)}, stopped: ${JSON.stringify(job.summary)}`,
-  )].join("\n"));
+  )].join("\n")));
 }
 
 function snapshotText(sessionId: string): string | undefined {
-  const jobs = jobTable.owned(sessionId);
-  const detached = jobTable.detachedVisibleTo(sessionId);
+  const jobs = jobRegistry.owned(sessionId);
+  const detached = jobRegistry.detachedVisibleTo(sessionId);
   if (!jobs.length && !detached.length) return undefined;
   const now = Date.now();
   const lines = ["The conversation was just compacted."];
@@ -42,7 +47,7 @@ function snapshotText(sessionId: string): string | undefined {
       if (job.kind === "shell") {
         lines.push(`- ${job.id} shell, ${job.state} ${age}: \`${job.command}\``);
       } else {
-        const count = jobTable.isWaiting(job.sessionId) ? jobTable.owned(job.sessionId).length : 0;
+        const count = jobRegistry.isWaiting(job.sessionId) ? jobRegistry.owned(job.sessionId).length : 0;
         const activity = count ? `waiting for ${count} job${count === 1 ? "" : "s"},` : job.state;
         lines.push(`- ${job.id} ${subagentLabel(job.sessionId, job.agentType)}, ${activity} ${age}: ${JSON.stringify(job.summary)}`);
       }
@@ -56,7 +61,7 @@ function snapshotText(sessionId: string): string | undefined {
       lines.push(`- ${process.id} PID ${process.pid}, running ${runningDuration(process.startedAt, now)}: \`${process.command}\``);
     }
   }
-  return systemReminder(lines.join("\n"));
+  return systemReminder(escapeXml(lines.join("\n")));
 }
 
 function readSnapshot(data: unknown): { compactionEntryId: string; text: string } | undefined {
@@ -79,7 +84,7 @@ export function registerJobReminders(pi: ExtensionAPI): void {
     ctx.ui.notify(`${fresh.length} background jobs from earlier in this conversation are no longer running.`);
   }
 
-  pi.on("session_start", (event, ctx) => checkLost(ctx, event.reason === "fork" ? "fork" : "restart"));
+  pi.on("session_start", (event, ctx) => checkLost(ctx, event.reason === "fork" ? "fork" : isRootSession(ctx) ? "restart" : "interrupted"));
   pi.on("session_tree", (_event, ctx) => checkLost(ctx, "tree"));
   pi.on("session_shutdown", () => {
     pending = undefined;
@@ -88,9 +93,12 @@ export function registerJobReminders(pi: ExtensionAPI): void {
   pi.on("before_agent_start", (_event, ctx) => {
     if (!pending) return;
     const { trigger, ids } = pending;
-    pending = undefined;
+    // A failed Run preparation may discard this message. Only a real branch record consumes it.
     const jobs = lostJobs(ctx).filter(({ id }) => ids.has(id));
-    if (!jobs.length) return;
+    if (!jobs.length) {
+      pending = undefined;
+      return;
+    }
     return { message: {
       customType: JOB_REMINDER_MESSAGE, content: lostText(trigger, jobs), display: true,
       details: { endedJobIds: jobs.map(({ id }) => id) },

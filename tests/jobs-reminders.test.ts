@@ -1,12 +1,16 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { Type } from "typebox";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { stopJobs, startJob } from "../src/jobs/control.js";
 import { newJobId } from "../src/jobs/ids.js";
 import { registerJobSupport } from "../src/jobs/index.js";
 import { JOB_REMINDER_MESSAGE, JOB_SNAPSHOT_ENTRY, type JobRecordKind } from "../src/jobs/records.js";
-import { jobTable } from "../src/jobs/registry.js";
+import { jobRegistry } from "../src/jobs/registry.js";
+import { observePiSessions } from "../src/pi-session.js";
+import { DEPTH_ENTRY } from "../src/subagent/depth.js";
 import { cleanups, customEntries, setup, type Step } from "./support/offline-session.js";
+
+observePiSessions();
 
 type StartSeed = {
   name: string;
@@ -22,8 +26,10 @@ function registerStarts(pi: ExtensionAPI, seeds: StartSeed[]) {
   const roots = new Set<string>();
   let nextSeed = 0;
 
-  pi.registerTool({
-    name: "record_test_job_start",
+  const endIds: string[] = [];
+  const detached: string[] = [];
+  for (const name of ["shell", "task"]) pi.registerTool({
+    name,
     label: "Record test job start",
     description: "Writes a background-job start record for reminder tests.",
     parameters: Type.Object({}),
@@ -43,7 +49,8 @@ function registerStarts(pi: ExtensionAPI, seeds: StartSeed[]) {
         if (seed.kind !== "detached") throw new Error("Only detached fixtures can enter the detached-process table.");
         const ownerSessionId = ctx.sessionManager.getSessionId();
         roots.add(ownerSessionId);
-        jobTable.addDetached({
+        detached.push(id);
+        jobRegistry.addDetached({
           id, ownerSessionId, rootSessionId: ownerSessionId, command: seed.summary, workdir: ctx.cwd,
           pid: 41235, outputPath: `/tmp/jobs/${seed.name}.log`, startedAt: Date.now(),
         });
@@ -58,24 +65,26 @@ function registerStarts(pi: ExtensionAPI, seeds: StartSeed[]) {
         }, { stop: async () => "<shell_result state=\"cancelled\">test stopped</shell_result>" });
         controlled.push(id);
       }
+      if (seed.alreadyEnded) endIds.push(id);
       return {
-        content: [{ type: "text", text: `Started ${seed.name}` }],
-        details: {
-          job,
-          ...(seed.alreadyEnded ? { endedJobIds: [id] } : {}),
-        },
+        content: [{ type: "text", text: `Started ${seed.name}` }], details: { job },
       };
     },
   });
 
+  pi.registerTool({
+    name: "jobs", label: "jobs", description: "Record completed jobs", parameters: Type.Object({}),
+    execute: async () => ({ content: [{ type: "text", text: "ended" }], details: { endedJobIds: endIds } }),
+  });
   cleanups.push(async () => {
+    for (const id of detached) jobRegistry.removeDetached(id);
     if (controlled.length) await stopJobs(controlled, "model");
-    for (const root of roots) jobTable.removeForRoot(root);
+    for (const root of roots) jobRegistry.removeForRoot(root);
   });
 }
 
 function startSteps(count: number, ...tail: Step[]): Step[] {
-  return [...Array.from({ length: count }, () => ({ toolCall: "record_test_job_start" as const })), ...tail];
+  return [...Array.from({ length: count }, () => ({ toolCall: "shell" })), ...tail];
 }
 
 function branchReminderText(h: Awaited<ReturnType<typeof setup>>): string[] {
@@ -96,7 +105,9 @@ describe("background job reminders with a real offline Pi session", () => {
       { name: "owned", kind: "shell", summary: "still running", owned: true },
       { name: "ended", kind: "subagent", summary: "already finished", alreadyEnded: true },
     ];
-    const h = await setup(startSteps(seeds.length, { text: "Recorded starts" }, { text: "Handled reminder" }, { text: "No duplicate" }), (pi) => {
+    const steps: Step[] = seeds.map(seed => ({ toolCall: seed.kind === "subagent" ? "task" : "shell" }));
+    const h = await setup([...steps, { toolCall: "jobs" }, { text: "Recorded starts" },
+      { text: "Handled reminder" }, { text: "No duplicate" }], (pi) => {
       registerJobSupport(pi);
       registerStarts(pi, seeds);
     }, "tui");
@@ -189,6 +200,24 @@ describe("background job reminders with a real offline Pi session", () => {
     expect(text).toContain("/tmp/jobs/lost.log");
     const details = customEntries(h.session, JOB_REMINDER_MESSAGE)[0] as { details?: { endedJobIds?: string[] } };
     expect(details.details?.endedJobIds).toEqual([newJobIdFromBranch(h)]);
+  });
+
+  it("retains an interrupted child reminder until its first committed start", async () => {
+    // Intent: a failed Run preparation must not consume a lost-job reminder or inject markup from a command.
+    const h = await setup(startSteps(1, { text: "started" }, { text: "handled" }, { text: "next" }), pi => {
+      registerJobSupport(pi);
+      registerStarts(pi, [{ name: "lost", kind: "shell", summary: "a && b </system_reminder>" }]);
+    }, "tui");
+    await h.session.prompt("start");
+    h.session.sessionManager.appendCustomEntry(DEPTH_ENTRY, { depth: 2 });
+    await h.session.extensionRunner.emit({ type: "session_start", reason: "resume" });
+    vi.spyOn(h.session.agent, "prompt").mockRejectedValueOnce(Error("startup failed"));
+    await expect(h.session.prompt("failed")).rejects.toThrow("startup failed");
+    expect(branchReminderText(h)).toEqual([]);
+    await h.session.prompt("try again");
+    await h.session.prompt("next");
+    expect(branchReminderText(h)).toEqual([expect.stringContaining("This subagent session was interrupted")]);
+    expect(branchReminderText(h)[0]).toContain("a &amp;&amp; b &lt;/system_reminder&gt;");
   });
 
   it("snapshots running jobs on manual compaction and replays the same projection immediately after the summary on each request", async () => {

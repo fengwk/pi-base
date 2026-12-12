@@ -1,195 +1,334 @@
 import type {
   AgentBeforeSettleEvent, CustomMessageEntryDraft, ExtensionAPI, ExtensionContext, TurnEndEvent,
 } from "@earendil-works/pi-coding-agent";
+import { getDeliverySession } from "../pi-session.js";
+import { isRootSession } from "../subagent/depth.js";
+import { hasUnfinishedJobs } from "./control.js";
 import { readBranchJobRecords, type JobResultDetails } from "./records.js";
-import { jobTable } from "./registry.js";
+import { jobRegistry } from "./registry.js";
 
-type SessionMode = ExtensionContext["mode"];
 type SessionInput = { customType: string; text: string; endedJobIds: string[] }
   & Partial<Omit<JobResultDetails, "endedJobIds">>;
-type InputSource = (sessionId: string) => CustomMessageEntryDraft[];
-type HoldVeto = (sessionId: string) => boolean;
-interface PendingInput {
-  draft: CustomMessageEntryDraft;
+interface DeliveryOptions {
   wake: boolean;
-  endedJobIds?: string[];
+  select?: (ids: ReadonlySet<string>) => SessionInput;
+}
+interface Receipt extends DeliveryOptions {
+  input: SessionInput;
+  attempts: number;
 }
 interface Binding {
+  id: string;
   pi: ExtensionAPI;
-  mode: SessionMode;
+  mode: ExtensionContext["mode"];
   ctx?: ExtensionContext;
-  outbox: PendingInput[];
+  sdk?: ReturnType<typeof getDeliverySession>;
+  unsubscribe?: () => void;
+  outbox: Receipt[];
   recheck?: () => void;
-  wakePending?: boolean;
+  pendingInput?: () => boolean;
+  wakePending?: Receipt;
+  idleWait?: boolean;
+  closing?: boolean;
+  aborted?: boolean;
+  phase?: "running" | "settling";
 }
 
 const sessions = new Map<string, Binding>();
-const inputSources = new Set<InputSource>();
-const holdVetos = new Set<HoldVeto>();
 const holders = new Set<Binding>();
 let signalStop: Promise<unknown> | undefined;
 let stopOnSignal: (() => Promise<unknown>) | undefined;
 
 function handleSignal(): void {
-  signalStop ??= stopOnSignal?.().catch((error: unknown) => {
+  if (signalStop) return;
+  for (const binding of sessions.values()) binding.closing = true;
+  signalStop = stopOnSignal?.().catch((error: unknown) => {
     console.error("Could not stop background jobs on shutdown:", error);
-  }).finally(() => { signalStop = undefined; });
+  }).finally(() => {
+    signalStop = undefined;
+    for (const binding of holders) binding.recheck?.();
+  });
 }
 
-export function attachSession(sessionId: string, pi: ExtensionAPI, mode: SessionMode): void {
-  detachSession(sessionId);
-  sessions.set(sessionId, { pi, mode, outbox: [] });
+export function attachSession(id: string, pi: ExtensionAPI, mode: ExtensionContext["mode"]): void {
+  detachSession(id);
+  sessions.set(id, { id, pi, mode, outbox: [] });
 }
 
-export function detachSession(sessionId: string): void {
-  const binding = sessions.get(sessionId);
-  sessions.delete(sessionId);
+export function detachSession(id: string): void {
+  const binding = sessions.get(id);
+  sessions.delete(id);
+  binding?.unsubscribe?.();
   binding?.recheck?.();
 }
 
-export function sendToSession(sessionId: string, input: SessionInput, { wake }: { wake: boolean; select?: (ids: ReadonlySet<string>) => SessionInput }): void {
-  const binding = sessions.get(sessionId);
+export function beginJobShutdown(id: string, pi: ExtensionAPI): (() => void) | undefined {
+  const binding = sessions.get(id);
+  if (binding?.pi !== pi) return;
+  binding.closing = true;
+  binding.recheck?.();
+  return () => {
+    if (sessions.get(id) !== binding) return;
+    try {
+      binding.wakePending = undefined;
+      void flush(binding, false);
+      if (binding.outbox.length) report(binding, "shutdown before commit");
+    } finally {
+      detachSession(id);
+    }
+  };
+}
+
+export function sendToSession(id: string, input: SessionInput, options: DeliveryOptions): void {
+  const binding = sessions.get(id);
   if (!binding) return;
-  const { customType, text, ...details } = input;
-  binding.outbox.push({
-    draft: { type: "custom_message", customType, content: text, display: true, details },
-    wake, endedJobIds: details.endedJobIds,
-  });
+  binding.outbox.push({ input, ...options, attempts: 0 });
   if (binding.recheck) binding.recheck();
-  else if (!binding.wakePending && (binding.ctx?.isIdle() ?? true)) flushIdle(sessionId, binding, !isFinite(binding));
+  else schedule(binding);
 }
 
-export function addInputSource(fn: InputSource): () => void {
-  inputSources.add(fn);
-  return () => { inputSources.delete(fn); };
+// Temporary signatures for the outgoing SteerQueue; the runner now owns all input commits.
+export function addInputSource(_fn: (id: string) => CustomMessageEntryDraft[]): () => void { return () => {}; }
+export function addHoldVeto(_fn: (id: string) => boolean): () => void { return () => {}; }
+
+export function setPendingInput(id: string, check: () => boolean): () => void {
+  const binding = sessions.get(id);
+  if (!binding) return () => {};
+  binding.pendingInput = check;
+  return () => { if (binding.pendingInput === check) binding.pendingInput = undefined; };
 }
 
-export function addHoldVeto(fn: HoldVeto): () => void {
-  holdVetos.add(fn);
-  return () => { holdVetos.delete(fn); };
+export function wakeSession(id: string): void {
+  sessions.get(id)?.recheck?.();
 }
 
-export function wakeSession(sessionId: string): void {
-  sessions.get(sessionId)?.recheck?.();
+function child(b: Binding): boolean {
+  return !!b.pendingInput || !!jobRegistry.currentSubagentJob(b.id) || (!!b.ctx && !isRootSession(b.ctx));
 }
 
-// Pi reports idle inside agent_settled even after queuing a triggerTurn for after the handlers.
-export function hasPendingJobWake(sessionId: string): boolean {
-  return sessions.get(sessionId)?.wakePending === true;
+function finite(b: Binding): boolean {
+  return b.mode === "print" || b.mode === "json";
 }
 
-function isFinite(binding: Binding): boolean {
-  return binding.mode === "print" || binding.mode === "json";
+function active(b: Binding): boolean {
+  return !b.closing && !b.aborted && jobRegistry.currentSubagentJob(b.id)?.state !== "stopping";
 }
 
-function canResume(sessionId: string): boolean {
-  return jobTable.currentSubagentJob(sessionId)?.state !== "stopping"
-    && ![...holdVetos].some((veto) => veto(sessionId));
+export function hasPendingJobWake(id: string): boolean {
+  const b = sessions.get(id);
+  return !!b && active(b) && (!!b.wakePending || b.outbox.some(item => item.wake));
 }
 
-function drain(sessionId: string, binding: Binding, resume: boolean): PendingInput[] {
-  const pending = binding.outbox.splice(0);
-  if (binding.ctx && pending.some(({ endedJobIds }) => endedJobIds?.length)) {
-    // Use the whole branch, not just the portion visible after compaction.
-    const { starts } = readBranchJobRecords(binding.ctx.sessionManager.getBranch());
-    // A combined receipt is one record: never write it to a branch missing one of its starts.
-    for (let i = pending.length - 1; i >= 0; i--) {
-      if (pending[i]!.endedJobIds?.some((id) => !starts.has(id))) pending.splice(i, 1);
+export function pendingJobIds(id: string): Set<string> {
+  return new Set(sessions.get(id)?.outbox.flatMap(item => item.input.endedJobIds));
+}
+
+function report(b: Binding, error: unknown): void {
+  const message = `Could not deliver background job results: ${error}`;
+  if (b.ctx?.hasUI) b.ctx.ui.notify(message, "error");
+  else console.error(message);
+}
+
+// Read the whole branch only at safe boundaries: while a tool runs its start may not exist yet.
+// Keep offered drafts until Pi actually commits them. Another extension may replace any subset.
+function reconcile(b: Binding): void {
+  if (!b.ctx || !b.outbox.length) return;
+  const { starts, ended } = readBranchJobRecords(b.ctx.sessionManager.getBranch());
+  b.outbox = b.outbox.filter(item => {
+    const ids = item.input.endedJobIds;
+    if (!ids.length) return true;
+    const keep = new Set(ids.filter(id => starts.has(id) && !ended.has(id)));
+    if (!keep.size) return false;
+    if (keep.size !== ids.length) {
+      if (!item.select) return false;
+      item.input = item.select(keep);
     }
-  }
-  if (resume) {
-    for (const input of inputSources) {
-      for (const draft of input(sessionId)) pending.push({ draft, wake: true });
-    }
-  }
-  return pending;
-}
-
-function flushIdle(sessionId: string, binding: Binding, allowWake: boolean): void {
-  const resume = canResume(sessionId);
-  const pending = drain(sessionId, binding, resume);
-  const wake = allowWake && resume && pending.some((input) => input.wake);
-  // Persist earlier inputs before starting one run with the final message.
-  if (wake && binding.ctx) binding.wakePending = true;
-  pending.forEach(({ draft: { type: _type, ...message } }, index) => {
-    binding.pi.sendMessage(message, { triggerTurn: wake && index === pending.length - 1 });
+    for (const id of keep) ended.add(id);
+    return true;
   });
 }
 
-function boundaryResult(event: TurnEndEvent | AgentBeforeSettleEvent, pending: PendingInput[], resume: boolean) {
-  if (pending.length === 0) return undefined;
-  return { entries: [...event.entries, ...pending.map(({ draft }) => draft)], continue: event.continue || resume };
+function batch(b: Binding): Receipt[] {
+  reconcile(b);
+  b.outbox = b.outbox.filter(item => {
+    if (item === b.wakePending || item.attempts < 2) return true;
+    report(b, `no committed record for ${item.input.endedJobIds.join(", ")}`);
+    return false;
+  });
+  return b.outbox.filter(item => item !== b.wakePending);
 }
 
-async function beforeSettle(sessionId: string, binding: Binding, event: AgentBeforeSettleEvent) {
-  const pending: PendingInput[] = [];
+function offer(b: Binding, items: Receipt[]): void {
+  for (const item of items) item.attempts++;
+  // Test-only sessions without a manager and untracked inputs have no job record to confirm.
+  b.outbox = b.outbox.filter(item => !item.attempts || (b.ctx && item.input.endedJobIds.length));
+}
+
+function message({ input: { customType, text, ...details } }: Receipt) {
+  return { customType, content: text, display: true, details };
+}
+
+function send(b: Binding, item: Receipt, triggerTurn: boolean): Promise<void> {
+  if (!b.sdk) {
+    b.pi.sendMessage(message(item), { triggerTurn });
+    return Promise.resolve();
+  }
+  const sent = b.sdk.sendCustomMessage(message(item), { triggerTurn });
+  // Background sends have no caller to catch failures. The child runner also awaits the original Run.
+  void sent.catch((error: unknown) => {
+    if (sessions.get(b.id) !== b) return;
+    if (b.wakePending === item) b.wakePending = undefined;
+    if (!b.sdk?.isStreaming) reconcile(b);
+    // Retry a rejected quiet append once while still idle. Pi flushes startup messages
+    // outside its Run's try/finally, so deferring a known bad write there can wedge abort().
+    if (!triggerTurn && !item.wake && item.attempts === 1 && b.ctx?.isIdle() && b.outbox.includes(item)) {
+      item.attempts++;
+      void send(b, item, false);
+      reconcile(b);
+      return;
+    }
+    if (item.attempts >= 2) b.outbox = b.outbox.filter(other => other !== item);
+    report(b, error);
+  });
+  return sent;
+}
+
+// Start synchronously: quiet appends precede the one triggering message. Never await a Run
+// inside Pi's own boundary handlers (agent_settled defers that Run until all handlers return).
+function flush(b: Binding, allowWake: boolean): Promise<void> | undefined {
+  const items = batch(b);
+  offer(b, items);
+  const wake = allowWake && active(b) && items.some(item => item.wake);
+  if (wake && b.ctx) b.wakePending = items.at(-1);
+  let run: Promise<void> | undefined;
+  for (const item of items) {
+    const trigger = wake && item === items.at(-1);
+    const sent = send(b, item, trigger);
+    if (trigger) run = sent;
+  }
+  if (sessions.get(b.id) === b && !b.sdk?.isStreaming) reconcile(b);
+  return run;
+}
+
+function schedule(b: Binding): void {
+  // SDK idle becomes true before agent_settled handlers know whether the Run was aborted.
+  if (!b.outbox.length || b.wakePending || b.phase === "running" || b.sdk?.isStreaming) return;
+  if (b.ctx && !b.ctx.isIdle()) {
+    if (!b.sdk?.isCompacting || b.idleWait) return;
+    b.idleWait = true;
+    void b.sdk.waitForIdle().then(() => {
+      if (sessions.get(b.id) !== b) return;
+      b.idleWait = false;
+      schedule(b);
+    });
+    return;
+  }
+  if (b.ctx && child(b)) {
+    reconcile(b);
+    if (hasPendingJobWake(b.id)) return;
+  }
+  void flush(b, !finite(b) || b.phase === "settling");
+}
+
+/** The child runner, not a settlement callback, decides between steer and a new receipt Run. */
+export async function continueWithJobResults(id: string): Promise<boolean> {
+  const b = sessions.get(id);
+  if (!b?.ctx?.isIdle() || b.wakePending || b.pendingInput?.() || !hasPendingJobWake(id)) return false;
+  const run = flush(b, true);
+  if (!run) return false;
+  await run;
+  return true;
+}
+
+function boundaryResult(b: Binding, event: TurnEndEvent | AgentBeforeSettleEvent, pending: Receipt[], resume: boolean) {
+  if (!pending.length) return;
+  offer(b, pending);
+  const drafts = pending.map((item): CustomMessageEntryDraft => ({ type: "custom_message", ...message(item) }));
+  return { entries: [...event.entries, ...drafts], continue: event.continue || (resume && pending.some(item => item.wake)) };
+}
+
+async function beforeSettle(b: Binding, event: AgentBeforeSettleEvent) {
+  let pending = batch(b);
+  let off: (() => void) | undefined;
   try {
     for (;;) {
-      if (sessions.get(sessionId) !== binding) return boundaryResult(event, pending, false);
-      const resume = canResume(sessionId) && event.outcome !== "aborted";
-      pending.push(...drain(sessionId, binding, resume));
-      const shouldContinue = resume && pending.some((input) => input.wake);
-      if (event.continue || shouldContinue || !resume || !isFinite(binding) || jobTable.owned(sessionId).length === 0) {
-        return boundaryResult(event, pending, shouldContinue);
+      const resume = active(b) && event.outcome === "completed" && !b.pendingInput?.() && !b.ctx?.hasPendingMessages();
+      const nested = child(b);
+      if (!resume || event.continue || pending.some(item => item.wake) || (!finite(b) && !nested) || !hasUnfinishedJobs(b.id)) {
+        return boundaryResult(b, event, pending, resume);
       }
-
-      const changed = new Promise<void>((resolve) => { binding.recheck = resolve; });
-      if (!holders.has(binding)) {
-        holders.add(binding);
-        if (holders.size === 1) {
-          process.on("SIGTERM", handleSignal);
-          process.on("SIGHUP", handleSignal);
+      const changed = new Promise<void>((resolve) => { b.recheck = resolve; });
+      if (!off) {
+        if (!nested) {
+          holders.add(b);
+          if (holders.size === 1) {
+            process.on("SIGTERM", handleSignal);
+            process.on("SIGHUP", handleSignal);
+          }
         }
-        jobTable.setWaiting(sessionId, true);
+        off = jobRegistry.onChange(() => { if (!hasUnfinishedJobs(b.id)) b.recheck?.(); });
+        jobRegistry.setWaiting(b.id, true);
       }
       await changed;
+      if (sessions.get(b.id) !== b) return boundaryResult(b, event, pending, false);
+      pending = batch(b);
     }
   } finally {
-    binding.recheck = undefined;
-    if (holders.delete(binding)) {
-      if (holders.size === 0) {
-        process.off("SIGTERM", handleSignal);
-        process.off("SIGHUP", handleSignal);
-      }
-      jobTable.setWaiting(sessionId, false);
+    b.recheck = undefined;
+    off?.();
+    if (holders.delete(b) && !holders.size) {
+      process.off("SIGTERM", handleSignal);
+      process.off("SIGHUP", handleSignal);
     }
+    if (off && !sessions.get(b.id)?.recheck) jobRegistry.setWaiting(b.id, false);
   }
 }
 
-/** Wire the host boundaries once per extension instance. */
 export function registerJobDelivery(pi: ExtensionAPI, stop: () => Promise<unknown>): void {
   stopOnSignal = stop;
+  function current(ctx: ExtensionContext) {
+    const b = sessions.get(ctx.sessionManager.getSessionId());
+    return b?.pi === pi ? b : undefined;
+  }
   pi.on("session_start", (_event, ctx) => {
     const id = ctx.sessionManager.getSessionId();
     attachSession(id, pi, ctx.mode);
-    sessions.get(id)!.ctx = ctx;
-  });
-  pi.on("session_shutdown", (_event, ctx) => {
-    const id = ctx.sessionManager.getSessionId();
-    if (sessions.get(id)?.pi === pi) detachSession(id);
+    const b = sessions.get(id)!;
+    b.ctx = ctx;
+    b.sdk = getDeliverySession(ctx);
+    b.unsubscribe = b.sdk?.subscribe(event => {
+      if (sessions.get(id) !== b) return;
+      if (event.type === "queue_update") b.recheck?.();
+      if (event.type === "agent_start") b.phase = "running";
+      if (event.type === "agent_settled") b.phase = undefined;
+      if (event.type === "entry_appended" && b.outbox.length && event.entry.type === "custom_message") {
+        const { ended } = readBranchJobRecords([event.entry]);
+        b.outbox = b.outbox.filter(({ input }) => !input.endedJobIds.length || input.endedJobIds.some(id => !ended.has(id)));
+      }
+    });
   });
   pi.on("before_agent_start", (_event, ctx) => {
-    const binding = sessions.get(ctx.sessionManager.getSessionId());
-    if (binding?.pi === pi) binding.wakePending = false;
+    const b = current(ctx);
+    if (!b) return;
+    b.aborted = false;
+    // Pi queues these before the starting message. The trigger itself is already in flight.
+    void flush(b, false);
+    b.wakePending = undefined;
   });
   pi.on("turn_end", (event, ctx) => {
-    const id = ctx.sessionManager.getSessionId();
-    const binding = sessions.get(id);
-    if (binding?.pi !== pi) return;
-    const resume = canResume(id) && event.outcome !== "aborted";
-    const pending = drain(id, binding, resume);
-    return boundaryResult(event, pending, resume && pending.some(({ wake }) => wake));
+    const b = current(ctx);
+    if (!b) return;
+    return boundaryResult(b, event, batch(b), active(b) && event.outcome === "completed" && !b.pendingInput?.());
   });
   pi.on("agent_before_settle", (event, ctx) => {
-    const id = ctx.sessionManager.getSessionId();
-    const binding = sessions.get(id);
-    if (binding?.pi === pi) return beforeSettle(id, binding, event);
+    const b = current(ctx);
+    if (b) return beforeSettle(b, event);
   });
   pi.on("agent_settled", (event, ctx) => {
-    const id = ctx.sessionManager.getSessionId();
-    const binding = sessions.get(id);
-    // Pi defers triggerTurn until after settlement handlers and awaits that run. This is safe
-    // even in print/json, unlike starting a run asynchronously once a finite session is idle.
-    if (binding?.pi === pi && !binding.wakePending) flushIdle(id, binding, !event.aborted);
+    const b = current(ctx);
+    if (!b) return;
+    b.aborted = event.aborted;
+    b.phase = "settling";
+    schedule(b);
   });
 }

@@ -1,13 +1,17 @@
 import { describe, expect, it } from "vitest";
 import { Type } from "typebox";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { addHoldVeto, addInputSource, detachSession, hasPendingJobWake, sendToSession, wakeSession } from "../src/jobs/delivery.js";
+import { setPendingInput, continueWithJobResults, detachSession, hasPendingJobWake, sendToSession, wakeSession } from "../src/jobs/delivery.js";
 import { finishJob, startJob, stopJobs, type JobControl } from "../src/jobs/control.js";
 import { newJobId } from "../src/jobs/ids.js";
 import { registerJobSupport } from "../src/jobs/index.js";
 import { JOB_RESULT_MESSAGE } from "../src/jobs/records.js";
-import { jobTable, type ShellJob, type StopReason } from "../src/jobs/registry.js";
+import { jobRegistry, type ShellJob, type StopReason } from "../src/jobs/registry.js";
+import { observePiSessions } from "../src/pi-session.js";
+import { DEPTH_ENTRY } from "../src/subagent/depth.js";
 import { cleanups, customEntries, draft, gate, lastMessages, setup, type Harness, type Step } from "./support/offline-session.js";
+
+observePiSessions();
 
 function registerDeliveryProbe(pi: ExtensionAPI): void {
   registerJobSupport(pi);
@@ -15,7 +19,7 @@ function registerDeliveryProbe(pi: ExtensionAPI): void {
     const id = ctx.sessionManager.getSessionId();
     cleanups.unshift(() => {
       detachSession(id);
-      jobTable.removeForRoot(id);
+      jobRegistry.removeForRoot(id);
     });
   });
 }
@@ -32,7 +36,7 @@ function jobTool(
   let job: ShellJob | undefined;
   const stopReasons: StopReason[] = [];
   pi.registerTool({
-    name: "start_test_job", label: "Start job", description: "Records a test job.", parameters: Type.Object({}),
+    name: "shell", label: "Start job", description: "Records a test job.", parameters: Type.Object({}),
     async execute(_toolCallId, _params, _signal, _onUpdate, ctx) {
       const id = newJobId();
       const sessionId = ctx.sessionManager.getSessionId();
@@ -48,7 +52,7 @@ function jobTool(
   return { get job() { return job!; }, stopReasons };
 }
 
-const jobSteps: Step[] = [{ toolCall: "start_test_job" }, { text: "First answer" }, { text: "Handled receipt" }];
+const jobSteps: Step[] = [{ toolCall: "shell" }, { text: "First answer" }, { text: "Handled receipt" }];
 
 function sessionId(h: Harness): string {
   return h.session.sessionManager.getSessionId();
@@ -119,26 +123,20 @@ describe("background job delivery with a real Pi session", () => {
     expect(customEntries(h.session, JOB_RESULT_MESSAGE)).toHaveLength(2);
   });
 
-  it("holds print settlement until a natural receipt and co-delivers input drafts", async () => {
-    // Intent: waiting is visible, and a wake drains both receipt and input-source drafts into the same run.
+  it("holds print settlement until a natural receipt", async () => {
+    // Intent: waiting is visible and a wake continues the same run.
     let tool!: ReturnType<typeof jobTool>;
-    let source: ReturnType<typeof draft>[] = [];
     const h = await setup(jobSteps, (pi) => { registerDeliveryProbe(pi); tool = jobTool(pi); });
     const id = sessionId(h);
-    cleanups.push(addInputSource((owner) => owner === id ? source.splice(0) : []));
     const run = h.session.prompt("go");
-    await expect.poll(() => jobTable.isWaiting(id)).toBe(true);
+    await expect.poll(() => jobRegistry.isWaiting(id)).toBe(true);
     expect(h.session.isIdle).toBe(false);
     expect(h.requests).toHaveLength(2);
-    source.push(draft("probe-source", "HOLD INPUT SOURCE"));
     expect(finishJob(tool.job.id, "completed", "HOLD RECEIPT")).toBe(true);
     await run;
     expect(h.requests).toHaveLength(3);
-    expect(lastMessages(h.requests[2]!, 2).map(({ text }) => text)).toEqual([
-      expect.stringContaining("HOLD RECEIPT"), expect.stringContaining("HOLD INPUT SOURCE"),
-    ]);
-    expect(customEntries(h.session, "probe-source")).toHaveLength(1);
-    expect(jobTable.isWaiting(id)).toBe(false);
+    expect(lastMessages(h.requests[2]!, 1)[0]?.text).toContain("HOLD RECEIPT");
+    expect(jobRegistry.isWaiting(id)).toBe(false);
   });
 
   it("persists an already drained quiet receipt when the holding session detaches", async () => {
@@ -153,19 +151,19 @@ describe("background job delivery with a real Pi session", () => {
     const id = sessionId(h);
     const run = h.session.prompt("go");
     // The hold flag is set only after the first drain; the receipt is not committed yet.
-    await expect.poll(() => jobTable.isWaiting(id)).toBe(true);
+    await expect.poll(() => jobRegistry.isWaiting(id)).toBe(true);
     expect(customEntries(h.session, JOB_RESULT_MESSAGE)).toHaveLength(0);
     detachSession(id);
     await run;
     expect(h.requests).toHaveLength(2);
-    expect(jobTable.isWaiting(id)).toBe(false);
+    expect(jobRegistry.isWaiting(id)).toBe(false);
     expect(customEntries(h.session, JOB_RESULT_MESSAGE)).toEqual([
       expect.objectContaining({ content: "QUIET HELD RECEIPT" }),
     ]);
   });
 
   it("releases the owner's hold when its last stop handler rejects", async () => {
-    // Intent: a rejected stop still ends the job and rechecks the hold without a receipt to wake it.
+    // Intent: a rejected stop still ends the job and rechecks the hold with a quiet failure receipt.
     const failure = new Error("stop failed");
     let tool!: ReturnType<typeof jobTool>;
     const h = await setup(jobSteps, (pi) => {
@@ -174,13 +172,13 @@ describe("background job delivery with a real Pi session", () => {
     });
     const id = sessionId(h);
     const run = h.session.prompt("go");
-    await expect.poll(() => jobTable.isWaiting(id)).toBe(true);
-    await expect(stopJobs([tool.job.id], "user", "jobs_panel")).rejects.toBe(failure);
-    expect(tool.job).toMatchObject({ state: "ended", outcome: "cancelled" });
-    await expect.poll(() => jobTable.isWaiting(id)).toBe(false);
+    await expect.poll(() => jobRegistry.isWaiting(id)).toBe(true);
+    await expect(stopJobs([tool.job.id], "user", "jobs_panel")).rejects.toThrow("stop failed");
+    expect(tool.job).toMatchObject({ state: "ended", outcome: "failed" });
+    await expect.poll(() => jobRegistry.isWaiting(id)).toBe(false);
     await run;
     expect(h.requests).toHaveLength(2);
-    expect(customEntries(h.session, JOB_RESULT_MESSAGE)).toHaveLength(0);
+    expect(customEntries(h.session, JOB_RESULT_MESSAGE)).toMatchObject([{ content: expect.stringContaining("stop failed") }]);
   });
 
   it("re-evaluates a waiting session on wakeSession and releases without a request when vetoed", async () => {
@@ -188,13 +186,16 @@ describe("background job delivery with a real Pi session", () => {
     const h = await setup(jobSteps, (pi) => { registerDeliveryProbe(pi); jobTool(pi); });
     const id = sessionId(h);
     let veto = false;
-    cleanups.push(addHoldVeto((session) => session === id && veto));
+    cleanups.push(setPendingInput(id, () => veto));
     const run = h.session.prompt("go");
-    await expect.poll(() => jobTable.isWaiting(id)).toBe(true);
+    await expect.poll(() => jobRegistry.isWaiting(id)).toBe(true);
     veto = true;
+    receipt(id, "WITH INPUT");
     wakeSession(id);
     await run;
-    expect(jobTable.isWaiting(id)).toBe(false);
+    expect(customEntries(h.session, JOB_RESULT_MESSAGE)).toMatchObject([{ content: "WITH INPUT" }]);
+    expect(await continueWithJobResults(id)).toBe(false);
+    expect(jobRegistry.isWaiting(id)).toBe(false);
     expect(h.requests).toHaveLength(2);
   });
 
@@ -212,13 +213,55 @@ describe("background job delivery with a real Pi session", () => {
       ]);
       return "agent stopped";
     } });
-    cleanups.unshift(async () => { if (jobTable.get(parent)?.state === "running") finishJob(parent, "failed", "cleanup"); });
+    cleanups.unshift(async () => { if (jobRegistry.get(parent)?.state === "running") finishJob(parent, "failed", "cleanup"); });
     const run = h.session.prompt("go");
-    await expect.poll(() => jobTable.isWaiting(id)).toBe(true);
+    await expect.poll(() => jobRegistry.isWaiting(id)).toBe(true);
     await stopJobs([parent], "user", "jobs_panel");
     await run;
     expect(h.requests).toHaveLength(2);
-    expect(jobTable.isWaiting(id)).toBe(false);
+    expect(jobRegistry.isWaiting(id)).toBe(false);
+  });
+
+  it("releases a print hold for Pi queued input", async () => {
+    // Intent: native follow-ups must not wait for the last job before reaching the model.
+    let tool!: ReturnType<typeof jobTool>;
+    const h = await setup(jobSteps, pi => { registerDeliveryProbe(pi); tool = jobTool(pi); }, "print");
+    const run = h.session.prompt("start");
+    await expect.poll(() => jobRegistry.isWaiting(sessionId(h))).toBe(true);
+    await h.session.followUp("native follow-up");
+    await expect.poll(() => h.requests.length).toBe(3);
+    expect(JSON.stringify(h.requests[2].messages.at(-1))).toContain("native follow-up");
+    await stopJobs([tool.job.id], "model");
+    await run;
+  });
+
+  it("holds a child without installing root signal listeners", async () => {
+    // Intent: the child can use a finite transport under a TUI root without owning process shutdown.
+    const listeners = process.listenerCount("SIGTERM");
+    let tool!: ReturnType<typeof jobTool>;
+    const h = await setup(jobSteps, pi => { registerDeliveryProbe(pi); tool = jobTool(pi); }, "print");
+    h.session.sessionManager.appendCustomEntry(DEPTH_ENTRY, { depth: 2 });
+    const run = h.session.prompt("start");
+    await expect.poll(() => jobRegistry.isWaiting(sessionId(h))).toBe(true);
+    expect(process.listenerCount("SIGTERM")).toBe(listeners);
+    finishJob(tool.job.id, "completed", "CHILD RECEIPT");
+    await run;
+    expect(h.requests).toHaveLength(3);
+  });
+
+  it("does not wake from earlier or later handlers on aborted settlement", async () => {
+    // Intent: Pi exposes idle before invoking the first settlement handler, even on abort.
+    const h = await setup([{ block: true }, { text: "unexpected" }], pi => {
+      pi.on("agent_settled", (event, ctx) => { if (event.aborted) receipt(ctx.sessionManager.getSessionId(), "EARLY"); });
+      registerDeliveryProbe(pi);
+      pi.on("agent_settled", (event, ctx) => { if (event.aborted) receipt(ctx.sessionManager.getSessionId(), "LATE"); });
+    }, "tui");
+    const run = h.session.prompt("start");
+    await expect.poll(() => h.requests.length).toBe(1);
+    await h.session.abort();
+    await run;
+    expect(customEntries(h.session, JOB_RESULT_MESSAGE)).toHaveLength(2);
+    expect(h.requests).toHaveLength(1);
   });
 
   for (const signal of ["SIGTERM", "SIGHUP"] as const) {
@@ -233,9 +276,9 @@ describe("background job delivery with a real Pi session", () => {
       startJob({ id: outsider, kind: "shell", state: "running", ownerSessionId: "other session", rootSessionId: outsider,
         startedAt: 0, summary: "other job", command: "test", workdir: "", pid: 1, outputPath: "", deadlineAt: 0 },
       { stop: async (reason) => { outsiderReasons.push(reason); return "STOPPED OUTSIDER"; } });
-      cleanups.push(async () => { await stopJobs([outsider], "model"); jobTable.removeForRoot(outsider); });
+      cleanups.push(async () => { await stopJobs([outsider], "model"); jobRegistry.removeForRoot(outsider); });
       const run = h.session.prompt("go");
-      await expect.poll(() => jobTable.isWaiting(sessionId(h))).toBe(true);
+      await expect.poll(() => jobRegistry.isWaiting(sessionId(h))).toBe(true);
       expect(process.listenerCount("SIGTERM")).toBe(modes.SIGTERM + 1);
       expect(process.listenerCount("SIGHUP")).toBe(modes.SIGHUP + 1);
       expect(process.listenerCount("SIGINT")).toBe(modes.SIGINT);
@@ -256,12 +299,15 @@ describe("background job delivery with a real Pi session", () => {
     let before = 0;
     let id = "";
     const wakePendingAtSettle: boolean[] = [];
-    const source = [draft("probe-source", "TURN INPUT SOURCE")];
-    cleanups.push(addInputSource((owner) => owner === id ? source.splice(0) : []));
+    let first = true;
     const h = await setup([{ text: "first" }, { text: "turn input processed" }, { text: "before processed" }, { text: "settled processed" }], (pi) => {
       pi.on("session_start", (_event, ctx) => { id = ctx.sessionManager.getSessionId(); });
-      pi.on("turn_end", (event) => event.turnIndex === 0 && source.length
-        ? { entries: [...event.entries, draft("probe-earlier", "EARLIER TURN ENTRY")], continue: true } : undefined);
+      pi.on("turn_end", (event) => {
+        if (!first) return;
+        first = false;
+        receipt(id, "TURN INPUT SOURCE", false);
+        return { entries: [...event.entries, draft("probe-earlier", "EARLIER TURN ENTRY")], continue: true };
+      });
       pi.on("agent_before_settle", (_event, ctx) => { if (++before === 1) receipt(ctx.sessionManager.getSessionId(), "BEFORE SETTLE"); });
       // Queue after the core's before-settle check, but before Pi changes to idle.
       registerDeliveryProbe(pi);
@@ -276,6 +322,6 @@ describe("background job delivery with a real Pi session", () => {
     expect(lastMessages(h.requests[2]!, 1)[0]?.text).toContain("BEFORE SETTLE");
     expect(lastMessages(h.requests[3]!, 1)[0]?.text).toContain("AT SETTLED");
     expect(wakePendingAtSettle).toEqual([true, false]);
-    expect(customEntries(h.session, JOB_RESULT_MESSAGE)).toHaveLength(2);
+    expect(customEntries(h.session, JOB_RESULT_MESSAGE)).toHaveLength(3);
   });
 });

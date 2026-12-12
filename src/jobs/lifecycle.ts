@@ -1,8 +1,9 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { isRootSession, readRootSessionId } from "../subagent/depth.js";
 import { stopJobs, stopOwnedJobs } from "./control.js";
+import { beginJobShutdown } from "./delivery.js";
 import { readBranchJobRecords } from "./records.js";
-import { jobTable, type Job } from "./registry.js";
+import { jobRegistry, type Job } from "./registry.js";
 
 export function runningDuration(startedAt: number, now: number): string {
   const seconds = Math.max(0, Math.floor((now - startedAt) / 1000));
@@ -12,7 +13,7 @@ export function runningDuration(startedAt: number, now: number): string {
 }
 
 function leavingJobs(ctx: ExtensionContext, targetId?: string): Job[] {
-  const jobs = jobTable.owned(ctx.sessionManager.getSessionId());
+  const jobs = jobRegistry.owned(ctx.sessionManager.getSessionId());
   if (!jobs.length) return jobs;
   const { starts } = readBranchJobRecords(ctx.sessionManager.getBranch(targetId));
   return jobs.filter(({ id }) => !starts.has(id));
@@ -31,27 +32,42 @@ async function confirmStop(ctx: ExtensionContext, jobs: Job[]): Promise<{ cancel
   if (!confirmed) return { cancel: true };
 }
 
-export function registerJobShutdown(pi: ExtensionAPI): void {
-  pi.on("session_shutdown", async (event, ctx) => {
-    const cause = event.reason === "new" || event.reason === "resume" ? "switch" : event.reason;
-    try {
-      await stopOwnedJobs(ctx.sessionManager.getSessionId(), "session_closed", cause);
-    } finally {
-      if (isRootSession(ctx)) jobTable.removeForRoot(readRootSessionId(ctx));
-    }
-  });
+function warn(ctx: ExtensionContext, error: unknown): void {
+  const message = `Could not confirm background job cleanup: ${error}`;
+  if (ctx.hasUI) ctx.ui.notify(message, "error");
+  else console.error(message);
 }
 
 export function registerJobLifecycle(pi: ExtensionAPI): void {
+  pi.on("session_shutdown", async (event, ctx) => {
+    const id = ctx.sessionManager.getSessionId();
+    const finish = beginJobShutdown(id, pi);
+    if (!finish) return;
+    const root = isRootSession(ctx) ? readRootSessionId(ctx) : undefined;
+    const cause = event.reason === "new" || event.reason === "resume" ? "switch" : event.reason;
+    try {
+      if (cause === "quit" && !root) await stopOwnedJobs(id, "owner_stopped");
+      else await stopOwnedJobs(id, "session_closed", cause);
+    } catch (error) {
+      warn(ctx, error);
+    } finally {
+      finish();
+      if (root) jobRegistry.removeForRoot(root);
+    }
+  });
   pi.on("agent_settled", async (event, ctx) => {
     if (!event.aborted || !isRootSession(ctx)) return;
-    const stopped = await stopOwnedJobs(ctx.sessionManager.getSessionId(), "user", "turn_aborted");
-    if (ctx.hasUI && stopped.length) ctx.ui.notify(`Stopped ${stopped.length} background jobs.`);
+    try {
+      const stopped = await stopOwnedJobs(ctx.sessionManager.getSessionId(), "user", "turn_aborted");
+      if (ctx.hasUI && stopped.length) ctx.ui.notify(`Stopped ${stopped.length} background jobs.`);
+    } catch (error) {
+      warn(ctx, error);
+    }
   });
-  pi.on("session_before_switch", (_event, ctx) => confirmStop(ctx, jobTable.owned(ctx.sessionManager.getSessionId())));
-  pi.on("session_before_fork", (_event, ctx) => confirmStop(ctx, jobTable.owned(ctx.sessionManager.getSessionId())));
+  pi.on("session_before_switch", (_event, ctx) => confirmStop(ctx, jobRegistry.owned(ctx.sessionManager.getSessionId())));
+  pi.on("session_before_fork", (_event, ctx) => confirmStop(ctx, jobRegistry.owned(ctx.sessionManager.getSessionId())));
   pi.on("session_before_tree", (event, ctx) => confirmStop(ctx, leavingJobs(ctx, event.preparation.targetId)));
   pi.on("session_tree", async (_event, ctx) => {
-    await stopJobs(leavingJobs(ctx).map(({ id }) => id), "branch_left");
+    await stopJobs(leavingJobs(ctx).map(({ id }) => id), "branch_left").catch(error => warn(ctx, error));
   });
 }

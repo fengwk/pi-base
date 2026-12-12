@@ -1,21 +1,25 @@
 import { describe, expect, it } from "vitest";
 import { Type } from "typebox";
-import { SessionManager, type ExtensionAPI, type ExtensionContext, type ExtensionUIContext } from "@earendil-works/pi-coding-agent";
+import { join } from "node:path";
+import { AgentSessionRuntime, createAgentSessionFromServices, createAgentSessionServices, SessionManager, type ExtensionAPI, type ExtensionContext, type ExtensionUIContext } from "@earendil-works/pi-coding-agent";
 import { stopJobs, startJob } from "../src/jobs/control.js";
 import { sendToSession } from "../src/jobs/delivery.js";
 import { newJobId } from "../src/jobs/ids.js";
 import { registerJobSupport } from "../src/jobs/index.js";
 import { JOB_RESULT_MESSAGE, readEndedJobIds, readJobStart } from "../src/jobs/records.js";
-import { jobTable, type ShellJob, type StopReason } from "../src/jobs/registry.js";
-import { cleanups, customEntries, setup, type Harness } from "./support/offline-session.js";
+import { jobRegistry, type ShellJob, type StopReason } from "../src/jobs/registry.js";
+import { observePiSessions } from "../src/pi-session.js";
+import { cleanups, customEntries, gate, setup, type Harness } from "./support/offline-session.js";
+
+observePiSessions();
 
 type Stop = { id: string; reason: StopReason };
 type ConfirmCall = { title: string; message: string };
 
-function registerLifecycleProbe(pi: ExtensionAPI, options: Pick<LifecycleProbeOptions, "stopCalls">): void {
+function registerLifecycleProbe(pi: ExtensionAPI, options: LifecycleProbeOptions): void {
   registerJobSupport(pi);
   pi.registerTool({
-    name: "start_test_job", label: "Start test job", description: "Starts a fake job for lifecycle tests.",
+    name: "shell", label: "Start test job", description: "Starts a fake job for lifecycle tests.",
     parameters: Type.Object({}),
     async execute(_toolCallId, _params, _signal, _onUpdate, ctx) {
       const id = newJobId();
@@ -29,6 +33,7 @@ function registerLifecycleProbe(pi: ExtensionAPI, options: Pick<LifecycleProbeOp
       startJob(job, {
         stop: async (reason) => {
           options.stopCalls.push({ id, reason });
+          await options.onStop?.();
           return `<shell_result command="${summary}" state="cancelled">fake stop</shell_result>`;
         },
       });
@@ -43,6 +48,7 @@ function registerLifecycleProbe(pi: ExtensionAPI, options: Pick<LifecycleProbeOp
 
 type LifecycleProbeOptions = {
   stopCalls: Stop[];
+  onStop?: () => Promise<void>;
   confirmCalls?: ConfirmCall[];
   confirmAnswer?: boolean;
   notifications?: string[];
@@ -84,7 +90,7 @@ describe("background job lifecycle on real Pi sessions", () => {
     const stopCalls: Stop[] = [];
     const notifications: string[] = [];
     const uiOptions = { stopCalls, notifications };
-    const h = await setup([{ toolCall: "start_test_job" }, { block: true }], (pi) => {
+    const h = await setup([{ toolCall: "shell" }, { block: true }], (pi) => {
       registerLifecycleProbe(pi, uiOptions);
       pi.on("agent_end", (_event, ctx) => {
         sendToSession(ctx.sessionManager.getSessionId(), {
@@ -113,13 +119,38 @@ describe("background job lifecycle on real Pi sessions", () => {
     ["quit", "quit"], ["reload", "reload"], ["new", "switch"], ["resume", "switch"], ["fork", "fork"],
   ] as const) {
     it(`stops before detaching on session_shutdown(${eventReason}) and persists the receipt in the outgoing transcript`, async () => {
-      // Intent: session shutdown maps Pi's reason to the core stop cause and writes the receipt before delivery detaches.
+      // Intent: real runtime replacements must await cleanup before invalidating the outgoing SDK binding.
       const stopCalls: Stop[] = [];
-      const h = await startOneJob([{ toolCall: "start_test_job" }, { text: "job started" }], { stopCalls });
-      const id = jobTable.owned(sessionId(h))[0]?.id;
-      expect(id).toMatch(/^jb_/);
-
-      await h.session.extensionRunner.emit({ type: "session_shutdown", reason: eventReason });
+      const entered = gate(), release = gate();
+      const h = await startOneJob([{ toolCall: "shell" }, { text: "job started" }], {
+        stopCalls, confirmAnswer: true, confirmCalls: [], onStop: async () => { entered.open(); await release.wait; },
+      }, "tui", true);
+      cleanups.unshift(release.open);
+      const id = jobRegistry.owned(sessionId(h))[0]!.id;
+      const { modelRuntime, resourceLoader, settingsManager, sessionManager } = h.session;
+      const cwd = sessionManager.getCwd(), agentDir = join(cwd, "..", "agent");
+      const runtime = new AgentSessionRuntime(h.session, {
+        cwd, agentDir, modelRuntime, resourceLoader, settingsManager, diagnostics: [],
+      }, async ({ sessionManager, sessionStartEvent }) => {
+        const services = await createAgentSessionServices({ cwd, agentDir, modelRuntime,
+          resourceLoaderOptions: { noExtensions: true, noSkills: true, noContextFiles: true, extensionFactories: [registerJobSupport] },
+        });
+        const result = await createAgentSessionFromServices({ services, sessionManager, sessionStartEvent, model: h.session.model });
+        return { ...result, services, diagnostics: services.diagnostics };
+      });
+      runtime.setRebindSession(session => session.bindExtensions({ mode: "tui" }));
+      if (eventReason !== "quit") cleanups.push(() => runtime.dispose());
+      const leaf = sessionManager.getLeafId()!;
+      const transition = eventReason === "new" ? runtime.newSession()
+        : eventReason === "resume" ? runtime.switchSession(SessionManager.open(sessionManager.getSessionFile()!, sessionManager.getSessionDir()).createBranchedSession(leaf)!)
+        : eventReason === "fork" ? runtime.fork(leaf, { position: "at" })
+        : eventReason === "reload" ? h.session.reload() : runtime.dispose();
+      await entered.wait;
+      expect(runtime.session).toBe(h.session);
+      expect(customEntries(h.session, JOB_RESULT_MESSAGE)).toHaveLength(0);
+      release.open();
+      await transition;
+      if (runtime.session !== h.session) expect(customEntries(runtime.session, JOB_RESULT_MESSAGE)).toHaveLength(0);
 
       expect(stopCalls).toEqual([{ id, reason: "session_closed" }]);
       expect(customEntries(h.session, JOB_RESULT_MESSAGE)).toEqual([
@@ -127,20 +158,31 @@ describe("background job lifecycle on real Pi sessions", () => {
           details: expect.objectContaining({ endedJobIds: [id], reason: "session_closed", cause }),
         }),
       ]);
-      expect(jobTable.get(id)).toBeUndefined();
+      expect(jobRegistry.get(id)).toBeUndefined();
     });
   }
+
+  it("reports cleanup failure on shutdown", async () => {
+    // Intent: failed stops warn the user and leave an accurate receipt in the outgoing session.
+    const notifications: string[] = [];
+    const h = await startOneJob([{ toolCall: "shell" }, { text: "started" }], {
+      stopCalls: [], notifications, onStop: async () => { throw Error("still running"); },
+    });
+    await h.session.extensionRunner.emit({ type: "session_shutdown", reason: "new" });
+    expect(notifications).toEqual([expect.stringContaining("still running")]);
+    expect(customEntries(h.session, JOB_RESULT_MESSAGE)).toMatchObject([{ details: { jobs: [{ outcome: "failed" }] } }]);
+  });
 
   it("keeps the stop receipt in the outgoing file, not Pi's persisted fork snapshot", async () => {
     // Intent: Pi's persisted fork copies the selected branch before shutdown, so the old session receives the stop receipt and the fork retains only the start.
     const stopCalls: Stop[] = [];
     const confirmCalls: ConfirmCall[] = [];
     const options = { stopCalls, confirmCalls, confirmAnswer: true };
-    const h = await startOneJob([{ toolCall: "start_test_job" }, { text: "job started" }], options, "tui", true);
+    const h = await startOneJob([{ toolCall: "shell" }, { text: "job started" }], options, "tui", true);
     const outgoingFile = h.session.sessionManager.getSessionFile();
     expect(outgoingFile).toBeDefined();
     const sessionDir = h.session.sessionManager.getSessionDir();
-    const id = jobTable.owned(sessionId(h))[0]!.id;
+    const id = jobRegistry.owned(sessionId(h))[0]!.id;
     const leafId = h.session.sessionManager.getLeafId()!;
 
     const beforeFork = await h.session.extensionRunner.emit({
@@ -173,8 +215,8 @@ describe("background job lifecycle on real Pi sessions", () => {
     const stopCalls: Stop[] = [];
     const confirmCalls: ConfirmCall[] = [];
     const h = await setup([
-      { toolCall: "start_test_job" }, { text: "first job started" },
-      { toolCall: "start_test_job" }, { text: "second job started" },
+      { toolCall: "shell" }, { text: "first job started" },
+      { toolCall: "shell" }, { text: "second job started" },
     ], (pi) => registerLifecycleProbe(pi, { stopCalls }), "tui", {
       uiContext: lifecycleUI({ stopCalls, confirmCalls, confirmAnswer: false }),
     });
@@ -194,7 +236,7 @@ describe("background job lifecycle on real Pi sessions", () => {
       expect(message).toMatch(/^2 background jobs will be stopped:\n- \$ npm run e2e \(running .+\)\n- \$ npm run e2e \(running .+\)\nContinue\?$/);
     }
     expect(stopCalls).toEqual([]);
-    expect(jobTable.owned(sessionId(h))).toHaveLength(2);
+    expect(jobRegistry.owned(sessionId(h))).toHaveLength(2);
   });
 
   it("does not request confirmation when the session has no UI", async () => {
@@ -215,7 +257,7 @@ describe("background job lifecycle on real Pi sessions", () => {
     }, { stop: async (reason) => { stopCalls.push({ id, reason }); return "fake stop"; } });
     cleanups.unshift(async () => {
       await stopJobs([id], "model");
-      jobTable.removeForRoot(ownerSessionId);
+      jobRegistry.removeForRoot(ownerSessionId);
     });
 
     const result = await h.session.extensionRunner.emit({
@@ -225,7 +267,7 @@ describe("background job lifecycle on real Pi sessions", () => {
     expect(hasUI).toBe(false);
     expect(confirmCalls).toEqual([]);
     expect(result).toBeUndefined();
-    expect(jobTable.owned(ownerSessionId)).toHaveLength(1);
+    expect(jobRegistry.owned(ownerSessionId)).toHaveLength(1);
   });
 
   it("checks the target tree branch before confirmation and stops only jobs whose start record leaves the branch", async () => {
@@ -234,13 +276,13 @@ describe("background job lifecycle on real Pi sessions", () => {
     const confirmCalls: ConfirmCall[] = [];
     const options = { stopCalls, confirmCalls, confirmAnswer: false };
     const h = await setup([
-      { toolCall: "start_test_job" }, { text: "first answer" },
-      { toolCall: "start_test_job" }, { text: "second answer" },
+      { toolCall: "shell" }, { text: "first answer" },
+      { toolCall: "shell" }, { text: "second answer" },
     ], (pi) => registerLifecycleProbe(pi, options), "tui", { uiContext: lifecycleUI(options) });
     await h.session.prompt("start first job");
-    const firstJobId = jobTable.owned(sessionId(h))[0]!.id;
+    const firstJobId = jobRegistry.owned(sessionId(h))[0]!.id;
     await h.session.prompt("start second job");
-    const [firstJob, secondJob] = jobTable.owned(sessionId(h));
+    const [firstJob, secondJob] = jobRegistry.owned(sessionId(h));
     const branch = h.session.sessionManager.getBranch();
     const firstAnswer = branch.find((entry) => entry.type === "message" && entry.message.role === "assistant"
       && entry.message.content.some((part) => part.type === "text" && part.text === "first answer"));
@@ -261,8 +303,9 @@ describe("background job lifecycle on real Pi sessions", () => {
     expect(confirmCalls).toHaveLength(2);
     expect(confirmCalls[0]!.message).toMatch(/^1 background jobs will be stopped:\n- \$ npm run e2e/);
     expect(stopCalls).toEqual([{ id: secondJob!.id, reason: "branch_left" }]);
-    expect(jobTable.get(firstJobId)?.state).toBe("running");
-    expect(jobTable.get(secondJob!.id)?.state).toBe("ended");
+    expect(jobRegistry.get(firstJobId)?.state).toBe("running");
+    expect(jobRegistry.get(secondJob!.id)).toBeUndefined();
+    expect(secondJob!.state).toBe("ended");
     expect(customEntries(h.session, JOB_RESULT_MESSAGE)).toHaveLength(0);
   });
 
@@ -270,7 +313,7 @@ describe("background job lifecycle on real Pi sessions", () => {
     // Intent: a /tree target on the current job-start branch needs no confirmation and leaves that owned job running.
     const stopCalls: Stop[] = [];
     const confirmCalls: ConfirmCall[] = [];
-    const h = await startOneJob([{ toolCall: "start_test_job" }, { text: "job started" }], {
+    const h = await startOneJob([{ toolCall: "shell" }, { text: "job started" }], {
       stopCalls, confirmCalls, confirmAnswer: true,
     });
     const leafId = h.session.sessionManager.getLeafId()!;
@@ -280,6 +323,6 @@ describe("background job lifecycle on real Pi sessions", () => {
     expect(result.cancelled).toBe(false);
     expect(confirmCalls).toEqual([]);
     expect(stopCalls).toEqual([]);
-    expect(jobTable.owned(sessionId(h))).toHaveLength(1);
+    expect(jobRegistry.owned(sessionId(h))).toHaveLength(1);
   });
 });
