@@ -1,4 +1,4 @@
-import { escapeXml } from "../xml.js";
+import { escapeJobText } from "../xml.js";
 import { sendToSession, wakeSession } from "./delivery.js";
 import { JOB_RESULT_MESSAGE, systemReminder, type JobResultSummary } from "./records.js";
 import { jobRegistry, type Job, type JobOutcome, type Reservation, type StopCause, type StopReason } from "./registry.js";
@@ -80,7 +80,10 @@ function publish(completed: Completion[], intent: EndIntent): void {
       const { id, kind, summary, ownerSessionId } = job;
       jobRegistry.markEnded(id, result.outcome);
       const parts = byOwner.get(ownerSessionId) ?? [];
-      parts.push({ summary: { id, kind, summary, outcome: result.outcome }, block });
+      parts.push({ summary: {
+        id, kind, summary, outcome: result.outcome, durationMs: Math.max(0, Date.now() - job.startedAt),
+        ...(job.kind === "subagent" ? { agentType: job.agentType } : {}),
+      }, block });
       byOwner.set(ownerSessionId, parts);
     }
     for (const [owner, parts] of byOwner) {
@@ -108,28 +111,38 @@ export function finishJob(id: string, outcome: NaturalOutcome, block: string): b
 interface Claim {
   job: Job;
   children: Promise<StopResult[]>;
+  openings?: Promise<void>[];
   resolve(result: JobEnd): void;
 }
 
 export interface StopResult extends JobEnd { won: boolean }
 
-function claim(job: Job, intent: EndIntent): Claim {
+function claim(job: Job, intent: EndIntent, tree: Claim[]): Claim {
   let resolve!: (result: JobEnd) => void;
   const done = new Promise<JobEnd>((accept) => { resolve = accept; });
   job.ending = { intent, done };
   jobRegistry.markStopping(job.id);
   const children = job.kind === "subagent"
-    ? stopGroup(jobRegistry.owned(job.sessionId), { kind: "cancel", by: "owner_stopped" })
+    ? stopGroup(jobRegistry.owned(job.sessionId), { kind: "cancel", by: "owner_stopped" }, tree)
     : Promise.resolve([]);
-  return { job, children, resolve };
+  const item = { job, children, resolve };
+  if (job.kind === "subagent") tree.push(item);
+  return item;
 }
 
-async function boundedAbort(job: Job, operation: Promise<string>): Promise<string> {
-  if (job.kind !== "subagent") return operation; // OS termination owns its own deadline.
+/** Only notify abort listeners after every managed descendant has an immutable stop claim. */
+function seal(tree: Claim[]): void {
+  for (const item of tree) if (item.job.kind === "subagent") {
+    item.openings = jobRegistry.cancelOpenings(item.job.sessionId);
+    wakeSession(item.job.sessionId);
+  }
+}
+
+async function bounded<T>(operation: Promise<T>, label: string): Promise<T> {
   let timeout: NodeJS.Timeout | undefined;
   try {
     return await Promise.race([operation, new Promise<never>((_, reject) => {
-      timeout = setTimeout(() => reject(new Error(`Could not confirm shutdown of subagent se_${job.sessionId}.`)), 5000);
+      timeout = setTimeout(() => reject(new Error(`Could not confirm shutdown of ${label}.`)), 5000);
     })]);
   } finally { clearTimeout(timeout); }
 }
@@ -144,9 +157,13 @@ async function clean(claim: Claim, intent: EndIntent, complete?: () => Promise<s
     stoppedDescendantIds: descendants.flatMap((end) => end.won ? [...end.stoppedDescendantIds, end.id] : []),
   };
   try {
-    const block = await boundedAbort(job, intent.kind === "cancel" ? job.control!.stop(intent.by, intent.cause) : complete!());
-    const failure = descendants.find((end) => end.cleanup === "unconfirmed");
-    if (failure) throw new Error(`Could not stop descendant ${failure.id}: ${failure.error}`);
+    const openingError = claim.openings?.length
+      ? await bounded(Promise.all(claim.openings), "pending child launches").then(() => undefined, (error: unknown) => error)
+      : undefined;
+    const operation = intent.kind === "cancel" ? job.control!.stop(intent.by, intent.cause) : complete!();
+    const block = job.kind === "shell" ? await operation : await bounded(operation, `subagent se_${job.sessionId}`);
+    if (openingError) throw openingError;
+    if (descendants.some(end => end.cleanup === "unconfirmed")) throw new Error("Could not confirm shutdown of all descendant jobs.");
     return { job, result, block };
   } catch (error) {
     result.cleanup = "unconfirmed";
@@ -154,8 +171,8 @@ async function clean(claim: Claim, intent: EndIntent, complete?: () => Promise<s
     const hint = job.kind === "shell" ? ` It may still be running. Check PID ${job.pid} and ${job.outputPath} before restarting it.` : "";
     result.error = `${intent.kind === "timed_out" ? "Timed out. " : ""}${error instanceof Error ? error.message : String(error)}${hint}`;
     const tag = `${job.kind}_result`;
-    const session = job.kind === "subagent" ? ` session_id="se_${escapeXml(job.sessionId)}"` : "";
-    const block = `<${tag} job_id="${escapeXml(job.id)}"${session} state="failed">\n<error>${escapeXml(result.error)}</error>\n</${tag}>`;
+    const session = job.kind === "subagent" ? ` session_id="se_${escapeJobText(job.sessionId)}"` : "";
+    const block = `<${tag} job_id="${escapeJobText(job.id)}"${session} state="failed">\n<error>${escapeJobText(result.error)}</error>\n</${tag}>`;
     return { job, result, block };
   }
 }
@@ -175,28 +192,22 @@ export function finishJobAfter(id: string, outcome: NaturalOutcome, complete: ()
   if (job?.state !== "running") return false;
   const intent: EndIntent = { kind: outcome };
   jobRegistry.batch(() => {
-    const item = claim(job, intent);
-    if (job.kind === "subagent") {
-      jobRegistry.cancelOpenings(job.sessionId);
-      wakeSession(job.sessionId);
-    }
+    const tree: Claim[] = [];
+    const item = claim(job, intent, tree);
+    seal(tree);
     completeClaims([item], intent, complete);
   });
   return true;
 }
 
-function stopGroup(jobs: Job[], intent: Extract<EndIntent, { kind: "cancel" }>): Promise<StopResult[]> {
+function stopGroup(jobs: Job[], intent: Extract<EndIntent, { kind: "cancel" }>, tree: Claim[]): Promise<StopResult[]> {
   const claims: Claim[] = [];
   const results = jobs.map((job) => {
     if (job.state === "running") job.control?.checkExit?.();
     const won = job.state === "running" && !!job.control;
-    if (won) claims.push(claim(job, intent));
+    if (won) claims.push(claim(job, intent, tree));
     return job.ending?.done.then((result) => ({ ...result, won }));
   });
-  // Abort listeners may re-enter, so release them only after the synchronous tree walk.
-  for (const { job } of claims) if (job.kind === "subagent") {
-    queueMicrotask(() => { jobRegistry.cancelOpenings(job.sessionId); wakeSession(job.sessionId); });
-  }
   completeClaims(claims, intent);
   return Promise.all(results.filter((item): item is Promise<StopResult> => !!item));
 }
@@ -209,7 +220,12 @@ export async function stopSelectedJobs(ids: readonly string[], reason: StopReaso
   const parents = selected.filter((job) => job.kind === "subagent");
   const roots = selected.filter((job) => !parents.some((parent) =>
     job !== parent && jobRegistry.isWithin(job.ownerSessionId, parent.sessionId)));
-  return jobRegistry.batch(() => stopGroup(roots, { kind: "cancel", by: reason, cause }));
+  return jobRegistry.batch(() => {
+    const tree: Claim[] = [];
+    const done = stopGroup(roots, { kind: "cancel", by: reason, cause }, tree);
+    seal(tree);
+    return done;
+  });
 }
 
 /** UI and lifecycle callers surface cleanup errors; the jobs tool reports mixed outcomes per target. */
@@ -222,8 +238,14 @@ export async function stopJobs(ids: readonly string[], reason: StopReason, cause
 
 export function stopOwnedJobs(sessionId: string, reason: StopReason, cause?: StopCause): Promise<string[]> {
   const stopping = stopJobs(jobRegistry.owned(sessionId).map(({ id }) => id), reason, cause);
-  jobRegistry.cancelOpenings(sessionId);
-  return stopping;
+  const openings = jobRegistry.cancelOpenings(sessionId);
+  if (!openings.length) return stopping;
+  const launched = bounded(Promise.all(openings), "pending launches");
+  return Promise.allSettled([stopping, launched]).then(([result, pending]) => {
+    if (result.status === "rejected") throw result.reason;
+    if (pending.status === "rejected") throw pending.reason;
+    return result.value;
+  });
 }
 
 export function stopJobsOnSignal(): Promise<string[]> {

@@ -1,16 +1,13 @@
-import { stripVTControlCharacters } from "node:util";
 import { sessionRef } from "../jobs/ids.js";
 import { jobRegistry, type SubagentJob } from "../jobs/registry.js";
-import { escapeXml } from "../xml.js";
+import { escapeJobText as escape } from "../xml.js";
 import { bounded } from "./monitor.js";
 import type { RunResult } from "./runner.js";
 
-function escape(text: string) {
-  return escapeXml(stripVTControlCharacters(text).replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/g, ""));
-}
-
 export function formatRunResult(result: RunResult, prompt = "", job?: SubagentJob, steers: readonly string[] = []): string {
-  const state = result.state === "error" ? "failed" : result.state;
+  // The watchdog claims timeout before aborting Pi, which itself only reports an error.
+  const timedOut = (job?.outcome ?? job?.ending?.intent.kind) === "timed_out";
+  const state = timedOut ? "timed_out" : result.state === "error" ? "failed" : result.state;
   const block = (tag: string, text: string) => `<${tag}>\n${escape(text)}\n</${tag}>`;
   const id = result.sessionId ? sessionRef(result.sessionId) : "";
   const lines = [`<subagent_result${job ? ` job_id="${escape(job.id)}"` : ""} session_id="${escape(id)}" state="${state}">`,

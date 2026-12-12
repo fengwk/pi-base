@@ -1,7 +1,7 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { isRootSession } from "../subagent/depth.js";
-import { escapeXml } from "../xml.js";
-import { pendingJobIds } from "./delivery.js";
+import { escapeJobText } from "../xml.js";
+import { pendingJobOutcomes } from "./delivery.js";
 import { sessionRef } from "./ids.js";
 import { runningDuration } from "./lifecycle.js";
 import { JOB_REMINDER_MESSAGE, JOB_SNAPSHOT_ENTRY, readBranchJobRecords, systemReminder, type JobStartRecord } from "./records.js";
@@ -12,7 +12,7 @@ type LostTrigger = "fork" | "tree" | "restart" | "interrupted";
 function lostJobs(ctx: ExtensionContext): JobStartRecord[] {
   const { starts, ended } = readBranchJobRecords(ctx.sessionManager.getBranch());
   const owned = new Set(jobRegistry.owned(ctx.sessionManager.getSessionId()).map(({ id }) => id));
-  const pending = pendingJobIds(ctx.sessionManager.getSessionId());
+  const pending = pendingJobOutcomes(ctx.sessionManager.getSessionId());
   return [...starts.values()].filter(({ id, kind }) => kind !== "detached" && !ended.has(id) && !owned.has(id) && !pending.has(id));
 }
 
@@ -28,7 +28,7 @@ function lostText(trigger: LostTrigger, jobs: JobStartRecord[]): string {
   const tip = trigger === "fork"
     ? "Tip: Jobs started before the fork stay with that session and will not report here. Rerun or resume only what you still need."
     : "Tip: Jobs marked stopped will not report. Rerun or resume only what you still need.";
-  return systemReminder(escapeXml([intro, tip, "Jobs:", ...jobs.map((job) => job.kind === "shell"
+  return systemReminder(escapeJobText([intro, tip, "Jobs:", ...jobs.map((job) => job.kind === "shell"
     ? `- ${job.id} shell, stopped: \`${job.summary}\`${job.outputPath ? `. Output so far: ${job.outputPath}` : ""}`
     : `- ${job.id} ${subagentLabel(job.sessionId, job.agentType)}, stopped: ${JSON.stringify(job.summary)}`,
   )].join("\n")));
@@ -61,7 +61,7 @@ function snapshotText(sessionId: string): string | undefined {
       lines.push(`- ${process.id} PID ${process.pid}, running ${runningDuration(process.startedAt, now)}: \`${process.command}\``);
     }
   }
-  return systemReminder(escapeXml(lines.join("\n")));
+  return systemReminder(escapeJobText(lines.join("\n")));
 }
 
 function readSnapshot(data: unknown): { compactionEntryId: string; text: string } | undefined {
@@ -81,7 +81,8 @@ export function registerJobReminders(pi: ExtensionAPI): void {
     const fresh = jobs.filter(({ id }) => !notified.has(id));
     if (!fresh.length) return;
     for (const { id } of fresh) notified.add(id);
-    ctx.ui.notify(`${fresh.length} background jobs from earlier in this conversation are no longer running.`);
+    const single = fresh.length === 1;
+    ctx.ui.notify(`${fresh.length} background job${single ? "" : "s"} from earlier in this conversation ${single ? "is" : "are"} no longer running.`);
   }
 
   pi.on("session_start", (event, ctx) => checkLost(ctx, event.reason === "fork" ? "fork" : isRootSession(ctx) ? "restart" : "interrupted"));

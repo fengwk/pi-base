@@ -5,7 +5,7 @@ import { getDeliverySession } from "../pi-session.js";
 import { isRootSession } from "../subagent/depth.js";
 import { hasUnfinishedJobs } from "./control.js";
 import { readBranchJobRecords, type JobResultDetails } from "./records.js";
-import { jobRegistry } from "./registry.js";
+import { jobRegistry, type JobOutcome } from "./registry.js";
 
 type SessionInput = { customType: string; text: string; endedJobIds: string[] }
   & Partial<Omit<JobResultDetails, "endedJobIds">>;
@@ -87,10 +87,6 @@ export function sendToSession(id: string, input: SessionInput, options: Delivery
   else schedule(binding);
 }
 
-// Temporary signatures for the outgoing SteerQueue; the runner now owns all input commits.
-export function addInputSource(_fn: (id: string) => CustomMessageEntryDraft[]): () => void { return () => {}; }
-export function addHoldVeto(_fn: (id: string) => boolean): () => void { return () => {}; }
-
 export function setPendingInput(id: string, check: () => boolean): () => void {
   const binding = sessions.get(id);
   if (!binding) return () => {};
@@ -119,8 +115,14 @@ export function hasPendingJobWake(id: string): boolean {
   return !!b && active(b) && (!!b.wakePending || b.outbox.some(item => item.wake));
 }
 
-export function pendingJobIds(id: string): Set<string> {
-  return new Set(sessions.get(id)?.outbox.flatMap(item => item.input.endedJobIds));
+/** The active registry no longer owns these IDs, but the transcript may not contain them yet. */
+export function pendingJobOutcomes(id: string): ReadonlyMap<string, JobOutcome | undefined> {
+  const outcomes = new Map<string, JobOutcome | undefined>();
+  for (const { input } of sessions.get(id)?.outbox ?? []) {
+    for (const jobId of input.endedJobIds) outcomes.set(jobId, undefined);
+    for (const job of input.jobs ?? []) outcomes.set(job.id, job.outcome);
+  }
+  return outcomes;
 }
 
 function report(b: Binding, error: unknown): void {

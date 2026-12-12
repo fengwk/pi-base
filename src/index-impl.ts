@@ -332,6 +332,7 @@ export default function piBaseExtension(pi: ExtensionAPI, options: PiBaseExtensi
     hasUnfinishedJobs: hasJobWork,
   });
   registerSubagentTaskTool(pi, {
+    canDelegate: agentHandle.canDelegate,
     refreshAgentCatalog: agentHandle.refreshAgentCatalog,
     getActiveAgentSubagents: agentHandle.getActiveAgentSubagents,
     hasAgent: agentHandle.hasAgent,

@@ -63,7 +63,7 @@ export function adaptChild(session: AgentSession, cwd: string, agentType: string
     }
   };
   agent.finishTurn = finishTurn;
-  const guard: typeof prepare = (request, signal) => {
+  const guard: NonNullable<typeof prepare> = (request, signal) => {
     if (ending) {
       failure ??= Error("Pi continued the old role after a requested Run boundary.");
       fail?.(failure);
@@ -91,6 +91,9 @@ export function adaptChild(session: AgentSession, cwd: string, agentType: string
       return agent.prompt(rest);
     };
     const first: typeof guard = (request, signal) => {
+      // Pi copies the function into its loop config. Restoring the instance method alone
+      // won't prevent later tool steps in this same Run from consuming the steer again.
+      if (committed) return guard(request, signal);
       if (agent.prepareRequest === first) agent.prepareRequest = guard;
       try {
         if (!entered || signal?.aborted || !canEnter() || !commit()) throw withdrawn;
@@ -101,7 +104,7 @@ export function adaptChild(session: AgentSession, cwd: string, agentType: string
         agent.abort();
         throw error;
       }
-      return guard!(request, signal);
+      return guard(request, signal);
     };
     agent.prompt = prompt;
     agent.prepareRequest = first;

@@ -54,6 +54,9 @@ export interface JobResultSummary {
   kind: "shell" | "subagent";
   outcome: JobOutcome;
   summary: string;
+  /** Captured at publication. Old receipts lack these fields. */
+  durationMs?: number;
+  agentType?: string;
 }
 
 /** `details` of a receipt (`JOB_RESULT_MESSAGE`). `reason` and `cause` are absent for natural ends. */
@@ -132,11 +135,14 @@ export function readJobResults(details: unknown): JobResultSummary[] {
   if (!isRecord(details) || !Array.isArray(details.jobs)) return [];
   return details.jobs.flatMap((job): JobResultSummary[] => {
     if (!isRecord(job)) return [];
-    const { id, kind, outcome, summary } = job;
+    const { id, kind, outcome, summary, durationMs, agentType } = job;
     if (typeof id !== "string" || typeof summary !== "string") return [];
     if (kind !== "shell" && kind !== "subagent") return [];
     if (typeof outcome !== "string" || !OUTCOMES.has(outcome)) return [];
-    return [{ id, kind, outcome: outcome as JobOutcome, summary }];
+    return [{ id, kind, outcome: outcome as JobOutcome, summary,
+      ...(typeof durationMs === "number" && Number.isFinite(durationMs) && durationMs >= 0 ? { durationMs } : {}),
+      ...(kind === "subagent" && typeof agentType === "string" ? { agentType } : {}),
+    }];
   });
 }
 

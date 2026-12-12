@@ -3,6 +3,7 @@ import { isRootSession, readRootSessionId } from "../subagent/depth.js";
 import { stopJobs, stopOwnedJobs } from "./control.js";
 import { beginJobShutdown } from "./delivery.js";
 import { readBranchJobRecords } from "./records.js";
+import { firstLine, plainText } from "./ui/format.js";
 import { jobRegistry, type Job } from "./registry.js";
 
 export function runningDuration(startedAt: number, now: number): string {
@@ -24,16 +25,16 @@ async function confirmStop(ctx: ExtensionContext, jobs: Job[]): Promise<{ cancel
   const now = Date.now();
   const lines = jobs.map((job) => {
     const label = job.kind === "shell" ? `$ ${job.command}` : `${job.agentType}: ${job.summary}`;
-    return `- ${label} (running ${runningDuration(job.startedAt, now)})`;
+    return `- ${firstLine(label)} (${job.state} ${runningDuration(job.startedAt, now)})`;
   });
   const confirmed = await ctx.ui.confirm("Stop background jobs?", [
-    `${jobs.length} background jobs will be stopped:`, ...lines, "Continue?",
+    `${jobs.length} background job${jobs.length === 1 ? "" : "s"} will be stopped:`, ...lines, "Continue?",
   ].join("\n"));
   if (!confirmed) return { cancel: true };
 }
 
 function warn(ctx: ExtensionContext, error: unknown): void {
-  const message = `Could not confirm background job cleanup: ${error}`;
+  const message = `Could not confirm background job cleanup: ${plainText(String(error))}`;
   if (ctx.hasUI) ctx.ui.notify(message, "error");
   else console.error(message);
 }
@@ -59,7 +60,7 @@ export function registerJobLifecycle(pi: ExtensionAPI): void {
     if (!event.aborted || !isRootSession(ctx)) return;
     try {
       const stopped = await stopOwnedJobs(ctx.sessionManager.getSessionId(), "user", "turn_aborted");
-      if (ctx.hasUI && stopped.length) ctx.ui.notify(`Stopped ${stopped.length} background jobs.`);
+      if (ctx.hasUI && stopped.length) ctx.ui.notify(`Stopped ${stopped.length} background job${stopped.length === 1 ? "" : "s"}.`);
     } catch (error) {
       warn(ctx, error);
     }

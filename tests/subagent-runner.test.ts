@@ -660,9 +660,12 @@ describe("runSubagent", () => {
       expect(order).toEqual(["C"]);
       const cancel = stopSelectedJobs([job.id], "model");
       release();
-      await Promise.all([b, c]);
+      const [result] = await Promise.all([b, c]);
       expect(order).toEqual(["C", "B"]);
       expect(await cancel).toMatchObject([{ outcome: "timed_out", won: false }]);
+      // Intent: the receipt text must agree with the timeout shown in jobs and the UI.
+      expect(result.block).toContain('state="timed_out"');
+      expect(result.block).toContain("idle timeout after 30ms");
     } finally { release(); vi.useRealTimers(); }
   });
 

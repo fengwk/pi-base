@@ -31,10 +31,6 @@ import type {
   SubagentViewSource,
 } from "./runner.js";
 
-interface PanelSource extends SubagentViewSource {
-  subscribeRefresh?(listener: () => void): () => void;
-}
-
 type CustomMessage = Extract<SubagentViewMessage, { role: "custom" }>;
 
 const PANEL_MARGIN_ROWS = 2;
@@ -132,7 +128,7 @@ export class SubagentSessionPanel implements Component {
   private readonly keybindings: KeybindingsManager;
   private readonly done: () => void;
   private readonly sessionId: string;
-  private readonly source: PanelSource;
+  private readonly source: SubagentViewSource;
   private readonly jobRegistry: Pick<JobRegistry, "currentSubagentJob" | "isWaiting" | "onChange">;
   private readonly viewportKeybindings: SubagentViewportKeybindings;
   private readonly jobMessageComponents = new Set<ExpandableJobMessageComponent>();
@@ -154,7 +150,7 @@ export class SubagentSessionPanel implements Component {
     keybindings: KeybindingsManager;
     done: () => void;
     sessionId: string;
-    source: PanelSource;
+    source: SubagentViewSource;
     jobRegistry: Pick<JobRegistry, "currentSubagentJob" | "isWaiting" | "onChange">;
     viewportKeybindings?: SubagentViewportKeybindings;
   }) {

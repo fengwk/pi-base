@@ -157,13 +157,15 @@ export class JobRegistry {
     return [...this.openings].some((item) => item.ownerSessionId === owner);
   }
 
-  cancelOpenings(owner?: string): void {
-    for (const item of this.openings) if (!owner || item.ownerSessionId === owner) item.cancel();
+  cancelOpenings(owner?: string): Promise<void>[] {
+    const pending = [...this.openings].filter(item => !owner || item.ownerSessionId === owner);
+    for (const item of pending) item.cancel();
+    return pending.map(item => item.done);
   }
 
   assertCanStart(owner: string): void {
-    if (this.currentSubagentJob(owner)?.state === "stopping" || this.closing.has(owner)
-      || [...this.openings].some((item) => item.sessionId === owner && item.signal.aborted)) {
+    if (this.ownership(owner).sessions.some(id => this.currentSubagentJob(id)?.state === "stopping" || this.closing.has(id)
+      || [...this.openings].some((item) => item.sessionId === id && item.signal.aborted))) {
       throw new Error("The owning subagent is stopping.");
     }
   }
@@ -299,5 +301,3 @@ function byStart(a: { startedAt: number }, b: { startedAt: number }): number { r
 const key = Symbol.for(`pi-base.detached.v1:${process.env.PI_CODING_AGENT_DIR ?? "default"}:${new URL(".", import.meta.url).pathname}`);
 const domain = globalThis as typeof globalThis & { [key]?: ProcessStore };
 export const jobRegistry = new JobRegistry(domain[key] ??= createStore());
-// Transitional imports until all workers have migrated to jobRegistry.
-export { jobRegistry as jobTable, JobRegistry as JobTable };

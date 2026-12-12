@@ -235,8 +235,10 @@ async function run() {
     return Boolean(receipt);
   });
   assert.deepEqual(receipt.details.endedJobIds, [dispatch.id]);
+  const [{ durationMs }] = receipt.details.jobs;
+  assert.ok(Number.isSafeInteger(durationMs) && durationMs >= 0);
   assert.deepEqual(receipt.details.jobs, [{
-    id: dispatch.id, kind: "subagent", outcome: "completed", summary: workerPrompt,
+    id: dispatch.id, kind: "subagent", outcome: "completed", summary: workerPrompt, agentType: "worker", durationMs,
   }]);
   assert.match(receipt.content, new RegExp(`<subagent_result job_id="${dispatch.id}"`));
   assert.ok(receipt.content.includes("<result>\nEcho report: delegated-echo\n</result>"));

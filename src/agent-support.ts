@@ -23,11 +23,7 @@ const SUBAGENT_REPORT_GUIDANCE = "When your work is done and none of your backgr
 type Rollback = () => Promise<void>;
 const subagentAgentSwitchHooks = new Map<string, (agentType: string) => Promise<Rollback>>();
 
-/** Switch the active agent for a live subagent session at its next run boundary. */
-export async function switchSubagentAgent(sessionId: string, agentType: string): Promise<void> {
-  await beginSubagentSwitch(sessionId, agentType);
-}
-
+/** Apply a child role at a Run boundary and return a rollback for uncommitted input. */
 export async function beginSubagentSwitch(sessionId: string, agentType: string): Promise<Rollback> {
   const hook = subagentAgentSwitchHooks.get(sessionId);
   if (!hook) throw new Error(`No active pi-base agent switch hook for subagent session ${sessionId}.`);

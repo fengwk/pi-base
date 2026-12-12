@@ -564,7 +564,7 @@ export function registerGoalSupport(pi: ExtensionAPI, options: GoalSupportOption
     currentTurnStartedAt = null;
   });
 
-  pi.on("agent_settled", (_event, ctx) => {
+  pi.on("agent_settled", (event, ctx) => {
     const finalRunGoalId = settledRunGoalId;
     settledRunGoalId = null;
     const overflowRecoveryFailed = overflowRecoveryGoalId === finalRunGoalId;
@@ -575,7 +575,8 @@ export function registerGoalSupport(pi: ExtensionAPI, options: GoalSupportOption
     }
     if (!goal || goal.status !== "active") return;
     const finalRunOwnsGoal = finalRunGoalId === goal.id;
-    if (lastStopReason === "aborted" && finalRunOwnsGoal) {
+    // Pi can abort after the final assistant message (for example while settling jobs).
+    if ((event.aborted || lastStopReason === "aborted") && finalRunOwnsGoal) {
       setGoal(ctx, { ...goal, status: "paused", updatedAt: Date.now() });
       notify(ctx, "Goal paused because the active turn was interrupted. Use /goal resume to continue.");
       return;

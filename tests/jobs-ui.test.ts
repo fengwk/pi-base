@@ -329,6 +329,11 @@ it("registers receipt, reminder and steer summaries with expanded text", () => {
   ).render(100).map((line: string) => line.trimEnd());
   const jobs = ["completed", "failed", "timed_out"].map((outcome) => ({ id: "jb_123456", kind: "shell", summary: "npm test", outcome }));
   expect(render(JOB_RESULT_MESSAGE, false, { jobs })).toEqual(["✓ jb_…123456 npm test completed", "✗ jb_…123456 npm test failed", "✗ jb_…123456 npm test timed out"]);
+  // Intent: a switched child shows the final role and elapsed time from the persisted receipt even on replay.
+  expect(render(JOB_RESULT_MESSAGE, false, { jobs: [{ ...jobs[0], kind: "subagent", agentType: "coder", durationMs: 252000 }] }))
+    .toEqual(["✓ jb_…123456 coder completed · 4m12s"]);
+  expect(render(JOB_RESULT_MESSAGE, false, { jobs: [{ ...jobs[0], durationMs: 12000 }] }))
+    .toEqual(["✓ jb_…123456 npm test completed · 12s"]);
   // Intent: only confirmed cancellations count as stopped; failed cleanup remains visible collapsed.
   const stopped = { ...jobs[0], outcome: "cancelled" };
   const mixed = [stopped, { ...stopped, id: "jb_second" }, { ...jobs[1], id: "jb_third" }];

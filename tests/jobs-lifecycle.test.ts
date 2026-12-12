@@ -112,7 +112,7 @@ describe("background job lifecycle on real Pi sessions", () => {
     ]);
     expect(customEntries(h.session, "probe-abort-input")).toHaveLength(1);
     expect(h.requests).toHaveLength(2);
-    expect(notifications).toEqual(["Stopped 1 background jobs."]);
+    expect(notifications).toEqual(["Stopped 1 background job."]);
   });
 
   for (const [eventReason, cause] of [
@@ -301,7 +301,7 @@ describe("background job lifecycle on real Pi sessions", () => {
     expect(firstJob?.id).toBe(firstJobId);
     expect(secondJob).toBeDefined();
     expect(confirmCalls).toHaveLength(2);
-    expect(confirmCalls[0]!.message).toMatch(/^1 background jobs will be stopped:\n- \$ npm run e2e/);
+    expect(confirmCalls[0]!.message).toMatch(/^1 background job will be stopped:\n- \$ npm run e2e/);
     expect(stopCalls).toEqual([{ id: secondJob!.id, reason: "branch_left" }]);
     expect(jobRegistry.get(firstJobId)?.state).toBe("running");
     expect(jobRegistry.get(secondJob!.id)).toBeUndefined();

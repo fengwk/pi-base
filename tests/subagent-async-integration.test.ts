@@ -113,6 +113,25 @@ describe("offline real-session async subagent integration", () => {
     }
   });
 
+  it("continues through multiple tool steps after switching roles", async () => {
+    // Intent: Pi snapshots prepareRequest once per loop. Only the first request can consume the steer.
+    const parent = await setup([]);
+    const first = gate();
+    cleanups.push(first.open);
+    const child = await setup([{ text: "old", wait: first.wait }, { toolCall: "noop" }, { toolCall: "noop" }, { text: "final" }], registerDelivery, "print");
+    let started: SubagentJob | undefined;
+    const run = runSubagent(context(parent.session), {
+      agentType: "worker", prompt: "initial", childDepth: 2, onStarted: job => { started = job; },
+    }, factory(child.session, "worker"));
+    const job = await waitFor(() => started);
+    const delivered = getSteerQueue(job.id)!.enqueue("SWITCH-ONCE", "other", 10);
+    first.open();
+    expect((await delivered).delivered).toBe(true);
+    expect(await run).toMatchObject({ state: "completed", report: "final" });
+    expect(child.requests.map(request => JSON.stringify(request).split("SWITCH-ONCE").length - 1)).toEqual([0, 1, 1, 1]);
+    expect(customEntries(child.session, "pi-base-job-steer")).toHaveLength(1);
+  });
+
   it("restarts a soft budget from the last committed input", async () => {
     // Intent: do not issue the expired reminder, and count two new tools before reminding under the last budget.
     const reached = gate(), release = gate();

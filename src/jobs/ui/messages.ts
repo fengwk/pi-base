@@ -2,7 +2,7 @@ import type { ExtensionAPI, MessageEndEvent } from "@earendil-works/pi-coding-ag
 import { Text } from "@earendil-works/pi-tui";
 import { shortId } from "../ids.js";
 import { JOB_REMINDER_MESSAGE, JOB_RESULT_MESSAGE, JOB_STEER_MESSAGE, readJobResults } from "../records.js";
-import { firstLine, plainText } from "./format.js";
+import { duration, firstLine, plainText } from "./format.js";
 
 type CustomMessage = Extract<MessageEndEvent["message"], { role: "custom" }>;
 
@@ -29,9 +29,11 @@ export function createJobMessageComponent(type: string, content: CustomMessage["
     const risk = failed ? ` · ${count(failed)} may still be running` : "";
     return new Text(`■ you stopped ${count(stopped)}${risk}`, 0, 0);
   }
-  return new Text(results.map(({ id, summary, outcome }) =>
-    `${outcome === "completed" ? "✓" : outcome === "cancelled" ? "■" : "✗"} jb_${firstLine(shortId(id))} ${firstLine(summary)} ${resultLabels[outcome]}`,
-  ).join("\n"), 0, 0);
+  return new Text(results.map(({ id, summary, agentType, outcome, durationMs }) => {
+    const icon = outcome === "completed" ? "✓" : outcome === "cancelled" ? "■" : "✗";
+    const elapsed = durationMs === undefined ? "" : ` · ${duration(0, durationMs)}`;
+    return `${icon} jb_${firstLine(shortId(id))} ${firstLine(agentType ?? summary)} ${resultLabels[outcome]}${elapsed}`;
+  }).join("\n"), 0, 0);
 }
 
 export function registerJobMessageRenderers(pi: Pick<ExtensionAPI, "registerMessageRenderer">): void {

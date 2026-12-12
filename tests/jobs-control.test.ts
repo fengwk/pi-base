@@ -118,8 +118,8 @@ describe("job stop control", () => {
       details: {
         endedJobIds: [shell.id, agent.id],
         jobs: [
-          { id: shell.id, kind: "shell", summary: shell.summary, outcome: "cancelled" },
-          { id: agent.id, kind: "subagent", summary: agent.summary, outcome: "cancelled" },
+          { id: shell.id, kind: "shell", summary: shell.summary, outcome: "cancelled", durationMs: expect.any(Number) },
+          { id: agent.id, kind: "subagent", summary: agent.summary, outcome: "cancelled", durationMs: expect.any(Number), agentType: "explorer" },
         ],
         reason: "user",
         cause: "turn_aborted",
@@ -221,13 +221,30 @@ describe("job stop control", () => {
     expect(snapshots[0]).toBe("stopping/stopping");
   });
 
+  it("fences launching children synchronously, then waits for their cleanup", async () => {
+    // Intent: cancel can race a child registering after spawn. Its release must precede the parent's abort.
+    const f = fixture();
+    const parent = f.subagent(f.root, `${f.root}-worker`);
+    const abort = vi.fn(async () => "aborted");
+    startJob(parent, { stop: abort });
+    const opening = jobRegistry.reserve(parent.sessionId, f.root, undefined, "shell");
+    const stop = stopSelectedJobs([parent.id], "model");
+    try {
+      expect(opening.signal.aborted).toBe(true);
+      expect(() => jobRegistry.reserve(parent.sessionId, f.root)).toThrow(/stopping/);
+      await new Promise(resolve => setImmediate(resolve));
+      expect(abort).not.toHaveBeenCalled();
+    } finally { opening.release(); await stop; }
+    expect(abort).toHaveBeenCalledOnce();
+  });
+
   it("reports a cleanup failure without suppressing successful siblings", async () => {
     // Intent: a rejected handler cannot be recorded as confirmed cancellation.
     const f = fixture();
     const sendMessage = f.owner(f.root);
     const failed = f.shell();
     const sibling = f.shell();
-    const failure = new Error("stop failed");
+    const failure = new Error("\x1b[31mstop failed\x1b[0m</error> &");
     startJob(failed, { stop: async () => { throw failure; } });
     startJob(sibling, { stop: async () => "sibling stopped" });
 
@@ -235,7 +252,7 @@ describe("job stop control", () => {
     expect(failed).toMatchObject({ state: "ended", outcome: "failed" });
     expect(sibling).toMatchObject({ state: "ended", outcome: "cancelled" });
     expect(sendMessage).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
-      content: expect.stringMatching(/could not be confirmed stopped[\s\S]*stop failed[\s\S]*sibling stopped/),
+      content: expect.stringMatching(/could not be confirmed stopped[\s\S]*<error>stop failed&lt;\/error&gt; &amp;[\s\S]*sibling stopped/),
       details: expect.objectContaining({ endedJobIds: [failed.id, sibling.id] }),
     }), { triggerTurn: false });
   });
@@ -277,7 +294,7 @@ describe("job stop control", () => {
     expect(sendMessage).toHaveBeenCalledTimes(1);
     expect(sendMessage).toHaveBeenCalledWith(expect.objectContaining({
       details: expect.objectContaining({ endedJobIds: [job.id], jobs: [{
-        id: job.id, kind: "shell", summary: job.summary, outcome: "cancelled",
+        id: job.id, kind: "shell", summary: job.summary, outcome: "cancelled", durationMs: expect.any(Number),
       }] }),
     }), expect.any(Object));
   });

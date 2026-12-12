@@ -3,6 +3,7 @@ import { loadToolDescription, loadToolPromptSnippet } from "../tool-prompt.js";
 import { jobsSchema } from "../schemas/jobs.js";
 import { isNestedCall, sessionRef } from "./ids.js";
 import { stopSelectedJobs } from "./control.js";
+import { pendingJobOutcomes } from "./delivery.js";
 import { JOB_END_ENTRY, JOB_RESULT_MESSAGE, readBranchJobRecords, readJobResults } from "./records.js";
 import { jobRegistry, type DetachedProcess, type Job, type JobOutcome, type ShellJob } from "./registry.js";
 import { stopDetached } from "./shell-jobs.js";
@@ -82,6 +83,7 @@ function cleanupFailure(id: string, target?: ShellJob | DetachedProcess): string
 async function cancelJobs(ids: string[], owner: string, ctx: ExtensionContext, nested?: ExtensionAPI) {
   const branch = ctx.sessionManager.getBranch();
   const records = readBranchJobRecords(branch);
+  const queued = pendingJobOutcomes(owner);
   // A failed model cleanup and a failed natural exit share an outcome, but only the latter has a receipt.
   const naturalFailures = new Set<string>();
   for (const entry of branch) {
@@ -143,6 +145,8 @@ async function cancelJobs(ids: string[], owner: string, ctx: ExtensionContext, n
         if (process.ownerSessionId === owner) outcomes[key] = "cancelled";
         lines.push(`- ${id}: cancelled.`);
       }
+    } else if (records.starts.has(id) && !records.ended.has(id) && queued.has(id)) {
+      lines.push(endedLine(id, queued.get(id)));
     } else {
       lines.push(historyLine(id, records, naturalFailures));
     }

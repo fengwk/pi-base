@@ -6,7 +6,7 @@ import type { ChildProcess } from "node:child_process";
 import { DEFAULT_MAX_BYTES, truncateTail } from "@earendil-works/pi-coding-agent";
 import { resolveSignalExitCode, spawnShellCommand } from "../bash-operations.js";
 import { BACKGROUND_TIMEOUT_SECONDS } from "../timeout.js";
-import { escapeXml } from "../xml.js";
+import { escapeJobText } from "../xml.js";
 import { finishJobAfter, startJob } from "./control.js";
 import { newJobId } from "./ids.js";
 import { jobRegistry, type JobOutcome, type ShellJob } from "./registry.js";
@@ -63,7 +63,7 @@ function shellResult(job: ShellJob, state: JobOutcome, output: string, code?: nu
   const timeoutText = state === "timed_out"
     ? `\nKilled after reaching timeout_seconds (${timeoutSeconds}). If it needs longer, rerun it with a larger timeout_seconds.`
     : "";
-  return `<shell_result ${attributes.join(" ")}>\n<command>${escapeXml(job.command)}</command>\n<output>\n${escapeXml(output)}\n</output>${timeoutText}\n</shell_result>`;
+  return `<shell_result ${attributes.join(" ")}>\n<command>${escapeJobText(job.command)}</command>\n<output>\n${escapeJobText(output)}\n</output>${timeoutText}\n</shell_result>`;
 }
 
 function exitCode(child: ChildProcess): number {
