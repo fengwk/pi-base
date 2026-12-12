@@ -4,12 +4,12 @@ import { createAssistantMessageEventStream } from "@earendil-works/pi-ai";
 export default function fixture(pi) {
   const scenario = process.env.JOBS_SCENARIO;
   let calls = 0;
-  if (scenario === "tui") pi.on("session_start", (_event, ctx) => {
+  if (scenario.startsWith("tui")) pi.on("session_start", (_event, ctx) => {
     ctx.ui.onTerminalInput(data => {
       if (data === "\x1b") writeFileSync(calls === 2 ? "escape" : "active-escape", "");
     });
   });
-  pi.on("agent_settled", () => writeFileSync("settled", ""));
+  pi.on("agent_settled", event => writeFileSync(`${event.aborted ? "aborted" : "settled"}-${calls}`, ""));
   pi.registerProvider("jobs-local", {
     api: "openai-completions", apiKey: "offline", baseUrl: "http://127.0.0.1:1",
     models: [{ id: "fixture", name: "Fixture", reasoning: false, input: ["text"],
@@ -18,7 +18,10 @@ export default function fixture(pi) {
       const stream = createAssistantMessageEventStream();
       const call = ++calls;
       const start = call === 1 && scenario !== "resume";
-      const received = JSON.stringify(context.messages).includes("WORKER_FINISHED");
+      const request = JSON.stringify(context.messages);
+      writeFileSync(`request-${call}`, request);
+      const received = request.includes("WORKER_FINISHED");
+      const mode = scenario === "foreground" ? {} : scenario === "detach" ? { detach: true } : { background: true };
       const text = scenario === "resume" ? "REOPENED" : received ? "FINAL_ANSWER" : call === 2 ? "WAITING" : "SUMMARY";
       const message = {
         role: "assistant", api: model.api, provider: model.provider, model: model.id, timestamp: Date.now(),
@@ -26,15 +29,15 @@ export default function fixture(pi) {
           cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
         stopReason: start ? "toolUse" : "stop",
         content: start ? [{ type: "toolCall", name: "shell", id: "launch",
-          arguments: { command: "exec node worker.mjs", background: true } }] : [{ type: "text", text }],
+          arguments: { command: "exec node worker.mjs", ...mode } }] : [{ type: "text", text }],
       };
       stream.push({ type: "start", partial: message });
-      if ((scenario === "active" && call === 2) || (scenario === "tui" && call === 3)) {
+      if ((["active", "detach"].includes(scenario) && call === 2) || (scenario === "tui" && call === 3)) {
         const abort = () => stream.push({ type: "error", reason: "aborted",
           error: { ...message, content: [], stopReason: "aborted", errorMessage: "aborted" } });
         if (options.signal.aborted) abort();
         else options.signal.addEventListener("abort", abort, { once: true });
-        writeFileSync("active", JSON.stringify(context.messages.at(-1)));
+        writeFileSync("active", "");
         return stream;
       }
       if (scenario === "hold" && call === 2) {

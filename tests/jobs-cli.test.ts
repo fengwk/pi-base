@@ -82,8 +82,8 @@ function launch(mode: "print" | "json" | "rpc" | "tui", scenario = "hold") {
   else if (mode !== "tui") child.stdin.end();
 }
 
-function send(type: string) {
-  child.stdin.write(JSON.stringify({ type, id: type, message: "begin" }) + "\n");
+function send(type: string, message = "begin", id = type) {
+  child.stdin.write(JSON.stringify({ type, id, message }) + "\n");
 }
 
 async function wait(label: string, condition: () => boolean) {
@@ -108,14 +108,14 @@ async function exit(code: number | null = 0, signal: NodeJS.Signals | null = nul
   expect(errors).not.toContain("Extension error");
 }
 
-function records() {
+function records(kind: "shell" | "detached" = "shell") {
   const branch = SessionManager.open(session).getBranch();
   const start = branch.find(entry => entry.type === "message" && entry.message.role === "toolResult" && entry.message.toolName === "shell");
   const job = start?.type === "message" && start.message.role === "toolResult" ? readJobStart(start.message.details) : undefined;
-  expect(job?.kind).toBe("shell");
+  expect(job?.kind).toBe(kind);
   const custom = branch.filter(entry => entry.type === "custom_message");
   const assistants = branch.filter(e => e.type === "message" && e.message.role === "assistant");
-  return { id: job!.id, assistants, results: custom.filter(e => e.customType === "pi-base-job-result"),
+  return { job: job!, id: job!.id, assistants, results: custom.filter(e => e.customType === "pi-base-job-result"),
     reminders: custom.filter(e => e.customType === "pi-base-job-reminder") };
 }
 
@@ -124,6 +124,52 @@ async function cancelled(reason: string, cause: string) {
   await until("cancellation receipt", () => records().results.length > 0);
   const { id, results } = records();
   expect(results).toMatchObject([{ details: { endedJobIds: [id], reason, cause, jobs: [{ id, outcome: "cancelled" }] } }]);
+}
+
+async function rpc(command: "abort" | "compact") {
+  await response("prompt");
+  send(command);
+  await response(command);
+}
+
+async function tuiPrompt(text: string) {
+  child.stdin.write(text);
+  await wait("editor", () => output.includes(text));
+  child.stdin.write("\r");
+}
+
+function naturalReceipt() {
+  const { id, results } = records();
+  expect(results).toMatchObject([{ content: expect.stringContaining("WORKER_FINISHED"),
+    details: { endedJobIds: [id], jobs: [{ id, outcome: "completed" }] } }]);
+  expect(results[0].details).not.toHaveProperty("reason");
+  expect(results[0].details).not.toHaveProperty("cause");
+}
+
+async function finish(mode: "rpc" | "tui", nextCall: number, interrupted = false) {
+  expect(alive(worker()!)).toBe(true);
+  expect(records().results).toEqual([]);
+  writeFileSync(file("release"), "");
+  await wait("worker completion", () => !alive(worker()!) && records().results.length > 0);
+  naturalReceipt();
+  if (interrupted) {
+    // A racing automatic wake would consume this request number without the user prompt.
+    expect(existsSync(file(`request-${nextCall}`))).toBe(false);
+    if (mode === "rpc") {
+      send("prompt", "readresult", "followup");
+      await response("followup");
+    } else await tuiPrompt("readresult");
+  }
+  await wait("final settlement", () => existsSync(file(`settled-${nextCall}`)));
+  const request = readFileSync(file(`request-${nextCall}`), "utf8");
+  expect(request).toContain("WORKER_FINISHED");
+  if (interrupted) expect(request).toContain("readresult");
+  if (mode === "rpc") child.stdin.end();
+  else child.stdin.write("\x04");
+  await exit();
+  expect(existsSync(file(`request-${nextCall + 1}`))).toBe(false);
+  expect(records().assistants.at(-1)).toMatchObject({ message: { content: [{ text: "FINAL_ANSWER" }] } });
+  naturalReceipt();
 }
 
 afterEach(async () => {
@@ -189,40 +235,68 @@ describe.skipIf(process.platform === "win32")("Pi CLI managed jobs", () => {
     }
   }, timeout);
 
-  // Intent: explicit RPC abort of an active stream cancels its already registered job.
+  // Intent: interrupt the stream, not the registered job; only a real user prompt resumes the root.
   it("RPC abort during a run", async () => {
     launch("rpc", "active");
     await ready("active");
-    send("abort");
-    await response("abort");
-    await cancelled("user", "turn_aborted");
+    await rpc("abort");
+    await ready("aborted-2");
+    await finish("rpc", 3, true);
+  }, timeout);
+
+  // Intent: foreground work belongs to the interrupted run and must exit without release.
+  it("RPC abort stops a foreground command", async () => {
+    launch("rpc", "foreground");
+    await ready("worker.pid");
+    await rpc("abort");
+    await wait("foreground abort", () => existsSync(file("aborted-1")) && !alive(worker()!));
+    child.stdin.end();
+    await exit();
+    expect(existsSync(file("request-2"))).toBe(false);
+  }, timeout);
+
+  // Intent: a registered detach survives interruption and can finish independently.
+  it("RPC abort preserves a detached process", async () => {
+    launch("rpc", "detach");
+    await ready("active");
+    const { job } = records("detached");
+    expect(job.pid).toBe(worker());
+    await rpc("abort");
+    await ready("aborted-2");
+    writeFileSync(file("release"), "");
+    await wait("detach exit", () => !alive(worker()!));
+    expect(readFileSync(job.outputPath!, "utf8")).toContain("WORKER_FINISHED");
+    expect(records("detached").results).toEqual([]);
     child.stdin.end();
     await exit();
   }, timeout);
 
-  // Intent: idle Esc leaves the job alone; active Esc must abort the next run and stop it.
-  it.skipIf(process.platform !== "linux" || !existsSync("/usr/bin/script"))("TUI idle and active Esc", async () => {
-    launch("tui", "tui");
-    await ready("settled");
+  // Intent: idle Esc preserves automatic delivery after a natural settlement.
+  it.skipIf(process.platform !== "linux" || !existsSync("/usr/bin/script"))("TUI idle Esc", async () => {
+    launch("tui", "tui-idle");
+    await ready("settled-2");
     child.stdin.write("\x1b");
     await wait("idle Esc", () => existsSync(file("escape")));
-    child.stdin.write("nextprompt");
-    await wait("editor", () => output.includes("nextprompt"));
-    child.stdin.write("\r");
+    await finish("tui", 3);
+  }, timeout);
+
+  // Intent: Esc during a later prompt settles it as aborted and leaves a quiet receipt.
+  it.skipIf(process.platform !== "linux" || !existsSync("/usr/bin/script"))("TUI active Esc", async () => {
+    launch("tui", "tui");
+    await ready("settled-2");
+    await tuiPrompt("nextprompt");
     await ready("active");
-    expect(records().results).toEqual([]);
-    expect(readFileSync(file("active"), "utf8")).toContain("nextprompt");
+    expect(readFileSync(file("request-3"), "utf8")).toContain("nextprompt");
     child.stdin.write("\x1b");
     await wait("active Esc", () => existsSync(file("active-escape")));
-    await cancelled("user", "turn_aborted");
-    child.stdin.write("\x04");
-    await exit();
+    await ready("aborted-3");
+    await finish("tui", 4, true);
   }, timeout);
 
   // Intent: exercise Pi's real overlay focus, modal return, selected command, quiet stop and editor restoration.
   it.skipIf(process.platform !== "linux" || !existsSync("/usr/bin/script"))("TUI /jobs confirms, opens and stops a background command", async () => {
     launch("tui", "tui");
-    await ready("settled");
+    await ready("settled-2");
     child.stdin.write("/jobs");
     await wait("jobs command", () => output.includes("/jobs"));
     child.stdin.write("\r");
@@ -245,34 +319,21 @@ describe.skipIf(process.platform === "win32")("Pi CLI managed jobs", () => {
     await exit();
   }, timeout);
 
-  // Intent: pin the Pi 1.9.1 host limitation, NOT the desired waiting-state cancellation contract (T28).
-  it("Pi 1.9.1 host probe: idle RPC abort does not expose a cancellation event", async () => {
+  // Intent: idle abort leaves normal automatic delivery armed.
+  it("idle RPC abort preserves wake", async () => {
     launch("rpc", "idle");
-    await ready("settled");
-    send("abort");
-    await response("abort");
-    expect(alive(worker()!)).toBe(true);
-    expect(records().results).toEqual([]);
-    writeFileSync(file("release"), "");
-    await wait("natural completion after idle abort", () => output.includes("FINAL_ANSWER"));
-    child.stdin.end();
-    await exit();
-    expect(records().results).toMatchObject([{ details: { jobs: [{ outcome: "completed" }] } }]);
+    await ready("settled-2");
+    await rpc("abort");
+    await finish("rpc", 3);
   }, timeout);
 
-  // Intent: internal abort used by compact is not a user cancellation.
-  it("RPC compact preserves waiting jobs", async () => {
-    launch("rpc", "idle");
-    await ready("settled");
-    send("compact");
-    await response("compact");
-    expect(alive(worker()!)).toBe(true);
-    writeFileSync(file("release"), "");
-    await wait("post-compact result", () => output.includes("FINAL_ANSWER"));
-    child.stdin.end();
-    await exit();
-    expect(records().results).toMatchObject([{ details: { jobs: [{ outcome: "completed" }] } }]);
-    expect(alive(worker()!)).toBe(false);
+  // Intent: manual compact preserves wake even when Pi first aborts an active stream.
+  it.each(["idle", "active"])("RPC compact preserves wake while %s", async scenario => {
+    launch("rpc", scenario);
+    await ready(scenario === "active" ? "active" : "settled-2");
+    await rpc("compact");
+    if (scenario === "active") await ready("aborted-2");
+    await finish("rpc", 4);
   }, timeout);
 });
 
