@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ToolExposure } from "@earendil-works/pi-coding-agent";
 import piBaseExtension from "../index.js";
-import { AGENT_STATE_ENTRY, registerAgentSupport } from "../src/agent-support.js";
+import { AGENT_STATE_ENTRY, beginSubagentSwitch, registerAgentSupport } from "../src/agent-support.js";
 import { createTempWorkspace, createToolRegistry } from "./helpers.js";
 
 describe("native agent tool policy", () => {
@@ -30,7 +30,7 @@ describe("native agent tool policy", () => {
 
   function harness(options: Omit<Parameters<typeof registerAgentSupport>[1], "baseToolGuide"> = {}) {
     const registry = createToolRegistry({ cwd: agentDir, model: { provider: "openai", id: "gpt-5" } });
-    registerAgentSupport(registry.pi as never, { baseToolGuide: () => "", ...options });
+    const handle = registerAgentSupport(registry.pi as never, { baseToolGuide: () => "", ...options });
     const register = (name: string, exposure: ToolExposure = "direct") => {
       registry.pi.registerTool({ name, exposure, execute: async () => ({ content: [] }) });
       // Pi auto-activates newly registered direct/model-only tools, not codemode/deferred/hidden.
@@ -49,7 +49,7 @@ describe("native agent tool policy", () => {
       systemPrompt: "BASE",
       systemPromptOptions: { cwd: agentDir, selectedTools: registry.getActiveTools(), skills: [] },
     });
-    return { registry, register, call, start };
+    return { registry, register, call, start, handle };
   }
 
   it.each([false, true])("enforces the actual tool_call handler (nested=%s), even after manual activation", async (nested) => {
@@ -71,6 +71,90 @@ describe("native agent tool policy", () => {
         reason: `Agent "reader" is not allowed to call tool "${tool}".`,
       });
     }
+  });
+
+  it.each([[false, false], [false, true], [true, false], [true, true]])("derives jobs from shell=%s task=%s", async (shell, task) => {
+    // Intent: spoofed active tools cannot grant jobs or suppress a legitimate source.
+    await writeAgent("worker", "tools: []");
+    await writeAgent("parent", "tools: [shell, jobs, get_goal]\nsubagents: [worker]");
+    let depth = 1;
+    const { registry, register, start, call, handle } = harness({
+      runtimeOwnedToolNames: ["jobs", "get_goal"],
+      subagentControls: { taskToolName: "task", getMaxDepth: () => 2, getMaxTurns: () => 5, readDepth: () => depth },
+      getToolModels: () => ({ shell: shell ? ["openai/*"] : [], task: task ? ["openai/*"] : [] }),
+    });
+    for (const name of ["shell", "task", "jobs", "get_goal"]) register(name);
+    await registry.runCommand("agent", "parent");
+    const expected = [...(shell ? ["shell"] : []), ...(task ? ["task"] : []), ...(shell || task ? ["jobs"] : [])];
+    expect((await start()).systemPromptOptions.selectedTools).toEqual(expected);
+    registry.pi.setActiveTools(shell || task ? [] : ["shell", "task", "jobs"]);
+    expect((await call("jobs"))?.block !== true).toBe(shell || task);
+    registry.pi.on("probe", (_: unknown, ctx: Parameters<typeof handle.canDelegate>[0]) => {
+      expect(handle.canDelegate(ctx)).toBe(task && depth === 1);
+    });
+    await registry.emit("probe", {});
+    depth++;
+    await registry.emit("probe", {});
+  });
+
+  it("respects inactive implicit tools and diagnoses excluded jobs", async () => {
+    // Intent: switching roles must not expand a manual native loadout or invent excluded tools.
+    await writeAgent("reader", "tools: [read]");
+    const { registry, register, call } = harness({ runtimeOwnedToolNames: ["jobs"] });
+    for (const name of ["shell", "read", "inactive"]) register(name);
+    registry.pi.setActiveTools(["shell"]);
+    await registry.emit("session_start", { reason: "startup" });
+    await registry.runCommand("agent", "reader");
+    await registry.runCommand("agent", "default");
+    expect(registry.getActiveTools()).toEqual(["shell"]);
+    expect(await call("jobs")).toMatchObject({ block: true });
+    expect(registry.getNotifications()).toContainEqual(expect.objectContaining({ message: expect.stringMatching(/jobs.*unavailable/i) }));
+  });
+
+  it.each(["withdraw", "missing", "auth", "thinking", "tools", "persist"])("switch rollback: %s", async (failure) => {
+    // Intent: restore actual settings, not defaults re-read from a changed role file.
+    await writeAgent("worker", "tools: [read]");
+    await writeAgent("other", "model: test/new\nthinkingLevel: high\ntools: [shell]");
+    const { registry, register, handle } = harness();
+    register("read");
+    register("shell");
+    const model = { provider: "test", id: "new" };
+    if (failure !== "missing") registry.registerModel(model);
+    registry.pi.appendEntry(AGENT_STATE_ENTRY, { name: "worker" });
+    await registry.emit("session_start", { reason: "startup" });
+    registry.setThinkingLevel("low");
+    await writeAgent("worker", "tools: [shell]");
+    if (failure === "auth") vi.spyOn(registry.pi, "setModel").mockResolvedValueOnce(false);
+    if (failure === "thinking") vi.spyOn(registry.pi, "setThinkingLevel").mockImplementationOnce(() => {});
+    if (failure === "tools") vi.spyOn(registry.pi, "setActiveTools").mockImplementationOnce(() => {});
+    if (failure === "persist") vi.spyOn(registry.pi, "appendEntry").mockImplementationOnce(() => { throw new Error("disk full"); });
+    const change = beginSubagentSwitch("test-session", "other");
+    if (failure === "withdraw") {
+      const rollback = await change;
+      expect(registry.getCurrentModel()).toEqual(model);
+      expect(registry.pi.getThinkingLevel()).toBe("high");
+      expect(registry.getActiveTools()).toEqual(["shell"]);
+      expect(handle.getActiveAgentName()).toBe("other");
+      await rollback();
+    } else await expect(change).rejects.toThrow();
+    await registry.emit("turn_start", {});
+    expect(registry.getCurrentModel()).toEqual({ provider: "openai", id: "gpt-5" });
+    expect(registry.pi.getThinkingLevel()).toBe("low");
+    expect(registry.getActiveTools()).toEqual(["read"]);
+    expect(handle.getActiveAgentName()).toBe("worker");
+    expect(registry.getEntries().at(-1)).toMatchObject({ customType: AGENT_STATE_ENTRY, data: { name: "worker" } });
+  });
+
+  it("keeps Goal state changes subject to the model", async () => {
+    // Intent: a Goal transition must not independently add a denied runtime tool.
+    await mkdir(join(agentDir, ".pi"));
+    await writeFile(join(agentDir, ".pi", "pi-base.json"), JSON.stringify({ toolModels: { update_goal: [] } }));
+    const registry = createToolRegistry({ cwd: agentDir });
+    piBaseExtension(registry.pi as never);
+    await registry.emit("session_start", { reason: "startup" });
+    await registry.runCommand("goal", "verify");
+    expect(registry.getActiveTools()).toContain("get_goal");
+    expect(registry.getActiveTools()).not.toContain("update_goal");
   });
 
   it("blocks real file mutation before execution even with YOLO permissions enabled", async () => {
