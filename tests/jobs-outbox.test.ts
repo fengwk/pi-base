@@ -1,10 +1,11 @@
 import { expect, it, vi } from "vitest";
 import { Type } from "typebox";
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { VERSION, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { finishJob, finishJobAfter, startJob, stopJobs } from "../src/jobs/control.js";
 import { continueWithJobResults, detachSession, hasPendingJobWake, sendToSession } from "../src/jobs/delivery.js";
 import { newJobId } from "../src/jobs/ids.js";
 import { registerJobSupport } from "../src/jobs/index.js";
+import { registerJobsTool } from "../src/jobs/jobs-tool.js";
 import { JOB_RESULT_MESSAGE, JOB_REMINDER_MESSAGE, JOB_SNAPSHOT_ENTRY } from "../src/jobs/records.js";
 import { observePiSessions } from "../src/pi-session.js";
 import { DEPTH_ENTRY } from "../src/subagent/depth.js";
@@ -51,7 +52,10 @@ it.each(["success", "abort", "failure", "prompt"])("delivers across manual compa
   sendToSession(h.owner, { text: "quiet", customType: "test", endedJobIds: [] }, { wake: false });
   if (scenario === "abort") h.session.abortCompaction();
   release.open();
-  if (scenario === "abort" || scenario === "failure") await expect(compact).rejects.toThrow(/cancelled|write failed/);
+  // Pi 1.2 propagates the signal's DOMException from summary generation instead of translating it.
+  if (scenario === "abort" && VERSION === "1.2.0") await expect(compact).rejects.toMatchObject({ name: "AbortError" });
+  else if (scenario === "abort") await expect(compact).rejects.toThrow(/cancelled/);
+  else if (scenario === "failure") await expect(compact).rejects.toThrow("write failed");
   else await compact;
   if (scenario === "prompt") await h.session.prompt("beat idle");
   idle.open();
@@ -84,7 +88,8 @@ it.each(["cancel", "abort", "replace"])("does not lose or leak results on naviga
   if (scenario === "abort") h.session.abortBranchSummary();
   if (scenario === "replace") await h.session.extensionRunner.emit({ type: "session_start", reason: "reload" });
   release.open();
-  expect((await nav).cancelled).toBe(true);
+  if (scenario === "abort" && VERSION === "1.2.0") await expect(nav).rejects.toMatchObject({ name: "AbortError" });
+  else expect((await nav).cancelled).toBe(true);
   expect(spy).toHaveBeenCalledTimes(1);
   await spy.mock.results[0].value;
   await h.session.waitForIdle();
@@ -135,6 +140,24 @@ it("coalesces an additional result after the settlement handler into the deferre
   expect(JSON.stringify(h.requests[4].messages.slice(-2))).toContain("FIRST LATE");
   expect(JSON.stringify(h.requests[4].messages.slice(-2))).toContain("SECOND LATE");
   expect(hasPendingJobWake(h.owner)).toBe(false);
+});
+
+it("recognizes an ended job before its receipt reaches the next boundary", async () => {
+  // Intent: a model can race the last exit during a tool call. Never report the queued result as unknown.
+  const h = await fixture([{ toolCall: "cancelDuringTurn" }, { text: "done" }], pi => {
+    registerJobsTool(pi);
+    pi.registerTool({
+      name: "cancelDuringTurn", label: "cancel", description: "cancel", parameters: Type.Object({}),
+      async execute(_call, _params, _signal, _update, ctx) {
+        finishJob(h.id, "timed_out", "TIMEOUT RECEIPT");
+        const result = await ctx.executeTool("jobs", { action: "cancel", ids: [h.id] });
+        return result.result;
+      },
+    });
+  });
+  await h.session.prompt("cancel");
+  expect(JSON.stringify(h.requests.at(-1)?.messages.slice(-2))).toContain("timed out before cancellation. Its result is delivered separately.");
+  expect(h.results()).toMatchObject([{ content: expect.stringContaining("TIMEOUT RECEIPT") }]);
 });
 
 it("retries a replaced draft and ignores a duplicate after commit", async () => {

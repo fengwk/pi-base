@@ -33,6 +33,41 @@ async function withPlatform<T>(platform: NodeJS.Platform, run: () => Promise<T> 
   }
 }
 
+describe("managed job termination on Windows", () => {
+  it.each(["gone", "escalate", "error"])("requires evidence from taskkill for a %s leader", async scenario => {
+    // Intent: the root PID may disappear while descendants survive. Require a successful /T invocation.
+    const { terminateGroup } = await withPlatform("win32", () => import("../src/jobs/termination.js"));
+    vi.useFakeTimers();
+    let running = scenario === "escalate";
+    const probe = vi.spyOn(process, "kill").mockImplementation((pid, signal) => {
+      expect([pid, signal]).toEqual([4242, 0]);
+      if (!running) throw Object.assign(new Error("gone"), { code: "ESRCH" });
+      return true;
+    });
+    childProcessMock.spawn.mockImplementation((_cmd: string, args: string[]) => {
+      const killer = Object.assign(new EventEmitter(), { unref: vi.fn() });
+      const force = args.includes("/F");
+      if (force) running = false;
+      Promise.resolve().then(() => killer.emit("exit", force || scenario === "gone" ? 0 : 1));
+      return killer;
+    });
+    try {
+      const stop = terminateGroup(4242);
+      const result = scenario === "error" ? expect(stop).rejects.toThrow(/taskkill failed/) : expect(stop).resolves.toBeUndefined();
+      await vi.advanceTimersByTimeAsync(3000);
+      await result;
+      const args = childProcessMock.spawn.mock.calls.map(([command, flags]) => [command, ...flags]);
+      expect(args).toEqual([["taskkill", "/T", "/PID", "4242"],
+        ...(scenario === "escalate" ? [["taskkill", "/F", "/T", "/PID", "4242"]] : [])]);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      probe.mockRestore();
+      childProcessMock.spawn.mockReset();
+      vi.useRealTimers();
+    }
+  });
+});
+
 describe("createGracefulTerminator on Windows", () => {
   it("keeps Windows process-tree escalation armed after the leader exits", async () => {
     // Intent: taskkill must capture the tree before the leader exits, and the

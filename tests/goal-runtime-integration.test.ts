@@ -3,7 +3,7 @@ import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-  createAgentSession, DefaultResourceLoader, ModelRuntime, SessionManager, SettingsManager, VERSION,
+  createAgentSession, DefaultResourceLoader, initTheme, ModelRuntime, SessionManager, SettingsManager, VERSION,
   type AgentSession, type ExtensionFactory,
 } from "@earendil-works/pi-coding-agent";
 import {
@@ -12,6 +12,8 @@ import {
 import piBaseExtension from "../index.js";
 import { AGENT_STATE_ENTRY } from "../src/agent-support.js";
 import { GOAL_STATE_ENTRY_TYPE } from "../src/goal/state.js";
+import { finishJob, startJob } from "../src/jobs/control.js";
+import { newJobId } from "../src/jobs/ids.js";
 import { reloadRuntimePiBaseSettings } from "../src/runtime-settings.js";
 import manifest from "../package.json";
 
@@ -84,6 +86,8 @@ function completedGoalStatus(): string | undefined {
 
 async function setup(options: {
   seedActiveGoal?: boolean;
+  notifications?: string[];
+  beforeSettle?: () => void;
   completeAt: (requestCount: number) => boolean;
 }): Promise<Harness> {
   expect(VERSION).toBe(manifest.devDependencies["@earendil-works/pi-coding-agent"]);
@@ -95,7 +99,7 @@ async function setup(options: {
   vi.stubEnv("PI_CODING_AGENT_DIR", agentDir);
   vi.stubEnv("PI_BASE_GLOBAL_SETTINGS_PATH", join(agentDir, "pi-base.json"));
   await writeFile(join(agentDir, "pi-base.json"), JSON.stringify({
-    yolo: true, notify: { agentEnd: false, permissionAsked: false },
+    yolo: true, notify: { agentEnd: !!options.notifications, permissionAsked: false },
   }));
   await writeFile(join(agentDir, "agents", "goal-fixture.md"),
     "---\nname: goal-fixture\n---\nGoal fixture system instruction.\n");
@@ -105,6 +109,7 @@ async function setup(options: {
   const filteredControls: Array<Array<string | undefined>> = [];
   const errors: unknown[] = [];
   const probe: ExtensionFactory = (pi) => {
+    if (options.beforeSettle) pi.on("agent_before_settle", options.beforeSettle);
     pi.on("before_agent_start", (event, ctx) => {
       starts.push({
         messageType: event.messageType,
@@ -166,7 +171,9 @@ async function setup(options: {
   const resourceLoader = new DefaultResourceLoader({
     cwd, agentDir, settingsManager, noContextFiles: true, noSkills: true, noPromptTemplates: true,
     extensionFactories: [
-      { name: "pi-base", factory: piBaseExtension },
+      { name: "pi-base", factory: pi => piBaseExtension(pi, { notify: {
+        sendNotification: async ({ kind }) => { options.notifications?.push(kind); },
+      } }) },
       { name: "probe", factory: probe },
     ],
   });
@@ -190,11 +197,49 @@ async function setup(options: {
   });
   session = result.session;
   session.extensionRunner.onError((error) => errors.push(error));
-  await session.bindExtensions({});
+  await session.bindExtensions(options.notifications
+    ? { mode: "tui", uiContext: { ...session.extensionRunner.getUIContext() } } : {});
   return { requests, starts, filteredControls, errors, cwd };
 }
 
 describe("goal runtime compatibility with Pi starting messages", () => {
+  it.each([true, false])("waits for the last job before goal continuation or desktop completion (goal: %s)", async seedActiveGoal => {
+    // Intent: exercise the actual pi-base registration order and the deferred wake, not a stubbed job predicate.
+    initTheme("dark", false);
+    const notifications: string[] = [];
+    const h = await setup({ seedActiveGoal, notifications, completeAt: count => seedActiveGoal && count === 2 });
+    const { sessionManager: sm } = session!;
+    const owner = sm.getSessionId();
+    const job = { id: newJobId(), kind: "shell" as const, summary: "offline probe" };
+    startJob({ ...job, ownerSessionId: owner, rootSessionId: owner, startedAt: Date.now(), state: "running",
+      command: job.summary, workdir: h.cwd, pid: 100, deadlineAt: 0, outputPath: "unused" }, { stop: async () => "stopped" });
+    sm.appendMessage({ role: "toolResult", toolName: "shell", toolCallId: "start", timestamp: Date.now(),
+      content: [{ type: "text", text: "started" }], details: { job }, isError: false });
+    await session!.prompt("finish independent work");
+    expect(h.requests).toHaveLength(1);
+    expect(notifications).toEqual([]);
+    expect(finishJob(job.id, "completed", "RECEIPT-ONLY")).toBe(true);
+    await session!.waitForIdle();
+    expect(h.errors).toEqual([]);
+    expect(contextText(h.requests[1])).toContain("RECEIPT-ONLY");
+    if (seedActiveGoal) expect(completedGoalStatus()).toBe("complete");
+    expect(h.starts).toHaveLength(2);
+    expect(notifications).toEqual(["session.completed"]);
+  });
+
+  it("does not restart a goal if Pi aborts after the last assistant reply", async () => {
+    // Intent: an Esc late in settlement can leave a normal assistant stop but agent_settled.aborted=true.
+    let abort: Promise<void> | undefined;
+    const h = await setup({ seedActiveGoal: true, completeAt: count => count === 2,
+      beforeSettle: () => { abort ??= session!.abort(); },
+    });
+    await session!.prompt("stop at the boundary");
+    await abort;
+    expect(h.errors).toEqual([]);
+    expect(h.starts).toHaveLength(1);
+    expect(completedGoalStatus()).toBe("paused");
+  });
+
   it("keeps exactly one control message per run and preserves the first goal_set guidance", async () => {
     // The idle /goal run must expose its goal_set starting message to the model (not filter it as
     // a duplicate), and the automatic continuation must add only one control message for the

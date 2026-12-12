@@ -3,8 +3,9 @@ import promises from "node:fs/promises";
 import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { spawn } from "node:child_process";
-import { DefaultResourceLoader } from "@earendil-works/pi-coding-agent";
+import { execFile, spawn } from "node:child_process";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { registerBashRendererTool } from "../src/bash-renderer-register.js";
 import { spawnShellCommand } from "../src/bash-operations.js";
@@ -219,44 +220,13 @@ describe.skipIf(process.platform === "win32")("shell lifecycle", () => {
 
   it("preserves launch ownership through a real loader reload", async () => {
     // Intent: a nested reservation and its original job chain, not the reused session's new parent, own the process.
-    const path = join(cwd, "probe.ts");
-    await writeFile(path, `import {jobRegistry} from ${JSON.stringify(join(process.cwd(), "src/jobs/registry.ts"))};
-      import {startDetachedShell,stopDetached} from ${JSON.stringify(join(process.cwd(), "src/jobs/shell-jobs.ts"))};
-      export default () => { globalThis.shellProbe = {jobRegistry,startDetachedShell,stopDetached}; };`);
-    const loader = new DefaultResourceLoader({ cwd, agentDir: cwd, additionalExtensionPaths: [path], noSkills: true, noContextFiles: true });
-    const host = globalThis as typeof globalThis & { shellProbe?: { jobRegistry: typeof jobRegistry; startDetachedShell: typeof startDetachedShell; stopDetached: typeof stopDetached } };
-    await loader.reload();
-    expect(loader.getExtensions().errors).toEqual([]);
-    const initial = host.shellProbe!;
-    const registry = initial.jobRegistry;
-    registry.add({ id: "old", kind: "subagent", sessionId: "parent", ownerSessionId: "root", rootSessionId: "root", startedAt: Date.now(),
-      state: "running", agentType: "test", turns: 0, toolCount: 0, summary: "test" });
-    const nested = registry.reserve("parent", "root", owner);
-    const opening = initial.startDetachedShell({ ...options(), rootSessionId: "root", command: "exec sleep 30" });
-    nested.release();
-    registry.removeForRoot("root");
-    const replacement = registry.reserve("new", "new", owner);
-    try {
-      const { details } = await opening;
-      const { id, pid } = details!.job;
-      registry.removeForRoot("root");
-      await loader.reload();
-      expect(loader.getExtensions().errors).toEqual([]);
-      const current = host.shellProbe!;
-      expect(current.jobRegistry).not.toBe(registry);
-      for (const session of [owner, "parent", "root"]) expect(current.jobRegistry.detachedVisibleTo(session)).toMatchObject([{ id }]);
-      for (const session of ["fork", "new"]) expect(current.jobRegistry.detachedVisibleTo(session)).toEqual([]);
-      expect(current.jobRegistry.detachedForJob("old")).toMatchObject([{ id }]);
-      expect(process.kill(pid, 0)).toBe(true);
-      await current.stopDetached(id);
-      gone(pid);
-      expect(registry.getDetached(id)).toBeUndefined();
-    } finally {
-      replacement.release();
-      delete host.shellProbe;
-      for (const { id } of registry.detachedVisibleTo(owner)) await initial.stopDetached(id);
-    }
-  });
+    // As in native-mcp-delegation, keep JITI's two module copies out of Vitest's process and source maps.
+    const fixture = fileURLToPath(new URL("./fixtures/jobs-detach-reload.mjs", import.meta.url));
+    const { stdout } = await promisify(execFile)(process.execPath, [fixture], {
+      cwd, timeout: 15000, env: { HOME: cwd, PI_CODING_AGENT_DIR: cwd, TMPDIR: cwd, PATH: process.env.PATH },
+    });
+    expect(stdout.trim()).toBe("reloaded and stopped");
+  }, 20000);
 
   it.each(["", "\n"])("bounds bytes and preserves a long UTF-8 tail ending with %j", async newline => {
     // Intent: measure actual positional reads, not elapsed time; raw log and UI sanitization are independent.
@@ -272,6 +242,7 @@ describe.skipIf(process.platform === "win32")("shell lifecycle", () => {
     expect(text).toContain("END");
     expect(text).not.toContain("�");
     expect(text).toContain("shell&lt;&amp;&gt;");
+    expect(text).not.toMatch(/[\x1b\x07]/);
     reads.mockClear();
     const tail = readLogTail(job.outputPath, 1);
     expect(reads.mock.calls.map(([, buffer]) => buffer.byteLength)).toEqual([16384]);

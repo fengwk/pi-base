@@ -9,6 +9,8 @@ import {
 import { jobRegistry } from "../src/jobs/registry.js";
 import { getSteerQueue } from "../src/subagent/steer.js";
 import { stopJobs } from "../src/jobs/control.js";
+import { attachSession, detachSession } from "../src/jobs/delivery.js";
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { DEPTH_ENTRY, ROOT_SESSION_ENTRY, rootSessionEntryData } from "../src/subagent/depth.js";
 
 afterEach(() => {
@@ -865,6 +867,27 @@ describe("task tool", () => {
       expect(text(await retry)).toContain("Resumed");
       expect(resume).toHaveBeenCalledOnce();
     } finally { finish(); disposed(); vi.useRealTimers(); }
+  });
+
+  it("resumes an ended job before its parent has read the report", async () => {
+    // Intent: scheduling a parent wake is not a second lifetime for the old child job.
+    const scheduled = vi.fn();
+    attachSession("parent", { sendMessage: scheduled } as unknown as ExtensionAPI, "tui");
+    const factory = fakeFactory();
+    const resume = vi.fn(factory.resume);
+    const tool = registerAndCapture(baseDeps({ factory: { ...factory, resume } }));
+    try {
+      const start = await tool.execute("new", { subagent_type: "worker", prompt: "first" }, undefined, undefined, ctx());
+      await vi.waitFor(() => expect(scheduled).toHaveBeenCalledOnce());
+      const next = await tool.execute("next", { session_id: "se_spawned", subagent_type: "worker", prompt: "second" }, undefined, undefined, ctx());
+      expect(text(next)).toContain("Resumed");
+      expect(resume).toHaveBeenCalledOnce();
+      await vi.waitFor(() => expect(scheduled).toHaveBeenCalledTimes(2));
+      const [firstId, secondId] = scheduled.mock.calls.map(([message]) => message.details.endedJobIds[0]);
+      expect(firstId).not.toBe(secondId);
+      expect(text(start)).toContain(firstId);
+      expect(text(next)).toContain(secondId);
+    } finally { detachSession("parent"); }
   });
 
   it("resumes only after natural disposal; nested ownership survives release", async () => {

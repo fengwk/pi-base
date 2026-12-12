@@ -219,6 +219,47 @@ describe.skipIf(process.platform === "win32")("Pi CLI managed jobs", () => {
     await exit();
   }, timeout);
 
+  // Intent: exercise Pi's real overlay focus, modal return, selected command, quiet stop and editor restoration.
+  it.skipIf(process.platform !== "linux" || !existsSync("/usr/bin/script"))("TUI /jobs confirms, opens and stops a background command", async () => {
+    launch("tui", "tui");
+    await ready("settled");
+    child.stdin.write("/jobs");
+    await wait("jobs command", () => output.includes("/jobs"));
+    child.stdin.write("\r");
+    await wait("jobs panel", () => output.includes("X stop all jobs"));
+    child.stdin.write("X");
+    await wait("confirmation", () => output.includes("Stop all jobs?"));
+    output = "";
+    child.stdin.write("\x1b");
+    await wait("jobs focus restored", () => output.includes("X stop all jobs"));
+    expect(alive(worker()!)).toBe(true);
+    child.stdin.write("\r");
+    await wait("command panel", () => output.includes("output (live)"));
+    child.stdin.write("x");
+    await cancelled("user", "jobs_panel");
+    await wait("final command state", () => output.includes("cancelled"));
+    child.stdin.write("\x1b");
+    await wait("editor restored", () => output.includes("you stopped 1 job"));
+    expect(records().assistants).toHaveLength(2);
+    child.stdin.write("\x04");
+    await exit();
+  }, timeout);
+
+  // Intent: pin the Pi 1.9.1 host limitation, NOT the desired waiting-state cancellation contract (T28).
+  it("Pi 1.9.1 host probe: idle RPC abort does not expose a cancellation event", async () => {
+    launch("rpc", "idle");
+    await ready("settled");
+    send("abort");
+    await response("abort");
+    expect(alive(worker()!)).toBe(true);
+    expect(records().results).toEqual([]);
+    writeFileSync(file("release"), "");
+    await wait("natural completion after idle abort", () => output.includes("FINAL_ANSWER"));
+    child.stdin.end();
+    await exit();
+    expect(records().results).toMatchObject([{ details: { jobs: [{ outcome: "completed" }] } }]);
+  }, timeout);
+
   // Intent: internal abort used by compact is not a user cancellation.
   it("RPC compact preserves waiting jobs", async () => {
     launch("rpc", "idle");
