@@ -1,9 +1,9 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { attachSession, detachSession } from "../src/jobs/delivery.js";
-import { finishJob, startJob, stopJobs, stopOwnedJobs } from "../src/jobs/control.js";
+import { finishJob, finishJobAfter, startJob, stopJobs, stopOwnedJobs, stopSelectedJobs } from "../src/jobs/control.js";
 import { JOB_RESULT_MESSAGE } from "../src/jobs/records.js";
-import { jobTable, type ShellJob, type StopCause, type StopReason, type SubagentJob } from "../src/jobs/registry.js";
+import { jobRegistry, type ShellJob, type StopCause, type StopReason, type SubagentJob } from "../src/jobs/registry.js";
 
 let fixtureNumber = 0;
 const attached: string[] = [];
@@ -43,7 +43,7 @@ afterEach(async () => {
   for (const sessionId of attached.splice(0)) detachSession(sessionId);
   for (const root of roots.splice(0)) {
     await stopOwnedJobs(root, "model");
-    jobTable.removeForRoot(root);
+    jobRegistry.removeForRoot(root);
   }
 });
 
@@ -51,10 +51,10 @@ describe("job stop control", () => {
   it("uses the prescribed introduction for each stop reason and cause", async () => {
     // Intent: every user/session-close stop receipt begins with the exact §10.6 line, including singular panel stops.
     const cases: Array<{ reason: StopReason; cause?: StopCause; intro: string }> = [
-      { reason: "user", cause: "turn_aborted", intro: "The user stopped your turn and these background jobs:" },
+      { reason: "user", cause: "turn_aborted", intro: "The run was interrupted, so these background jobs were stopped:" },
       { reason: "user", cause: "jobs_panel", intro: "The user stopped this background job:" },
       { reason: "owner_stopped", intro: "You were stopped, so these background jobs you started were stopped too:" },
-      { reason: "session_closed", cause: "quit", intro: "pi exited, so these background jobs were stopped:" },
+      { reason: "session_closed", cause: "quit", intro: "pi is exiting and requested shutdown of these background jobs:" },
       { reason: "session_closed", cause: "switch", intro: "The user switched to another session, so these background jobs were stopped:" },
       { reason: "session_closed", cause: "fork", intro: "This conversation was forked into a new session, so these background jobs were stopped here:" },
       { reason: "session_closed", cause: "reload", intro: "pi reloaded its extensions, so these background jobs were stopped:" },
@@ -113,7 +113,7 @@ describe("job stop control", () => {
     expect(sendMessage).toHaveBeenCalledTimes(1);
     expect(sendMessage).toHaveBeenCalledWith({
       customType: JOB_RESULT_MESSAGE,
-      content: `<system_reminder>\nThe user stopped your turn and these background jobs:\n<shell_result id="${shell.id}" state="cancelled">shell stopped</shell_result>\nagent stopped\nTip: A stopped subagent keeps its session; resume it with task if you still need it.\n</system_reminder>`,
+      content: `<system_reminder>\nThe run was interrupted, so these background jobs were stopped:\n<shell_result id="${shell.id}" state="cancelled">shell stopped</shell_result>\nagent stopped\nTip: A stopped subagent keeps its session; resume it with task if you still need it.\n</system_reminder>`,
       display: true,
       details: {
         endedJobIds: [shell.id, agent.id],
@@ -209,8 +209,20 @@ describe("job stop control", () => {
     expect(jobs.every((job) => job.state === "ended" && job.outcome === "cancelled")).toBe(true);
   });
 
-  it("sends successful sibling receipts before propagating a stop error", async () => {
-    // Intent: a failed stop has no receipt block and cannot suppress a successful sibling's receipt.
+  it("seals every descendant before notifying synchronous registry subscribers", async () => {
+    // Intent: a reentrant stop listener cannot dispatch into a sibling or the subtree being closed.
+    const f = fixture();
+    const parent = f.subagent(f.root, `${f.root}-child`);
+    const child = f.shell(parent.sessionId);
+    for (const job of [parent, child]) startJob(job, { stop: async () => "stopped" });
+    const snapshots: string[] = [];
+    const release = jobRegistry.onChange(() => snapshots.push(`${parent.state}/${child.state}`));
+    try { await stopJobs([parent.id, child.id], "model"); } finally { release(); }
+    expect(snapshots[0]).toBe("stopping/stopping");
+  });
+
+  it("reports a cleanup failure without suppressing successful siblings", async () => {
+    // Intent: a rejected handler cannot be recorded as confirmed cancellation.
     const f = fixture();
     const sendMessage = f.owner(f.root);
     const failed = f.shell();
@@ -219,13 +231,31 @@ describe("job stop control", () => {
     startJob(failed, { stop: async () => { throw failure; } });
     startJob(sibling, { stop: async () => "sibling stopped" });
 
-    await expect(stopJobs([failed.id, sibling.id], "user", "jobs_panel")).rejects.toBe(failure);
-    expect(failed).toMatchObject({ state: "ended", outcome: "cancelled" });
+    await expect(stopJobs([failed.id, sibling.id], "user", "jobs_panel")).rejects.toThrow("stop failed");
+    expect(failed).toMatchObject({ state: "ended", outcome: "failed" });
     expect(sibling).toMatchObject({ state: "ended", outcome: "cancelled" });
     expect(sendMessage).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
-      content: "<system_reminder>\nThe user stopped this background job:\nsibling stopped\n</system_reminder>",
-      details: expect.objectContaining({ endedJobIds: [sibling.id] }),
+      content: expect.stringMatching(/could not be confirmed stopped[\s\S]*stop failed[\s\S]*sibling stopped/),
+      details: expect.objectContaining({ endedJobIds: [failed.id, sibling.id] }),
     }), { triggerTurn: false });
+  });
+
+  it.each(["timed_out", "completed"] as const)("preserves %s during asynchronous cleanup", async (outcome) => {
+    // Intent: timeout/exit owns the result before awaiting I/O, even when cancel re-enters immediately.
+    const f = fixture();
+    const send = f.owner(f.root);
+    const job = f.shell();
+    const stop = vi.fn(async () => "cancelled");
+    startJob(job, { stop });
+    const cleanup = vi.fn(async () => "first reason");
+    expect(finishJobAfter(job.id, outcome, cleanup)).toBe(true);
+    expect(finishJobAfter(job.id, "failed", cleanup)).toBe(false);
+    const results = await stopSelectedJobs([job.id], "model");
+    expect(results).toMatchObject([{ id: job.id, outcome, won: false }]);
+    expect(cleanup).toHaveBeenCalledTimes(1);
+    expect(stop).not.toHaveBeenCalled();
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(jobRegistry.get(job.id)).toBeUndefined();
   });
 
   it("honors the first final outcome when a natural finish races a stop", async () => {

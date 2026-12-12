@@ -6,6 +6,15 @@ import type { JobOutcome, StopCause, StopReason } from "./registry.js";
 
 /** Custom message carrying a receipt: `<shell_result>` or `<subagent_result>` blocks (§10.6). */
 export const JOB_RESULT_MESSAGE = "pi-base-job-result";
+export const JOB_END_ENTRY = "pi-base-job-end";
+
+export interface TaskAction {
+  action: "dispatch" | "resume" | "steer";
+  jobId: string;
+  sessionId: string;
+  agentType: string;
+  previousType?: string;
+}
 /** Custom message carrying a lost-job or compaction reminder (§10.7). */
 export const JOB_REMINDER_MESSAGE = "pi-base-job-reminder";
 /** Custom message carrying a steer inside the subagent session (§10.8). */
@@ -37,6 +46,7 @@ export interface JobStartDetails {
 /** `details` of a receipt, a `jobs cancel` reply, or a lost-job reminder: the jobs it ends. */
 export interface JobEndDetails {
   endedJobIds: string[];
+  outcomes?: Record<string, JobOutcome>;
 }
 
 export interface JobResultSummary {
@@ -78,22 +88,41 @@ export function readEndedJobIds(details: unknown): string[] {
   return details.endedJobIds.filter((id): id is string => typeof id === "string");
 }
 
-/**
- * Job records on a branch (§9.1): start records come from tool results; any entry's `details`
- * may end jobs (receipts and reminders are custom messages, `jobs cancel` replies are tool results).
- */
-export function readBranchJobRecords(branch: readonly SessionEntry[]): { starts: Map<string, JobStartRecord>; ended: Set<string> } {
+/** Third-party tools and unrelated custom entries may use the same details keys. */
+export function readBranchJobRecords(branch: readonly SessionEntry[]) {
   const starts = new Map<string, JobStartRecord>();
   const ended = new Set<string>();
+  const outcomes = new Map<string, JobOutcome | "lost">();
   for (const entry of branch) {
-    const details = entry.type === "message"
-      ? (entry.message.role === "toolResult" ? entry.message.details : undefined)
-      : "details" in entry ? entry.details : undefined;
-    const start = entry.type === "message" ? readJobStart(details) : undefined;
-    if (start && !starts.has(start.id)) starts.set(start.id, start);
-    for (const id of readEndedJobIds(details)) ended.add(id);
+    let details: unknown;
+    let fallback: "lost" | "cancelled" | undefined;
+    if (entry.type === "message" && entry.message.role === "toolResult") {
+      const { toolName } = entry.message;
+      details = entry.message.details;
+      if (toolName !== "jobs") {
+        const start = readJobStart(details);
+        if (start && toolName === (start.kind === "subagent" ? "task" : "shell") && !starts.has(start.id)) starts.set(start.id, start);
+        continue;
+      }
+      fallback = "cancelled";
+    } else if (entry.type === "custom_message" && (entry.customType === JOB_RESULT_MESSAGE || entry.customType === JOB_REMINDER_MESSAGE)) {
+      details = entry.details;
+      if (entry.customType === JOB_REMINDER_MESSAGE) fallback = "lost";
+    } else if (entry.type === "custom" && entry.customType === JOB_END_ENTRY && isRecord(entry.data) && entry.data.reason === "model") {
+      details = entry.data;
+      fallback = "cancelled";
+    } else continue;
+    const results = readJobResults(details);
+    const explicit = isRecord(details) && isRecord(details.outcomes) ? details.outcomes : undefined;
+    for (const id of readEndedJobIds(details)) {
+      ended.add(id);
+      const value = explicit?.[id];
+      const outcome = typeof value === "string" && OUTCOMES.has(value) ? value as JobOutcome
+        : results.find((item) => item.id === id)?.outcome ?? fallback;
+      if (outcome) outcomes.set(id, outcome);
+    }
   }
-  return { starts, ended };
+  return { starts, ended, outcomes };
 }
 
 const OUTCOMES: ReadonlySet<string> = new Set(["completed", "failed", "timed_out", "cancelled"]);

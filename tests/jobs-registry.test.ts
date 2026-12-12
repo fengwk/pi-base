@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 import { isJobId, newJobId, parseSessionRef, sessionRef, shortId } from "../src/jobs/ids.js";
 import type { SessionEntry } from "@earendil-works/pi-coding-agent";
 import { readBranchJobRecords, readEndedJobIds, readJobResults, readJobStart, systemReminder } from "../src/jobs/records.js";
-import { JobTable, type DetachedProcess, type ShellJob, type SubagentJob } from "../src/jobs/registry.js";
+import { JobRegistry, type DetachedProcess, type ShellJob, type SubagentJob } from "../src/jobs/registry.js";
 
 let clock = 1_000;
 
@@ -50,10 +50,10 @@ describe("job IDs", () => {
   });
 });
 
-describe("JobTable", () => {
+describe("JobRegistry", () => {
   it("keeps the first final state and refuses later transitions", () => {
     // Intent: completion, timeout, failure and stop can race; only the first final state counts (§15.1).
-    const table = new JobTable();
+    const table = new JobRegistry();
     const job = shellJob("root");
     table.add(job);
     expect(table.markStopping(job.id)).toBe(true);
@@ -61,12 +61,13 @@ describe("JobTable", () => {
     expect(table.markEnded(job.id, "cancelled")).toBe(true);
     expect(table.markEnded(job.id, "completed")).toBe(false);
     expect(table.markStopping(job.id)).toBe(false);
-    expect(table.get(job.id)).toMatchObject({ state: "ended", outcome: "cancelled" });
+    expect(job).toMatchObject({ state: "ended", outcome: "cancelled" });
+    expect(table.get(job.id)).toBeUndefined();
   });
 
   it("lists only unfinished jobs, oldest first, per owner and per tree", () => {
     // Intent: idle/waiting decisions and the UI only look at jobs that have not ended.
-    const table = new JobTable();
+    const table = new JobRegistry();
     const older = shellJob("root");
     const sub = subagentJob("root", "child");
     const finished = shellJob("root");
@@ -83,10 +84,34 @@ describe("JobTable", () => {
     expect(table.currentSubagentJob("child")).toBeUndefined();
   });
 
+  it("exchanges a reservation for a single active job and fences disposal", async () => {
+    // Intent: startup, activity and release must not allow duplicate opens or double-count one worker.
+    const table = new JobRegistry();
+    const pending = table.reserve("root", "root", "worker");
+    expect(() => table.reserve("root", "root", "worker")).toThrow(/busy/);
+    expect(table.counts("root", "root")).toEqual({ direct: 1, total: 1 });
+    const ready = table.busy("worker");
+    const job = subagentJob("root", "worker");
+    pending.bind(job.sessionId);
+    table.add(job, pending);
+    await ready;
+    expect(table.counts("root", "root")).toEqual({ direct: 1, total: 1 });
+    table.releaseAfter(job.sessionId, Promise.resolve());
+    table.markEnded(job.id, "completed");
+    expect(() => table.reserve("root", "root", "worker")).toThrow(/busy/);
+    await table.busy("worker");
+    const next = table.reserve("root", "root", "worker");
+    table.cancelOpenings("root");
+    expect(next.signal.aborted).toBe(true);
+    expect(() => next.bind("worker")).toThrow();
+    next.release();
+    expect(table.hasOpening("root")).toBe(false);
+  });
+
   it("resolves subagent ancestry for detached-process visibility", () => {
     // Intent: a detached process is listed for the session that started it and every ancestor,
     // never for siblings (§5.3).
-    const table = new JobTable();
+    const table = new JobRegistry();
     table.add(subagentJob("root", "a"));
     table.add(subagentJob("a", "b"));
     table.add(subagentJob("root", "sibling"));
@@ -101,9 +126,22 @@ describe("JobTable", () => {
     expect(table.detachedVisibleTo("sibling")).toEqual([]);
   });
 
-  it("forgets a whole tree when its root closes and notifies listeners on every change", () => {
-    // Intent: UI subscribers re-render on each change; closing a root leaves no stale records.
-    const table = new JobTable();
+  it("freezes detached ownership even after the child is resumed elsewhere", () => {
+    // Intent: a new parent must neither see nor stop a previous parent's detached service.
+    const table = new JobRegistry();
+    const first = subagentJob("root", "worker");
+    table.add(first);
+    const service = detached("worker");
+    table.addDetached(service);
+    table.markEnded(first.id, "completed");
+    table.add(subagentJob("other", "worker", "other"));
+    expect(table.detachedVisibleTo("other")).toEqual([]);
+    expect(table.detachedVisibleTo("root")).toEqual([service]);
+  });
+
+  it("forgets a closed tree but retains its detached processes", () => {
+    // Intent: UI subscribers re-render on each change; detach is not owned by the UI binding.
+    const table = new JobRegistry();
     let changes = 0;
     const unsubscribe = table.onChange(() => { changes += 1; });
     const sub = subagentJob("root", "child");
@@ -119,11 +157,11 @@ describe("JobTable", () => {
 
     table.markEnded(sub.id, "completed");
     table.updateSubagent(sub.id, { turns: 9 });
-    expect(table.get(sub.id)).toMatchObject({ turns: 2 });
+    expect(sub.turns).toBe(2);
 
     table.removeForRoot("root");
     expect(table.get(sub.id)).toBeUndefined();
-    expect(table.detachedForRoot("root")).toEqual([]);
+    expect(table.detachedForRoot("root")).toHaveLength(1);
     expect(table.isWaiting("child")).toBe(false);
     expect(table.forRoot("other")).toHaveLength(1);
     unsubscribe();
@@ -151,18 +189,21 @@ describe("job session records", () => {
     expect(systemReminder("body")).toBe("<system_reminder>\nbody\n</system_reminder>");
   });
 
-  it("collects branch start records only from tool results and end records from any entry", () => {
+  it("only accepts the designated start, cancel and receipt producers", () => {
     // Intent: receipts and reminders are custom_message entries and jobs-cancel replies are tool
     // results; all of them end jobs, but only a tool result can start one (§9.1).
     const branch = [
-      { type: "message", message: { role: "toolResult", details: { job: { id: "jb_a", kind: "shell", summary: "a" } } } },
+      { type: "message", message: { role: "toolResult", toolName: "shell", details: { job: { id: "jb_a", kind: "shell", summary: "a" } } } },
       { type: "message", message: { role: "user", details: { job: { id: "jb_fake", kind: "shell", summary: "x" } } } },
       { type: "custom_message", customType: "pi-base-job-result", details: { endedJobIds: ["jb_a"] } },
-      { type: "message", message: { role: "toolResult", details: { job: { id: "jb_b", kind: "subagent", summary: "b" } } } },
-      { type: "message", message: { role: "toolResult", details: { endedJobIds: ["jb_c"] } } },
+      { type: "message", message: { role: "toolResult", toolName: "task", details: { job: { id: "jb_b", kind: "subagent", summary: "b" } } } },
+      { type: "message", message: { role: "toolResult", toolName: "jobs", details: { endedJobIds: ["jb_c"] } } },
+      { type: "message", message: { role: "toolResult", toolName: "other", details: { job: { id: "jb_x", kind: "shell", summary: "fake" }, endedJobIds: ["jb_b"] } } },
+      { type: "custom_message", customType: "unknown", details: { endedJobIds: ["jb_b"] } },
+      { type: "custom", customType: "pi-base-job-end", data: { reason: "model", endedJobIds: ["jb_d"] } },
     ] as unknown as SessionEntry[];
     const { starts, ended } = readBranchJobRecords(branch);
     expect([...starts.keys()]).toEqual(["jb_a", "jb_b"]);
-    expect([...ended]).toEqual(["jb_a", "jb_c"]);
+    expect([...ended]).toEqual(["jb_a", "jb_c", "jb_d"]);
   });
 });

@@ -1,22 +1,20 @@
 import { EventEmitter } from "node:events";
+import type { JobControl, JobEnd, EndIntent } from "./control.js";
 
 export type JobState = "running" | "stopping" | "ended";
 export type JobOutcome = "completed" | "failed" | "timed_out" | "cancelled";
-/** Why a job is stopped; decides whether and where its receipt is written (design §8.2). */
 export type StopReason = "model" | "user" | "owner_stopped" | "session_closed" | "branch_left";
-/** What triggered a `user` or `session_closed` stop; picks the receipt's first line (design §10.6). */
 export type StopCause = "turn_aborted" | "jobs_panel" | "quit" | "switch" | "fork" | "reload";
 
 interface JobBase {
   readonly id: string;
-  /** Session whose agent started the job. It receives the receipt and is the only one that manages the job. */
   readonly ownerSessionId: string;
-  /** Root session of the delegation tree, for the job tree view. */
   readonly rootSessionId: string;
   readonly startedAt: number;
-  /** One line for lists and the UI: the command, or the first line of the task prompt. */
   readonly summary: string;
   state: JobState;
+  control?: JobControl;
+  ending?: { intent: EndIntent; done: Promise<JobEnd> };
   outcome?: JobOutcome;
 }
 
@@ -24,7 +22,6 @@ export interface ShellJob extends JobBase {
   readonly kind: "shell";
   readonly command: string;
   readonly workdir: string;
-  /** Leader of the job's process group. */
   readonly pid: number;
   readonly outputPath: string;
   readonly deadlineAt: number;
@@ -32,7 +29,7 @@ export interface ShellJob extends JobBase {
 
 export interface SubagentJob extends JobBase {
   readonly kind: "subagent";
-  /** Pi session ID of the subagent, without the `se_` prefix. */
+  /** Raw Pi session ID, without se_. */
   readonly sessionId: string;
   agentType: string;
   turns: number;
@@ -42,7 +39,6 @@ export interface SubagentJob extends JobBase {
 
 export type Job = ShellJob | SubagentJob;
 
-/** A `shell({ detach: true })` process. It is never part of a job tree and sends no receipt. */
 export interface DetachedProcess {
   readonly id: string;
   readonly ownerSessionId: string;
@@ -52,50 +48,140 @@ export interface DetachedProcess {
   readonly pid: number;
   readonly outputPath: string;
   readonly startedAt: number;
+  stopping?: Promise<void>;
+  cleanupError?: string;
 }
 
 export type SubagentProgress = Partial<Pick<SubagentJob, "agentType" | "turns" | "toolCount" | "lastActivity">>;
 
-const CHANGE = "change";
+interface Ownership {
+  readonly sessions: readonly string[];
+  readonly jobs: readonly string[];
+}
 
-/**
- * Process-wide data for jobs and detached processes. A parent session and its subagents share it
- * because they load the same pi-base module instance (the subagent runner checks this).
- * Only records and state transitions live here; stopping, receipts and delivery build on top.
- */
-export class JobTable {
+interface ProcessStore {
+  services: Map<string, { process: DetachedProcess; owners: Ownership }>;
+  changes: EventEmitter;
+}
+
+function createStore(): ProcessStore {
+  return { services: new Map(), changes: new EventEmitter().setMaxListeners(0) };
+}
+
+/** A pending open or synchronous nested task. A registered async job replaces its reservation. */
+export interface Reservation {
+  readonly ownerSessionId: string;
+  readonly rootSessionId: string;
+  readonly signal: AbortSignal;
+  bind(sessionId: string): void;
+  release(): void;
+}
+
+interface Opening extends Reservation {
+  sessionId?: string;
+  done: Promise<void>;
+  cancel(): void;
+}
+
+/** Only active work lives here. A completed job remains available to its existing waiters, not to new lookups. */
+export class JobRegistry {
   private readonly jobs = new Map<string, Job>();
-  private readonly detached = new Map<string, DetachedProcess>();
-  /** Subagent session → the session that owns its latest job. */
-  private readonly parentSessions = new Map<string, string>();
-  private readonly waitingSessions = new Set<string>();
-  private readonly events = new EventEmitter();
+  private readonly openings = new Set<Opening>();
+  private readonly closing = new Map<string, Promise<void>>();
+  private readonly waiting = new Set<string>();
+  private batching = false;
 
-  constructor() {
-    // One listener per UI-owning root session and per test; lifecycle unsubscribes prevent leaks.
-    this.events.setMaxListeners(0);
+  constructor(private readonly store = createStore()) {}
+
+  /** Do not expose half of a recursive stop or an end without its receipt to synchronous subscribers. */
+  batch<T>(action: () => T): T {
+    if (this.batching) return action();
+    this.batching = true;
+    try { return action(); }
+    finally { this.batching = false; this.changed(); }
   }
 
-  add(job: Job): void {
+  reserve(ownerSessionId: string, rootSessionId: string, sessionId?: string): Reservation {
+    this.assertCanStart(ownerSessionId);
+    if (sessionId && (this.busy(sessionId) || this.currentSubagentJob(sessionId))) throw new Error("Subagent session is busy.");
+    const controller = new AbortController();
+    let resolve!: () => void;
+    const reservation: Opening = {
+      ownerSessionId, rootSessionId, sessionId, signal: controller.signal,
+      done: new Promise<void>((done) => { resolve = done; }),
+      cancel: () => controller.abort(),
+      bind: (id) => {
+        controller.signal.throwIfAborted();
+        if (!this.openings.has(reservation) || (reservation.sessionId && reservation.sessionId !== id)
+          || this.currentSubagentJob(id) || (id !== reservation.sessionId && this.busy(id))) {
+          throw new Error("Subagent session is already in use or its ID changed.");
+        }
+        reservation.sessionId = id;
+      },
+      release: () => { if (this.openings.delete(reservation)) resolve(); },
+    };
+    this.openings.add(reservation);
+    return reservation;
+  }
+
+  /** Caller re-reads job state after the barrier. Aborting a waiter never cancels the owner. */
+  busy(sessionId: string): Promise<void> | undefined {
+    return this.closing.get(sessionId) ?? [...this.openings].find((item) => item.sessionId === sessionId)?.done;
+  }
+
+  releaseAfter(sessionId: string, disposed: Promise<unknown>): void {
+    const done = disposed.then(() => {
+      if (this.closing.get(sessionId) === done) this.closing.delete(sessionId);
+    });
+    // Failed disposal keeps the session fenced off. Waiters see the actual error.
+    void done.catch(() => undefined);
+    this.closing.set(sessionId, done);
+  }
+
+  counts(owner: string, root: string): { direct: number; total: number } {
+    let direct = 0, total = 0;
+    for (const item of [...this.all().filter((job) => job.kind === "subagent"), ...this.openings]) {
+      if (item.ownerSessionId === owner) direct++;
+      if (item.rootSessionId === root) total++;
+    }
+    return { direct, total };
+  }
+
+  hasOpening(owner: string): boolean {
+    return [...this.openings].some((item) => item.ownerSessionId === owner);
+  }
+
+  cancelOpenings(owner?: string): void {
+    for (const item of this.openings) if (!owner || item.ownerSessionId === owner) item.cancel();
+  }
+
+  assertCanStart(owner: string): void {
+    if (this.currentSubagentJob(owner)?.state === "stopping" || this.closing.has(owner)
+      || [...this.openings].some((item) => item.sessionId === owner && item.signal.aborted)) {
+      throw new Error("The owning subagent is stopping.");
+    }
+  }
+
+  add(job: Job, reservation?: Reservation): void {
+    this.assertCanStart(job.ownerSessionId);
     if (this.jobs.has(job.id)) throw new Error(`Job ${job.id} already exists.`);
+    if (job.kind === "subagent" && this.currentSubagentJob(job.sessionId)) throw new Error("Subagent session is already in use.");
+    reservation?.signal.throwIfAborted();
+    reservation?.release();
     this.jobs.set(job.id, job);
-    if (job.kind === "subagent") this.parentSessions.set(job.sessionId, job.ownerSessionId);
     this.changed();
   }
 
-  get(id: string): Job | undefined {
-    return this.jobs.get(id);
-  }
+  get(id: string): Job | undefined { return this.jobs.get(id); }
+  all(): Job[] { return [...this.jobs.values()]; }
 
-  /** Progress shown in the UI. Ignored once the job has ended. */
   updateSubagent(id: string, patch: SubagentProgress): void {
     const job = this.jobs.get(id);
-    if (job?.kind !== "subagent" || job.state === "ended") return;
+    if (job?.kind !== "subagent" || job.state !== "running") return;
     Object.assign(job, patch);
     this.changed();
   }
 
-  /** running → stopping. Returns false when the job is not running. */
   markStopping(id: string): boolean {
     const job = this.jobs.get(id);
     if (job?.state !== "running") return false;
@@ -104,120 +190,107 @@ export class JobTable {
     return true;
   }
 
-  /** Records the final state. The first final state wins: returns false when the job had already ended. */
   markEnded(id: string, outcome: JobOutcome): boolean {
     const job = this.jobs.get(id);
-    if (!job || job.state === "ended") return false;
+    if (!job) return false;
     job.state = "ended";
     job.outcome = outcome;
+    delete job.control;
+    this.jobs.delete(id);
+    if (job.kind === "subagent") this.waiting.delete(job.sessionId);
     this.changed();
     return true;
   }
 
-  /** Unfinished (running or stopping) jobs started by a session, oldest first. */
   owned(sessionId: string): Job[] {
-    return this.unfinished((job) => job.ownerSessionId === sessionId);
+    return this.all().filter((job) => job.ownerSessionId === sessionId).sort(byStart);
   }
 
-  /** The unfinished job a subagent session is working on, if any. */
   currentSubagentJob(sessionId: string): SubagentJob | undefined {
-    for (const job of this.jobs.values()) {
-      if (job.kind === "subagent" && job.sessionId === sessionId && job.state !== "ended") return job;
-    }
+    for (const job of this.jobs.values()) if (job.kind === "subagent" && job.sessionId === sessionId) return job;
     return undefined;
   }
 
-  /** Unfinished jobs of one delegation tree, oldest first. */
-  forRoot(rootSessionId: string): Job[] {
-    return this.unfinished((job) => job.rootSessionId === rootSessionId);
+  forRoot(root: string): Job[] {
+    return this.all().filter((job) => job.rootSessionId === root).sort(byStart);
   }
 
-  /** Whether `sessionId` is `ancestorId` itself or one of its subagent descendants. */
-  isWithin(sessionId: string, ancestorId: string): boolean {
-    const seen = new Set<string>();
-    for (let current: string | undefined = sessionId; current && !seen.has(current); current = this.parentSessions.get(current)) {
-      if (current === ancestorId) return true;
-      seen.add(current);
+  /** Capture the chain before spawning, including synchronous nested tasks without a job ID. */
+  ownership(owner: string): Ownership {
+    const sessions: string[] = [], jobs: string[] = [];
+    for (let id: string | undefined = owner; id && !sessions.includes(id);) {
+      sessions.push(id);
+      const parent = this.currentSubagentJob(id);
+      if (parent) jobs.push(parent.id);
+      id = parent?.ownerSessionId ?? [...this.openings].find((item) => item.sessionId === id)?.ownerSessionId;
     }
-    return false;
+    return { sessions, jobs };
   }
 
-  /** A session holds its run open while its jobs finish (design §6): shown as `waiting`. */
+  isWithin(sessionId: string, ancestorId: string): boolean {
+    return this.ownership(sessionId).sessions.includes(ancestorId);
+  }
+
   setWaiting(sessionId: string, waiting: boolean): void {
-    if (waiting === this.waitingSessions.has(sessionId)) return;
-    if (waiting) this.waitingSessions.add(sessionId);
-    else this.waitingSessions.delete(sessionId);
+    if (waiting === this.waiting.has(sessionId)) return;
+    if (waiting) this.waiting.add(sessionId);
+    else this.waiting.delete(sessionId);
     this.changed();
   }
 
-  isWaiting(sessionId: string): boolean {
-    return this.waitingSessions.has(sessionId);
-  }
+  isWaiting(sessionId: string): boolean { return this.waiting.has(sessionId); }
 
-  addDetached(process: DetachedProcess): void {
-    this.detached.set(process.id, process);
+  addDetached(process: DetachedProcess, owners = this.ownership(process.ownerSessionId)): void {
+    this.assertCanStart(process.ownerSessionId);
+    this.store.services.set(process.id, { process, owners });
     this.changed();
   }
 
   removeDetached(id: string): void {
-    if (this.detached.delete(id)) this.changed();
+    if (this.store.services.delete(id)) this.changed();
   }
 
-  getDetached(id: string): DetachedProcess | undefined {
-    return this.detached.get(id);
-  }
+  getDetached(id: string): DetachedProcess | undefined { return this.store.services.get(id)?.process; }
 
-  /** Detached processes started by this session or by its subagents (design §5.3). */
   detachedVisibleTo(sessionId: string): DetachedProcess[] {
-    return [...this.detached.values()]
-      .filter((process) => this.isWithin(process.ownerSessionId, sessionId))
-      .sort((left, right) => left.startedAt - right.startedAt);
+    return [...this.store.services.values()].filter(({ owners }) => owners.sessions.includes(sessionId))
+      .map((entry) => entry.process).sort(byStart);
   }
 
-  detachedForRoot(rootSessionId: string): DetachedProcess[] {
-    return [...this.detached.values()]
-      .filter((process) => process.rootSessionId === rootSessionId)
-      .sort((left, right) => left.startedAt - right.startedAt);
+  detachedForJob(jobId: string): DetachedProcess[] {
+    return [...this.store.services.values()].filter(({ owners }) => owners.jobs.includes(jobId))
+      .map((entry) => entry.process).sort(byStart);
   }
 
-  /** Forgets a delegation tree when its root session closes; its jobs must already be stopped. */
-  removeForRoot(rootSessionId: string): void {
-    let changed = false;
-    for (const [id, job] of this.jobs) {
-      if (job.rootSessionId !== rootSessionId) continue;
-      this.jobs.delete(id);
-      if (job.kind === "subagent") {
-        this.parentSessions.delete(job.sessionId);
-        this.waitingSessions.delete(job.sessionId);
-      }
-      changed = true;
+  detachedForRoot(root: string): DetachedProcess[] {
+    return [...this.store.services.values()].map((entry) => entry.process).filter((p) => p.rootSessionId === root).sort(byStart);
+  }
+
+  /** Shutdown stops managed work first. A root binding never owns the process service store. */
+  removeForRoot(root: string): void {
+    this.cancelOpenings(root);
+    this.setWaiting(root, false);
+    for (const job of this.forRoot(root)) {
+      if (!job.control) this.markEnded(job.id, "cancelled");
     }
-    for (const [id, process] of this.detached) {
-      if (process.rootSessionId !== rootSessionId) continue;
-      this.detached.delete(id);
-      changed = true;
-    }
-    if (this.waitingSessions.delete(rootSessionId)) changed = true;
-    if (changed) this.changed();
   }
 
   onChange(listener: () => void): () => void {
-    this.events.on(CHANGE, listener);
-    return () => {
-      this.events.off(CHANGE, listener);
-    };
+    this.store.changes.on("change", listener);
+    return () => { this.store.changes.off("change", listener); };
   }
 
-  private unfinished(predicate: (job: Job) => boolean): Job[] {
-    return [...this.jobs.values()]
-      .filter((job) => job.state !== "ended" && predicate(job))
-      .sort((left, right) => left.startedAt - right.startedAt);
-  }
-
-  private changed(): void {
-    this.events.emit(CHANGE);
+  changed(): void {
+    if (!this.batching) this.store.changes.emit("change");
   }
 }
 
-/** The shared instance. Every session in one pi process reads and writes it. */
-export const jobTable = new JobTable();
+function byStart(a: { startedAt: number }, b: { startedAt: number }): number { return a.startedAt - b.startedAt; }
+
+// Reload replaces extension factories. Share only live detached services and active subscriptions,
+// never the old session bindings, controls, context, permission host or outbox.
+const key = Symbol.for(`pi-base.detached.v1:${process.env.PI_CODING_AGENT_DIR ?? "default"}:${new URL(".", import.meta.url).pathname}`);
+const domain = globalThis as typeof globalThis & { [key]?: ProcessStore };
+export const jobRegistry = new JobRegistry(domain[key] ??= createStore());
+// Transitional imports until all workers have migrated to jobRegistry.
+export { jobRegistry as jobTable, JobRegistry as JobTable };

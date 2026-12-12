@@ -47,7 +47,7 @@ export function detachSession(sessionId: string): void {
   binding?.recheck?.();
 }
 
-export function sendToSession(sessionId: string, input: SessionInput, { wake }: { wake: boolean }): void {
+export function sendToSession(sessionId: string, input: SessionInput, { wake }: { wake: boolean; select?: (ids: ReadonlySet<string>) => SessionInput }): void {
   const binding = sessions.get(sessionId);
   if (!binding) return;
   const { customType, text, ...details } = input;

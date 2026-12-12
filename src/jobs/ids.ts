@@ -3,6 +3,11 @@ import { randomBytes } from "node:crypto";
 const JOB_PREFIX = "jb_";
 const SESSION_PREFIX = "se_";
 
+/** Pi's tool execute callback has no parentToolCallId; nested calls end in a positive ordinal. */
+export function isNestedCall(id: string): boolean {
+  return /\/[1-9]\d*$/.test(id);
+}
+
 /** RFC 9562 UUIDv7: a 48-bit millisecond timestamp followed by random bits, so IDs sort by start time. */
 function uuidv7(now = Date.now()): string {
   const bytes = randomBytes(16);
