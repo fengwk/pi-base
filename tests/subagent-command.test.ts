@@ -7,6 +7,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import {
   type Component,
+  type OverlayHandle,
   getKeybindings,
   KeybindingsManager,
   setKeybindings,
@@ -17,8 +18,9 @@ import {
 } from "@earendil-works/pi-tui";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { AGENT_STATE_ENTRY } from "../src/agent-support.js";
+import { registerJobsCommand } from "../src/jobs/ui/command.js";
 import { registerSubagentCommand } from "../src/subagent/command.js";
-import { jobTable } from "../src/jobs/registry.js";
+import { jobRegistry } from "../src/jobs/registry.js";
 import {
   runSubagent,
   subagentSessionDir,
@@ -145,7 +147,42 @@ async function createPersistedSession(cwd: string, sessionId: string, userMessag
 }
 
 afterEach(() => {
-  jobTable.removeForRoot("root");
+  jobRegistry.removeForRoot("root");
+});
+
+it("scopes real fullscreen navigation to /jobs and releases it on host failure", async () => {
+  // Intent: the fullscreen listener must not swallow remapped selection keys or retain them after teardown.
+  const previous = getKeybindings();
+  const keys = new KeybindingsManager(TUI_KEYBINDINGS, { "tui.altScreen.lineDown": ["ctrl+down"] });
+  const terminal = new TestTerminal();
+  const tui = new TuiAltScreen(terminal);
+  const open = registerJobsCommand({ registerCommand() {} }, { stopJobs: vi.fn(), stopDetached: vi.fn() });
+  setKeybindings(keys);
+  tui.start();
+  try {
+    for (const id of ["first", "second"]) jobRegistry.add({
+      id, ownerSessionId: "root", rootSessionId: "root", startedAt: 0, state: "running", summary: id,
+      kind: "shell", command: id, pid: 42, outputPath: "/missing", workdir: "/work", deadlineAt: 10,
+    });
+    const ctx = createContext("/work", async (factory, options) => {
+      const panel = renderOverlay(factory, { tui, keybindings: keys });
+      const overlay = tui.showOverlay(panel);
+      (options as { onHandle(handle: OverlayHandle): void }).onHandle(overlay);
+      try {
+        expect(panel.render(90).join("\n")).toContain("▸ $ first");
+        terminal.sendInput("\x1b[1;5B");
+        expect(panel.render(90).join("\n")).toContain("▸ $ second");
+        terminal.sendInput("X");
+        expect(overlay.isFocused()).toBe(false);
+        await Promise.resolve();
+        expect(overlay.isFocused()).toBe(true);
+        throw new Error("host failed");
+      } finally { overlay.hide(); }
+    }, []);
+    ctx.ui.confirm = async () => false;
+    await expect(open(ctx)).rejects.toThrow("host failed");
+    expect(keys.getKeys("tui.altScreen.lineDown")).toEqual(["ctrl+down"]);
+  } finally { tui.stop(); setKeybindings(previous); }
 });
 
 describe("/subagent", () => {
@@ -536,7 +573,7 @@ describe("/subagent", () => {
     ]);
   });
 
-  it("opens the uniquely matching persisted session by prefix", async () => {
+  it.each(["persisted-prefix", "se_persisted-prefix"])("opens the uniquely matching persisted session by prefix %s", async (query) => {
     // Intent: direct prefixes resolve a single persisted session without requiring a live job record.
     const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
     const agentDir = await createTempWorkspace();
@@ -555,14 +592,16 @@ describe("/subagent", () => {
         }
       };
 
-      await captureCommand().handler("persisted-prefix", createContext(cwd, custom, []));
+      const opened = vi.fn(custom);
+      await captureCommand().handler(query, createContext(cwd, opened, []));
+      expect(opened).toHaveBeenCalledOnce();
     } finally {
       if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
       else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
     }
   });
 
-  it("reports ambiguous persisted session prefixes", async () => {
+  it.each(["shared-prefix", "se_shared-prefix"])("reports ambiguous persisted session prefix %s", async (query) => {
     // Intent: a prefix must identify exactly one persisted session before the overlay is created.
     const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
     const agentDir = await createTempWorkspace();
@@ -575,7 +614,7 @@ describe("/subagent", () => {
       const notifications: string[] = [];
       const custom = vi.fn(async () => undefined);
 
-      await command.handler("shared-prefix", createContext(cwd, custom, notifications));
+      await command.handler(query, createContext(cwd, custom, notifications));
 
       expect(custom).not.toHaveBeenCalled();
       expect(notifications).toEqual(['Subagent "shared-prefix" is ambiguous.']);
@@ -585,7 +624,7 @@ describe("/subagent", () => {
     }
   });
 
-  it("opens a live session directly by its exact session id", async () => {
+  it.each(["race-child", "se_race-child"])("opens a live session directly by its exact session id %s", async (query) => {
     // Intent: exact live-job resolution opens the session panel without an intermediate selector.
     const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
     const agentDir = await createTempWorkspace();
@@ -648,7 +687,7 @@ describe("/subagent", () => {
         }
       };
 
-      await command.handler("race-child", createContext(cwd, custom, notifications));
+      await command.handler(query, createContext(cwd, custom, notifications));
       expect(notifications).toEqual([]);
       expect(child.dispose).toHaveBeenCalledTimes(1);
     } finally {

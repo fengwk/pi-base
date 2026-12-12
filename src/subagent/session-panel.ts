@@ -19,8 +19,9 @@ import {
   visibleWidth,
 } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
-import type { JobTable } from "../jobs/registry.js";
+import type { JobRegistry } from "../jobs/registry.js";
 import { JOB_REMINDER_MESSAGE, JOB_RESULT_MESSAGE, JOB_STEER_MESSAGE } from "../jobs/records.js";
+import { firstLine } from "../jobs/ui/format.js";
 import { createJobMessageComponent } from "../jobs/ui/messages.js";
 import type {
   SubagentActiveTool,
@@ -29,6 +30,10 @@ import type {
   SubagentViewMessage,
   SubagentViewSource,
 } from "./runner.js";
+
+interface PanelSource extends SubagentViewSource {
+  subscribeRefresh?(listener: () => void): () => void;
+}
 
 type CustomMessage = Extract<SubagentViewMessage, { role: "custom" }>;
 
@@ -116,7 +121,7 @@ function padToWidth(value: string, width: number): string {
 function borderLine(theme: Theme, left: string, label: string, right: string, width: number): string {
   const fixedWidth = visibleWidth(left) + visibleWidth(right);
   const available = Math.max(0, width - fixedWidth);
-  const clippedLabel = truncateToWidth(label, available, "…");
+  const clippedLabel = truncateToWidth(firstLine(label), available, "…");
   const fill = "─".repeat(Math.max(0, available - visibleWidth(clippedLabel)));
   return theme.fg("borderAccent", `${left}${clippedLabel}${fill}${right}`);
 }
@@ -127,8 +132,8 @@ export class SubagentSessionPanel implements Component {
   private readonly keybindings: KeybindingsManager;
   private readonly done: () => void;
   private readonly sessionId: string;
-  private readonly source: SubagentViewSource;
-  private readonly jobTable: Pick<JobTable, "currentSubagentJob" | "isWaiting" | "onChange">;
+  private readonly source: PanelSource;
+  private readonly jobRegistry: Pick<JobRegistry, "currentSubagentJob" | "isWaiting" | "onChange">;
   private readonly viewportKeybindings: SubagentViewportKeybindings;
   private readonly jobMessageComponents = new Set<ExpandableJobMessageComponent>();
   private readonly transcript = new Container();
@@ -141,8 +146,7 @@ export class SubagentSessionPanel implements Component {
   private lastMaxScroll = 0;
   private lastViewportHeight = 1;
   private closed = false;
-  private readonly unsubscribeSession: () => void;
-  private readonly unsubscribeJobTable: () => void;
+  private readonly subscriptions: Array<() => void> = [];
 
   constructor(options: {
     tui: TUI;
@@ -150,8 +154,8 @@ export class SubagentSessionPanel implements Component {
     keybindings: KeybindingsManager;
     done: () => void;
     sessionId: string;
-    source: SubagentViewSource;
-    jobTable: Pick<JobTable, "currentSubagentJob" | "isWaiting" | "onChange">;
+    source: PanelSource;
+    jobRegistry: Pick<JobRegistry, "currentSubagentJob" | "isWaiting" | "onChange">;
     viewportKeybindings?: SubagentViewportKeybindings;
   }) {
     this.tui = options.tui;
@@ -160,15 +164,21 @@ export class SubagentSessionPanel implements Component {
     this.done = options.done;
     this.sessionId = options.sessionId;
     this.source = options.source;
-    this.jobTable = options.jobTable;
+    this.jobRegistry = options.jobRegistry;
     this.viewportKeybindings = options.viewportKeybindings ?? EMPTY_VIEWPORT_KEYBINDINGS;
     this.rebuildFromSnapshot();
-    const unsubscribeSession = this.source.subscribe((event) => this.handleSessionEvent(event));
     try {
-      this.unsubscribeJobTable = this.jobTable.onChange(() => this.tui.requestRender());
-      this.unsubscribeSession = unsubscribeSession;
+      this.subscriptions.push(this.source.subscribe((event) => this.handleSessionEvent(event)));
+      if (this.source.subscribeRefresh) {
+        this.subscriptions.push(this.source.subscribeRefresh(() => {
+          if (this.closed) return;
+          this.rebuildFromSnapshot();
+          this.tui.requestRender();
+        }));
+      }
+      this.subscriptions.push(this.jobRegistry.onChange(() => this.tui.requestRender()));
     } catch (error) {
-      unsubscribeSession();
+      this.dispose();
       throw error;
     }
   }
@@ -258,6 +268,7 @@ export class SubagentSessionPanel implements Component {
   }
 
   private rebuildFromSnapshot(): void {
+    this.streamingComponent = undefined;
     this.transcript.clear();
     this.pendingTools.clear();
     this.toolComponents.clear();
@@ -303,7 +314,10 @@ export class SubagentSessionPanel implements Component {
 
   private handleSessionEvent(event: AgentSessionEvent): void {
     if (this.closed) return;
-    if (event.type === "message_start") {
+    if (event.type === "entry_appended" && event.entry.type === "custom_message") {
+      // Pi refreshes the entire committed batch before emitting its first entry.
+      this.rebuildFromSnapshot();
+    } else if (event.type === "message_start") {
       if (event.message.role === "user") {
         this.addUserMessage(event.message);
       } else if (event.message.role === "assistant") {
@@ -459,9 +473,9 @@ export class SubagentSessionPanel implements Component {
     this.lastMaxScroll = maxScroll;
     this.lastViewportHeight = viewportHeight;
 
-    const job = this.jobTable.currentSubagentJob(this.sessionId);
-    const waiting = this.jobTable.isWaiting(this.sessionId);
-    const status = waiting ? "waiting" : job?.state ?? this.source.status ?? "finished";
+    const job = this.jobRegistry.currentSubagentJob(this.sessionId);
+    const waiting = this.jobRegistry.isWaiting(this.sessionId);
+    const status = waiting && job?.state !== "stopping" ? "waiting" : job?.state ?? this.source.status ?? "finished";
     const agentType = job?.agentType ?? this.source.agentType ?? "unknown";
     const turns = job?.turns ?? this.source.turns ?? 0;
     const toolCount = job?.toolCount ?? this.source.toolCount ?? 0;
@@ -484,7 +498,6 @@ export class SubagentSessionPanel implements Component {
   dispose(): void {
     if (this.closed) return;
     this.closed = true;
-    this.unsubscribeSession();
-    this.unsubscribeJobTable();
+    for (const unsubscribe of this.subscriptions.splice(0).reverse()) unsubscribe();
   }
 }

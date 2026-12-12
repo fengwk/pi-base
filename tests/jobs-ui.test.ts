@@ -6,7 +6,7 @@ import { afterEach, expect, it, vi } from "vitest";
 import piBaseExtension from "../index.js";
 import { startJob } from "../src/jobs/control.js";
 import { stopDetached as stopDetachedProcess } from "../src/jobs/shell-jobs.js";
-import { jobTable, type DetachedProcess, type ShellJob, type SubagentJob } from "../src/jobs/registry.js";
+import { jobRegistry, type DetachedProcess, type ShellJob, type SubagentJob } from "../src/jobs/registry.js";
 import { JOB_REMINDER_MESSAGE, JOB_RESULT_MESSAGE, JOB_STEER_MESSAGE } from "../src/jobs/records.js";
 import { registerJobsCommand } from "../src/jobs/ui/command.js";
 import { JOBS_WIDGET_KEY, renderJobsWidget } from "../src/jobs/ui/widget.js";
@@ -36,8 +36,9 @@ const detached: DetachedProcess = { ...base, id: "jb_detach", command: "npm run 
 afterEach(() => {
   vi.useRealTimers();
   vi.resetAllMocks();
-  jobTable.removeForRoot(rootId);
-  jobTable.removeForRoot("foreign");
+  jobRegistry.removeDetached(detached.id);
+  jobRegistry.removeForRoot(rootId);
+  jobRegistry.removeForRoot("foreign");
 });
 
 it("formats the mixed job tree and detached summary", () => {
@@ -74,14 +75,14 @@ it("wires the root widget, polls only for visible shells and cleans up on shutdo
   piBaseExtension(registry.pi as never);
   await registry.emit("session_start", { reason: "startup" }, { cwd });
   vi.useFakeTimers();
-  jobTable.add(shell({ id: "foreign-job", rootSessionId: "foreign" }));
+  jobRegistry.add(shell({ id: "foreign-job", rootSessionId: "foreign" }));
   vi.advanceTimersByTime(50);
   expect(registry.getWidget(JOBS_WIDGET_KEY)).toBeUndefined();
-  jobTable.add(agent());
+  jobRegistry.add(agent());
   vi.advanceTimersByTime(50);
   expect(registry.getWidget(JOBS_WIDGET_KEY)?.[0]).toBe("⟳ 1 job running");
   expect(vi.getTimerCount()).toBe(0);
-  jobTable.add(shell({ outputPath }));
+  jobRegistry.add(shell({ outputPath }));
   vi.advanceTimersByTime(49);
   expect(registry.getWidget(JOBS_WIDGET_KEY)?.[0]).toBe("⟳ 1 job running");
   vi.advanceTimersByTime(1);
@@ -89,10 +90,10 @@ it("wires the root widget, polls only for visible shells and cleans up on shutdo
   await writeFile(outputPath, "previous\nnew line\n");
   vi.advanceTimersByTime(1000);
   expect(registry.getWidget(JOBS_WIDGET_KEY)?.join("\n")).toContain("· new line");
-  jobTable.markEnded("jb_123456", "completed");
+  jobRegistry.markEnded("jb_123456", "completed");
   vi.advanceTimersByTime(50);
   expect(vi.getTimerCount()).toBe(0);
-  jobTable.updateSubagent("jb_agent1", { turns: 4 });
+  jobRegistry.updateSubagent("jb_agent1", { turns: 4 });
   await registry.emit("session_shutdown", { reason: "quit" }, { cwd });
   expect(vi.getTimerCount()).toBe(0);
   expect(registry.getWidget(JOBS_WIDGET_KEY)).toBeUndefined();
@@ -101,7 +102,7 @@ it("wires the root widget, polls only for visible shells and cleans up on shutdo
 function harness(registeredHandler?: Parameters<ExtensionAPI["registerCommand"]>[1]["handler"]) {
   const stopJobs = vi.fn(async (_ids: string[]) => {});
   const stopDetached = vi.fn(async (_id: string) => {});
-  const confirm = vi.fn(async () => true);
+  const confirm = vi.fn<ExtensionCommandContext["ui"]["confirm"]>(async () => true);
   const setHidden = vi.fn();
   const requestRender = vi.fn();
   let handler!: Parameters<ExtensionAPI["registerCommand"]>[1]["handler"];
@@ -134,18 +135,18 @@ it("registers /jobs and shares its real stop actions with bare /subagent", async
   const job = shell();
   const sessionManager = {
     getSessionId: () => rootId,
-    getBranch: () => [{ type: "message", message: { role: "toolResult", details: { job } } }],
+    getBranch: () => [{ type: "message", message: { role: "toolResult", toolName: "shell", details: { job } } }],
     getEntries: () => [],
   };
   await registry.emit("session_start", { reason: "startup" }, { cwd, sessionManager });
   startJob(job, { stop });
-  jobTable.addDetached(detached);
+  jobRegistry.addDetached(detached);
   const jobs = harness(registry.getCommand("jobs").handler);
   try {
     expect(jobs.render()).toContain("▸ $ npm test");
     jobs.press("x");
-    await vi.waitFor(() => expect(jobTable.get("jb_123456")?.outcome).toBe("cancelled"));
-    expect(stop).toHaveBeenCalledExactlyOnceWith("user");
+    await vi.waitFor(() => expect(job.outcome).toBe("cancelled"));
+    expect(stop).toHaveBeenCalledExactlyOnceWith("user", "jobs_panel");
     expect(registry.getMessages()).toContainEqual(expect.objectContaining({
       customType: JOB_RESULT_MESSAGE,
       details: expect.objectContaining({ reason: "user", cause: "jobs_panel" }),
@@ -169,9 +170,9 @@ it("registers /jobs and shares its real stop actions with bare /subagent", async
 
 it("moves through the tree and confirms only child and bulk stops", async () => {
   // Intent: x targets the selection, X targets only jobs, and declining leaves callbacks untouched.
-  jobTable.add(agent());
-  jobTable.add(shell({ ownerSessionId: "child" }));
-  jobTable.addDetached(detached);
+  jobRegistry.add(agent());
+  jobRegistry.add(shell({ ownerSessionId: "child" }));
+  jobRegistry.addDetached(detached);
   const ui = harness();
   try {
     expect(ui.render()).toContain("▸ explorer");
@@ -198,7 +199,7 @@ it("moves through the tree and confirms only child and bulk stops", async () => 
     ui.press("X");
     await vi.waitFor(() => expect(ui.stopJobs).toHaveBeenLastCalledWith(["jb_agent1", "jb_123456"]));
     expect(ui.confirm).toHaveBeenCalledTimes(3);
-    jobTable.markEnded("jb_123456", "completed");
+    jobRegistry.markEnded("jb_123456", "completed");
     ui.press("x"); // The selected shell disappeared before the next draw; do not stop its replacement.
     expect(ui.stopJobs).toHaveBeenCalledTimes(3);
     expect(ui.stopDetached).toHaveBeenCalledTimes(1);
@@ -216,13 +217,13 @@ it.each(["live", "persisted"] as const)("opens the %s subagent view on Enter", a
   };
   if (kind === "live") vi.mocked(getLiveSubagentView).mockReturnValue(source);
   else vi.mocked(getPersistedSubagentView).mockReturnValue({ sessionId: "child", source });
-  jobTable.add(agent());
+  jobRegistry.add(agent());
   const ui = harness();
   try {
     ui.press("\r");
     expect(ui.render()).toContain(`${kind} transcript`);
     expect(ui.render()).toContain("explorer · running · turns: 2 · tool calls: 3 · reading files");
-    jobTable.setWaiting("child", true);
+    jobRegistry.setWaiting("child", true);
     expect(ui.render()).toContain("explorer · waiting");
     expect(getLiveSubagentView).toHaveBeenCalledExactlyOnceWith("child");
     if (kind === "live") expect(getPersistedSubagentView).not.toHaveBeenCalled();
@@ -235,8 +236,8 @@ it.each(["shell", "detached"] as const)("opens %s details and refreshes its boun
   const cwd = await createTempWorkspace();
   const outputPath = join(cwd, "log");
   const command = "npm test\n--watch";
-  if (kind === "shell") jobTable.add(shell({ outputPath }));
-  else jobTable.addDetached({ ...detached, command, outputPath });
+  if (kind === "shell") jobRegistry.add(shell({ outputPath }));
+  else jobRegistry.addDetached({ ...detached, command, outputPath });
   await writeFile(outputPath, `large prefix ${"a".repeat(1 << 17)}\n${Array.from({ length: 15 }, (_, i) => `line-${i + 20}\n`).join("")}`);
   vi.useFakeTimers();
   const ui = harness();
@@ -262,6 +263,63 @@ it.each(["shell", "detached"] as const)("opens %s details and refreshes its boun
   } finally { ui.close(); }
 });
 
+it("disposes the open detail and releases polling on session switch", async () => {
+  // Intent: shutdown is not guaranteed to send Escape or a final render.
+  const registry = createToolRegistry();
+  piBaseExtension(registry.pi as never);
+  const cwd = await createTempWorkspace();
+  await registry.emit("session_start", { reason: "startup" }, { cwd });
+  vi.useFakeTimers();
+  jobRegistry.addDetached(detached);
+  const ui = harness(registry.getCommand("jobs").handler);
+  ui.press("\r");
+  expect(ui.render()).toContain("output (live)");
+  await registry.emit("session_shutdown", { reason: "switch" }, { cwd });
+  expect(vi.getTimerCount()).toBe(0);
+  await ui.finished;
+});
+
+it("aborts a pending confirmation without reviving the overlay or stopping a replacement", async () => {
+  // Intent: a late answer after disposal cannot reclaim focus or invoke stop.
+  jobRegistry.add(shell());
+  const ui = harness();
+  let answer!: (value: boolean) => void;
+  ui.confirm.mockImplementationOnce(() => new Promise((resolve) => { answer = resolve; }));
+  ui.press("X");
+  expect(ui.confirm.mock.calls[0][1]).toContain("1 background job?");
+  ui.press("\x1b");
+  await ui.finished;
+  expect(ui.confirm.mock.calls[0][2]?.signal?.aborted).toBe(true);
+  answer(true);
+  await Promise.resolve();
+  await Promise.resolve();
+  expect(ui.setHidden.mock.calls).toEqual([[true]]);
+  expect(ui.stopJobs).not.toHaveBeenCalled();
+});
+
+it("tracks detach cleanup, exit and terminal-safe text in the list, widget and detail", () => {
+  // Intent: a retained process reference alone cannot tell whether its leader has exited.
+  vi.useFakeTimers();
+  const command = "cmd\x1b[31m\x07\x9b\r";
+  const process: DetachedProcess = { ...detached, command, cleanupError: "not confirmed\x07" };
+  jobRegistry.addDetached(process);
+  const ui = harness();
+  try {
+    const controls = /[\x00-\x09\x0b-\x1f\x7f-\x9f]/;
+    expect(renderJobsWidget([shell({ command })], [], () => false, () => command, 1, 100).join("\n")).not.toMatch(controls);
+    expect(ui.render()).not.toMatch(controls);
+    expect(ui.render()).toContain("not confirmed");
+    process.stopping = Promise.resolve();
+    expect(ui.render()).toContain("stopping");
+    ui.press("\r");
+    expect(ui.render()).toContain("jb_…detach · detached · stopping");
+    expect(ui.render()).not.toMatch(controls);
+    jobRegistry.removeDetached(process.id);
+    expect(ui.render()).toContain("detached · exited");
+    expect(vi.getTimerCount()).toBe(0);
+  } finally { ui.close(); }
+});
+
 it("registers receipt, reminder and steer summaries with expanded text", () => {
   // Intent: summarize structured outcomes and keep full message content available on expansion.
   const registry = createToolRegistry();
@@ -270,9 +328,13 @@ it("registers receipt, reminder and steer summaries with expanded text", () => {
     { content: [{ type: "text", text }], details }, { expanded }, {},
   ).render(100).map((line: string) => line.trimEnd());
   const jobs = ["completed", "failed", "timed_out"].map((outcome) => ({ id: "jb_123456", kind: "shell", summary: "npm test", outcome }));
-  expect(render(JOB_RESULT_MESSAGE, false, { jobs })).toEqual(["✓ …123456 npm test completed", "✗ …123456 npm test failed", "✗ …123456 npm test timed out"]);
-  expect(render(JOB_RESULT_MESSAGE, false, { reason: "user", jobs })).toEqual(["■ you stopped 3 jobs"]);
-  expect(render(JOB_RESULT_MESSAGE, false, { reason: "user", jobs: jobs.slice(0, 1) })).toEqual(["■ you stopped 1 job"]);
+  expect(render(JOB_RESULT_MESSAGE, false, { jobs })).toEqual(["✓ jb_…123456 npm test completed", "✗ jb_…123456 npm test failed", "✗ jb_…123456 npm test timed out"]);
+  // Intent: only confirmed cancellations count as stopped; failed cleanup remains visible collapsed.
+  const stopped = { ...jobs[0], outcome: "cancelled" };
+  const mixed = [stopped, { ...stopped, id: "jb_second" }, { ...jobs[1], id: "jb_third" }];
+  expect(render(JOB_RESULT_MESSAGE, false, { reason: "user", jobs: mixed })).toEqual(["■ you stopped 2 jobs · 1 job may still be running"]);
+  expect(render(JOB_RESULT_MESSAGE, false, { reason: "user", jobs: [stopped] })).toEqual(["■ you stopped 1 job"]);
+  expect(render(JOB_RESULT_MESSAGE, true, undefined, "text\x1b[31m\x07")).toEqual(["text"]);
   expect(render(JOB_REMINDER_MESSAGE)).toEqual(["ℹ first line"]);
   const steer = "New input from the delegating agent for your current task:\n\nfirst line\nsecond line";
   expect(render(JOB_STEER_MESSAGE, false, undefined, steer)).toEqual(["↪ steer from parent: first line"]);
