@@ -81,7 +81,7 @@ export function getStartToolGuidelines(ctx: SessionContext): ToolGuidelines | un
 
 /** Only public SDK operations missing from ExtensionContext, scoped to its bound session. */
 export function getDeliverySession(ctx: SessionContext): Pick<AgentSession,
-  "isStreaming" | "isCompacting" | "waitForIdle" | "subscribe" | "sendCustomMessage"> | undefined {
+  "isStreaming" | "isCompacting" | "waitForIdle" | "subscribe" | "sendCustomMessage" | "abort"> | undefined {
   return getBinding(ctx)?.session;
 }
 
@@ -92,7 +92,8 @@ export function onCompactionInterrupt(ctx: SessionContext, listener: (operation:
   if (!session) return;
   const original = session.compact;
   const compact: typeof original = (...args) => {
-    const interruptsRun = session.isStreaming;
+    // An earlier Esc/RPC abort may still be unwinding the stream. Compact did not initiate it.
+    const interruptsRun = session.isStreaming && !session.agent.signal?.aborted;
     const operation = original.call(session, ...args);
     if (interruptsRun) listener(operation);
     return operation;

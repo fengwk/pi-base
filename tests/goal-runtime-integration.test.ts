@@ -267,6 +267,27 @@ describe("goal runtime compatibility with Pi starting messages", () => {
     expect(completedGoalStatus()).toBe("complete");
   });
 
+  it("re-arms job wake on a new user goal without a user-role message", async () => {
+    // Intent: /goal starts a custom Run; after that Run waits, its job must still wake it.
+    initTheme("dark", false);
+    let abort: Promise<void> | undefined;
+    const h = await setup({ notifications: [], completeAt: count => count === 3,
+      beforeSettle: () => { abort ??= session!.abort(); },
+    });
+    const job = startBackgroundJob(h.cwd);
+    await session!.prompt("interrupt");
+    await abort;
+    await session!.prompt("/goal Use the worker report");
+    await session!.waitForIdle();
+    expect(h.starts[1]?.customKind).toBe("goal_set");
+    expect(h.requests).toHaveLength(2);
+    expect(finishJob(job.id, "completed", "GOAL RECEIPT")).toBe(true);
+    await session!.waitForIdle();
+    expect(h.errors).toEqual([]);
+    expect(contextText(h.requests[2])).toContain("GOAL RECEIPT");
+    expect(completedGoalStatus()).toBe("complete");
+  });
+
   it("keeps exactly one control message per run and preserves the first goal_set guidance", async () => {
     // The idle /goal run must expose its goal_set starting message to the model (not filter it as
     // a duplicate), and the automatic continuation must add only one control message for the

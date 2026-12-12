@@ -255,6 +255,17 @@ describe.skipIf(process.platform === "win32")("Pi CLI managed jobs", () => {
     expect(existsSync(file("request-2"))).toBe(false);
   }, timeout);
 
+  // Intent: the terminal Escape binding must reach a live foreground tool, not just a model stream.
+  it.skipIf(process.platform !== "linux" || !existsSync("/usr/bin/script"))("TUI Esc stops a foreground command", async () => {
+    launch("tui", "foreground");
+    await ready("worker.pid");
+    child.stdin.write("\x1b");
+    await wait("foreground Escape", () => existsSync(file("aborted-1")) && !alive(worker()!));
+    child.stdin.write("\x04");
+    await exit();
+    expect(existsSync(file("request-2"))).toBe(false);
+  }, timeout);
+
   // Intent: a registered detach survives interruption and can finish independently.
   it("RPC abort preserves a detached process", async () => {
     launch("rpc", "detach");

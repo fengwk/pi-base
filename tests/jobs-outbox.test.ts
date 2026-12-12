@@ -73,12 +73,13 @@ it.each(["success", "abort", "failure", "prompt"])("delivers across manual compa
   expect(h.requests.filter(r => JSON.stringify(r).includes("DURING COMPACT"))).toHaveLength(1);
 });
 
-it("defers a wake during the active-run abort at the start of manual compact", async () => {
+it.each(["queued", "settling"])("defers a %s wake across the interrupt at the start of manual compact", async phase => {
   // Intent: Pi reports an aborted Run before it emits compaction_start. Do not lose or prematurely wake its receipt.
   const h = await fixture([{ block: true }, { text: "summary" }, { text: "after compact" }]);
   const run = h.session.prompt("still working");
   await expect.poll(() => h.requests.length).toBe(3);
-  h.pi.on("agent_settled", event => { if (event.aborted) finishJob(h.id, "completed", "ABORT GAP"); });
+  if (phase === "queued") finishJob(h.id, "completed", "ABORT GAP");
+  else h.pi.on("agent_settled", event => { if (event.aborted) finishJob(h.id, "completed", "ABORT GAP"); });
   await h.session.compact();
   await run;
   await h.session.waitForIdle();
@@ -88,14 +89,14 @@ it("defers a wake during the active-run abort at the start of manual compact", a
   expect(h.results()).toMatchObject([{ details: { jobs: [{ outcome: "completed" }] } }]);
 });
 
-it("does not undo a prior interrupt on a later idle compact", async () => {
-  // Intent: compact itself neither arms nor disarms automatic delivery.
+it.each(["pending", "settled"])("does not undo a prior %s interrupt on a later compact", async phase => {
+  // Intent: compact itself neither arms nor disarms automatic delivery, even if abort hasn't settled.
   const h = await fixture([{ block: true }, { text: "summary" }, { text: "next" }]);
   const run = h.session.prompt("interrupt");
   await expect.poll(() => h.requests.length).toBe(3);
-  await h.session.abort();
-  await run;
-  await h.session.compact();
+  const abort = h.session.abort();
+  if (phase === "settled") await abort;
+  await Promise.all([h.session.compact(), run, abort]);
   expect(finishJob(h.id, "timed_out", "QUIET TIMEOUT")).toBe(true);
   await h.session.waitForIdle();
   expect(h.requests).toHaveLength(4);
@@ -249,6 +250,26 @@ it("keeps a failed idle wake until the next safe startup", async () => {
   expect(h.results()).toHaveLength(1);
   expect(JSON.stringify(h.requests[2].messages.slice(-2))).toContain("RETAINED");
   expect(hasPendingJobWake(h.owner)).toBe(false);
+});
+
+it("retries interrupted job results as quiet appends, not as wakes", async () => {
+  // Intent: retry a failed quiet write while idle, not inside Pi's next user Run preparation.
+  const h = await fixture([{ block: true }, { text: "retry" }]);
+  const run = h.session.prompt("interrupt");
+  await expect.poll(() => h.requests.length).toBe(3);
+  await h.session.abort();
+  await run;
+  const error = vi.spyOn(console, "error").mockImplementation(() => {});
+  cleanups.push(() => { error.mockRestore(); });
+  const append = vi.spyOn(h.session.sessionManager, "appendCustomMessageEntry").mockImplementationOnce(() => { throw Error("temporary write failure"); });
+  finishJob(h.id, "failed", "QUIET RETRY");
+  await h.session.waitForIdle();
+  expect(append).toHaveBeenCalledTimes(2);
+  expect(h.results()).toHaveLength(1);
+  expect(h.requests).toHaveLength(3);
+  await h.session.prompt("read result");
+  expect(JSON.stringify(h.requests[3]).split("QUIET RETRY")).toHaveLength(2);
+  expect(error).not.toHaveBeenCalled();
 });
 
 it("reports repeated quiet write failure, without an automatic run or duplicate", async () => {

@@ -296,7 +296,7 @@ describe("background job delivery with a real Pi session", () => {
     expect(JSON.stringify(h.requests[3].messages.at(-1))).toContain("WAKE AGAIN");
   });
 
-  it("re-arms wake on a delivered user steer inside a custom run", async () => {
+  it.each(["steer", "followUp"] as const)("re-arms wake on delivered %s inside a custom run", async method => {
     // Intent: queued user messages enter an existing Run without a second before_agent_start.
     const release = gate();
     cleanups.push(release.open);
@@ -307,13 +307,27 @@ describe("background job delivery with a real Pi session", () => {
     await run;
     const custom = h.session.sendCustomMessage({ customType: "other", content: "ping", display: false }, { triggerTurn: true });
     await expect.poll(() => h.requests.length).toBe(2);
-    await h.session.steer("new input");
+    await h.session[method]("new input");
     release.open();
     await custom;
     expect(JSON.stringify(h.requests[2].messages.at(-1))).toContain("new input");
     receipt(sessionId(h), "AFTER STEER");
     await h.session.waitForIdle();
     expect(JSON.stringify(h.requests[3].messages.at(-1))).toContain("AFTER STEER");
+  });
+
+  it("treats Pi sendUserMessage as a user message, not a custom trigger", async () => {
+    // Intent: Pi emits the same user-role message for extension-submitted prompts as for TUI/RPC prompts.
+    const h = await setup([{ block: true }, { text: "user reply" }, { text: "woken" }], registerDeliveryProbe, "tui");
+    const run = h.session.prompt("interrupt");
+    await expect.poll(() => h.requests.length).toBe(1);
+    await h.session.abort();
+    await run;
+    await h.session.sendUserMessage("submitted as user");
+    receipt(sessionId(h), "AFTER USER MESSAGE");
+    await h.session.waitForIdle();
+    expect(h.requests).toHaveLength(3);
+    expect(JSON.stringify(h.requests[2].messages.at(-1))).toContain("AFTER USER MESSAGE");
   });
 
   for (const signal of ["SIGTERM", "SIGHUP"] as const) {

@@ -1,4 +1,5 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { getDeliverySession } from "../pi-session.js";
 import { isRootSession, readRootSessionId } from "../subagent/depth.js";
 import { stopJobs, stopOwnedJobs } from "./control.js";
 import { beginJobShutdown } from "./delivery.js";
@@ -47,10 +48,13 @@ export function registerJobLifecycle(pi: ExtensionAPI): void {
     const root = isRootSession(ctx) ? readRootSessionId(ctx) : undefined;
     const cause = event.reason === "new" || event.reason === "resume" ? "switch" : event.reason;
     try {
-      if (cause === "quit" && !root) await stopOwnedJobs(id, "owner_stopped");
-      else await stopOwnedJobs(id, "session_closed", cause);
-    } catch (error) {
-      warn(ctx, error);
+      const stopping = cause === "quit" && !root
+        ? stopOwnedJobs(id, "owner_stopped") : stopOwnedJobs(id, "session_closed", cause);
+      // Pi 1.2 can emit quit before aborting the root Run. Its hold is already released and
+      // stops claimed. Settle the Run before Pi invalidates the session and its handlers.
+      const session = root && cause === "quit" ? getDeliverySession(ctx) : undefined;
+      const results = await Promise.allSettled([stopping, session?.isStreaming ? session.abort() : undefined]);
+      for (const result of results) if (result.status === "rejected") warn(ctx, result.reason);
     } finally {
       finish();
       if (root) jobRegistry.removeForRoot(root);

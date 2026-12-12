@@ -195,7 +195,7 @@ function send(b: Binding, item: Receipt, triggerTurn: boolean): Promise<void> {
     if (!b.sdk?.isStreaming) reconcile(b);
     // Retry a rejected quiet append once while still idle. Pi flushes startup messages
     // outside its Run's try/finally, so deferring a known bad write there can wedge abort().
-    if (!triggerTurn && !item.wake && item.attempts === 1 && b.ctx?.isIdle() && b.outbox.includes(item)) {
+    if (!triggerTurn && item.attempts === 1 && b.ctx?.isIdle() && b.outbox.includes(item)) {
       item.attempts++;
       void send(b, item, false);
       reconcile(b);
@@ -347,18 +347,19 @@ export function registerJobDelivery(pi: ExtensionAPI, stop: () => Promise<unknow
   });
   pi.on("turn_end", (event, ctx) => {
     const b = current(ctx);
-    if (!b) return;
+    // An interrupted step cannot continue. Keep its receipts out of the summary for the post-compact Run.
+    if (!b || b.interruptingCompact) return;
     return boundaryResult(b, event, batch(b), active(b) && event.outcome === "completed" && !b.pendingInput?.());
   });
   pi.on("agent_before_settle", (event, ctx) => {
     const b = current(ctx);
-    if (b) return beforeSettle(b, event);
+    if (b && !b.interruptingCompact) return beforeSettle(b, event);
   });
   pi.on("agent_settled", (event, ctx) => {
     const b = current(ctx);
     if (!b) return;
     // Interrupt the Run, not its jobs. A later custom Run must not silently re-arm delivery.
-    if (event.aborted && !b.interruptingCompact) {
+    if (event.aborted && !b.closing && !b.interruptingCompact) {
       b.wakePaused = true;
       jobRegistry.changed();
     }

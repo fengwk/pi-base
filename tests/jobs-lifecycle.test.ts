@@ -109,7 +109,7 @@ describe("background job lifecycle on real Pi sessions", () => {
     expect(job.state).toBe("running");
     expect(customEntries(h.session, JOB_RESULT_MESSAGE)).toEqual([]);
     expect(customEntries(h.session, "probe-abort-input")).toHaveLength(1);
-    expect(notifications).not.toContain("Stopped 1 background job.");
+    expect(notifications).toEqual([]);
     expect(finishJob(job.id, "completed", "AFTER INTERRUPT")).toBe(true);
     await h.session.waitForIdle();
     expect(h.requests).toHaveLength(2);
@@ -130,7 +130,7 @@ describe("background job lifecycle on real Pi sessions", () => {
       // Intent: real runtime replacements must await cleanup before invalidating the outgoing SDK binding.
       const stopCalls: Stop[] = [];
       const entered = gate(), release = gate();
-      const h = await startOneJob([{ toolCall: "shell" }, { text: "job started" }], {
+      const h = await startOneJob([{ toolCall: "shell" }, { text: "job started" }, { block: true }], {
         stopCalls, confirmAnswer: true, confirmCalls: [], onStop: async () => { entered.open(); await release.wait; },
       }, "tui", true);
       cleanups.unshift(release.open);
@@ -149,6 +149,9 @@ describe("background job lifecycle on real Pi sessions", () => {
       runtime.setRebindSession(session => session.bindExtensions({ mode: "tui" }));
       if (eventReason !== "quit") cleanups.push(() => runtime.dispose());
       const leaf = sessionManager.getLeafId()!;
+      // Intent: only shutdown owns the job's final cause, whether Pi aborts before quit (1.9) or not (1.2).
+      const run = eventReason === "quit" ? h.session.prompt("still running") : undefined;
+      if (run) await expect.poll(() => h.requests.length).toBe(3);
       const transition = eventReason === "new" ? runtime.newSession()
         : eventReason === "resume" ? runtime.switchSession(SessionManager.open(sessionManager.getSessionFile()!, sessionManager.getSessionDir()).createBranchedSession(leaf)!)
         : eventReason === "fork" ? runtime.fork(leaf, { position: "at" })
@@ -157,7 +160,7 @@ describe("background job lifecycle on real Pi sessions", () => {
       expect(runtime.session).toBe(h.session);
       expect(customEntries(h.session, JOB_RESULT_MESSAGE)).toHaveLength(0);
       release.open();
-      await transition;
+      await Promise.all([transition, run]);
       if (runtime.session !== h.session) expect(customEntries(runtime.session, JOB_RESULT_MESSAGE)).toHaveLength(0);
 
       expect(stopCalls).toEqual([{ id, reason: "session_closed" }]);
