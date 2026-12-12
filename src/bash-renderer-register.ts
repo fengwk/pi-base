@@ -15,7 +15,7 @@ import { resolveToolWorkdir } from "./path-utils.js";
 import { parseTimeoutSeconds } from "./timeout.js";
 import { withPiBaseErrorMarker } from "./tool-error-marker.js";
 import { getShellEnv } from "./internal/pi-coding-agent-utils.js";
-import { shortId } from "./jobs/ids.js";
+import { isNestedCall, shortId } from "./jobs/ids.js";
 import { readJobStart } from "./jobs/records.js";
 import { startBackgroundShell, startDetachedShell } from "./jobs/shell-jobs.js";
 import { readRootSessionId } from "./subagent/depth.js";
@@ -113,7 +113,7 @@ export function registerBashRendererTool(
       try {
         if (params.background && params.detach) return errorResult("Use either background or detach, not both.");
         if (params.detach && params.timeout_seconds !== undefined) return errorResult("timeout_seconds does not apply to detach: a detached process has no time limit.");
-        if (params.background && toolCallId.includes("/")) return errorResult("background is not available in nested tool calls such as code mode. Run the command in the foreground, or call shell directly.");
+        if (params.background && isNestedCall(toolCallId)) return errorResult("background is not available in nested tool calls such as code mode. Run the command in the foreground, or call shell directly.");
         try {
           timeoutSeconds = parseTimeoutSeconds(params.timeout_seconds, "timeout_seconds", params.background ? 1800 : BASH_DEFAULT_TIMEOUT_SECONDS);
         } catch (error) {
@@ -127,7 +127,7 @@ export function registerBashRendererTool(
           if (signal?.aborted) return errorResult("Command aborted");
           const ownerSessionId = ctx.sessionManager.getSessionId();
           const jobOptions = {
-            command: params.command,
+            command: params.command, signal,
             cwd, ownerSessionId, rootSessionId: readRootSessionId(ctx) || ownerSessionId,
             shellPath: shellOptions?.shellPath, env: sessionShellEnv(ctx),
             spawnCommand: ((command, cwd, options) => spawnShellCommand(
@@ -135,6 +135,7 @@ export function registerBashRendererTool(
             )) satisfies typeof spawnShellCommand,
           };
           const result = params.detach ? await startDetachedShell(jobOptions) : await startBackgroundShell({ ...jobOptions, timeoutSeconds });
+          if (!result.details && result.isError) return errorResult(result.content);
           return { content: [{ type: "text" as const, text: result.content }], details: result.details };
         }
         const builtIn = getBuiltIn(cwd);

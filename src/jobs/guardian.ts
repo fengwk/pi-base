@@ -32,34 +32,30 @@ for pgid in $pgids; do
 done
 `;
 
-let guardian: ChildProcess | undefined;
-let guardianInput: NodeJS.WritableStream | undefined;
-const registrations = new Map<number, number>();
+// Reload may leave a guardian protecting a group whose cleanup was unconfirmed.
+interface GuardianState {
+  child?: ChildProcess;
+  registrations: Map<number, number>;
+}
+const key = Symbol.for("pi-base.process-guardian.v1");
+const domain = globalThis as typeof globalThis & { [key]?: GuardianState };
+const state: GuardianState = domain[key] ??= { registrations: new Map() };
+const { registrations } = state;
 
 function ensureGuardian(): void {
-  if (process.platform === "win32" || (guardian && guardianInput && !guardian.killed)) return;
+  if (state.child?.stdin?.writable && !state.child.killed) return;
 
   const child = spawn("/bin/sh", ["-c", GUARDIAN_SCRIPT], {
     detached: true,
     stdio: ["pipe", "ignore", "ignore"],
   });
-  guardian = child;
-  guardianInput = child.stdin;
+  state.child = child;
   child.unref();
   (child.stdin as (NodeJS.WritableStream & { unref?: () => void }) | null)?.unref?.();
   child.stdin?.on("error", () => undefined);
-  child.once("close", () => {
-    if (guardian === child) {
-      guardian = undefined;
-      guardianInput = undefined;
-    }
-  });
-  child.once("error", () => {
-    if (guardian === child) {
-      guardian = undefined;
-      guardianInput = undefined;
-    }
-  });
+  const reset = () => { if (state.child === child) delete state.child; };
+  child.once("close", reset);
+  child.once("error", reset);
 
   for (const pgid of registrations.keys()) {
     child.stdin?.write(`+${pgid}\n`);
@@ -76,7 +72,7 @@ export function registerProcessGroup(pgid: number): () => void {
   ensureGuardian();
   const previousCount = registrations.get(pgid) ?? 0;
   registrations.set(pgid, previousCount + 1);
-  if (previousCount === 0) guardianInput?.write(`+${pgid}\n`);
+  if (previousCount === 0) state.child?.stdin?.write(`+${pgid}\n`);
 
   let registered = true;
   return () => {
@@ -89,6 +85,6 @@ export function registerProcessGroup(pgid: number): () => void {
       return;
     }
     registrations.delete(pgid);
-    guardianInput?.write(`-${pgid}\n`);
+    state.child?.stdin?.write(`-${pgid}\n`);
   };
 }
