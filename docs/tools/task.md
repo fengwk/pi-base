@@ -16,6 +16,7 @@ Starts, resumes, or steers a Subagent session as a background job. The call retu
 
 1. Declare a non-empty `subagents` allowlist.
 2. Have a current session depth below `subagent.maxDepth`.
+3. Use a model allowed by `toolModels.task`, if configured.
 
 The injection logic lives in [`src/agent-support.ts`](../../src/agent-support.ts), and the tool implementation in [`src/subagent/task-tool.ts`](../../src/subagent/task-tool.ts).
 
@@ -26,7 +27,7 @@ The injection logic lives in [`src/agent-support.ts`](../../src/agent-support.ts
 | `subagent_type` | for a new subagent | — | A type from `<available_subagents>`. With `session_id`, omit it to keep the current type; pass another type to switch. |
 | `prompt` | yes | — | Instructions for a new subagent, or the new prompt for the subagent given by `session_id`. |
 | `session_id` | no | — | Existing Subagent session ID (`se_…`), from the dispatch reply or its `<subagent_result>`. Do not pass a job ID (`jb_…`). |
-| `max_turns` | no | configured value, default 50 | Turn budget for this work. When reached, the subagent wraps up and reports its progress. A steer restarts the count. |
+| `max_turns` | no | configured value, default 50 | Soft reminder budget, not a hard stop. |
 
 Omitting `max_turns` uses `subagent.maxTurns` from the calling session's workspace. The static [tool schema](../../src/subagent/schema.ts) is registered without reading project settings.
 
@@ -38,7 +39,9 @@ Omitting `max_turns` uses `subagent.maxTurns` from the calling session's workspa
 - A `jb_…` value is a job ID, not a session ID. Use `jobs` with job IDs; use `task` with session IDs.
 - Nested `task` calls run synchronously and return their `<subagent_result>` as the tool result instead of creating a background job.
 
-A steer that is interrupted before delivery is withdrawn. If the child fails, is stopped, or its job is cancelled before delivery, the call returns a matching `Not delivered` response. A steer restarts the `max_turns` count using the supplied value or configured default.
+Use full IDs. A stopping job rejects new prompts; a queued steer never becomes a resume. The caller must still be allowed to delegate at delivery, even if the type is omitted.
+
+`Steered` confirms a write to the child session, not a queued draft. Ordinary inputs commit in order after step processing. When starting another run (including a type switch), they commit at first request preparation under the effective role. Aborting before the write withdraws the input; aborting later does not erase it.
 
 ## Concurrency and depth
 
@@ -47,19 +50,19 @@ Two levels of concurrency limits:
 - `maxConcurrency`: direct child subagent jobs owned by a single parent session.
 - `maxTotalConcurrency`: subagent jobs in the root delegation tree.
 
-Running and waiting subagent jobs count toward these limits; steers do not consume another slot, and resume does. Concurrency rejection messages ask the caller to retry after delegated work reports back.
+Startup reservations and unfinished subagent jobs (including waiting jobs) count toward these limits; steers do not consume another slot, and resume does. Concurrency rejection messages ask the caller to retry after delegated work reports back.
 
 Root depth is 1. A child is created at `parentDepth + 1`; once `maxDepth` is reached, the Agent no longer receives `task`.
 
 ## Reports and stopping
 
-A dispatched subagent's report arrives as a `<subagent_result>` system reminder when the child reaches idle, after its own unfinished background jobs have completed. The receipt contains the original `<task>`, every delivered `<steer>` in order, and a `<result>` (or `<error>` and, when available, a bounded `<partial_result>`). Detached processes started during the job's subtree are listed under `<detached>` if they are still running. Nested subagents report bottom-up.
+A dispatched subagent's report arrives as a `<subagent_result>` system reminder only when its own work and managed child jobs have ended and no input or receipts remain pending. Finishing one Pi run is not enough. The receipt contains the original `<task>`, every delivered `<steer>` in order, and a `<result>` (or `<error>` and, when available, a bounded `<partial_result>`). Detached processes started during the job's subtree are listed under `<detached>` if they are still running. Nested subagents report bottom-up.
 
-The `<subagent_result>` receipt is a record, not an instruction. Review the report yourself; it is delivered to you, not to the user. Use `jobs` to list or cancel jobs. Cancelling a subagent job also stops the background jobs it started, but does not remove its session; the session can be resumed with `task`.
+The `<subagent_result>` receipt is a record, not an instruction. Review the report yourself; it is delivered to you, not to the user. Use `jobs` to list or cancel jobs. Model cancellation requests recursive cleanup and reports directly through [`jobs`](jobs.md), not a second receipt. Resume with `task` after release.
 
 Partial reports are capped at 4,000 characters; when truncated, they end with `... [truncated; see child session for full output]`. Tool-calling turns and tool output are excluded. The full transcript remains in the persisted Subagent session.
 
-The `max_turns` soft-stop reminder is sent to the child through the normal message queue. It asks the child to report when its background jobs are no longer running; cancel unneeded jobs with `jobs`.
+`max_turns` counts successful assistant turns from dispatch, resume or the last committed steer (new value or configured default). At the limit and every five turns thereafter, a tool-calling turn prompts the child to wrap up. A new steer takes priority over a due reminder. A final text answer does not trigger another turn.
 
 ## Permission
 
@@ -72,5 +75,5 @@ When a headless child encounters `ask`, the request is forwarded to the permissi
 - [`tests/subagent-integration.test.ts`](../../tests/subagent-integration.test.ts)
 - [`tests/subagent-task-injection.test.ts`](../../tests/subagent-task-injection.test.ts)
 - [`tests/subagent-permission-relay.test.ts`](../../tests/subagent-permission-relay.test.ts)
-- [`tests/subagent-widget.test.ts`](../../tests/subagent-widget.test.ts)
+- [`tests/jobs-ui.test.ts`](../../tests/jobs-ui.test.ts)
 - [`tests/subagent-command.test.ts`](../../tests/subagent-command.test.ts)

@@ -8,6 +8,7 @@
 
 ## 文档索引
 
+- [从 `bash` 迁移到 `shell`](shell-migration.zh-CN.md)
 - [架构概览](architecture.zh-CN.md)
   - 扩展启动顺序
   - 生命周期事件

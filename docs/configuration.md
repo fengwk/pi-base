@@ -6,7 +6,7 @@
 
 See [`examples/pi-base.json`](../examples/pi-base.json) for a complete example.
 
-> **Migration note:** The `bash` tool was renamed to `shell` (no alias). Rename `permission.bash` to `permission.shell`, `toolModels.bash` to `toolModels.shell`, `render.collapsedToolResultLines.bash` and `render.collapsedToolResultMaxChars.bash` to their `shell` keys, and `bash` to `shell` in `contextCompression.tools` and Agent `tools` lists.
+> **Upgrading?** Follow the [`bash` → `shell` migration checklist](shell-migration.md) when installing the new version. There is no alias.
 
 ## Configuration files
 
@@ -91,6 +91,8 @@ Keys are exact names of tools registered with Pi. An omitted tool keeps its norm
 Pi-base adds matching registered `direct` and `model-only` tools without requiring them in Agent `tools:` lists. It hides them and blocks calls on nonmatching models even if an Agent lists them or YOLO mode is on. The policy also applies after `/model` and in subagent sessions.
 
 This does not install a tool, check provider capability, activate unloaded `codemode`/`deferred` tools, or bypass permission rules. Runtime-owned tools such as `task` and Goal tools can be restricted by the model rules, but still require their normal activation conditions.
+
+`toolModels.jobs` is a configuration error. `jobs` follows `shell` or `task` after filtering. Restrict those tools by model or use `permission.jobs` to control calls.
 
 ## `lsp`
 
@@ -295,9 +297,9 @@ the [migration guide](mcp-migration.md) for the one-time CLI and safety rules.
 | Field | Default | Description |
 |-------|---------|-------------|
 | `maxDepth` | `2` | Root depth is 1; `task` is not injected once the limit is reached |
-| `maxConcurrency` | `10` | Limit on running or waiting Subagent jobs directly owned by one parent session |
-| `maxTotalConcurrency` | Not enabled | Limit on running or waiting Subagent jobs across the root delegation tree |
-| `idleTimeoutMs` | Not enabled | Timeout when there is no session activity; pauses while a Subagent waits for its own jobs |
+| `maxConcurrency` | `10` | Limit on Subagent startup reservations and unfinished Subagent jobs directly owned by one parent session |
+| `maxTotalConcurrency` | Not enabled | Limit on Subagent startup reservations and unfinished Subagent jobs across the root delegation tree |
+| `idleTimeoutMs` | Not enabled | Timeout when there is no session activity; pauses during tool execution, waits for child jobs and shutdown |
 | `modelMaxRetries` | Inherit Pi `retry.maxRetries` | Automatic model-call retries for each delegated session; `0` disables them |
 | `maxTurns` | `50` | Default soft-stop turn budget |
 

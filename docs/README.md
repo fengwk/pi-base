@@ -8,6 +8,7 @@ This directory contains pi-base configuration, architecture, tool implementation
 
 ## Documentation index
 
+- [Migrating from `bash` to `shell`](shell-migration.md)
 - [Architecture](architecture.md)
   - Extension startup order
   - Lifecycle events

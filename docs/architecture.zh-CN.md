@@ -54,7 +54,7 @@ Pi
 | [`src/runtime-settings.ts`](../src/runtime-settings.ts) | 按 cwd 缓存运行时配置和 YOLO 状态 |
 | [`src/agent-support.ts`](../src/agent-support.ts) | Markdown Agent 加载、切换、工具与 skill allowlist |
 | [`src/subagent/`](../src/subagent/) | `task`、session 创建/恢复、并发、权限中继和 UI |
-| [`src/jobs/`](../src/jobs/) | ID 与进程内任务表（`ids`、`registry`）、会话记录（`records`）、启停控制（`control`）、回执送达（`delivery`）、生命周期和提醒（`lifecycle`、`reminders`）、命令执行和进程清理（`shell-jobs`、`guardian`）、`jobs` 工具（`jobs-tool`） |
+| [`src/jobs/`](../src/jobs/) | ID 与活动任务注册中心（`ids`、`registry`）、会话记录（`records`）、启停控制（`control`）、回执送达（`delivery`）、生命周期和提醒（`lifecycle`、`reminders`）、命令执行和进程清理（`shell-jobs`、`guardian`）、`jobs` 工具（`jobs-tool`） |
 | [`src/jobs/ui/`](../src/jobs/ui/) | 任务树 widget、`/jobs` 面板、命令面板和任务消息渲染，见[设计 §11](background-jobs-design.zh-CN.md#11-界面) |
 | [`src/goal/`](../src/goal/) | 持久化 Goal、预算、自动续跑和控制工具 |
 | [`src/lsp/`](../src/lsp/) | LSP discovery、client pool 和工具实现 |
@@ -107,7 +107,9 @@ pi-base 决定普通会话的默认提示词，沿用 Pi 的结构化渲染。Ag
 
 - 每个 session 在 `session_start` 接入回执送达机制。送达前根据当前分支的启动记录校验回执。
 - `turn_end` 把排队的回执追加到当前 turn，并可请求继续运行。`agent_before_settle` 可让 `print` 或 `json` 模式的 session 等待自己未结束的任务，包括以 `print` 模式运行的 Subagent session。在 TUI 和 RPC 中，`agent_settled` 送达待处理回执，并可安排下一轮；之后到达的回执也可唤醒空闲 session。
-- 根 session 中止运行时停止自己拥有的任务；停止 Subagent 时先停止其子任务。切换、fork、reload 或退出等触发 `session_shutdown` 时，先停止该 session 拥有的任务，再解除回执绑定。`/tree` 停止在目标分支中没有启动记录的任务。这些生命周期事件不会停止 detach 进程。
+- 每次绑定独享一个发件箱。交出草稿不算送达，以分支实际写入为准。手动压缩或导航后，在空闲时重新核对绑定和分支。Goal 和 Notify 将待唤醒的回执计入未完成工作。
+- 首个确认的终止原因生效，先停子任务再停父任务。切换、fork 或 reload 要等待受管任务清理，失败写入旧会话，不唤醒。只有真正退出 Pi 才能移交终止操作而不等待确认。`/tree` 停止在新路径上没有启动记录的任务。见[停止操作和 RPC 限制](tools/jobs.zh-CN.md)。
+- 模型直接取消时通过 `details.endedJobIds` 记录结束。Pi 不单独保存嵌套工具结果，因此嵌套取消在返回前追加模型不可见的 `pi-base-job-end` 自定义条目（`reason: "model"`、本会话所属的已结束 ID 和结果）。两种路径都不额外发回执。
 - 启动 session 或执行 `/tree` 时，检查还有未结束记录、但运行时已不再跟踪的受管任务；下一次 `before_agent_start` 仍找不到这些任务时添加提醒。压缩时可保存任务和可见 detach 进程的快照；重建上下文时可在压缩摘要后插入对应提醒。
 
 见[后台任务设计记录](background-jobs-design.zh-CN.md)（中文）。
@@ -231,7 +233,8 @@ Pi 1.2.0 中，用户提示和空闲时自定义消息的 `triggerTurn` 启动�
 |------|--------|
 | 配置 cache | 进程内，按 cwd |
 | LSP manager | 进程内 client pool |
-| 任务表 | 进程内，按所属 session 和 root tree 跟踪任务 |
+| `JobRegistry` | 按所属会话和根任务树跟踪启动预留和活动任务，结束即移除。历史从会话分支读取。 |
+| detach 进程 | 活句柄和原始归属在同一 Pi 进程内跨 reload 保留，重启后不恢复 |
 | 任务启动和结束记录、压缩快照 | Session entries |
 | Agent state | session entry |
 | Goal state | root session entry |
