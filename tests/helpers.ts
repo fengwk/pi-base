@@ -466,15 +466,17 @@ export function createToolRegistry(options: { hasUI?: boolean; cwd?: string; ui?
           buildSystemPrompt: renderCurrentSystemPrompt,
         };
       }
-      if (name === "context") {
+      if (name === "context" || name === "message_end") {
+        // Pi chains replacements; a later observer returning void preserves earlier edits.
+        const field = name === "context" ? "messages" : "message";
         let currentEvent = { ...event };
         let aggregate: any = undefined;
         for (const handler of handlers) {
           const result = await handler(currentEvent, eventContext);
           if (!result) continue;
           aggregate = { ...aggregate, ...result };
-          if (result.messages !== undefined) {
-            currentEvent = { ...currentEvent, messages: result.messages };
+          if (result[field] !== undefined) {
+            currentEvent = { ...currentEvent, [field]: result[field] };
           }
         }
         return aggregate;

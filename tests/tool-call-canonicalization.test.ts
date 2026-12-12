@@ -1,4 +1,6 @@
 import { describe, expect, it } from "vitest";
+import { SessionManager } from "@earendil-works/pi-coding-agent";
+import { setup } from "./support/offline-session.js";
 import piBaseExtension from "../index.js";
 import { canonicalizeAssistantToolCalls } from "../src/tool-call-canonicalization.js";
 import { createToolRegistry } from "./helpers.js";
@@ -63,6 +65,15 @@ describe("tool-call canonicalization", () => {
 
     expect(canonicalizeAssistantToolCalls(partialRead)).toBe(partialRead);
     expect(canonicalizeAssistantToolCalls(unrelated)).toBe(unrelated);
+  });
+
+  it("persists the rewritten tool call alongside the job wake observer", async () => {
+    // Intent: Pi keeps an earlier message_end replacement even if the later job handler returns nothing.
+    const { session } = await setup([{ toolCall: "read" }, { text: "done" }], piBaseExtension, "print", { persistedSession: true });
+    await session.prompt("inspect");
+    const branch = SessionManager.open(session.sessionManager.getSessionFile()!).getBranch();
+    const entry = branch.find(e => e.type === "message" && e.message.role === "assistant");
+    expect(entry).toMatchObject({ message: { content: [{ type: "toolCall", name: "read", arguments: { path: "." } }] } });
   });
 
   it("registers the canonicalization on the provider-independent message_end event", async () => {
