@@ -1,22 +1,19 @@
-import { addHoldVeto, addInputSource, wakeSession } from "../jobs/delivery.js";
-import { JOB_STEER_MESSAGE } from "../jobs/records.js";
-import type { StopReason, SubagentJob } from "../jobs/registry.js";
+import { wakeSession } from "../jobs/delivery.js";
+import { JOB_STEER_MESSAGE, type TaskAction } from "../jobs/records.js";
+import { jobRegistry, type SubagentJob } from "../jobs/registry.js";
 
-export const INTERRUPTED_STEER = "Your turn was interrupted before the steer was delivered, and the subagent was stopped with it.";
-export const STEER_FAILED = "Not delivered: the subagent failed before receiving this prompt, and its <subagent_result> reports the error. Resume it with task if you still need it.";
-export const STEER_CANCELLED = "Not delivered: the subagent's job was cancelled before it received this prompt. Resume it with task if you still need it.";
-const STEER_STOPPED = "Not delivered: the user stopped the subagent before it received this prompt. Resume it with task if you still need it.";
+export type Rejection = "interrupted" | "failed" | "cancelled" | "stopped";
+type Reply = { delivered: true; action: TaskAction } | { delivered: false; reason: Rejection; error?: string };
+export type Append = (type: string, content: string, details?: unknown) => string;
 
 interface Steer {
+  sequence: number;
   prompt: string;
   agentType?: string;
   maxTurns: number;
-  handOff: () => void;
-  finish: (text: string, delivered?: boolean) => void;
-}
-
-export function steerText(prompt: string): string {
-  return `New input from the delegating agent for your current task:\n\n${prompt}`;
+  signal?: AbortSignal;
+  authorize?: (source: string) => void;
+  finish(reply: Reply): void;
 }
 
 const queues = new Map<string, SteerQueue>();
@@ -24,90 +21,73 @@ export function getSteerQueue(jobId: string): SteerQueue | undefined { return qu
 
 export class SteerQueue {
   private readonly pending: Steer[] = [];
-  private readonly handedOff = new Map<number, Steer>();
   private sequence = 0;
-  private readonly removeSource: () => void;
-  private readonly removeVeto: () => void;
-  private closed?: string;
   readonly delivered: string[] = [];
 
-  constructor(
-    private readonly job: SubagentJob,
-    private readonly restartBudget: (maxTurns: number) => void,
-    canDeliver: () => boolean,
-  ) {
+  constructor(private readonly job: SubagentJob, private readonly restartBudget: (limit: number) => void) {
     queues.set(job.id, this);
-    this.removeVeto = addHoldVeto((id) => id === job.sessionId && this.switchPending());
-    this.removeSource = addInputSource((id) => {
-      if (id !== job.sessionId || job.state !== "running" || this.closed || this.switchPending() || !canDeliver()) return [];
-      const switchIndex = this.pending.findIndex((input) => input.agentType && input.agentType !== job.agentType);
-      return this.pending.splice(0, switchIndex < 0 ? this.pending.length : switchIndex).map((steer) => {
-        // The delivery API takes ownership here; the persisted entry acknowledges the write.
-        steer.handOff();
-        const sequence = ++this.sequence;
-        this.handedOff.set(sequence, steer);
-        return { type: "custom_message", customType: JOB_STEER_MESSAGE, content: steerText(steer.prompt), display: true,
-          details: { jobId: job.id, sequence } };
-      });
-    });
   }
 
-  enqueue(prompt: string, agentType: string | undefined, maxTurns: number, signal?: AbortSignal): Promise<{ text: string; delivered: boolean }> {
-    return new Promise((resolve) => {
-      const withdraw = () => {
-        // A stop marks the job before recursively stopping its children. Let its control
-        // report the actual stop reason rather than treating a later abort as a withdrawal.
-        if (this.job.state !== "stopping") steer.finish(INTERRUPTED_STEER);
+  enqueue(prompt: string, agentType: string | undefined, maxTurns: number, signal?: AbortSignal,
+    authorize?: Steer["authorize"]): Promise<Reply> {
+    return new Promise(resolve => {
+      const withdraw = () => steer.finish({ delivered: false, reason: "interrupted" });
+      const steer: Steer = { prompt, agentType, maxTurns, signal, authorize, sequence: ++this.sequence,
+        finish: reply => {
+          const index = this.pending.indexOf(steer);
+          if (index >= 0) this.pending.splice(index, 1);
+          signal?.removeEventListener("abort", withdraw);
+          resolve(reply);
+        },
       };
-      const handOff = () => signal?.removeEventListener("abort", withdraw);
-      const steer: Steer = { prompt, agentType, maxTurns, handOff, finish: (text, delivered = false) => {
-        const index = this.pending.indexOf(steer);
-        if (index >= 0) this.pending.splice(index, 1);
-        handOff();
-        resolve({ text, delivered });
-      } };
-      if (this.closed || this.job.state !== "running") return steer.finish(this.closed ?? STEER_CANCELLED);
       if (signal?.aborted) return withdraw();
+      if (queues.get(this.job.id) !== this || this.job.state !== "running") return steer.finish({ delivered: false, reason: "cancelled" });
       this.pending.push(steer);
       signal?.addEventListener("abort", withdraw, { once: true });
       wakeSession(this.job.sessionId);
+      jobRegistry.changed();
     });
   }
 
   peek(): Steer | undefined { return this.pending[0]; }
-  switchPending = (): boolean => {
-    const type = this.peek()?.agentType;
-    return !!type && type !== this.job.agentType;
-  };
 
-  acknowledge(details: unknown): void {
-    if (!details || typeof details !== "object" || !("jobId" in details) || details.jobId !== this.job.id
-      || !("sequence" in details) || typeof details.sequence !== "number") return;
-    const steer = this.handedOff.get(details.sequence);
-    if (!steer) return;
-    this.handedOff.delete(details.sequence);
-    this.accept(steer);
+  next(): Steer | undefined {
+    while (this.job.state === "running") {
+      const head = this.peek();
+      if (!head) break;
+      try { head.authorize?.(this.job.agentType); }
+      catch (error) {
+        head.finish({ delivered: false, reason: "failed", error: error instanceof Error ? error.message : String(error) });
+        continue;
+      }
+      if (head.signal?.aborted) {
+        head.finish({ delivered: false, reason: "interrupted" });
+        continue;
+      }
+      if (this.peek() === head && this.job.state === "running") return head;
+    }
   }
 
-  accept(steer: Steer, switchedTo?: string): void {
-    this.delivered.push(steer.prompt);
-    this.restartBudget(steer.maxTurns);
-    steer.finish(
-      `Steered job ${this.job.id}: the running subagent has received this prompt and continues its current work with it${switchedTo ? `, now as ${switchedTo}` : ""}.\n` +
-      "It still reports once, in a <subagent_result> that lists its original task and every steer. Do not wait for it or poll it.",
-      true,
-    );
+  /** No yield between checking the head and appending. A following role change needs its own Run. */
+  commit(append: Append, role: string, expected?: Steer): boolean {
+    const { id: jobId, sessionId } = this.job;
+    let committed = false;
+    for (;;) {
+      const head = this.next();
+      if (!head || (!committed && expected && head !== expected) || (head.agentType ?? this.job.agentType) !== role) return committed;
+      const previousType = this.job.agentType === role ? undefined : this.job.agentType;
+      const content = `New input from the delegating agent for your current task:\n\n${head.prompt}`;
+      if (!append(JOB_STEER_MESSAGE, content, { jobId, sequence: head.sequence })) throw Error("Could not persist steer.");
+      committed = true;
+      this.delivered.push(head.prompt);
+      this.restartBudget(head.maxTurns);
+      head.finish({ delivered: true, action: { action: "steer", jobId, sessionId, agentType: role, previousType } });
+      if (previousType) jobRegistry.updateSubagent(jobId, { agentType: role });
+    }
   }
 
-  close(text: string): void {
-    this.closed ??= text;
-    for (const steer of this.pending.splice(0)) steer.finish(this.closed);
-    for (const steer of this.handedOff.values()) steer.finish(this.closed);
-    this.handedOff.clear();
+  close(reason: Rejection, error?: string): void {
     queues.delete(this.job.id);
-    this.removeSource();
-    this.removeVeto();
+    for (const steer of this.pending.splice(0)) steer.finish({ delivered: false, reason, error });
   }
-
-  stop(reason: StopReason): void { this.close(reason === "user" ? STEER_STOPPED : STEER_CANCELLED); }
 }

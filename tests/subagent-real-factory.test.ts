@@ -59,6 +59,7 @@ function fakeManager(sessionId = "child-session") {
     appendThinkingLevelChange: vi.fn(),
     buildSessionContext: vi.fn(() => ({ messages: [{}] })),
     getSessionId: () => sessionId,
+    getBranch: () => [],
   };
 }
 
@@ -87,6 +88,8 @@ function fakeSession(
 ) {
   const listeners = new Set<(event: AgentSessionEvent) => void>();
   return {
+    sessionManager: { getSessionId: () => mocked.sessionManagerCreate.mock.results.at(-1)?.value?.getSessionId() ?? mocked.sessionManagerOpen.mock.results.at(-1)?.value?.getSessionId(),
+      getBranch: () => messages.map((message, id) => ({ id, type: "message", message })) },
     agent: { finishTurn: vi.fn(async () => undefined) },
     bindExtensions: vi.fn(async () => undefined),
     prompt: vi.fn(async () => undefined),
@@ -173,7 +176,8 @@ describe("createRealSubagentFactory", () => {
     expect(manager.appendCustomEntry.mock.invocationCallOrder[0]).toBeLessThan(session.bindExtensions.mock.invocationCallOrder[0]);
     expect(session.bindExtensions).toHaveBeenCalledWith({});
     expect(session.prompt).not.toHaveBeenCalled();
-    await child.prompt("go", () => {});
+    // Intent: a handled prompt with no persisted user entry cannot start a job.
+    await expect(child.prompt("go", () => {})).rejects.toThrow(/did not enter/);
     expect(mocked.loaderOptions).toHaveBeenCalledWith({
       cwd: "/work/repo",
       agentDir: "/agent-home",
@@ -187,9 +191,8 @@ describe("createRealSubagentFactory", () => {
     expect(mocked.loaderReload.mock.invocationCallOrder[0]).toBeLessThan(mocked.createAgentSession.mock.invocationCallOrder[0]);
     expect(mocked.settingsManagerSetProjectTrusted).toHaveBeenCalledWith(false);
     expect(session.prompt).toHaveBeenCalledWith("go", { expandPromptTemplates: false });
-    await expect(child.steer?.("finish now")).resolves.toBeUndefined();
-    expect(session.steer).toHaveBeenCalledWith("finish now");
-    expect(child.collect()).toEqual({ report: "final answer", toolCount: 1 });
+    expect(session.steer).not.toHaveBeenCalled();
+    expect(child.collect()).toEqual({ report: undefined, toolCount: 0 });
     expect(child.view?.getThinkingLevel?.()).toBe("high");
     child.abort();
     expect(session.abort).toHaveBeenCalledTimes(1);
@@ -508,6 +511,30 @@ describe("createRealSubagentFactory", () => {
     expect(child.view?.getModel?.()).toEqual({ provider: "target-provider", modelId: "target-model" });
     expect(session.prompt).not.toHaveBeenCalled();
     expect(child.collect()).toEqual({ report: "resumed report", toolCount: 0 });
+  });
+
+  it("requires exact ids and restores only the last valid persisted role", async () => {
+    // Intent: partial, path-like or mismatched references must never reach binding or rewrite history.
+    const { createRealSubagentFactory } = await import("../src/subagent/runner.js");
+    const factory = createRealSubagentFactory();
+    const validateAgent = vi.fn();
+    const resume = (sessionId: string) => factory.resume({ ctx: fakeCtx(), sessionId, childDepth: 2, validateAgent });
+    mocked.readdirSync.mockReturnValue(["agent_full-id.jsonl"]);
+    await expect(resume("full")).rejects.toThrow(/not found/);
+    await expect(resume("../full-id")).rejects.toThrow(/not found/);
+    expect(mocked.sessionManagerOpen).not.toHaveBeenCalled();
+    mocked.sessionManagerOpen.mockReturnValue(fakeManager("different"));
+    await expect(resume("full-id")).rejects.toThrow(/mismatch/);
+    mocked.sessionManagerOpen.mockReturnValue(fakeManager("full-id"));
+    await expect(resume("full-id")).rejects.toThrow(/no recorded agent/);
+    expect(mocked.createAgentSession).not.toHaveBeenCalled();
+    mocked.sessionManagerOpen.mockReturnValue({ ...fakeManager("full-id"), getBranch: () => ["worker", "other", " "].map(name =>
+      ({ type: "custom", customType: "pi-base-agent-state", data: { name } })) });
+    mocked.createAgentSession.mockResolvedValue({ session: fakeSession(), extensionsResult: loadedExtensions() });
+    const child = await resume("full-id");
+    expect(child.agentType).toBe("other");
+    expect(validateAgent).toHaveBeenCalledWith("other");
+    await child.dispose();
   });
 
   it("throws a clear error when no persisted session file matches the requested id", async () => {

@@ -1,11 +1,18 @@
-import { describe, expect, it } from "vitest";
-import type { AgentSession, AgentSessionEvent, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { describe, expect, it, vi } from "vitest";
+import { SessionManager } from "@earendil-works/pi-coding-agent";
+import { startDetachedShell, stopDetached } from "../src/jobs/shell-jobs.js";
+import { stopJobs } from "../src/jobs/control.js";
+import { adaptChild } from "../src/subagent/adapter.js";
+import type { AgentSession, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { detachSession } from "../src/jobs/delivery.js";
+import { observePiSessions } from "../src/pi-session.js";
 import { registerJobSupport } from "../src/jobs/index.js";
-import { jobTable, type SubagentJob } from "../src/jobs/registry.js";
+import { jobRegistry, type SubagentJob } from "../src/jobs/registry.js";
 import { getSteerQueue } from "../src/subagent/steer.js";
-import { runSubagent, type SubagentSession, type SubagentSessionFactory } from "../src/subagent/runner.js";
-import { cleanups, customEntries, gate, setup } from "./support/offline-session.js";
+import { getLiveSubagentView, runSubagent, type SubagentSessionFactory } from "../src/subagent/runner.js";
+import { cleanups, customEntries, draft, gate, setup } from "./support/offline-session.js";
+
+observePiSessions();
 
 function context(session: AgentSession): ExtensionContext {
   return {
@@ -14,50 +21,6 @@ function context(session: AgentSession): ExtensionContext {
     sessionManager: session.sessionManager,
     isIdle: () => session.isIdle,
   } as unknown as ExtensionContext;
-}
-
-function adapt(
-  session: AgentSession,
-  agentType: string,
-  onSwitchAgent: (agentType: string) => void = () => undefined,
-): SubagentSession {
-  let shouldEnd: (() => boolean) | undefined;
-  const finishTurn = session.agent.finishTurn;
-  session.agent.finishTurn = async (input, signal) => {
-    const end = shouldEnd?.();
-    const decision = await finishTurn?.call(session.agent, input, signal);
-    return end || shouldEnd?.() ? { action: "end" } : decision || undefined;
-  };
-  return {
-    sessionId: session.sessionManager.getSessionId(),
-    agentType,
-    setStepEnd: (check) => { shouldEnd = check; },
-    switchAgent: async (type) => { onSwitchAgent(type); },
-    async prompt(text, onEntered) {
-      let entered = false;
-      const unsubscribe = session.subscribe((event: AgentSessionEvent) => {
-        if (!entered && event.type === "message_end" && event.message.role === "user") {
-          entered = true;
-          onEntered();
-        }
-      });
-      try {
-        await session.prompt(text);
-      } finally {
-        unsubscribe();
-      }
-    },
-    collect() {
-      const last = session.messages.at(-1);
-      const report = last?.role === "assistant"
-        ? last.content.filter((part) => part.type === "text").map((part) => part.text).join("\n")
-        : undefined;
-      return { report, toolCount: 0 };
-    },
-    subscribe: (listener) => session.subscribe(listener),
-    abort: () => session.abort(),
-    dispose: () => undefined,
-  };
 }
 
 function recordDispatch(owner: AgentSession, job: SubagentJob): void {
@@ -75,7 +38,10 @@ function factory(
   onSwitchAgent?: (agentType: string) => void,
 ): SubagentSessionFactory {
   return {
-    spawn: async () => adapt(session, agentType, onSwitchAgent),
+    spawn: async () => adaptChild(session, "/offline", agentType, async () => undefined, async type => {
+      onSwitchAgent?.(type);
+      return async () => onSwitchAgent?.(agentType);
+    }),
     resume: async () => { throw new Error("resume is not used by this test"); },
   };
 }
@@ -86,7 +52,7 @@ function registerDelivery(pi: Parameters<typeof registerJobSupport>[0]): void {
     const sessionId = ctx.sessionManager.getSessionId();
     cleanups.unshift(() => {
       detachSession(sessionId);
-      jobTable.removeForRoot(sessionId);
+      jobRegistry.removeForRoot(sessionId);
     });
   });
 }
@@ -101,6 +67,162 @@ async function waitFor<T>(read: () => T | undefined): Promise<T> {
 }
 
 describe("offline real-session async subagent integration", () => {
+  it.each(["withdraw", "duplicate", "write failure", "switch", "budget"])("commits after tool results: %s", async mode => {
+    // Intent: the real file and next request must agree even when a later extension stalls the boundary.
+    const reached = gate(), release = gate();
+    cleanups.push(release.open);
+    const parent = await setup([]);
+    let role = "WORKER-ROLE";
+    const child = await setup([{ toolCall: "noop" }, { text: "finished" }], pi => {
+      registerDelivery(pi);
+      pi.on("before_agent_start", event => { event.systemPromptOptions.customPrompt = role; });
+      pi.on("turn_end", async event => { if (!event.turnIndex) { reached.open(); await release.wait; } });
+    }, "print", { persistedSession: true });
+    let job!: SubagentJob;
+    const run = runSubagent(context(parent.session), {
+      prompt: "task", childDepth: 1, agentType: "worker", maxTurns: 1, onStarted: j => { job = j; },
+    }, factory(child.session, "worker", () => { role = "NEW-ROLE"; }));
+    await reached.wait;
+    const sm = child.session.sessionManager;
+    const controller = new AbortController();
+    const queue = getSteerQueue(job.id)!;
+    if (mode === "write failure") vi.spyOn(sm, "appendCustomMessageEntry").mockImplementationOnce(() => { throw Error("disk full"); });
+    const refresh = vi.fn();
+    const unsubscribe = getLiveSubagentView(job.sessionId)!.subscribeRefresh!(refresh);
+    const inputs = Array.from({ length: mode === "duplicate" ? 2 : mode === "budget" ? 0 : 1 }, () =>
+      queue.enqueue("UNIQUE-INPUT", mode === "switch" ? "other" : undefined, 5, controller.signal));
+    if (mode === "withdraw") controller.abort();
+    release.open();
+    const result = await run;
+    unsubscribe();
+    expect(refresh).toHaveBeenCalledTimes(mode === "write failure" ? 0 : 1);
+    const count = mode === "duplicate" ? 2 : mode === "switch" ? 1 : 0;
+    expect((await Promise.all(inputs)).filter(i => i.delivered)).toHaveLength(count);
+    const history = SessionManager.open(sm.getSessionFile()!).getBranch();
+    expect(JSON.stringify(history).split("UNIQUE-INPUT")).toHaveLength(count + 1);
+    expect(result.block!.split("<steer>")).toHaveLength(count + 1);
+    if (mode === "write failure") return expect(result.state).toBe("error");
+    expect(child.requests).toHaveLength(2);
+    const request = JSON.stringify(child.requests[1]);
+    expect(request.split("UNIQUE-INPUT")).toHaveLength(count + 1);
+    expect(request.includes("delegated task turn limit")).toBe(!count);
+    if (count) expect(request.indexOf("noop ok")).toBeLessThan(request.indexOf("UNIQUE-INPUT"));
+    if (mode === "switch") {
+      expect(request.indexOf("NEW-ROLE")).toBeGreaterThan(0);
+      expect(request.indexOf("NEW-ROLE")).toBeLessThan(request.indexOf("UNIQUE-INPUT"));
+    }
+  });
+
+  it("restarts a soft budget from the last committed input", async () => {
+    // Intent: do not issue the expired reminder, and count two new tools before reminding under the last budget.
+    const reached = gate(), release = gate();
+    cleanups.push(release.open);
+    const parent = await setup([]);
+    const child = await setup([{ toolCall: "noop" }, { toolCall: "noop" }, { toolCall: "noop" }, { text: "report" }], pi => {
+      registerDelivery(pi);
+      pi.on("turn_end", async event => { if (!event.turnIndex) { reached.open(); await release.wait; } });
+    }, "print", { persistedSession: true });
+    let job!: SubagentJob;
+    const run = runSubagent(context(parent.session), { agentType: "worker", prompt: "start", childDepth: 1, maxTurns: 1, onStarted: j => { job = j; } }, factory(child.session, "worker"));
+    await reached.wait;
+    const queue = getSteerQueue(job.id)!;
+    const pending = [queue.enqueue("one", undefined, 1), queue.enqueue("two", undefined, 2)];
+    release.open();
+    const result = await run;
+    expect((await Promise.all(pending)).every(reply => reply.delivered)).toBe(true);
+    expect(child.requests.map(r => JSON.stringify(r).includes("delegated task turn limit"))).toEqual([false, false, false, true]);
+    expect(result.block!.split("<steer>")).toHaveLength(3);
+    expect(result.block).not.toContain("turn limit");
+  });
+
+  it.each(["stop", "refresh error"])("retains a committed steer on immediate %s", async mode => {
+    // Intent: after append, neither abort nor failed context refresh can revoke or repeat a delivered entry.
+    const first = gate();
+    cleanups.push(first.open);
+    const parent = await setup([]);
+    const child = await setup([{ text: "before", wait: first.wait }, { block: true }], registerDelivery, "print", { persistedSession: true });
+    let started: SubagentJob | undefined;
+    const run = runSubagent(context(parent.session), { agentType: "worker", prompt: "start", childDepth: 1, onStarted: j => { started = j; } }, factory(child.session, "worker"));
+    const job = await waitFor(() => started);
+    cleanups.push(async () => { await stopJobs([job.id], "model"); });
+    if (mode === "refresh error") vi.spyOn(child.session, "refreshContext").mockImplementationOnce(() => { throw Error("refresh failed"); });
+    const input = getSteerQueue(job.id)!.enqueue("COMMITTED", undefined, 2);
+    first.open();
+    expect((await input).delivered).toBe(true);
+    if (mode === "stop") await stopJobs([job.id], "model");
+    const outcome = await run;
+    expect(outcome.state).toBe(mode === "stop" ? "cancelled" : "error");
+    expect(outcome.block!.split("COMMITTED")).toHaveLength(2);
+    expect(JSON.stringify(SessionManager.open(child.session.sessionManager.getSessionFile()!).getBranch()).split("COMMITTED")).toHaveLength(2);
+  });
+
+  it("does not start on a historical user entry or a handled prompt", async () => {
+    // Intent: trigger the production adapter against a previously persisted conversation, without adding a user entry.
+    const parent = await setup([]);
+    const child = await setup([{ text: "old report" }], pi => {
+      registerDelivery(pi);
+      pi.on("input", event => event.text === "handled" ? { action: "handled" } : undefined);
+    }, "print", { persistedSession: true });
+    await child.session.prompt("old task");
+    const started = vi.fn();
+    const result = await runSubagent(context(parent.session), { prompt: "handled", childDepth: 1, agentType: "worker", onStarted: started }, factory(child.session, "worker"));
+    expect(result.state).toBe("error");
+    expect(result.block).not.toContain("old report");
+    expect(started).not.toHaveBeenCalled();
+    expect(child.requests).toHaveLength(1);
+  });
+
+  it("rejects a forced old-role continuation", async () => {
+    // Intent: another extension cannot use an old Run to service a pending switch.
+    const release = gate();
+    cleanups.push(release.open);
+    const parent = await setup([]);
+    const child = await setup([{ text: "before", wait: release.wait }], pi => {
+      registerDelivery(pi);
+      let once = true;
+      pi.on("agent_before_settle", () => { if (once) { once = false; return { entries: [draft("other", "forced")], continue: true }; } });
+    }, "print", { persistedSession: true });
+    let started: SubagentJob | undefined;
+    const run = runSubagent(context(parent.session), { prompt: "start", childDepth: 1, agentType: "worker", onStarted: j => { started = j; } }, factory(child.session, "worker"));
+    const job = await waitFor(() => started);
+    const reply = getSteerQueue(job.id)!.enqueue("NO-OLD-RUN", "other", 2);
+    release.open();
+    expect(await run).toMatchObject({ state: "error", error: expect.stringContaining("old role") });
+    expect((await reply).delivered).toBe(false);
+    expect(child.requests).toHaveLength(1);
+    expect(JSON.stringify(child.session.sessionManager.getBranch())).not.toContain("NO-OLD-RUN");
+  });
+
+  it("rolls back a withdrawn role at first request", async () => {
+    // Intent: neither a placeholder nor a withdrawn steer may reach disk or the provider.
+    const first = gate(), reached = gate(), release = gate();
+    cleanups.push(first.open, release.open);
+    let role = "worker";
+    const parent = await setup([]);
+    const child = await setup([{ text: "original", wait: first.wait }], pi => {
+      registerDelivery(pi);
+      pi.on("turn_start", async () => { if (role === "other") { reached.open(); await release.wait; } });
+    }, "print", { persistedSession: true });
+    let job: SubagentJob | undefined;
+    const run = runSubagent(context(parent.session), { prompt: "start", childDepth: 1, agentType: "worker", onStarted: j => { job = j; } },
+      factory(child.session, role, type => { role = type; }));
+    const current = await waitFor(() => job);
+    const controller = new AbortController();
+    const reply = getSteerQueue(current.id)!.enqueue("SECRET-INPUT", "other", 1, controller.signal);
+    first.open();
+    await reached.wait;
+    controller.abort();
+    try { expect((await reply).delivered).toBe(false); } finally { release.open(); }
+    const outcome = await run;
+    expect(outcome.block).not.toContain("SECRET-INPUT");
+    expect(outcome).toMatchObject({ state: "completed", report: "original" });
+    expect(child.requests).toHaveLength(1);
+    expect(role).toBe("worker");
+    const entries = SessionManager.open(child.session.sessionManager.getSessionFile()!).getBranch();
+    expect(entries.filter(e => e.type === "custom_message")).toEqual([]);
+    expect(JSON.stringify(entries)).not.toContain("SECRET-INPUT");
+  });
+
   it("dispatches before the child finishes, then completes the same job", async () => {
     // Intent: the real child prompt can remain in flight while dispatch is acknowledged and its job is observable as running.
     const release = gate();
@@ -114,11 +236,11 @@ describe("offline real-session async subagent integration", () => {
 
     const job = await waitFor(() => started);
     await expect.poll(() => child.requests.length).toBe(1);
-    expect(jobTable.get(job.id)?.state).toBe("running");
+    expect(jobRegistry.get(job.id)?.state).toBe("running");
     expect(child.session.isIdle).toBe(false);
 
     release.open();
-    await expect.poll(() => jobTable.get(job.id)?.state).toBe("ended");
+    await expect.poll(() => job.state).toBe("ended");
     const result = await run;
     expect(result.state).toBe("completed");
     expect(result.report).toBe("child finished");
@@ -145,7 +267,7 @@ describe("offline real-session async subagent integration", () => {
     release.open();
     const steerReply = await delivered;
     expect(steerReply.delivered).toBe(true);
-    expect(steerReply.text).toContain(`Steered job ${job.id}`);
+    expect(steerReply).toMatchObject({ action: { jobId: job.id } });
     expect(customEntries(child.session, "pi-base-job-steer")).toHaveLength(1);
     await expect.poll(() => child.requests.length).toBe(2);
     const secondRequest = JSON.stringify(child.requests[1]);
@@ -185,21 +307,142 @@ describe("offline real-session async subagent integration", () => {
     releaseInitialStep.open();
     const steerReply = await delivered;
     expect(steerReply.delivered).toBe(true);
-    expect(steerReply.text).toContain(`Steered job ${job.id}`);
+    expect(steerReply).toMatchObject({ action: { jobId: job.id } });
     try {
       await expect.poll(() => child.requests.length).toBe(2);
       expect(JSON.stringify(child.requests[1])).toContain("SPECIALIST ROLE INSTRUCTIONS");
       expect(JSON.stringify(child.requests[1])).toContain("handle the specialist review");
       expect(JSON.stringify(child.requests[1])).toContain("initial step completed");
-      expect(jobTable.get(job.id)).toMatchObject({ state: "running", agentType: "specialist" });
+      expect(jobRegistry.get(job.id)).toMatchObject({ state: "running", agentType: "specialist" });
     } finally {
       releaseSwitchedStep.open();
     }
     const result = await run;
-    expect(jobTable.get(job.id)?.id).toBe(job.id);
-    expect(jobTable.get(job.id)?.outcome).toBe("completed");
+    expect(job.state).toBe("ended");
+    expect(job.outcome).toBe("completed");
     expect(result.block).toContain("<steer>\nhandle the specialist review\n</steer>");
     expect(result.block).toContain("<result>\nspecialist completed\n</result>");
+  });
+
+  it("steers a held child and recursively stops it with active and opening descendants", async () => {
+    // Intent: a real hold must release for either input or stop, without bypassing C's receipt or the late factory fence.
+    const first = gate(), opening = gate();
+    cleanups.push(first.open, opening.open);
+    const a = await setup([]);
+    const b = await setup([{ text: "waiting", wait: first.wait }, { text: "still waiting" }], registerDelivery, "print", { persistedSession: true });
+    const c = await setup([{ block: true }], registerDelivery, "print");
+    let parent: SubagentJob | undefined, leaf: SubagentJob | undefined;
+    const run = runSubagent(context(a.session), { prompt: "task", childDepth: 1, agentType: "B", onStarted: j => { parent = j; } }, factory(b.session, "B"));
+    const job = await waitFor(() => parent);
+    cleanups.push(async () => { await stopJobs([job.id], "model"); });
+    const nested = runSubagent(context(b.session), { prompt: "task", childDepth: 2, agentType: "C",
+      onStarted: j => { leaf = j; recordDispatch(b.session, j); } }, factory(c.session, "C"));
+    const child = await waitFor(() => leaf);
+    // Intent: a nested synchronous child has no Job but its real service belongs to B's launch chain.
+    const cwd = b.session.sessionManager.getCwd();
+    let service: { id: string; pid: number } | undefined;
+    vi.stubEnv("TMPDIR", cwd);
+    try {
+      const sync = await runSubagent(context(b.session), { prompt: "service", agentType: "helper", childDepth: 2 }, {
+        ...factory(c.session, "C"), spawn: async () => ({
+          sessionId: "sync-service", abort: vi.fn(), dispose: vi.fn(), collect: () => ({ toolCount: 0 }),
+          async prompt(_, enter) {
+            enter();
+            const launched = await startDetachedShell({ command: "sleep 30", cwd, shellPath: "/bin/sh",
+              ownerSessionId: "sync-service", rootSessionId: job.rootSessionId });
+            service = launched.details?.job;
+            if (service) {
+              const { id } = service;
+              cleanups.push(() => stopDetached(id));
+            }
+          },
+        }),
+      });
+      expect(sync.state).toBe("completed");
+      expect(service).toBeDefined();
+    } finally { vi.unstubAllEnvs(); }
+    const dispose = vi.fn(), prompt = vi.fn();
+    const late = runSubagent(context(b.session), { sessionId: "late", prompt: "task", agentType: "C", childDepth: 2 }, {
+      ...factory(c.session, "C"), resume: async () => {
+        await opening.wait;
+        return { sessionId: "late", abort: vi.fn(), dispose, prompt, collect: () => ({ toolCount: 0 }) };
+      },
+    });
+    first.open();
+    await expect.poll(() => jobRegistry.isWaiting(job.sessionId)).toBe(true);
+    const queue = getSteerQueue(job.id)!;
+    expect((await queue.enqueue("while waiting", undefined, 2)).delivered).toBe(true);
+    await expect.poll(() => b.requests.length === 2 && jobRegistry.isWaiting(job.sessionId)).toBe(true);
+    expect(JSON.stringify(b.requests[1])).toContain("while waiting");
+    const stopped = await stopJobs([job.id], "model");
+    expect(stopped).toEqual([child.id, job.id]);
+    expect((await nested).state).toBe("cancelled");
+    const cancelled = await run;
+    expect(cancelled.state).toBe("cancelled");
+    expect(cancelled.block).toContain(service!.id);
+    expect(jobRegistry.detachedVisibleTo(job.ownerSessionId).map(p => p.id)).toContain(service!.id);
+    expect(() => process.kill(service!.pid, 0)).not.toThrow();
+    expect((await late).state).toBe("cancelled");
+    expect(jobRegistry.busy("late")).toBeDefined();
+    opening.open();
+    await jobRegistry.busy("late");
+    expect(dispose).toHaveBeenCalledOnce();
+    expect(prompt).not.toHaveBeenCalled();
+    expect(JSON.stringify(SessionManager.open(b.session.sessionManager.getSessionFile()!).getBranch())).toContain("owner_stopped");
+  });
+
+  it("processes an already committed receipt when its companion steer is withdrawn", async () => {
+    // Intent: delivery suppresses its own continuation for a queued steer, but the receipt still needs a request.
+    const first = gate(), reached = gate(), release = gate();
+    cleanups.push(first.open, release.open);
+    const a = await setup([]);
+    const b = await setup([{ text: "early", wait: first.wait }, { text: "after receipt" }], pi => {
+      registerDelivery(pi);
+      pi.on("turn_end", async event => { if (!event.turnIndex) { reached.open(); await release.wait; } });
+    }, "print");
+    const c = await setup([{ text: "RECEIPT-ONLY" }], registerDelivery, "print");
+    let job: SubagentJob | undefined;
+    const run = runSubagent(context(a.session), { prompt: "task", agentType: "B", childDepth: 1, onStarted: j => { job = j; } }, factory(b.session, "B"));
+    const current = await waitFor(() => job);
+    await runSubagent(context(b.session), { prompt: "child", agentType: "C", childDepth: 2, onStarted: j => recordDispatch(b.session, j) }, factory(c.session, "C"));
+    const abort = new AbortController();
+    const pending = getSteerQueue(current.id)!.enqueue("WITHDRAWN", undefined, 1, abort.signal);
+    first.open();
+    await reached.wait;
+    abort.abort();
+    try { expect((await pending).delivered).toBe(false); } finally { release.open(); }
+    expect((await run).report).toBe("after receipt");
+    expect(b.requests).toHaveLength(2);
+    expect(JSON.stringify(b.requests[1])).not.toContain("WITHDRAWN");
+    expect(JSON.stringify(b.requests[1]).split("RECEIPT-ONLY")).toHaveLength(2);
+  });
+
+  it.each([false, true])("handles a late receipt after Pi settle (steer=%s)", async steer => {
+    // Intent: a late C completion is logical work; use one full Run, ordered receipt then steer, and no placeholder.
+    const reached = gate(), release = gate();
+    cleanups.push(release.open);
+    const a = await setup([]);
+    const b = await setup([{ text: "early" }, { text: "late" }], pi => {
+      registerDelivery(pi);
+      pi.on("agent_settled", async () => { reached.open(); await release.wait; });
+    }, "print", { persistedSession: true });
+    const c = await setup([{ text: "C-RESULT" }], registerDelivery, "print");
+    let job!: SubagentJob;
+    const run = runSubagent(context(a.session), { prompt: "task", agentType: "B", childDepth: 1, onStarted: j => { job = j; } }, factory(b.session, "B"));
+    await reached.wait;
+    await runSubagent(context(b.session), { prompt: "child", agentType: "C", childDepth: 2, onStarted: j => recordDispatch(b.session, j) }, factory(c.session, "C"));
+    const pending = steer ? getSteerQueue(job.id)!.enqueue("LATE-STEER", undefined, 2) : undefined;
+    release.open();
+    const result = await run;
+    expect(result).toMatchObject({ report: "late" });
+    expect(b.requests).toHaveLength(2);
+    const text = JSON.stringify(b.requests[1]);
+    expect(text.split("C-RESULT")).toHaveLength(2);
+    if (pending) {
+      expect((await pending).delivered).toBe(true);
+      expect(text.indexOf("C-RESULT")).toBeLessThan(text.indexOf("LATE-STEER"));
+    }
+    expect(JSON.stringify(SessionManager.open(b.session.sessionManager.getSessionFile()!).getBranch())).not.toContain("pi-base-trigger");
   });
 
   it("delivers C's receipt into B before B's receipt reaches A", async () => {
@@ -227,11 +470,11 @@ describe("offline real-session async subagent integration", () => {
     }, factory(c.session, "agent-C"));
     const jobC = await waitFor(() => cJob);
     await expect.poll(() => c.requests.length).toBe(1);
-    expect(jobTable.get(jobB.id)?.state).toBe("running");
-    expect(jobTable.get(jobC.id)?.state).toBe("running");
+    expect(jobRegistry.get(jobB.id)?.state).toBe("running");
+    expect(jobRegistry.get(jobC.id)?.state).toBe("running");
 
     releaseB.open();
-    await expect.poll(() => jobTable.isWaiting(jobB.sessionId)).toBe(true);
+    await expect.poll(() => jobRegistry.isWaiting(jobB.sessionId)).toBe(true);
     releaseC.open();
     const resultC = await runC;
     expect(resultC.block).toContain("<result>\nC completed\n</result>");
@@ -247,7 +490,7 @@ describe("offline real-session async subagent integration", () => {
     const bReceipts = customEntries(b.session, "pi-base-job-result");
     expect(bReceipts).toHaveLength(1);
     expect(JSON.stringify(bReceipts[0])).toContain("C completed");
-    expect(jobTable.get(jobC.id)?.outcome).toBe("completed");
-    expect(jobTable.get(jobB.id)?.outcome).toBe("completed");
+    expect(jobC.outcome).toBe("completed");
+    expect(jobB.outcome).toBe("completed");
   });
 });
