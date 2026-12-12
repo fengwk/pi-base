@@ -108,6 +108,19 @@ describe("JobRegistry", () => {
     expect(table.hasOpening("root")).toBe(false);
   });
 
+  it("does not count pending shell launches against delegation slots", () => {
+    // Intent: launch is work for a holding owner, not a pending subagent; notify once on release.
+    const table = new JobRegistry();
+    const shell = table.reserve("root", "root", undefined, "shell");
+    const updates: boolean[] = [];
+    table.onChange(() => updates.push(table.hasOpening("root")));
+    expect(table.hasOpening("root")).toBe(true);
+    expect(table.counts("root", "root")).toEqual({ direct: 0, total: 0 });
+    shell.release();
+    shell.release();
+    expect(updates).toEqual([false]);
+  });
+
   it("resolves subagent ancestry for detached-process visibility", () => {
     // Intent: a detached process is listed for the session that started it and every ancestor,
     // never for siblings (§5.3).

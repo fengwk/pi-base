@@ -78,6 +78,7 @@ export interface Reservation {
 }
 
 interface Opening extends Reservation {
+  kind: "shell" | "subagent";
   sessionId?: string;
   done: Promise<void>;
   cancel(): void;
@@ -101,13 +102,13 @@ export class JobRegistry {
     finally { this.batching = false; this.changed(); }
   }
 
-  reserve(ownerSessionId: string, rootSessionId: string, sessionId?: string): Reservation {
+  reserve(ownerSessionId: string, rootSessionId: string, sessionId?: string, kind: Opening["kind"] = "subagent"): Reservation {
     this.assertCanStart(ownerSessionId);
     if (sessionId && (this.busy(sessionId) || this.currentSubagentJob(sessionId))) throw new Error("Subagent session is busy.");
     const controller = new AbortController();
     let resolve!: () => void;
     const reservation: Opening = {
-      ownerSessionId, rootSessionId, sessionId, signal: controller.signal,
+      kind, ownerSessionId, rootSessionId, sessionId, signal: controller.signal,
       done: new Promise<void>((done) => { resolve = done; }),
       cancel: () => controller.abort(),
       bind: (id) => {
@@ -118,7 +119,11 @@ export class JobRegistry {
         }
         reservation.sessionId = id;
       },
-      release: () => { if (this.openings.delete(reservation)) resolve(); },
+      release: () => {
+        if (!this.openings.delete(reservation)) return;
+        resolve();
+        this.changed();
+      },
     };
     this.openings.add(reservation);
     return reservation;
@@ -140,7 +145,8 @@ export class JobRegistry {
 
   counts(owner: string, root: string): { direct: number; total: number } {
     let direct = 0, total = 0;
-    for (const item of [...this.all().filter((job) => job.kind === "subagent"), ...this.openings]) {
+    for (const item of [...this.jobs.values(), ...this.openings]) {
+      if (item.kind !== "subagent") continue;
       if (item.ownerSessionId === owner) direct++;
       if (item.rootSessionId === root) total++;
     }
@@ -167,9 +173,10 @@ export class JobRegistry {
     if (this.jobs.has(job.id)) throw new Error(`Job ${job.id} already exists.`);
     if (job.kind === "subagent" && this.currentSubagentJob(job.sessionId)) throw new Error("Subagent session is already in use.");
     reservation?.signal.throwIfAborted();
-    reservation?.release();
-    this.jobs.set(job.id, job);
-    this.changed();
+    this.batch(() => {
+      reservation?.release();
+      this.jobs.set(job.id, job);
+    });
   }
 
   get(id: string): Job | undefined { return this.jobs.get(id); }

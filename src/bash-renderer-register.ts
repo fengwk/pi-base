@@ -12,7 +12,7 @@ import {
   type BashFactory,
 } from "./bash-renderer-core.js";
 import { resolveToolWorkdir } from "./path-utils.js";
-import { parseTimeoutSeconds } from "./timeout.js";
+import { BACKGROUND_TIMEOUT_SECONDS, parseTimeoutSeconds, SHELL_TIMEOUT_SECONDS } from "./timeout.js";
 import { withPiBaseErrorMarker } from "./tool-error-marker.js";
 import { getShellEnv } from "./internal/pi-coding-agent-utils.js";
 import { isNestedCall, shortId } from "./jobs/ids.js";
@@ -34,8 +34,6 @@ function sessionShellEnv(ctx: ExtensionContext): NodeJS.ProcessEnv {
   if (ctx.thinkingLevel) env.PI_REASONING_LEVEL = ctx.thinkingLevel;
   return env;
 }
-
-const BASH_DEFAULT_TIMEOUT_SECONDS = 120;
 
 export { buildHostShellOptionsFor, describeShellFor } from "./bash-renderer-core.js";
 
@@ -115,7 +113,7 @@ export function registerBashRendererTool(
         if (params.detach && params.timeout_seconds !== undefined) return errorResult("timeout_seconds does not apply to detach: a detached process has no time limit.");
         if (params.background && isNestedCall(toolCallId)) return errorResult("background is not available in nested tool calls such as code mode. Run the command in the foreground, or call shell directly.");
         try {
-          timeoutSeconds = parseTimeoutSeconds(params.timeout_seconds, "timeout_seconds", params.background ? 1800 : BASH_DEFAULT_TIMEOUT_SECONDS);
+          timeoutSeconds = parseTimeoutSeconds(params.timeout_seconds, "timeout_seconds", params.background ? BACKGROUND_TIMEOUT_SECONDS : SHELL_TIMEOUT_SECONDS);
         } catch (error) {
           if (error instanceof Error && error.message === "timeout_seconds must be a positive number.") {
             return errorResult("timeout_seconds must be a positive number. To keep a server or watcher running, use detach: true instead.");

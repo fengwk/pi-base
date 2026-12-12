@@ -149,7 +149,7 @@ describe.skipIf(process.platform === "win32")("shell jobs on POSIX", () => {
     expect(jobId).toMatch(/^jb_/);
     expect(await stat(outputPath).then(({ size }) => size)).toBeGreaterThan(100_000);
     expect(receipt?.content).toContain(`<shell_result job_id="${jobId}" state="failed" exit_code="7">\n<command>${escapeXml(command)}</command>\n<output>\n`);
-    expect(receipt?.content).toContain(`\n[Showing truncated tail. Full output: ${escapeXml(outputPath)}]\n</output>\n</shell_result>\n</system_reminder>`);
+    expect(receipt?.content).toContain(`\n[Showing the end of the output. Full output: ${escapeXml(outputPath)}]\n</output>\n</shell_result>\n</system_reminder>`);
     expect(receipt?.content).toContain("&lt;/output&gt;&amp;\n[Showing");
     expect(receipt?.details).toMatchObject({
       endedJobIds: [jobId], jobs: [{ id: jobId, kind: "shell", summary: command, outcome: "failed" }],

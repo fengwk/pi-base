@@ -5,7 +5,7 @@ import { type LoadedPiBaseSettings, type PermissionAction, type PermissionConfig
 import { describeToolWorkdirForDisplay, expandHomePath, normalizeSlashes, resolveToolPath, resolveToolWorkdir } from "./path-utils.js";
 import { PI_BASE_PERMISSION_STATUS_KEY } from "./yolo-footer.js";
 import { loadRuntimePiBaseSettings, toggleRuntimeYolo } from "./runtime-settings.js";
-import { parseTimeoutSeconds } from "./timeout.js";
+import { BACKGROUND_TIMEOUT_SECONDS, parseTimeoutSeconds, SHELL_TIMEOUT_SECONDS } from "./timeout.js";
 import { askSubagentPermissionHost } from "./subagent/permission-host.js";
 
 const STATUS_KEY = PI_BASE_PERMISSION_STATUS_KEY;
@@ -231,7 +231,7 @@ function shellMode(input: Record<string, unknown>): string {
   const mode = input.background ? "background" : "foreground";
   try {
     // Match shell execution defaults; leave invalid argument handling to the tool.
-    const seconds = parseTimeoutSeconds(input.timeout_seconds, "timeout_seconds", input.background ? 1800 : 120);
+    const seconds = parseTimeoutSeconds(input.timeout_seconds, "timeout_seconds", input.background ? BACKGROUND_TIMEOUT_SECONDS : SHELL_TIMEOUT_SECONDS);
     return `${mode} ${seconds}s`;
   } catch {
     return `${mode} invalid timeout`;

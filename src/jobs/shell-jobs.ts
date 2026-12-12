@@ -5,6 +5,7 @@ import { join } from "node:path";
 import type { ChildProcess } from "node:child_process";
 import { DEFAULT_MAX_BYTES, truncateTail } from "@earendil-works/pi-coding-agent";
 import { resolveSignalExitCode, spawnShellCommand } from "../bash-operations.js";
+import { BACKGROUND_TIMEOUT_SECONDS } from "../timeout.js";
 import { escapeXml } from "../xml.js";
 import { finishJobAfter, startJob } from "./control.js";
 import { newJobId } from "./ids.js";
@@ -13,7 +14,6 @@ import { registerProcessGroup } from "./guardian.js";
 import { readSuffix } from "./log-tail.js";
 import { releaseWhenGone, terminateGroup } from "./termination.js";
 
-const DEFAULT_TIMEOUT_SECONDS = 1800;
 const LOG_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 let logsCleaned = false;
 
@@ -46,9 +46,12 @@ function readOutput(path: string): string {
     const { text, partial } = readSuffix(path, DEFAULT_MAX_BYTES + 8);
     const { content, truncated, totalLines, outputLines } = truncateTail(text);
     if (!partial && !truncated) return content;
-    const range = partial ? "truncated tail" : `lines ${totalLines - outputLines + 1}-${totalLines} of ${totalLines}`;
+    const range = partial ? "the end of the output" : `lines ${totalLines - outputLines + 1}-${totalLines} of ${totalLines}`;
     return `${content}\n[Showing ${range}. Full output: ${path}]`;
-  } catch { return `[Output unavailable: ${path}]`; }
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error);
+    return `[Output unavailable: ${reason}. Log: ${path}]`;
+  }
 }
 
 function summaryOf(command: string): string {
@@ -92,7 +95,7 @@ async function observe(child: ChildProcess, signal: AbortSignal): Promise<void> 
 /** Keep ownership of startup resources until the synchronous registry handoff. */
 async function launch<T>(options: ShellJobOptions, detached: boolean, register: (launch: Launch) => T): Promise<T> {
   const id = newJobId();
-  const opening = jobRegistry.reserve(options.ownerSessionId, options.rootSessionId);
+  const opening = jobRegistry.reserve(options.ownerSessionId, options.rootSessionId, undefined, "shell");
   const signal = options.signal ? AbortSignal.any([opening.signal, options.signal]) : opening.signal;
   let child: ChildProcess | undefined;
   let unregister: () => void = () => {};
@@ -116,8 +119,11 @@ async function launch<T>(options: ShellJobOptions, detached: boolean, register: 
     signal.throwIfAborted();
     if (detached) await observe(child, signal);
     signal.throwIfAborted();
-    opening.release();
-    return register({ id, child, pid: child.pid, outputPath, startedAt, unregister });
+    const launch = { id, child, pid: child.pid, outputPath, startedAt, unregister };
+    return jobRegistry.batch(() => {
+      opening.release();
+      return register(launch);
+    });
   } catch (error) {
     if (child?.pid) {
       const pid = child.pid;
@@ -147,7 +153,7 @@ async function stopManaged({ child, pid, unregister }: Launch, quitting: boolean
 export function startBackgroundShell(options: ShellJobOptions) {
   return launch(options, false, (processInfo) => {
     const { id, child, pid, outputPath, startedAt, unregister } = processInfo;
-    const timeoutSeconds = options.timeoutSeconds ?? DEFAULT_TIMEOUT_SECONDS;
+    const timeoutSeconds = options.timeoutSeconds ?? BACKGROUND_TIMEOUT_SECONDS;
     const job: ShellJob = {
       id, kind: "shell", ownerSessionId: options.ownerSessionId, rootSessionId: options.rootSessionId,
       startedAt, summary: summaryOf(options.command), command: options.command, workdir: options.cwd,

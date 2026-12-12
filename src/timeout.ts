@@ -4,6 +4,9 @@ export interface TimeoutResult {
   didTimeout: () => boolean;
 }
 
+export const SHELL_TIMEOUT_SECONDS = 120;
+export const BACKGROUND_TIMEOUT_SECONDS = 1800;
+
 export const MAX_TIMEOUT_SECONDS = 2_147_483_647 / 1000;
 
 export function createTimeoutSignal(parent: AbortSignal | undefined, timeoutSeconds: number): TimeoutResult {
