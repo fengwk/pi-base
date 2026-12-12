@@ -21,6 +21,12 @@ If cleanup is **unconfirmed**, the process may still be running. Check the PID, 
 
 ## User controls
 
-- In the root TUI, open `/jobs` or `/subagent`. Select a detached process explicitly to stop it; `X` stops only managed work. `/subagent <id-or-prefix>` opens a session by full ID or unique prefix, with or without `se_`.
-- Esc or RPC `abort` during an active root run also stops its managed job tree. Idle Esc leaves jobs alone. **On Pi 1.9.1, RPC `abort` with only background work left does not stop it.** Request explicit cancellation instead.
+**Interrupt a run.** Esc in the root TUI or RPC `abort` interrupts the active root run, including foreground commands and unfinished launches. It withdraws queued subagent steers not yet written to the child session. Already dispatched shell and subagent jobs keep running under their original owners and timeout rules. Established detached processes also continue, with no timeout or receipt.
+
+**After interruption**, queued and later receipts are recorded once without waking the root. Once delivered, your next message restores automatic wake-ups for future receipts. A plain message does **not** resume a paused Goal; `/goal resume` restores both the Goal and wake-ups. When the root is idle, neither Esc nor RPC `abort` changes jobs or wake-ups. After a normal run, receipts can still wake the root.
+
+**Stop work explicitly.**
+
+- Open `/jobs` or `/subagent` in the root TUI. Press `x` to stop the selected job and its managed descendants, or the selected detached process. `X` stops all managed jobs in the root tree, never detached processes. The model can request stops with `jobs({ action: "cancel", ids: ["jb_…"] })`.
+- `/subagent <id-or-prefix>` opens a session by full ID or unique prefix, with or without `se_`.
 - `/new`, `/resume`, `/fork` and `/reload` wait for managed cleanup or report failure in the old session. Quitting Pi may hand off termination without confirming exit. `/tree` stops only jobs whose start records are absent from the destination path. None of these actions stops detached processes.
