@@ -1,15 +1,17 @@
-import { open, mkdir, readdir, readFile, rm, rmdir, stat } from "node:fs/promises";
-import { createReadStream } from "node:fs";
+import { once } from "node:events";
+import { open, mkdir, readdir, rm, rmdir, stat } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { spawn, type ChildProcess } from "node:child_process";
-import { DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, truncateTail } from "@earendil-works/pi-coding-agent";
+import type { ChildProcess } from "node:child_process";
+import { DEFAULT_MAX_BYTES, truncateTail } from "@earendil-works/pi-coding-agent";
 import { resolveSignalExitCode, spawnShellCommand } from "../bash-operations.js";
-import { createGracefulTerminator, DEFAULT_FORCE_KILL_AFTER_MS } from "../process-termination.js";
-import { finishJob, startJob, type JobControl } from "./control.js";
+import { escapeXml } from "../xml.js";
+import { finishJobAfter, startJob } from "./control.js";
 import { newJobId } from "./ids.js";
-import { jobTable, type DetachedProcess, type ShellJob, type StopReason } from "./registry.js";
+import { jobRegistry, type JobOutcome, type ShellJob } from "./registry.js";
 import { registerProcessGroup } from "./guardian.js";
+import { readSuffix } from "./log-tail.js";
+import { releaseWhenGone, terminateGroup } from "./termination.js";
 
 const DEFAULT_TIMEOUT_SECONDS = 1800;
 const LOG_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
@@ -24,6 +26,7 @@ export interface ShellJobOptions {
   shellPath?: string;
   env?: NodeJS.ProcessEnv;
   timeoutSeconds?: number;
+  signal?: AbortSignal;
 }
 
 export interface DetachedShellOptions extends Omit<ShellJobOptions, "timeoutSeconds"> {}
@@ -38,241 +41,209 @@ async function prepareLog(ownerSessionId: string, id: string): Promise<string> {
   return join(directory, `${id}.log`);
 }
 
-async function readOutput(path: string): Promise<{ content: string; hint: string }> {
-  const tailLimit = DEFAULT_MAX_BYTES + 8;
-  const tailChunks: Buffer[] = [];
-  let tailBytes = 0;
-  let totalBytes = 0;
-  let newlineCount = 0;
-  let lastByte: number | undefined;
+function readOutput(path: string): string {
   try {
-    const { size } = await stat(path);
-    if (size === 0) return { content: "", hint: "" };
-    // A descendant can still be writing: read a snapshot, not a growing stream.
-    for await (const value of createReadStream(path, { end: size - 1 })) {
-      const chunk = Buffer.isBuffer(value) ? value : Buffer.from(value);
-      totalBytes += chunk.length;
-      for (const byte of chunk) if (byte === 0x0a) newlineCount++;
-      if (chunk.length > 0) lastByte = chunk[chunk.length - 1];
-      tailChunks.push(chunk);
-      tailBytes += chunk.length;
-      while (tailBytes > tailLimit && tailChunks.length > 0) {
-        const excess = tailBytes - tailLimit;
-        const first = tailChunks[0]!;
-        if (first.length <= excess) {
-          tailChunks.shift();
-          tailBytes -= first.length;
-        } else {
-          tailChunks[0] = first.subarray(excess);
-          tailBytes -= excess;
-        }
-      }
-    }
-  } catch { /* An absent or concurrently removed log has empty output. */ }
-
-  let tail = Buffer.concat(tailChunks, tailBytes);
-  let firstByte = 0;
-  while (firstByte < tail.length && (tail[firstByte]! & 0xc0) === 0x80) firstByte++;
-  if (firstByte > 0) tail = tail.subarray(firstByte);
-  const result = truncateTail(tail.toString("utf8"), { maxLines: DEFAULT_MAX_LINES, maxBytes: DEFAULT_MAX_BYTES });
-  const totalLines = totalBytes === 0 ? 0 : newlineCount + (lastByte === 0x0a ? 0 : 1);
-  const truncated = totalBytes > DEFAULT_MAX_BYTES || totalLines > DEFAULT_MAX_LINES;
-  const hint = truncated
-    ? `[Showing lines ${totalLines - result.outputLines + 1}-${totalLines} of ${totalLines}. Full output: ${path}]`
-    : "";
-  return { content: result.content, hint };
+    const { text, partial } = readSuffix(path, DEFAULT_MAX_BYTES + 8);
+    const { content, truncated, totalLines, outputLines } = truncateTail(text);
+    if (!partial && !truncated) return content;
+    const range = partial ? "truncated tail" : `lines ${totalLines - outputLines + 1}-${totalLines} of ${totalLines}`;
+    return `${content}\n[Showing ${range}. Full output: ${path}]`;
+  } catch { return `[Output unavailable: ${path}]`; }
 }
 
 function summaryOf(command: string): string {
   return command.split(/\r?\n/, 1)[0] ?? "";
 }
 
-function shellResult(job: ShellJob, state: "completed" | "failed" | "timed_out" | "cancelled", exitCode?: number, output = "", hint = "", timeoutSeconds?: number): string {
-  const attributes = [`job_id="${job.id}"`, `state="${state}"`, ...(exitCode !== undefined && exitCode !== 0 ? [`exit_code="${exitCode}"`] : [])];
+function shellResult(job: ShellJob, state: JobOutcome, output: string, code?: number, timeoutSeconds?: number): string {
+  const attributes = [`job_id="${job.id}"`, `state="${state}"`, ...(code ? [`exit_code="${code}"`] : [])];
   const timeoutText = state === "timed_out"
     ? `\nKilled after reaching timeout_seconds (${timeoutSeconds}). If it needs longer, rerun it with a larger timeout_seconds.`
     : "";
-  return `<shell_result ${attributes.join(" ")}>\n<command>${job.command}</command>\n<output>\n${output}${hint ? `${output ? "\n" : ""}${hint}` : ""}\n</output>${timeoutText}\n</shell_result>`;
-}
-
-function groupExists(pid: number): boolean {
-  try { process.kill(process.platform === "win32" ? pid : -pid, 0); return true; }
-  catch (error) { return (error as NodeJS.ErrnoException).code === "EPERM"; }
-}
-
-async function groupHasLiveProcesses(pgid: number): Promise<boolean> {
-  if (!groupExists(pgid)) return false;
-  if (process.platform !== "linux") return true;
-  const entries = await readdir("/proc").catch(() => undefined);
-  if (!entries) return true;
-  for (const entry of entries) {
-    if (!/^\d+$/.test(entry)) continue;
-    const statLine = await readFile(`/proc/${entry}/stat`, "utf8").catch(() => "");
-    const closeParen = statLine.lastIndexOf(")");
-    if (closeParen < 0) continue;
-    const fields = statLine.slice(closeParen + 2).split(" ");
-    if (fields[0] !== "Z" && fields[0] !== "X" && Number(fields[2]) === pgid) return true;
-  }
-  return false;
-}
-
-function waitForGroupExit(pgid: number, unref = false, maxWaitMs = 5000): Promise<void> {
-  return new Promise((resolve) => {
-    const deadline = Date.now() + maxWaitMs;
-    const poll = async () => {
-      if (!await groupHasLiveProcesses(pgid) || Date.now() >= deadline) resolve();
-      else { const timer = setTimeout(() => { void poll(); }, 50); if (unref) timer.unref(); }
-    };
-    void poll();
-  });
-}
-
-function spawnOptions(options: ShellJobOptions | DetachedShellOptions, output: number | "pipe", detached: boolean) {
-  return {
-    shellPath: options.shellPath,
-    env: options.env,
-    detached,
-    output,
-  };
+  return `<shell_result ${attributes.join(" ")}>\n<command>${escapeXml(job.command)}</command>\n<output>\n${escapeXml(output)}\n</output>${timeoutText}\n</shell_result>`;
 }
 
 function exitCode(child: ChildProcess): number {
   return child.exitCode ?? resolveSignalExitCode(child.signalCode);
 }
 
-function runTaskkill(args: string[]): void {
+function exited(child: ChildProcess): boolean {
+  return child.exitCode !== null || child.signalCode !== null;
+}
+
+interface Launch {
+  id: string;
+  child: ChildProcess;
+  pid: number;
+  outputPath: string;
+  startedAt: number;
+  unregister(): void;
+}
+
+async function observe(child: ChildProcess, signal: AbortSignal): Promise<void> {
+  if (exited(child)) return;
+  const done = new AbortController();
+  const timer = setTimeout(() => done.abort(), 1000);
+  try { await once(child, "exit", { signal: AbortSignal.any([signal, done.signal]) }); }
+  catch (error) { if (!done.signal.aborted) throw error; }
+  finally { clearTimeout(timer); }
+}
+
+/** Keep ownership of startup resources until the synchronous registry handoff. */
+async function launch<T>(options: ShellJobOptions, detached: boolean, register: (launch: Launch) => T): Promise<T> {
+  const id = newJobId();
+  const opening = jobRegistry.reserve(options.ownerSessionId, options.rootSessionId);
+  const signal = options.signal ? AbortSignal.any([opening.signal, options.signal]) : opening.signal;
+  let child: ChildProcess | undefined;
+  let unregister: () => void = () => {};
+  let outputPath: string | undefined;
   try {
-    const killer = spawn("taskkill", args, { stdio: "ignore", detached: true });
-    killer.on("error", () => undefined);
-    killer.unref();
-  } catch { /* Best-effort process-tree termination. */ }
-}
-
-export async function startBackgroundShell(options: ShellJobOptions) {
-  const id = newJobId();
-  const outputPath = await prepareLog(options.ownerSessionId, id);
-  const file = await open(outputPath, "ax", 0o600);
-  let child: ChildProcess;
-  try { child = (options.spawnCommand ?? spawnShellCommand)(options.command, options.cwd, spawnOptions(options, file.fd, process.platform !== "win32")); }
-  catch (error) { await file.close(); throw error; }
-  child.on("error", () => undefined);
-  await file.close();
-  const pid = child.pid;
-  if (typeof pid !== "number") throw new Error("Shell process did not provide a PID.");
-  const timeoutSeconds = options.timeoutSeconds ?? DEFAULT_TIMEOUT_SECONDS;
-  const startedAt = Date.now();
-  const job: ShellJob = {
-    id, kind: "shell", ownerSessionId: options.ownerSessionId, rootSessionId: options.rootSessionId,
-    startedAt, summary: summaryOf(options.command), command: options.command, workdir: options.cwd,
-    pid, outputPath, deadlineAt: startedAt + timeoutSeconds * 1000, state: "running",
-  };
-  const terminator = createGracefulTerminator(child, { killTree: true, forceKillAfterMs: DEFAULT_FORCE_KILL_AFTER_MS });
-  const unregister = process.platform === "win32" ? () => undefined : registerProcessGroup(pid);
-  let timedOut = false;
-  let stopped = false;
-  let timeoutHandle: NodeJS.Timeout | undefined;
-  let finishPromise: Promise<void> | undefined;
-  const finish = () => finishPromise ??= (async () => {
-    if (timeoutHandle) clearTimeout(timeoutHandle);
-    unregister();
-    const code = exitCode(child);
-    const { content, hint } = await readOutput(outputPath);
-    finishJob(id, timedOut ? "timed_out" : code === 0 ? "completed" : "failed",
-      shellResult(job, timedOut ? "timed_out" : code === 0 ? "completed" : "failed", code, content, hint, timeoutSeconds));
-    terminator.cleanup();
-  })();
-  startJob(job, { stop: async (reason: StopReason) => {
-    stopped = true;
-    if (timeoutHandle) clearTimeout(timeoutHandle);
-    terminator.terminate();
-    if (reason === "session_closed") {
+    signal.throwIfAborted();
+    const path = await prepareLog(options.ownerSessionId, id);
+    const file = await open(path, "ax", 0o600);
+    outputPath = path;
+    let startedAt: number;
+    try {
+      signal.throwIfAborted();
+      child = (options.spawnCommand ?? spawnShellCommand)(options.command, options.cwd, {
+        shellPath: options.shellPath, env: options.env, detached: detached || process.platform !== "win32", output: file.fd,
+      });
+      await once(child, "spawn"); // rejects with the original OS error, including ENOENT
+      startedAt = Date.now();
+      if (!child.pid) throw new Error("Shell process did not provide a PID.");
+      if (!detached) unregister = registerProcessGroup(child.pid);
+    } finally { await file.close(); }
+    signal.throwIfAborted();
+    if (detached) await observe(child, signal);
+    signal.throwIfAborted();
+    opening.release();
+    return register({ id, child, pid: child.pid, outputPath, startedAt, unregister });
+  } catch (error) {
+    if (child?.pid) {
+      const pid = child.pid;
       child.unref();
-      // Keep the terminator's force-kill escalation alive after the job table is released.
-      void waitForGroupExit(pid, true).finally(() => { unregister(); terminator.cleanup(); });
-      // Shutdown must not wait on a process or scan a potentially large log.
-      return shellResult(job, "cancelled");
+      try { await terminateGroup(pid); }
+      catch (failure) {
+        releaseWhenGone(pid, unregister);
+        throw new Error(`${error}; could not confirm cleanup of ${id}, PID ${pid}, log ${outputPath}: ${failure}`);
+      }
     }
-    await waitForGroupExit(pid);
     unregister();
-    terminator.cleanup();
-    const { content, hint } = await readOutput(outputPath);
-    return shellResult(job, "cancelled", undefined, content, hint);
-  } } satisfies JobControl);
-  let leaderEndHandled = false;
-  const handleLeaderEnd = () => {
-    if (stopped || leaderEndHandled) return;
-    leaderEndHandled = true;
-    if (timedOut) void waitForGroupExit(pid).then(finish);
-    else { unregister(); void finish(); }
-  };
-  child.once("exit", handleLeaderEnd);
-  child.once("close", handleLeaderEnd);
-  timeoutHandle = setTimeout(() => {
-    if (job.state !== "running") return;
-    timedOut = true;
-    terminator.terminate();
-  }, timeoutSeconds * 1000);
-  timeoutHandle.unref();
-  // A finite session may be waiting on a promise alone. Keep the managed child
-  // referenced so the process can deliver its receipt before Node exits.
-  if (child.exitCode !== null || child.signalCode !== null) handleLeaderEnd();
-  return {
-    content: `Started background job ${id}. Output: ${outputPath}\nIts result arrives in a <shell_result> message, even after you end your turn. Meanwhile, continue with work that does not depend on it, or end your turn; do not poll, sleep, or rerun it.`,
-    details: { job: { id, kind: "shell" as const, summary: job.summary, outputPath } },
-  };
+    if (outputPath) await rm(outputPath, { force: true }).catch(() => undefined);
+    throw error;
+  } finally { opening.release(); }
 }
 
-export async function startDetachedShell(options: DetachedShellOptions) {
-  const id = newJobId();
-  const outputPath = await prepareLog(options.ownerSessionId, id);
-  const file = await open(outputPath, "ax", 0o600);
-  let child: ChildProcess;
-  try { child = (options.spawnCommand ?? spawnShellCommand)(options.command, options.cwd, spawnOptions(options, file.fd, true)); }
-  catch (error) { await file.close(); throw error; }
-  child.on("error", () => undefined);
-  await file.close();
-  if (typeof child.pid !== "number") throw new Error("Detached process did not provide a PID.");
-  const pid = child.pid;
-  let observationTimer: NodeJS.Timeout | undefined;
-  const exit = new Promise<void>((resolve) => child.once("exit", () => resolve()));
+async function stopManaged({ child, pid, unregister }: Launch, quitting: boolean): Promise<void> {
+  if (quitting) child.unref();
+  try { await terminateGroup(pid, quitting); unregister(); }
+  catch (error) {
+    child.unref();
+    releaseWhenGone(pid, unregister);
+    throw error;
+  }
+}
+
+export function startBackgroundShell(options: ShellJobOptions) {
+  return launch(options, false, (processInfo) => {
+    const { id, child, pid, outputPath, startedAt, unregister } = processInfo;
+    const timeoutSeconds = options.timeoutSeconds ?? DEFAULT_TIMEOUT_SECONDS;
+    const job: ShellJob = {
+      id, kind: "shell", ownerSessionId: options.ownerSessionId, rootSessionId: options.rootSessionId,
+      startedAt, summary: summaryOf(options.command), command: options.command, workdir: options.cwd,
+      pid, outputPath, deadlineAt: startedAt + timeoutSeconds * 1000, state: "running",
+    };
+    const cleanup = () => {
+      clearTimeout(timer);
+      child.off("exit", checkExit);
+      child.off("close", checkExit);
+    };
+    const checkExit = () => {
+      if (job.state !== "running" || !exited(child)) return;
+      const code = exitCode(child);
+      const outcome = code === 0 ? "completed" : "failed";
+      finishJobAfter(id, outcome, async () => {
+        cleanup();
+        unregister();
+        return shellResult(job, outcome, readOutput(outputPath), code);
+      });
+    };
+    const timer = setTimeout(() => {
+      checkExit();
+      finishJobAfter(id, "timed_out", async () => {
+        cleanup();
+        await stopManaged(processInfo, false);
+        return shellResult(job, "timed_out", readOutput(outputPath), exited(child) ? exitCode(child) : undefined, timeoutSeconds);
+      });
+    }, timeoutSeconds * 1000).unref();
+    child.once("exit", checkExit);
+    child.once("close", checkExit);
+    try {
+      startJob(job, { checkExit, async stop(reason, cause) {
+        cleanup();
+        const quitting = reason === "session_closed" && cause === "quit";
+        const stopping = stopManaged(processInfo, quitting);
+        if (quitting) void stopping.catch(() => undefined); // guardian retains the group on failure
+        else await stopping;
+        return shellResult(job, "cancelled", quitting ? "" : readOutput(outputPath));
+      } });
+    } catch (error) { cleanup(); throw error; }
+    checkExit();
+    return {
+      content: `Started background job ${id}. Output: ${outputPath}\nIts result arrives in a <shell_result> message, even after you end your turn. Meanwhile, continue with work that does not depend on it, or end your turn; do not poll, sleep, or rerun it.`,
+      details: { job: { id, kind: "shell" as const, summary: job.summary, outputPath } },
+    };
+  });
+}
+
+function watchDetached(child: ChildProcess, id: string): void {
   child.unref();
-  await Promise.race([exit, new Promise<void>((resolve) => { observationTimer = setTimeout(resolve, 1000); })]);
-  if (observationTimer) clearTimeout(observationTimer);
-  if (child.exitCode !== null || child.signalCode !== null) {
-    const { content, hint } = await readOutput(outputPath);
-    return { content: `The process exited within 1 second with code ${exitCode(child)} and is not running.\nOutput:\n${content}${hint ? `\n${hint}` : ""}`, details: undefined };
-  }
-  const processRecord: DetachedProcess = {
-    id, ownerSessionId: options.ownerSessionId, rootSessionId: options.rootSessionId,
-    command: options.command, workdir: options.cwd, pid, outputPath, startedAt: Date.now(),
-  };
-  jobTable.addDetached(processRecord);
-  child.once("exit", () => jobTable.removeDetached(id));
-  return {
-    content: `Started detached process ${id} (PID ${pid}). Output: ${outputPath}\nIt has no time limit, sends no result, and keeps running after this session ends. Cancel it with jobs when you no longer need it.`,
-    details: { job: { id, kind: "detached" as const, summary: summaryOf(options.command), outputPath, pid: child.pid } },
-  };
+  child.once("exit", () => {
+    const record = jobRegistry.getDetached(id);
+    if (!record) return;
+    const remove = () => jobRegistry.removeDetached(id);
+    const verify = () => releaseWhenGone(record.pid, remove);
+    if (record.stopping) void record.stopping.catch(verify);
+    else if (record.cleanupError) verify();
+    else remove();
+  });
 }
 
-export async function stopDetached(id: string): Promise<void> {
-  const detached = jobTable.getDetached(id);
-  if (!detached) return;
-  if (process.platform === "win32") {
-    runTaskkill(["/T", "/PID", String(detached.pid)]);
-    const escalation = setTimeout(() => {
-      runTaskkill(["/F", "/T", "/PID", String(detached.pid)]);
-    }, DEFAULT_FORCE_KILL_AFTER_MS);
-    await waitForGroupExit(detached.pid);
-    clearTimeout(escalation);
-  } else {
-    try { process.kill(-detached.pid, "SIGTERM"); } catch { /* The group may have exited. */ }
-    const escalation = setTimeout(() => {
-      try { process.kill(-detached.pid, "SIGKILL"); } catch { /* The group may have exited. */ }
-    }, DEFAULT_FORCE_KILL_AFTER_MS);
-    await waitForGroupExit(detached.pid);
-    clearTimeout(escalation);
-  }
-  jobTable.removeDetached(id);
+export function startDetachedShell(options: DetachedShellOptions) {
+  const owners = jobRegistry.ownership(options.ownerSessionId);
+  return launch(options, true, ({ id, child, pid, outputPath, startedAt }) => {
+    if (exited(child)) {
+      const code = exitCode(child);
+      return { content: `The process exited within 1 second with code ${code} and is not running.\nOutput:\n${readOutput(outputPath)}`,
+        details: undefined, isError: code !== 0 };
+    }
+    jobRegistry.addDetached({
+      id, ownerSessionId: options.ownerSessionId, rootSessionId: options.rootSessionId,
+      command: options.command, workdir: options.cwd, pid, outputPath, startedAt,
+    }, owners);
+    watchDetached(child, id);
+    return {
+      content: `Started detached process ${id} (PID ${pid}). Output: ${outputPath}\nIt has no time limit, sends no result, and keeps running after this session ends. Cancel it with jobs when you no longer need it.`,
+      details: { job: { id, kind: "detached" as const, summary: summaryOf(options.command), outputPath, pid } },
+    };
+  });
+}
+
+export function stopDetached(id: string): Promise<void> {
+  const record = jobRegistry.getDetached(id);
+  if (!record) return Promise.resolve();
+  if (record.stopping) return record.stopping;
+  delete record.cleanupError;
+  record.stopping = Promise.resolve().then(() => terminateGroup(record.pid)).then(() => {
+    jobRegistry.removeDetached(id);
+  }, error => {
+    delete record.stopping;
+    record.cleanupError = `Could not confirm shutdown of ${id} (PID ${record.pid}). Check ${record.outputPath} before restarting: ${error}`;
+    jobRegistry.changed();
+    throw new Error(record.cleanupError);
+  });
+  jobRegistry.changed();
+  return record.stopping;
 }
 
 export async function cleanJobLogsOnce(): Promise<void> {

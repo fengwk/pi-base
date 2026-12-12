@@ -1,5 +1,8 @@
 // Intent: a real abrupt parent death must close the guardian protocol pipe and make the guardian terminate the registered process group.
 import { spawn } from "node:child_process";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 import { describe, expect, it } from "vitest";
@@ -7,6 +10,7 @@ import { describe, expect, it } from "vitest";
 describe("process group guardian", () => {
   it.skipIf(process.platform === "win32")("cleans up a registered group after its registering Node process is SIGKILLed", async () => {
     // Intent: this exercises EOF cleanup across actual OS processes rather than mocking the guardian's shell protocol.
+    const cwd = await mkdtemp(join(tmpdir(), "guardian-"));
     const guardianUrl = pathToFileURL(`${process.cwd()}/src/jobs/guardian.ts`).href;
     const source = `
       import { spawn } from "node:child_process";
@@ -17,7 +21,7 @@ describe("process group guardian", () => {
       void sleeper;
     `;
     const parent = spawn(process.execPath, ["--experimental-strip-types", "--input-type=module", "-e", source], {
-      detached: true,
+      cwd, detached: true,
       stdio: ["ignore", "pipe", "pipe"],
     });
     const pid = parent.pid;
@@ -66,6 +70,7 @@ describe("process group guardian", () => {
       // Intent: prevent a failed assertion or startup error from leaving a real process group behind.
       try { process.kill(-pid!, "SIGKILL"); } catch { /* group already gone */ }
       if (parent.exitCode === null && parent.signalCode === null) parent.kill("SIGKILL");
+      await rm(cwd, { recursive: true, force: true });
     }
   }, 8_000);
 });

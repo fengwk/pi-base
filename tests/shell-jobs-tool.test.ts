@@ -1,5 +1,8 @@
 // Intent: the registered shell wrapper preserves job-specific validation, foreground timeout guidance, detached early-exit output, and render markers.
-import { describe, expect, it } from "vitest";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { registerBashRendererTool } from "../src/bash-renderer.js";
 import { createToolRegistry } from "./helpers.js";
 
@@ -9,9 +12,19 @@ function registerShell(options: Parameters<typeof registerBashRendererTool>[1] =
   return registry.getTool("shell");
 }
 
+let cwd: string;
+beforeEach(async () => {
+  cwd = await mkdtemp(join(tmpdir(), "shell-tool-"));
+  vi.stubEnv("TMPDIR", cwd);
+});
+afterEach(async () => {
+  vi.unstubAllEnvs();
+  await rm(cwd, { recursive: true, force: true });
+});
+
 function context() {
   return {
-    cwd: process.cwd(),
+    cwd,
     sessionManager: {
       getSessionId: () => "shell-jobs-tool-test",
       getSessionFile: () => undefined,
@@ -36,7 +49,7 @@ describe("shell jobs tool wiring", () => {
     ] as const;
 
     for (const [params, expected] of cases) {
-      const result = await tool.execute("parent/child", params, undefined, undefined, context());
+      const result = await tool.execute("parent/1", params, undefined, undefined, context());
       expect(result.content).toEqual([{ type: "text", text: expected }]);
       expect(result.isError).toBe(true);
     }
@@ -55,7 +68,7 @@ describe("shell jobs tool wiring", () => {
   // Intent: a nested detached command that exits before registration returns its captured output instead of claiming it is running.
   it("returns output when a nested detached command exits early", async () => {
     const tool = registerShell();
-    const result = await tool.execute("parent/child", { command: "printf nested-detach-output", detach: true }, undefined, undefined, context());
+    const result = await tool.execute("parent/1", { command: "printf nested-detach-output", detach: true }, undefined, undefined, context());
     expect(result.content).toEqual([{
       type: "text",
       text: "The process exited within 1 second with code 0 and is not running.\nOutput:\nnested-detach-output",

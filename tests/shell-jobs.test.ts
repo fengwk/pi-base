@@ -5,16 +5,22 @@ import { mkdir, mkdtemp, readFile, readdir, rm, stat, utimes, writeFile } from "
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Type } from "typebox";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { escapeXml } from "../src/xml.js";
 import { startBackgroundShell, startDetachedShell, stopDetached, cleanJobLogsOnce } from "../src/jobs/shell-jobs.js";
 import { newJobId } from "../src/jobs/ids.js";
-import { jobTable } from "../src/jobs/registry.js";
+import { jobRegistry } from "../src/jobs/registry.js";
 import { stopJobs } from "../src/jobs/control.js";
 import { registerJobSupport } from "../src/jobs/index.js";
 import { JOB_RESULT_MESSAGE } from "../src/jobs/records.js";
 import { detachSession } from "../src/jobs/delivery.js";
 import { cleanups, customEntries, setup } from "./support/offline-session.js";
 
+let cwd: string;
+beforeEach(async () => {
+  cwd = await mkdtemp(join(tmpdir(), "shell-jobs-"));
+  vi.stubEnv("TMPDIR", cwd);
+});
 const liveIds: string[] = [];
 const liveBackgroundIds: string[] = [];
 async function startTrackedBackground(options: Parameters<typeof startBackgroundShell>[0]) {
@@ -37,6 +43,8 @@ function waitFor(predicate: () => boolean | Promise<boolean>, timeout = 5000): P
 afterEach(async () => {
   for (const id of liveBackgroundIds.splice(0)) await stopJobs([id], "model");
   for (const id of liveIds.splice(0)) await stopDetached(id);
+  vi.unstubAllEnvs();
+  await rm(cwd, { recursive: true, force: true });
 });
 
 describe("shell-job log retention", () => {
@@ -94,30 +102,32 @@ describe.skipIf(process.platform === "win32")("shell jobs on POSIX", () => {
   it("writes background output to its log and records natural completion", async () => {
     // Intent: a background process uses a dedicated process group and persistent log, then completes its core job record.
     const result = await startTrackedBackground({
-      command: "printf background-output",
-      cwd: process.cwd(), ownerSessionId: `shell-test-${process.pid}`, rootSessionId: "root",
+      command: "while [ ! -f go ]; do sleep .02; done; printf background-output",
+      cwd, ownerSessionId: `shell-test-${process.pid}`, rootSessionId: "root",
       shellPath: "/bin/sh", timeoutSeconds: 10,
     });
     const id = result.details.job.id;
-    await waitFor(() => jobTable.get(id)?.state === "ended");
+    const job = jobRegistry.get(id)!;
+    await writeFile(join(cwd, "go"), "");
+    await waitFor(() => job.state === "ended");
     const outputPath = result.details.job.outputPath!;
     expect(await readFile(outputPath, "utf8")).toBe("background-output");
-    expect(jobTable.get(id)?.outcome).toBe("completed");
+    expect(job.outcome).toBe("completed");
   });
 
   it("delivers a real failed shell receipt with truncated output through the session outbox", async () => {
     // Intent: a real nonzero shell process produces the §10.6 failed receipt, truncation hint, and full-log path through the live delivery harness.
-    const command = "printf '%0200000d' 0; exit 7";
+    const command = "printf '%0200000d' 0; printf '</output>&'; exit 7";
     let jobId = "";
     let outputPath = "";
-    const h = await setup([{ toolCall: "start_real_background_shell" }, { text: "handled failed receipt" }], (pi) => {
+    const h = await setup([{ toolCall: "shell" }, { text: "handled failed receipt" }], (pi) => {
       registerJobSupport(pi);
       pi.on("session_start", (_event, ctx) => {
         const sessionId = ctx.sessionManager.getSessionId();
-        cleanups.unshift(() => { detachSession(sessionId); jobTable.removeForRoot(sessionId); });
+        cleanups.unshift(() => { detachSession(sessionId); jobRegistry.removeForRoot(sessionId); });
       });
       pi.registerTool({
-        name: "start_real_background_shell", label: "start real background shell", description: "Starts a real test shell process.",
+        name: "shell", label: "start real background shell", description: "Starts a real test shell process.",
         parameters: Type.Object({}),
         async execute(_toolCallId, _params, _signal, _onUpdate, ctx) {
           const sessionId = ctx.sessionManager.getSessionId();
@@ -138,8 +148,9 @@ describe.skipIf(process.platform === "win32")("shell jobs on POSIX", () => {
       entry.type === "custom_message" && entry.customType === JOB_RESULT_MESSAGE) as { content: string; details: unknown } | undefined;
     expect(jobId).toMatch(/^jb_/);
     expect(await stat(outputPath).then(({ size }) => size)).toBeGreaterThan(100_000);
-    expect(receipt?.content).toContain(`<shell_result job_id="${jobId}" state="failed" exit_code="7">\n<command>${command}</command>\n<output>\n`);
-    expect(receipt?.content).toContain(`\n[Showing lines 1-1 of 1. Full output: ${outputPath}]\n</output>\n</shell_result>\n</system_reminder>`);
+    expect(receipt?.content).toContain(`<shell_result job_id="${jobId}" state="failed" exit_code="7">\n<command>${escapeXml(command)}</command>\n<output>\n`);
+    expect(receipt?.content).toContain(`\n[Showing truncated tail. Full output: ${escapeXml(outputPath)}]\n</output>\n</shell_result>\n</system_reminder>`);
+    expect(receipt?.content).toContain("&lt;/output&gt;&amp;\n[Showing");
     expect(receipt?.details).toMatchObject({
       endedJobIds: [jobId], jobs: [{ id: jobId, kind: "shell", summary: command, outcome: "failed" }],
     });
@@ -149,31 +160,32 @@ describe.skipIf(process.platform === "win32")("shell jobs on POSIX", () => {
     // Intent: stopping a background job terminates its complete POSIX process group and returns only after cleanup.
     const result = await startTrackedBackground({
       command: "sleep 30",
-      cwd: process.cwd(), ownerSessionId: `shell-test-${process.pid}`, rootSessionId: "root",
+      cwd, ownerSessionId: `shell-test-${process.pid}`, rootSessionId: "root",
       shellPath: "/bin/sh", timeoutSeconds: 30,
     });
     const id = result.details.job.id;
-    const job = jobTable.get(id)!;
+    const job = jobRegistry.get(id)!;
     const { stopJobs } = await import("../src/jobs/control.js");
     await stopJobs([id], "model");
     expect(job.state).toBe("ended");
     expect(job.outcome).toBe("cancelled");
   });
 
-  it("returns immediately on session closure while the process-group escalation remains active", async () => {
+  it("returns immediately on true quit while the process-group escalation remains active", async () => {
     // Intent: session shutdown emits its cancellation receipt promptly while SIGKILL escalation still cleans up a SIGTERM-resistant group.
     const result = await startTrackedBackground({
       command: "trap '' TERM; printf ready; while :; do sleep 1; done",
-      cwd: process.cwd(), ownerSessionId: `shell-test-${process.pid}`, rootSessionId: "root",
+      cwd, ownerSessionId: `shell-test-${process.pid}`, rootSessionId: "root",
       shellPath: "/bin/sh", timeoutSeconds: 30,
     });
     const id = result.details.job.id;
-    const job = jobTable.get(id)!;
+    const job = jobRegistry.get(id)!;
     if (job.kind !== "shell") throw new Error("Expected a shell job.");
     await waitFor(async () => (await readFile(job.outputPath, "utf8")).includes("ready"));
     const { stopJobs } = await import("../src/jobs/control.js");
     const startedAt = Date.now();
     await stopJobs([id], "session_closed", "quit");
+    expect((await job.ending!.done).cleanup).toBe("deferred_on_quit");
     expect(Date.now() - startedAt).toBeLessThan(1000);
     expect(job.outcome).toBe("cancelled");
     await waitFor(() => {
@@ -185,11 +197,11 @@ describe.skipIf(process.platform === "win32")("shell jobs on POSIX", () => {
     // Intent: timeout receipts wait for SIGKILL escalation and live POSIX process-group cleanup.
     const result = await startTrackedBackground({
       command: "trap '' TERM; while :; do sleep 1; done",
-      cwd: process.cwd(), ownerSessionId: `shell-test-${process.pid}`, rootSessionId: "root",
+      cwd, ownerSessionId: `shell-test-${process.pid}`, rootSessionId: "root",
       shellPath: "/bin/sh", timeoutSeconds: 0.1,
     });
     const id = result.details.job.id;
-    const job = jobTable.get(id)!;
+    const job = jobRegistry.get(id)!;
     const startedAt = Date.now();
     await waitFor(() => job.state === "ended", 7000);
     expect(job.outcome).toBe("timed_out");
@@ -200,24 +212,24 @@ describe.skipIf(process.platform === "win32")("shell jobs on POSIX", () => {
     // Intent: detached POSIX children survive the launching extension and remain explicitly stoppable by their job ID.
     const result = await startDetachedShell({
       command: "sleep 30",
-      cwd: process.cwd(), ownerSessionId: `shell-test-${process.pid}`, rootSessionId: "root",
+      cwd, ownerSessionId: `shell-test-${process.pid}`, rootSessionId: "root",
       shellPath: "/bin/sh",
     });
     const details = result.details!;
     const id = details.job.id;
     liveIds.push(id);
-    const record = jobTable.getDetached(id)!;
+    const record = jobRegistry.getDetached(id)!;
     expect(record.pid).toBe(details.job.pid);
     expect(() => process.kill(record.pid, 0)).not.toThrow();
     await stopDetached(id);
-    expect(jobTable.getDetached(id)).toBeUndefined();
+    expect(jobRegistry.getDetached(id)).toBeUndefined();
     expect(() => process.kill(record.pid, 0)).toThrow();
   });
 
   it("stops a detached group after its separate Node parent exits", async () => {
     // Intent: detached process groups outlive the Node process that started them and remain stoppable by the owner process.
     const parent = spawn(process.execPath, ["-e", `const {spawn}=require('node:child_process'); const child=spawn('/bin/sh',['-c','sleep 30'],{detached:true,stdio:'ignore'}); process.stdout.write(String(child.pid)+'\\n'); child.unref();`], {
-      stdio: ["ignore", "pipe", "inherit"],
+      cwd, stdio: ["ignore", "pipe", "inherit"],
     });
     let output = "";
     parent.stdout!.setEncoding("utf8");
@@ -228,18 +240,18 @@ describe.skipIf(process.platform === "win32")("shell jobs on POSIX", () => {
     try {
       expect(Number.isInteger(pid) && pid > 0).toBe(true);
       expect(() => process.kill(pid, 0)).not.toThrow();
-      jobTable.addDetached({
+      jobRegistry.addDetached({
         id, ownerSessionId: `shell-test-${process.pid}`, rootSessionId: "root", command: "sleep 30",
         workdir: process.cwd(), pid, outputPath: "", startedAt: Date.now(),
       });
       await stopDetached(id);
-      expect(jobTable.getDetached(id)).toBeUndefined();
+      expect(jobRegistry.getDetached(id)).toBeUndefined();
       expect(() => process.kill(pid, 0)).toThrow();
     } finally {
       if (Number.isInteger(pid) && pid > 0) {
         try { process.kill(-pid, "SIGKILL"); } catch { /* The group may already be gone. */ }
       }
-      jobTable.removeDetached(id);
+      jobRegistry.removeDetached(id);
     }
   });
 });
