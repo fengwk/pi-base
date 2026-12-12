@@ -4,7 +4,7 @@ import type { JobControl, JobEnd, EndIntent } from "./control.js";
 export type JobState = "running" | "stopping" | "ended";
 export type JobOutcome = "completed" | "failed" | "timed_out" | "cancelled";
 export type StopReason = "model" | "user" | "owner_stopped" | "session_closed" | "branch_left";
-export type StopCause = "turn_aborted" | "jobs_panel" | "quit" | "switch" | "fork" | "reload";
+export type StopCause = "jobs_panel" | "quit" | "switch" | "fork" | "reload";
 
 interface JobBase {
   readonly id: string;

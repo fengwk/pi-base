@@ -56,15 +56,6 @@ export function registerJobLifecycle(pi: ExtensionAPI): void {
       if (root) jobRegistry.removeForRoot(root);
     }
   });
-  pi.on("agent_settled", async (event, ctx) => {
-    if (!event.aborted || !isRootSession(ctx)) return;
-    try {
-      const stopped = await stopOwnedJobs(ctx.sessionManager.getSessionId(), "user", "turn_aborted");
-      if (ctx.hasUI && stopped.length) ctx.ui.notify(`Stopped ${stopped.length} background job${stopped.length === 1 ? "" : "s"}.`);
-    } catch (error) {
-      warn(ctx, error);
-    }
-  });
   pi.on("session_before_switch", (_event, ctx) => confirmStop(ctx, jobRegistry.owned(ctx.sessionManager.getSessionId())));
   pi.on("session_before_fork", (_event, ctx) => confirmStop(ctx, jobRegistry.owned(ctx.sessionManager.getSessionId())));
   pi.on("session_before_tree", (event, ctx) => confirmStop(ctx, leavingJobs(ctx, event.preparation.targetId)));

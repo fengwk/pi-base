@@ -1,7 +1,7 @@
 import type {
   AgentBeforeSettleEvent, CustomMessageEntryDraft, ExtensionAPI, ExtensionContext, TurnEndEvent,
 } from "@earendil-works/pi-coding-agent";
-import { getDeliverySession } from "../pi-session.js";
+import { getDeliverySession, onCompactionInterrupt } from "../pi-session.js";
 import { isRootSession } from "../subagent/depth.js";
 import { hasUnfinishedJobs } from "./control.js";
 import { readBranchJobRecords, type JobResultDetails } from "./records.js";
@@ -30,7 +30,8 @@ interface Binding {
   wakePending?: Receipt;
   idleWait?: boolean;
   closing?: boolean;
-  aborted?: boolean;
+  wakePaused?: boolean;
+  interruptingCompact?: Promise<unknown>;
   phase?: "running" | "settling";
 }
 
@@ -107,7 +108,18 @@ function finite(b: Binding): boolean {
 }
 
 function active(b: Binding): boolean {
-  return !b.closing && !b.aborted && jobRegistry.currentSubagentJob(b.id)?.state !== "stopping";
+  return !b.closing && !b.wakePaused && jobRegistry.currentSubagentJob(b.id)?.state !== "stopping";
+}
+
+export function isJobWakePaused(id: string): boolean {
+  return sessions.get(id)?.wakePaused === true;
+}
+
+export function resumeJobWake(id: string): void {
+  const b = sessions.get(id);
+  if (!b?.wakePaused) return;
+  b.wakePaused = false;
+  jobRegistry.changed();
 }
 
 export function hasPendingJobWake(id: string): boolean {
@@ -214,7 +226,7 @@ function flush(b: Binding, allowWake: boolean): Promise<void> | undefined {
 
 function schedule(b: Binding): void {
   // SDK idle becomes true before agent_settled handlers know whether the Run was aborted.
-  if (!b.outbox.length || b.wakePending || b.phase === "running" || b.sdk?.isStreaming) return;
+  if (!b.outbox.length || b.wakePending || b.interruptingCompact || b.phase === "running" || b.sdk?.isStreaming) return;
   if (b.ctx && !b.ctx.isIdle()) {
     if (!b.sdk?.isCompacting || b.idleWait) return;
     b.idleWait = true;
@@ -298,7 +310,16 @@ export function registerJobDelivery(pi: ExtensionAPI, stop: () => Promise<unknow
     const b = sessions.get(id)!;
     b.ctx = ctx;
     b.sdk = getDeliverySession(ctx);
-    b.unsubscribe = b.sdk?.subscribe(event => {
+    const offCompact = !finite(b) && isRootSession(ctx) ? onCompactionInterrupt(ctx, operation => {
+      b.interruptingCompact = operation;
+      const done = () => {
+        if (sessions.get(id) !== b || b.interruptingCompact !== operation) return;
+        b.interruptingCompact = undefined;
+        schedule(b);
+      };
+      void operation.then(done, done);
+    }) : undefined;
+    const unsubscribe = b.sdk?.subscribe(event => {
       if (sessions.get(id) !== b) return;
       if (event.type === "queue_update") b.recheck?.();
       if (event.type === "agent_start") b.phase = "running";
@@ -308,11 +329,18 @@ export function registerJobDelivery(pi: ExtensionAPI, stop: () => Promise<unknow
         b.outbox = b.outbox.filter(({ input }) => !input.endedJobIds.length || input.endedJobIds.some(id => !ended.has(id)));
       }
     });
+    b.unsubscribe = () => { unsubscribe?.(); offCompact?.(); };
+  });
+  pi.on("message_end", (event, ctx) => {
+    // Unlike input or before_agent_start, this excludes handled prompts and includes delivered steers.
+    if (event.message.role !== "user") return;
+    const b = current(ctx);
+    if (b) resumeJobWake(b.id);
   });
   pi.on("before_agent_start", (_event, ctx) => {
     const b = current(ctx);
     if (!b) return;
-    b.aborted = false;
+    if (b.wakePaused && (finite(b) || child(b))) b.wakePaused = false;
     // Pi queues these before the starting message. The trigger itself is already in flight.
     void flush(b, false);
     b.wakePending = undefined;
@@ -329,7 +357,11 @@ export function registerJobDelivery(pi: ExtensionAPI, stop: () => Promise<unknow
   pi.on("agent_settled", (event, ctx) => {
     const b = current(ctx);
     if (!b) return;
-    b.aborted = event.aborted;
+    // Interrupt the Run, not its jobs. A later custom Run must not silently re-arm delivery.
+    if (event.aborted && !b.interruptingCompact) {
+      b.wakePaused = true;
+      jobRegistry.changed();
+    }
     b.phase = "settling";
     schedule(b);
   });

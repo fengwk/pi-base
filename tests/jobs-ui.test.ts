@@ -66,6 +66,27 @@ it("hides an empty widget and caps visible rows and width", () => {
   expect(lines.every((line) => visibleWidth(line) <= 50)).toBe(true);
 });
 
+it("shows how to manage a surviving job while automatic wake is paused", async () => {
+  // Intent: Esc leaves the job visible; the pause hint clears on user input, not on a custom message.
+  const cwd = await createTempWorkspace();
+  const registry = createToolRegistry();
+  piBaseExtension(registry.pi as never);
+  await registry.emit("session_start", { reason: "startup" }, { cwd });
+  vi.useFakeTimers();
+  try {
+    jobRegistry.add(agent());
+    await registry.emit("agent_settled", { aborted: true }, { cwd });
+    await registry.emit("message_end", { message: { role: "custom" } }, { cwd });
+    vi.advanceTimersByTime(50);
+    expect(registry.getWidget(JOBS_WIDGET_KEY)?.[0]).toBe("⟳ 1 job running · /jobs to manage · auto-wake paused until your next message");
+    await registry.emit("message_end", { message: { role: "user", content: "continue" } }, { cwd });
+    vi.advanceTimersByTime(50);
+    expect(registry.getWidget(JOBS_WIDGET_KEY)?.[0]).toBe("⟳ 1 job running");
+  } finally {
+    await registry.emit("session_shutdown", { reason: "quit" }, { cwd });
+  }
+});
+
 it("wires the root widget, polls only for visible shells and cleans up on shutdown", async () => {
   // Intent: throttle changes, isolate roots, refresh logs without an event, and leave no timer behind.
   const cwd = await createTempWorkspace();

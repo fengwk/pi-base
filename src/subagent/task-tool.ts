@@ -50,7 +50,7 @@ export interface SubagentTaskToolDeps {
 const TASK_PROMPT_SNIPPET = loadToolPromptSnippet(TASK_TOOL_NAME);
 const TASK_DEFAULT_COLLAPSED_RESULT_LINES = 10;
 const refusal = {
-  interrupted: "Your turn was interrupted before the steer was delivered, and the subagent was stopped with it.",
+  interrupted: "Your turn was interrupted before the steer was delivered.",
   failed: "Not delivered: the subagent failed before receiving this prompt, and its <subagent_result> reports the error. Resume it with task if you still need it.",
   cancelled: "Not delivered: the subagent's job was cancelled before it received this prompt. Resume it with task if you still need it.",
   stopped: "Not delivered: the user stopped the subagent before it received this prompt. Resume it with task if you still need it.",

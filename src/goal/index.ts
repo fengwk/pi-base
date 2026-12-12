@@ -46,6 +46,7 @@ export interface GoalSupportOptions {
   /** Restricts durable goal mode to sessions owned by the primary agent. */
   isSessionSupported?: (ctx: ExtensionContext) => boolean;
   hasUnfinishedJobs?: (sessionId: string) => boolean;
+  onUserActivation?: (sessionId: string) => void;
 }
 
 interface ContextMessageShape {
@@ -173,7 +174,8 @@ export function registerGoalSupport(pi: ExtensionAPI, options: GoalSupportOption
   const isGoalSessionSupported = (ctx: ExtensionContext): boolean =>
     options.isSessionSupported?.(ctx) ?? true;
 
-  const announceUserGoalSet = (state: GoalState): void => {
+  const announceUserGoalSet = (ctx: ExtensionContext, state: GoalState): void => {
+    options.onUserActivation?.(ctx.sessionManager.getSessionId());
     emitControlMessage("goal_set", state, { triggerTurn: true, deliverAs: "steer" });
   };
 
@@ -186,7 +188,7 @@ export function registerGoalSupport(pi: ExtensionAPI, options: GoalSupportOption
     const next = createGoalState(objective, tokenBudget);
     clearBudgetWrapup();
     setGoal(ctx, next);
-    if (source === "user") announceUserGoalSet(next);
+    if (source === "user") announceUserGoalSet(ctx, next);
     else if (ctx.isIdle()) startContinuation(ctx);
     return next;
   };
@@ -386,6 +388,8 @@ export function registerGoalSupport(pi: ExtensionAPI, options: GoalSupportOption
         if (goal.status !== "active") {
           setGoal(ctx, { ...goal, status: "active", updatedAt: Date.now() });
         }
+        // A live job can defer the first continuation, so resume its wake before checking for work.
+        options.onUserActivation?.(ctx.sessionManager.getSessionId());
         if (ctx.isIdle()) startContinuation(ctx);
         return;
       }
@@ -402,7 +406,7 @@ export function registerGoalSupport(pi: ExtensionAPI, options: GoalSupportOption
         }
         const next = { ...goal, objective, updatedAt: Date.now() };
         setGoal(ctx, next);
-        if (next.status === "active") announceUserGoalSet(next);
+        if (next.status === "active") announceUserGoalSet(ctx, next);
         notify(ctx, "Goal objective updated.");
         return;
       }

@@ -28,7 +28,7 @@ import { withPiBaseErrorMarker } from "./tool-error-marker.js";
 import { describeToolWorkdirForDisplay, resolveToCwd, resolveToolWorkdir } from "./path-utils.js";
 import { registerNotifySupport, type RegisterNotifySupportOptions } from "./notify.js";
 import { hasUnfinishedJobs } from "./jobs/control.js";
-import { hasPendingJobWake } from "./jobs/delivery.js";
+import { hasPendingJobWake, resumeJobWake } from "./jobs/delivery.js";
 import { registerJobSupport } from "./jobs/index.js";
 import { registerJobsTool } from "./jobs/jobs-tool.js";
 import { cleanJobLogsOnce } from "./jobs/shell-jobs.js";
@@ -321,7 +321,8 @@ export default function piBaseExtension(pi: ExtensionAPI, options: PiBaseExtensi
   registerJobSupport(pi);
   const hasJobWork = (sessionId: string) => hasUnfinishedJobs(sessionId) || hasPendingJobWake(sessionId);
   goalHandle = registerGoalSupport(pi, {
-    isSessionSupported: isRootSession, hasUnfinishedJobs: hasJobWork, synchronizeTools: agentHandle.synchronizeTools,
+    isSessionSupported: isRootSession, hasUnfinishedJobs: hasJobWork, onUserActivation: resumeJobWake,
+    synchronizeTools: agentHandle.synchronizeTools,
   });
   // Register after goal support: its agent_settled handler must expose the final goal state before
   // notify decides whether a completed run is terminal or about to continue automatically.

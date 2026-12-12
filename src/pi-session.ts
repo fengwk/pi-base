@@ -85,6 +85,22 @@ export function getDeliverySession(ctx: SessionContext): Pick<AgentSession,
   return getBinding(ctx)?.session;
 }
 
+/** Pi's manual compact() aborts the active Run *before* publishing compaction_start.
+ * Observe that one entry point on the bound session, never abort() itself. */
+export function onCompactionInterrupt(ctx: SessionContext, listener: (operation: Promise<unknown>) => void): (() => void) | undefined {
+  const session = getBinding(ctx)?.session;
+  if (!session) return;
+  const original = session.compact;
+  const compact: typeof original = (...args) => {
+    const interruptsRun = session.isStreaming;
+    const operation = original.call(session, ...args);
+    if (interruptsRun) listener(operation);
+    return operation;
+  };
+  session.compact = compact;
+  return () => { if (session.compact === compact) session.compact = original; };
+}
+
 export function onRetryScheduled(ctx: SessionContext, listener: () => void): (() => void) | undefined {
   return getBinding(ctx)?.session.subscribe((event) => {
     if (event.type === "auto_retry_start") listener();

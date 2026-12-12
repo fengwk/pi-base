@@ -36,7 +36,6 @@ function stopIntro(reason: StopReason, cause: StopCause | undefined, count: numb
     case "branch_left": return undefined;
     case "owner_stopped": return "You were stopped, so these background jobs you started were stopped too:";
     case "user":
-      if (cause === "turn_aborted") return "The run was interrupted, so these background jobs were stopped:";
       if (cause === "jobs_panel") return count === 1 ? "The user stopped this background job:" : "The user stopped these background jobs:";
       break;
     case "session_closed":

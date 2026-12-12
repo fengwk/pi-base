@@ -7,14 +7,14 @@ import {
   type AgentSession, type CustomMessageEntryDraft, type ExtensionAPI, type ExtensionContext, type ExtensionUIContext,
 } from "@earendil-works/pi-coding-agent";
 import {
-  createAssistantMessageEventStream, type AssistantMessage, type TranscriptContext,
+  createAssistantMessageEventStream, type AssistantMessage, type ToolCall, type TranscriptContext,
 } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
 import manifest from "../../package.json";
 
 export type Step =
   | { text: string; wait?: Promise<void> }
-  | { toolCall: string; args?: Record<string, unknown> }
+  | { toolCall: string; args?: ToolCall["arguments"] }
   /** Never answers until the request is aborted. */
   | { block: true };
 

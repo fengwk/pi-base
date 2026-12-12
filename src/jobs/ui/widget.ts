@@ -1,5 +1,6 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { truncateToWidth } from "@earendil-works/pi-tui";
+import { isJobWakePaused } from "../delivery.js";
 import { jobRegistry, type DetachedProcess, type Job } from "../registry.js";
 import { duration, firstLine, jobTree } from "./format.js";
 import { readLogTail } from "./tail.js";
@@ -19,11 +20,13 @@ export function renderJobsWidget(
   lastLogLine: (job: Extract<Job, { kind: "shell" }>) => string | undefined,
   now: number,
   width: number,
+  wakePaused = false,
 ): string[] {
   if (!jobs.length && !detached.length) return [];
   const stopping = jobs.filter((job) => job.state === "stopping").length;
   const running = jobs.length - stopping;
-  const lines = [`⟳ ${running} job${running === 1 ? "" : "s"} running${stopping ? ` · ${stopping} stopping` : ""}`];
+  const hint = wakePaused && jobs.length ? " · /jobs to manage · auto-wake paused until your next message" : "";
+  const lines = [`⟳ ${running} job${running === 1 ? "" : "s"} running${stopping ? ` · ${stopping} stopping` : ""}${hint}`];
   const rows = visibleRows(jobs, detached.length);
   for (const { job, prefix, childCount } of rows) {
     const elapsed = duration(job.startedAt, now);
@@ -64,7 +67,8 @@ export function mountJobsWidget(ui: Pick<ExtensionContext["ui"], "setWidget">, r
     }));
     samples = logs;
     ui.setWidget(JOBS_WIDGET_KEY, jobs.length || detached.length ? () => ({
-      render: (width) => renderJobsWidget(jobs, detached, (id) => jobRegistry.isWaiting(id), (job) => logs.get(job.id)?.line, now, width),
+      render: (width) => renderJobsWidget(jobs, detached, (id) => jobRegistry.isWaiting(id),
+        (job) => logs.get(job.id)?.line, now, width, isJobWakePaused(rootId)),
       invalidate() {},
     }) : undefined);
     clearTimeout(poll);
