@@ -31,8 +31,8 @@ export function adaptChild(session: AgentSession, cwd: string, agentType: string
   let ending = false;
   let failure: unknown;
   let disposed = false;
-  // Delivery may have suppressed continuation for a steer that was subsequently withdrawn.
-  // The outbox no longer owns an appended receipt, but no request has consumed it yet.
+  // A withdrawn steer can leave a committed receipt or a tool result without its next request.
+  // Only a real request (guard below), not a provisional role switch, consumes those results.
   let unread = false;
   const offReceipt = session.subscribe(event => {
     const entry = event.type === "entry_appended" && event.entry.type === "custom_message" ? event.entry
@@ -51,7 +51,10 @@ export function adaptChild(session: AgentSession, cwd: string, agentType: string
     try {
       const action = step(append);
       if (action === "continue") refresh();
-      if (action === "end") ending = true;
+      if (action === "end") {
+        ending = true;
+        if (input.toolResults.length) unread = true;
+      }
       if (action) return { action };
       return unread ? { action: "continue" } : decision || undefined;
     } catch (error) {
@@ -143,7 +146,7 @@ export function adaptChild(session: AgentSession, cwd: string, agentType: string
       if (failure) throw failure;
       return collectFromMessages(fresh().flatMap(entry => entry.type === "message" ? [entry.message] : []));
     },
-    unreadReceipt: () => unread,
+    hasUnreadResults: () => unread,
     pending: () => !session.isIdle || session.pendingMessageCount > 0,
     subscribe: listener => session.subscribe(listener),
     view: view.source,

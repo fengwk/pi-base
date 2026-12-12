@@ -12,12 +12,15 @@ import { cleanups, gate, setup } from "./support/offline-session.js";
 
 initTheme("dark", false);
 
-it.each(["switch", "missing", "withdraw"])("applies the real child loadout transaction: %s", async mode => {
+it.each(["switch", "missing", "withdraw", "withdraw after tool"])("applies the real child loadout transaction: %s", async mode => {
   // Intent: model, thinking, tools, system patch and recorded role must agree on the very first switched request.
   const release = gate(), reached = gate(), prepare = gate();
   cleanups.push(release.open, prepare.open);
   const requests: TranscriptContext[] = [];
-  const { session, pi, requests: initial } = await setup([{ text: "previous", wait: release.wait }], api => {
+  const afterTool = mode === "withdraw after tool";
+  const { session, pi, requests: initial } = await setup(afterTool
+    ? [{ toolCall: "noop" }, { text: "original result" }]
+    : [{ text: "previous", wait: release.wait }], api => {
     api.registerProvider("role-test", {
       api: "openai-completions", apiKey: "local-test-only", baseUrl: "http://invalid.local",
       models: [{ id: "other", name: "Other", reasoning: true, input: ["text"], contextWindow: 100000,
@@ -39,8 +42,9 @@ it.each(["switch", "missing", "withdraw"])("applies the real child loadout trans
       await mkdir(dir);
       await writeFile(join(dir, "other.md"), `---\nname: other\nmodel: role-test/${mode === "missing" ? "absent" : "other"}\nthinkingLevel: high\ntools: [read]\n---\nROLE-PATCH`);
     });
+    api.on("turn_end", async event => { if (afterTool && !event.turnIndex) await release.wait; });
     api.on("turn_start", async (_, ctx) => {
-      if (mode === "withdraw" && ctx.model?.id === "other") { reached.open(); await prepare.wait; }
+      if (mode.startsWith("withdraw") && ctx.model?.id === "other") { reached.open(); await prepare.wait; }
     });
     piBaseExtension(api);
   }, "print", { persistedSession: true });
@@ -49,7 +53,7 @@ it.each(["switch", "missing", "withdraw"])("applies the real child loadout trans
   const parent = { sessionManager: { getSessionId: () => "parent", getEntries: () => [] } } as unknown as ExtensionContext;
   const start = gate();
   let id = "";
-  const run = runSubagent(parent, { agentType: "default", childDepth: 2, prompt: "initial", onStarted(job) { id = job.id; start.open(); } }, {
+  const run = runSubagent(parent, { agentType: "default", childDepth: 2, prompt: "initial", maxTurns: 1, onStarted(job) { id = job.id; start.open(); } }, {
     spawn: async () => adaptChild(session, sm.getCwd(), "default", async () => undefined),
     resume: async () => { throw Error("unexpected resume"); },
   });
@@ -59,14 +63,22 @@ it.each(["switch", "missing", "withdraw"])("applies the real child loadout trans
   const reply = queue.enqueue("INPUT-1", "other", 3, controller.signal);
   const implicit = mode === "switch" ? queue.enqueue("INPUT-2", undefined, 2) : undefined;
   release.open();
-  if (mode === "withdraw") {
+  if (mode.startsWith("withdraw")) {
     await reached.wait;
     controller.abort();
     try { expect((await reply).delivered).toBe(false); } finally { prepare.open(); }
   }
   const result = await run;
   const history = SessionManager.open(sm.getSessionFile()!).getBranch();
-  expect(initial).toHaveLength(1);
+  // Intent: a withdrawn switch must not strand the original role's tool results or skip its budget reminder.
+  if (afterTool) {
+    expect(result).toMatchObject({ state: "completed", report: "original result" });
+    expect(initial).toHaveLength(2);
+    expect(JSON.stringify(initial[1])).toContain("noop ok");
+    expect(JSON.stringify(initial[1])).toContain("delegated task turn limit");
+    expect(JSON.stringify(initial[1])).not.toContain("INPUT-1");
+    expect(getCurrentTools(initial[1].messages)).toEqual(getCurrentTools(initial[0].messages));
+  } else expect(initial).toHaveLength(1);
   expect((await reply).delivered).toBe(mode === "switch");
   if (mode !== "switch") {
     expect(requests).toHaveLength(0);

@@ -34,7 +34,7 @@ export interface SubagentSession {
   reenter?(canEnter: () => boolean, commit: (append: Append) => boolean): Promise<void>;
   switchAgent?(agentType: string): Promise<() => Promise<void>>;
   pending?(): boolean;
-  unreadReceipt?(): boolean;
+  hasUnreadResults?(): boolean;
   collect(): { report?: string; toolCount: number };
   subscribe?(listener: (event: unknown) => void): () => void;
   view?: SubagentViewSource;
@@ -157,7 +157,7 @@ async function execute(handle: SubagentSession, args: RunSubagentArgs, reservati
   const execution = new Promise<void>(resolve => { exited = resolve; });
   const running = () => failure === undefined && !timeout && !aborting && (started && job ? job.state === "running" : !signal.aborted);
   const pending = () => !!queue?.peek() || !running();
-  const receipt = () => hasPendingJobWake(sessionId) || handle.unreadReceipt?.();
+  const hasResults = () => hasPendingJobWake(sessionId) || handle.hasUnreadResults?.();
   const offPending = setPendingInput(sessionId, pending);
   const activity = monitor(handle, args, job, message => {
     if (!running()) return;
@@ -214,6 +214,13 @@ async function execute(handle: SubagentSession, args: RunSubagentArgs, reservati
     }
     try { args.onRegistered?.(sessionId); } catch { /* Best effort. */ }
   }
+  function appendReminder(append: Append) {
+    const reminder = activity.reminder();
+    if (!reminder) return;
+    try { append("pi-base-turn-budget", reminder.content); } catch { /* Advisory only. */ }
+    activity.progress({ kind: "status", text: reminder.text });
+    return "continue" as const;
+  }
   handle.setStep?.(append => {
     if (!running()) return "end";
     if (activity.terminal) return undefined; // Let Pi finish native retries.
@@ -221,17 +228,13 @@ async function execute(handle: SubagentSession, args: RunSubagentArgs, reservati
       if (queue.commit(append, job.agentType)) return "continue";
       if (queue.peek()) return "end";
     }
-    const reminder = activity.reminder();
-    if (!reminder) return;
-    try { append("pi-base-turn-budget", reminder.content); } catch { /* Advisory only. */ }
-    activity.progress({ kind: "status", text: reminder.text });
-    return "continue";
+    return appendReminder(append);
   }, fail);
 
   function waitForWork(): Promise<void> {
     return new Promise<void>(resolve => {
       const check = () => {
-        if (!pending() && !receipt() && (hasUnfinishedJobs(sessionId) || handle.pending?.())) return;
+        if (!pending() && !hasResults() && (hasUnfinishedJobs(sessionId) || handle.pending?.())) return;
         off();
         unsubscribe?.();
         resolve();
@@ -264,13 +267,13 @@ async function execute(handle: SubagentSession, args: RunSubagentArgs, reservati
         if (before === queue.delivered.length && running()) activity.withdrawn();
         continue;
       }
-      if (hasPendingJobWake(sessionId)) {
-        if (!await continueWithJobResults(sessionId) && hasPendingJobWake(sessionId) && !pending()) throw Error("Cannot continue with pending job results.");
+      if (handle.hasUnreadResults?.() && handle.reenter) {
+        // The original role still owes a response. Startup also drains any new receipts once.
+        await handle.reenter(running, append => { appendReminder(append); return true; });
         continue;
       }
-      if (handle.unreadReceipt?.() && handle.reenter) {
-        // Already in the session, so there is no outbox message left to send again.
-        await handle.reenter(running, () => true);
+      if (hasPendingJobWake(sessionId)) {
+        if (!await continueWithJobResults(sessionId) && hasPendingJobWake(sessionId) && !pending()) throw Error("Cannot continue with pending job results.");
         continue;
       }
       if (hasUnfinishedJobs(sessionId) || handle.pending?.()) {
@@ -281,7 +284,7 @@ async function execute(handle: SubagentSession, args: RunSubagentArgs, reservati
       const { report, toolCount } = handle.collect();
       if (job) job.toolCount = Math.max(job.toolCount, toolCount);
       // No callbacks or yields between this last check and publishing the receipt.
-      if (pending() || hasUnfinishedJobs(sessionId) || receipt() || handle.pending?.()) continue;
+      if (pending() || hasUnfinishedJobs(sessionId) || hasResults() || handle.pending?.()) continue;
       const done = close({ sessionId, state: "completed", report });
       activity.progress({ kind: "status", text: "completed" });
       return done;
