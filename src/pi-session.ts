@@ -79,6 +79,12 @@ export function getStartToolGuidelines(ctx: SessionContext): ToolGuidelines | un
   return runner && sessionPrototype()[START_TOOL_GUIDELINES]?.get(runner);
 }
 
+/** Only public SDK operations missing from ExtensionContext, scoped to its bound session. */
+export function getDeliverySession(ctx: SessionContext): Pick<AgentSession,
+  "isStreaming" | "isCompacting" | "waitForIdle" | "subscribe" | "sendCustomMessage"> | undefined {
+  return getBinding(ctx)?.session;
+}
+
 export function onRetryScheduled(ctx: SessionContext, listener: () => void): (() => void) | undefined {
   return getBinding(ctx)?.session.subscribe((event) => {
     if (event.type === "auto_retry_start") listener();
