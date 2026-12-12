@@ -39,6 +39,8 @@
 
 ## 安装
 
+从 `bash` 版本升级？请在安装新版时同步[迁移配置和 Agent 白名单](docs/shell-migration.zh-CN.md)，不要在旧版运行时提前改名。
+
 需要已安装 [Pi](https://github.com/earendil-works/pi) `>=1.2.0`（受支持的基线）。开发依赖和兼容性测试以 Pi `1.9.1` 为目标。
 
 ```bash

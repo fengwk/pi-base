@@ -54,7 +54,7 @@ Registration order is constrained by the following dependencies: Goal's settled 
 | [`src/runtime-settings.ts`](../src/runtime-settings.ts) | Per-cwd cached runtime configuration and YOLO state |
 | [`src/agent-support.ts`](../src/agent-support.ts) | Markdown Agent loading, switching, and tool and skill allowlists |
 | [`src/subagent/`](../src/subagent/) | `task`, session creation/resumption, concurrency, permission relay, and UI |
-| [`src/jobs/`](../src/jobs/) | IDs and the process-wide table (`ids`, `registry`), transcript records (`records`), start/stop control (`control`), receipt delivery (`delivery`), lifecycle and reminders (`lifecycle`, `reminders`), shell execution and process cleanup (`shell-jobs`, `guardian`), and the `jobs` tool (`jobs-tool`) |
+| [`src/jobs/`](../src/jobs/) | IDs and the active job registry (`ids`, `registry`), transcript records (`records`), start/stop control (`control`), receipt delivery (`delivery`), lifecycle and reminders (`lifecycle`, `reminders`), shell execution and process cleanup (`shell-jobs`, `guardian`), and the `jobs` tool (`jobs-tool`) |
 | [`src/jobs/ui/`](../src/jobs/ui/) | Job tree widget, `/jobs` panel, command panel, and job message renderers; see [design §11](background-jobs-design.zh-CN.md#11-界面) |
 | [`src/goal/`](../src/goal/) | Persistent Goals, budget, auto-resume, and control tools |
 | [`src/lsp/`](../src/lsp/) | LSP discovery, client pool, and tool implementations |
@@ -107,7 +107,9 @@ Synchronize the Agent's tool selection with current registrations at
 
 - Each session attaches to job delivery on `session_start`. Receipts are checked against the current branch's start records before delivery.
 - `turn_end` appends queued receipts to the turn and may request another turn. `agent_before_settle` can hold a `print` or `json` run, including Subagent sessions in `print` mode, while it owns unfinished jobs. In TUI and RPC, `agent_settled` flushes pending receipts and can schedule another turn; receipts arriving later can also wake an idle session.
-- A root run abort stops its owned jobs; stopping a Subagent stops its child jobs first. `session_shutdown` stops owned jobs before detaching delivery, including on switch, fork, reload, or quit. `/tree` stops jobs whose start records are absent from the destination branch. Detached processes are not stopped by these lifecycle events.
+- Each binding has its own outbox. A draft is not delivery: confirm the entry on the branch. After manual compaction or navigation, recheck the binding and branch at idle. Pending wake-ups count as work for Goal and Notify.
+- The first confirmed end reason wins. Stop children before parents. On switch, fork or reload, await managed cleanup and record failures in the old session without waking it. Only actual Pi exit can hand off termination without confirming it. `/tree` stops work missing a start record on the new path. See [stop controls and RPC limits](tools/jobs.md).
+- Direct model cancellation records `details.endedJobIds`. Pi does not persist nested tool results separately, so nested cancellation appends a model-invisible `pi-base-job-end` custom entry (`reason: "model"`, owned ended IDs and outcomes) before returning. Neither path sends an extra receipt.
 - On session start and `/tree`, lost-job detection finds unfinished managed jobs no longer tracked by the runtime. The next `before_agent_start` adds a reminder if they are still missing. Compaction can save a snapshot of jobs and visible detached processes; context reconstruction can insert its reminder after the compaction summary.
 
 See the [background jobs design record](background-jobs-design.zh-CN.md) (in Chinese).
@@ -233,7 +235,8 @@ Pi 1.2.0 runs both user prompts and idle custom `triggerTurn` starts through `be
 |-------|-------|
 | Configuration cache | In-process, per cwd |
 | LSP manager | In-process client pool |
-| Job table | In-process; jobs tracked by owner session and root tree |
+| `JobRegistry` | Startup reservations and active jobs by owner and root; ended jobs leave the registry. Read history from the session branch. |
+| Detached processes | Live handles and original ownership survive reload in the same Pi process, not a restart |
 | Job start/end records and compaction snapshots | Session entries |
 | Agent state | session entry |
 | Goal state | root session entry |

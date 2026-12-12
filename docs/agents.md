@@ -59,6 +59,7 @@ Unknown fields invalidate the entire Agent file. String arrays are deduplicated;
 - Explicit array: an **Agent execution allowlist** for tools not managed by `toolModels`, enforced by the pi-base Markdown Agent guard, not a generic official SDK `tools` guarantee.
 - Empty array (`tools: []`): the Agent list grants no tools. Model rules and runtime hooks still apply.
 - [`toolModels`](configuration.md#toolmodels) controls each ordinary tool it names. A matching model can use the tool without listing it in `tools:`; a nonmatching model cannot use it even if the Agent lists it.
+- Use `shell`, not `bash`. `jobs` follows `shell` or `task` after filtering; listing or omitting `jobs` does not override that rule. See the [migration checklist](shell-migration.md).
 - Direct MCP tools use their actual official names, normally `mcp__<server>__<tool>`.
 - Exposure is not authorization. If wrappers such as `codemode` or `tool_search` are separately enabled, authorize both the wrapper and the MCP tools it invokes; the execution guard still applies.
 - Dynamic MCP names may be allowlisted before registration. `session_start` avoids warnings merely for not-yet-ready tools; `before_agent_start` and `turn_start` synchronize selection, and the execution entry checks authorization.

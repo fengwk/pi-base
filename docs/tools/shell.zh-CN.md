@@ -24,8 +24,8 @@
 |------|------|------|------|
 | `command` | 是 | — | shell 命令 |
 | `workdir` | 否 | session cwd | 命令执行目录 |
-| `timeout_seconds` | 否 | 前台 `120` / 后台 `1800` | 最大运行秒数；到时会终止命令及其子进程。必须为正数，且不能与 `detach` 同用。 |
-| `background` | 否 | `false` | 启动受管理的后台 job；立即返回 job ID，结束后异步发送 `<shell_result>`。不能用于嵌套工具调用。 |
+| `timeout_seconds` | 否 | 前台 `120` / 后台 `1800` | 最大运行秒数；到时请求终止。必须为正数，且不能与 `detach` 同用。 |
+| `background` | 否 | `false` | 启动受管理的后台 job；立即返回 job ID，自然退出或超时后异步发送 `<shell_result>`。不能用于嵌套工具调用。 |
 | `detach` | 否 | `false` | 启动一个在会话结束后仍运行的进程；返回 job ID、PID 和日志路径。无超时、无结果，不能与 `background` 同用。 |
 
 ## 执行链
@@ -57,17 +57,20 @@ Windows 使用平台默认 shell 配置。
 
 ## 执行模式与子进程
 
-- **前台（默认）：** 等待命令结束并返回输出。默认超时为 120 秒；超时后终止命令及其进程树，超时结果包含配置的时限。
+- **前台（默认）：** 等待命令结束并返回输出。默认超时为 120 秒；超时后请求终止并报告实际时限，不会自动转入后台。
 - **后台（`background: true`）：** 立即返回 `jb_` job ID。默认超时为 1800 秒。输出追加到系统临时目录中的 job 日志；完成或失败后异步发送 `<shell_result>` 回执。嵌套工具调用无法接收后续消息，因此不允许后台模式。
 - **Detach（`detach: true`）：** 启动独立于会话的进程，等待约一秒后，如果仍在运行则返回 `jb_` ID、PID 和日志路径。它没有超时，也不发送完成结果。使用 `jobs` 取消；不能与 `background` 或 `timeout_seconds` 同用。
-- 非 Windows 的受管理进程使用 detached process group。前台 stdout 和 stderr 进入同一流；timeout 和 abort 会终止进程树。
+- 嵌套调用可用 detach。若进程在启动观察期内退出，直接返回退出码与输出，不登记运行记录。非零退出、信号终止和启动失败均报错。
+- 自然退出以 shell 主进程为准，普通 `&` 不会登记为服务。主动停止后台命令时请求终止进程组（Windows 为进程树），3 秒后升级为强制终止，总计最多等待 5 秒。若清理未确认，重启前先核对 PID 和日志。模型取消由 [`jobs`](jobs.zh-CN.md) 直接回复。
 - 前台 shell 退出后，工具最多再等一秒接收剩余输出。如果后代进程仍持有管道，后续输出会被丢弃，但不会关闭管道，也不会阻止 Pi 退出。
+
+切换会话或 `/reload` 不停止 detach 进程。在同一 Pi 进程内，回到启动会话或启动时的祖先会话仍可管理。fork 或后来的父会话不继承管理权。重启 Pi 后无法恢复管理句柄，但进程可能仍在运行。
 
 前台实现依赖 [`src/process-termination.ts`](../../src/process-termination.ts) 与内部 `waitForChildProcess` helper。
 
 ## Permission
 
-`shell` 工具不按路径匹配，而是先经过 [`src/bash-command-analyzer.ts`](../../src/bash-command-analyzer.ts)。
+所有模式共用 `permission.shell`。`shell` 工具不按路径匹配，而是先经过 [`src/bash-command-analyzer.ts`](../../src/bash-command-analyzer.ts)。
 
 Analyzer 按以下顶层分隔符拆分命令：
 
@@ -98,7 +101,7 @@ Analyzer 识别引号、重定向和 heredoc。`command`、`env`、`exec`、`noh
 - 无效的模式组合、非正 timeout，以及嵌套后台调用会在执行前被拒绝。
 - spawn 错误转换为 `Error: ...`。
 - 前台 timeout 在 operations 内使用 `timeout:<seconds>` marker，由上游 Bash tool 转换为用户结果，并包含实际超时时限。
-- 后台完成结果包含退出状态和受限的输出尾部；完整输出保存在 job 日志中。
+- 后台回执只读取有界的日志尾部（输出最多 2,000 行 / 50 KiB）。大日志给出路径，不估算总行数。日志不可读时单独提示，不改变退出状态。超过七天的临时日志可能被清理。
 - abort 使用 `aborted` marker。
 - 非零前台命令退出由上游 Bash tool 返回退出码和输出。
 

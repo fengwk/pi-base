@@ -6,7 +6,7 @@
 
 完整示例见 [`examples/pi-base.json`](../examples/pi-base.json)。
 
-> **迁移说明：** `bash` 工具已改名为 `shell`（不提供别名）。请将 `permission.bash` 改为 `permission.shell`，将 `toolModels.bash` 改为 `toolModels.shell`，将 `render.collapsedToolResultLines.bash` 和 `render.collapsedToolResultMaxChars.bash` 改为对应的 `shell` 键，并将 `contextCompression.tools` 和 Agent `tools` 列表中的 `bash` 改为 `shell`。
+> **升级提示：** 安装新版时请按 [`bash` → `shell` 迁移清单](shell-migration.zh-CN.md)同步修改配置，不提供别名。
 
 ## 配置文件
 
@@ -91,6 +91,8 @@ pi-base 默认在主会话和子 Agent 的 `<project_context>` 中加入 `~/.age
 模型匹配时，pi-base 会直接添加已注册的 `direct` 和 `model-only` 工具，无需在 Agent 的 `tools:` 里重复填写。不匹配时，工具不会显示，且即使已列在 `tools:` 或开启 YOLO 模式也不能调用。切换模型和 Subagent 会话同样适用。
 
 这项配置不会安装工具、探测服务商是否支持、自动加载 `codemode` 或 `deferred` 工具，也不绕过权限规则。`task` 和 Goal 等由 runtime 管理的工具仍有自己的启用条件，模型规则只能进一步限制它们。
+
+`toolModels.jobs` 会导致配置报错。`jobs` 跟随过滤后可用的 `shell` 或 `task`。可按模型限制这两个来源工具，或用 `permission.jobs` 控制调用。
 
 ## `lsp`
 
@@ -294,9 +296,9 @@ Agent 策略和 session 行为见[原生 MCP 工具](tools/mcp.zh-CN.md)，
 | 字段 | 默认 | 说明 |
 |------|------|------|
 | `maxDepth` | `2` | root depth 为 1；达到上限不注入 `task` |
-| `maxConcurrency` | `10` | 单个父 session 直接拥有的运行中或等待中的 Subagent job 数量上限 |
-| `maxTotalConcurrency` | 未启用 | 整棵 root delegation tree 中运行中或等待中的 Subagent job 数量上限 |
-| `idleTimeoutMs` | 未启用 | 无 session 活动时的超时；Subagent 等待自己的 job 时暂停计时 |
+| `maxConcurrency` | `10` | 单个父 session 直接拥有的 Subagent 启动预留与未结束 job 的总数上限 |
+| `maxTotalConcurrency` | 未启用 | 整棵 root delegation tree 中 Subagent 启动预留与未结束 job 的总数上限 |
+| `idleTimeoutMs` | 未启用 | 无 session 活动时的超时；执行工具、等待子任务和停止期间暂停计时 |
 | `modelMaxRetries` | 继承 Pi `retry.maxRetries` | 每个 delegated session 的模型调用自动重试上限；设为 `0` 可禁用 |
 | `maxTurns` | `50` | 默认 soft-stop turn 预算 |
 

@@ -6,41 +6,21 @@
 
 [← 工具索引](README.zh-CN.md) · [公共架构](../architecture.zh-CN.md)
 
-## 作用
-
-列出并取消由 `shell` 和 `task` 启动的后台工作，也包括子代理启动的 detach 进程。最终工具集包含 `shell` 或 `task` 时，会自动提供此工具。
+最终工具集包含 [`shell`](shell.zh-CN.md) 或 [`task`](task.zh-CN.md) 时自动提供 `jobs`，调用仍受 `permission.jobs` 限制。没有等待操作，受管任务结果会自动送达。需要查看当前输出时用 `read` 读取日志，无需轮询。
 
 ## 操作
 
-| 操作 | 参数 | 行为 |
-|------|------|------|
-| `list` | — | 列出当前会话的运行中后台 job 和可见的 detach 进程。列表为空时返回 `No jobs are running.` |
-| `cancel` | `ids: string[]` | 停止指定的 job ID（`jb_…`），并逐个返回结果。取消子代理 job 时也会停止它的后台 job，但不会停止它的 detach 进程；子代理会话仍保留，可用 `task` 恢复。 |
-
-`cancel` 会容忍 `se_…` ID，将其作为取消该子代理运行中 job 的后备形式；通常应传入 `jb_…` job ID。`jobs` 不提供 `wait` 或轮询功能。结果会自动送达；若要查看 shell 当前输出，可用 `read` 读取启动回复或列表中显示的日志路径。
-
-## List 输出
-
-列表包含运行中的 job 和 detach 进程。子代理行可能显示它正在等待自己的 job；由其他会话启动的 detach 行会标明启动它的会话。
-
-```text
-Jobs:
-- jb_… shell, running 4m: `npm run e2e`. Output: /tmp/pi-base-jobs/<session-id>/jb_….log
-- jb_… subagent se_… (explorer), waiting for 1 job, 6m: "Trace the auth flow"
-Detached processes:
-- jb_… PID 41235, running 2h: `npm run dev`. Output: /tmp/pi-base-jobs/<session-id>/jb_….log
-- jb_… PID 41377, running 5m: `npm run storybook`, started by subagent se_…. Output: /tmp/pi-base-jobs/<session-id>/jb_….log
-```
+- `jobs({ action: "list" })` 列出本会话的直属任务（运行中、等待子任务或停止中）和可见的 detach 进程，包括子代理启动的服务。命令行条目包含日志路径。
+- `jobs({ action: "cancel", ids: ["jb_…"] })` 同时请求停止各项。请将占位符换成完整任务 ID。完整的 `se_…` 也可指向该子代理当前的任务。重复目标只处理一次。停止子代理会递归停止受管子任务，不影响 detach 进程。旧实例释放后可恢复会话。
 
 ## Cancel 输出
 
-每个请求的 ID 都会得到一条结果。已结束 job 的结果会单独送达。如果 pi 重启或 fork 后 job 已不再跟踪，回复可能包含启动记录中的 PID；手动停止前请先检查对应进程。
+即使工具报错，也要按请求顺序逐项查看结果。由本次调用发起的停止**不另发回执**。若完成、失败或超时先发生，原结果仍会送达。重复取消不会再发结果。任务丢失或 ID 未找到不代表进程已退出。
 
-```text
-- jb_…: cancelled.
-- jb_…: cancelled, with 1 background job its subagent started. The subagent keeps its session; resume it with task if needed.
-- se_…: cancelled its running job jb_…. The subagent keeps its session; resume it with task if needed.
-- jb_…: already finished; its result is delivered separately.
-- jb_x: not found among your running jobs.
-- jb_…: no longer tracked, because pi restarted or this session was forked after it started. It may still be running as PID 41235; check with `ps -p 41235` before stopping it.
-```
+**清理未确认**表示进程可能仍在运行。重启前请核对 PID、命令和日志，不要仅凭历史 PID 停止进程。清理未确认的 detach 进程仍保留在列表中。
+
+## 用户操作
+
+- 在根会话 TUI 打开 `/jobs` 或 `/subagent`。停止 detach 进程须显式选中它；`X` 只停止受管任务。`/subagent <id-or-prefix>` 可用完整会话 ID 或无歧义前缀打开会话，`se_` 可省略。
+- 根会话正在运行时，Esc 或 RPC `abort` 也会停止其受管任务树。空闲时按 Esc 不影响任务。**Pi 1.9.1 仅剩后台工作时，RPC `abort` 不会停止这些任务。** 请明确请求取消。
+- `/new`、`/resume`、`/fork` 和 `/reload` 等待受管任务清理，失败时在旧会话报告。退出 Pi 时可能移交终止操作，不等待退出确认。`/tree` 只停止目标路径上没有启动记录的任务。这些操作均不停止 detach 进程。
