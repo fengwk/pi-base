@@ -53,12 +53,13 @@ function encodeWriteOutput(
 }
 
 async function readExistingPrefix(absolutePath: string, signal?: AbortSignal): Promise<Buffer> {
-  const handle = await throwIfAbortedAfter(open(absolutePath, "r"), signal);
+  throwIfAborted(signal);
+  const handle = await open(absolutePath, "r");
   try {
+    throwIfAborted(signal);
     const buffer = Buffer.allocUnsafe(TEXT_FILE_PROBE_BYTES);
     let offset = 0;
     while (offset < buffer.length) {
-      throwIfAborted(signal);
       const { bytesRead } = await throwIfAbortedAfter(
         handle.read(buffer, offset, buffer.length - offset, offset),
         signal,
