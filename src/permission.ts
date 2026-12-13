@@ -520,23 +520,30 @@ export async function selectPermissionChoice(
 export function registerPermissionGuard(
   pi: Pick<ExtensionAPI, "on" | "registerCommand">,
   options: {
-    loadSettings?: (cwd: string) => LoadedPiBaseSettings;
-    toggleYolo?: (cwd: string) => boolean;
+    loadSettings?: (cwd: string, ctx?: ExtensionContext) => LoadedPiBaseSettings;
+    toggleYolo?: (cwd: string, ctx?: ExtensionContext) => boolean;
     /** Must match mutation call renderers so yolo bypass and compact previews use one runtime state. */
-    isYoloEnabled?: (cwd: string) => boolean;
+    isYoloEnabled?: (cwd: string, ctx?: ExtensionContext) => boolean;
     onPermissionAsked?: (input: { ctx: ExtensionContext }) => Promise<void>;
     onPermissionRejected?: (input: { ctx: ExtensionContext }) => void;
     /** Resolve the delegating agent/depth/root-session of a headless subagent session, for the relayed prompt label. */
-    resolveSubagentInfo?: (ctx: ExtensionContext) => { agentType: string; depth: number; rootSessionId: string; originSessionId?: string; originTurn?: number } | undefined;
+    resolveSubagentInfo?: (ctx: ExtensionContext) => {
+      agentType: string;
+      depth: number;
+      rootSessionId: string;
+      originSessionId?: string;
+      originInstanceId?: string;
+      originTurn?: number;
+    } | undefined;
     /** Overrides the runtime platform for deterministic path-matching tests. */
     platform?: NodeJS.Platform;
     /** Overrides async filesystem canonicalization for deterministic cross-platform/error tests. */
     pathFs?: PermissionPathFs;
   } = {},
 ): void {
-  const loadSettings = options.loadSettings ?? loadRuntimePiBaseSettings;
-  const toggleYolo = options.toggleYolo ?? toggleRuntimeYolo;
-  const isYoloEnabled = options.isYoloEnabled ?? ((cwd: string) => loadSettings(cwd).settings.yolo === true);
+  const loadSettings = options.loadSettings ?? ((cwd: string) => loadRuntimePiBaseSettings(cwd));
+  const toggleYolo = options.toggleYolo ?? ((cwd: string) => toggleRuntimeYolo(cwd));
+  const isYoloEnabled = options.isYoloEnabled ?? ((cwd: string, ctx?: ExtensionContext) => loadSettings(cwd, ctx).settings.yolo === true);
   const onPermissionAsked = options.onPermissionAsked;
   const onPermissionRejected = options.onPermissionRejected;
   const resolveSubagentInfo = options.resolveSubagentInfo;
@@ -551,19 +558,19 @@ export function registerPermissionGuard(
         if (ctx.hasUI) ctx.ui.notify("Usage: /yolo", "warning");
         return;
       }
-      const enabled = toggleYolo(ctx.cwd);
+      const enabled = toggleYolo(ctx.cwd, ctx);
       updateYoloStatus(ctx, enabled);
     },
   });
 
   pi.on("session_start", async (_event, ctx) => {
-    updateYoloStatus(ctx, isYoloEnabled(ctx.cwd));
+    updateYoloStatus(ctx, isYoloEnabled(ctx.cwd, ctx));
   });
 
   pi.on("tool_call", async (event, ctx) => {
     const signal = ctx.signal;
-    const loaded = loadSettings(ctx.cwd);
-    const yoloEnabled = isYoloEnabled(ctx.cwd);
+    const loaded = loadSettings(ctx.cwd, ctx);
+    const yoloEnabled = isYoloEnabled(ctx.cwd, ctx);
     updateYoloStatus(ctx, yoloEnabled);
     if (yoloEnabled) return undefined;
 
@@ -598,6 +605,7 @@ export function registerPermissionGuard(
           depth: info.depth,
           rootSessionId: info.rootSessionId,
           originSessionId: info.originSessionId,
+          originInstanceId: info.originInstanceId,
           originTurn: info.originTurn,
           prompt: buildPrompt(event.toolName, event.input, ctx.cwd),
           signal,

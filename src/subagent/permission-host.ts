@@ -5,6 +5,8 @@ export interface SubagentPermissionRequest {
   rootSessionId?: string;
   /** Originating subagent session id, used to deduplicate notifications per source session. */
   originSessionId?: string;
+  /** Unique identifier for the live subagent run instance so resumed runs of the same session do not collide. */
+  originInstanceId?: string;
   /** Originating subagent turn counter, used to deduplicate notifications per source turn. */
   originTurn?: number;
   /** Fully-built permission prompt text; the host prepends an agent label and shows Yes/No. */

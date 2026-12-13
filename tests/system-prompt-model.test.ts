@@ -4,8 +4,10 @@ import { getCurrentSystemMessage, getSystemMessageText, type SystemMessage } fro
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { afterEach, expect, it } from "vitest";
 import piBaseExtension from "../index.js";
+import { getContextFilePolicy } from "../src/pi-session.js";
 import { reloadRuntimePiBaseSettings } from "../src/runtime-settings.js";
-import { stripModelSystemPromptSection } from "../src/system-prompt-model.js";
+import { registerSystemPromptModelControl, stripModelSystemPromptSection } from "../src/system-prompt-model.js";
+import { createToolRegistry } from "./helpers.js";
 import { setup } from "./support/offline-session.js";
 
 const generated = "<model>\nYou are powered by the model Fake (id: fake, provider: contract).\n</model>";
@@ -114,7 +116,7 @@ it.each([
   const cwd = session.sessionManager.getCwd();
   await mkdir(join(cwd, ".pi"), { recursive: true });
   await writeFile(join(cwd, ".pi/pi-base.json"), JSON.stringify({ systemPrompt: { includeModel: false } }));
-  reloadRuntimePiBaseSettings(cwd);
+  reloadRuntimePiBaseSettings(cwd, getContextFilePolicy({ sessionManager: session.sessionManager })?.agentDir);
   await session.prompt("custom");
   await session.prompt("default");
   await session.prompt("forced");
@@ -124,4 +126,18 @@ it.each([
   const forced = requests[2].messages.filter(message => message.role === "system");
   expect(forced).toHaveLength(1);
   expect(getSystemMessageText(forced[0])).toBe("FORCED SYSTEM PROMPT");
+});
+
+it("forwards ExtensionContext to loadSettings when evaluating systemPrompt.includeModel", async () => {
+  // Intent: custom SDK agentDir resolution requires context_with_system to pass ctx through to loadSettings.
+  const seen: Array<{ cwd: string; ctx: unknown }> = [];
+  const registry = createToolRegistry({ cwd: "/tmp/sys-prompt-ctx" });
+  registerSystemPromptModelControl(registry.pi as never, (cwd, ctx) => {
+    seen.push({ cwd, ctx });
+    return { globalPath: "", projectPath: "", settings: { systemPrompt: { includeModel: false } } };
+  });
+  const ctx = { cwd: "/tmp/sys-prompt-ctx", sessionManager: { getSessionId: () => "sys-ctx" } };
+  const result = await registry.emit("context_with_system", { type: "context_with_system", messages: [patch(generated)] }, ctx);
+  expect(seen).toEqual([{ cwd: "/tmp/sys-prompt-ctx", ctx: expect.objectContaining({ cwd: "/tmp/sys-prompt-ctx" }) }]);
+  expect(result).toEqual({ messages: [{ role: "system", content: "", timestamp: 1 }] });
 });
