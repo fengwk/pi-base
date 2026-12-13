@@ -306,4 +306,100 @@ describe("managed fd/rg installation", () => {
       else process.env.PATH = previousPath;
     }
   });
+
+  it("dynamically resolves getBinDir() when PI_CODING_AGENT_DIR changes after import", async () => {
+    // Intent: managed tool lookup must reflect the live agent directory rather than freezing TOOLS_DIR at module import.
+    const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
+    const previousPath = process.env.PATH;
+    const agentA = await createTempWorkspace();
+    const agentB = await createTempWorkspace();
+    const binaryName = process.platform === "win32" ? "rg.exe" : "rg";
+    const binaryInB = join(agentB, "bin", binaryName);
+    await mkdir(join(agentB, "bin"), { recursive: true });
+    await writeFile(binaryInB, "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+    process.env.PI_CODING_AGENT_DIR = agentA;
+    process.env.PATH = "";
+    vi.resetModules();
+
+    try {
+      const { getToolPath } = await import("../src/internal/pi-coding-agent-utils.js");
+      expect(getToolPath("rg")).toBeNull();
+
+      process.env.PI_CODING_AGENT_DIR = agentB;
+      expect(getToolPath("rg")).toBe(binaryInB);
+    } finally {
+      vi.resetModules();
+      if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+      else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
+      if (previousPath === undefined) delete process.env.PATH;
+      else process.env.PATH = previousPath;
+    }
+  });
+
+  it.skipIf(process.platform === "win32")("requires status === 0 when probing system binaries", async () => {
+    // Intent: a broken wrapper or shim that spawns without ENOENT but exits non-zero must not be treated as usable.
+    const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
+    const previousPath = process.env.PATH;
+    const root = await createTempWorkspace();
+    const bin = join(root, "bin");
+    await mkdir(bin, { recursive: true });
+    await writeFile(join(bin, "rg"), "#!/bin/sh\nexit 127\n", { mode: 0o755 });
+    await writeFile(join(bin, "fd"), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+    await writeFile(join(bin, "fdfind"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+    process.env.PI_CODING_AGENT_DIR = join(root, "agent");
+    process.env.PATH = bin;
+    vi.resetModules();
+
+    try {
+      const { getToolPath } = await import("../src/internal/pi-coding-agent-utils.js");
+      expect(getToolPath("rg")).toBeNull();
+      expect(getToolPath("fd")).toBe("fdfind");
+    } finally {
+      vi.resetModules();
+      if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+      else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
+      if (previousPath === undefined) delete process.env.PATH;
+      else process.env.PATH = previousPath;
+    }
+  });
+
+  it("skips GitHub releases/latest lookup for pinned darwin/x64 fd downloads", async () => {
+    // Intent: darwin/x64 pins fd to 10.3.0; querying releases/latest first wastes a network round-trip and can fail unnecessarily.
+    const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
+    const previousPath = process.env.PATH;
+    const previousOffline = process.env.PI_OFFLINE;
+    const platformDesc = Object.getOwnPropertyDescriptor(process, "platform");
+    const archDesc = Object.getOwnPropertyDescriptor(process, "arch");
+    const agentDir = await createTempWorkspace();
+    process.env.PI_CODING_AGENT_DIR = agentDir;
+    process.env.PATH = "";
+    delete process.env.PI_OFFLINE;
+    vi.resetModules();
+
+    const fetchMock = vi.fn().mockResolvedValue(new Response("download failed", { status: 500 }));
+    vi.stubGlobal("fetch", fetchMock);
+    Object.defineProperty(process, "platform", { value: "darwin", configurable: true });
+    Object.defineProperty(process, "arch", { value: "x64", configurable: true });
+
+    try {
+      const { ensureTool } = await import("../src/internal/pi-coding-agent-utils.js");
+      await expect(ensureTool("fd", true)).resolves.toBeUndefined();
+
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(String(fetchMock.mock.calls[0]?.[0])).toBe(
+        "https://github.com/sharkdp/fd/releases/download/v10.3.0/fd-v10.3.0-x86_64-apple-darwin.tar.gz",
+      );
+    } finally {
+      if (platformDesc) Object.defineProperty(process, "platform", platformDesc);
+      if (archDesc) Object.defineProperty(process, "arch", archDesc);
+      vi.unstubAllGlobals();
+      vi.resetModules();
+      if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+      else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
+      if (previousPath === undefined) delete process.env.PATH;
+      else process.env.PATH = previousPath;
+      if (previousOffline === undefined) delete process.env.PI_OFFLINE;
+      else process.env.PI_OFFLINE = previousOffline;
+    }
+  });
 });

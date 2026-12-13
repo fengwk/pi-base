@@ -131,4 +131,35 @@ describe("LspDiscoveryResolver command discovery", () => {
       else process.env.PATH = previousPath;
     }
   });
+
+  it("matches file extensions case-insensitively and rejects blank command names or extensionless matches", async () => {
+    // Intent: uppercase filenames or configs (e.g. Main.JAVA / .TS) must still resolve their server,
+    // while blank command[0] or empty extension strings must never match.
+    const root = await createTempWorkspace();
+    const bin = join(root, process.platform === "win32" ? "mock-lsp.cmd" : "mock-lsp");
+    await writeFile(bin, process.platform === "win32" ? "@echo off\r\n" : "#!/bin/sh\n", { mode: 0o755 });
+
+    const resolver = new LspDiscoveryResolver({
+      servers: {
+        java: { command: [bin], extensions: [".java"] },
+        ts: { command: [bin], extensions: [".TS"] },
+        broken: { command: ["   "], extensions: [".py"] },
+        emptyExt: { command: [bin], extensions: [""] },
+      },
+    });
+
+    expect(resolver.supportsLsp(join(root, "Main.JAVA"))).toEqual({ supported: true, language: "java", available: true });
+    expect(resolver.findServerForFile(join(root, "Main.JAVA")).id).toBe("java");
+    expect(resolver.supportsLsp(join(root, "app.ts"))).toEqual({ supported: true, language: "ts", available: true });
+    expect(resolver.findServerForFile(join(root, "app.ts")).id).toBe("ts");
+    expect(resolver.isServerInstalled([""])).toBe(false);
+    expect(resolver.isServerInstalled(["   "])).toBe(false);
+    expect(resolver.supportsLsp(join(root, "script.py"))).toEqual({
+      supported: true,
+      language: "broken",
+      available: false,
+      reason: "not-installed",
+    });
+    expect(resolver.supportsLsp(join(root, "Makefile"))).toEqual({ supported: false });
+  });
 });

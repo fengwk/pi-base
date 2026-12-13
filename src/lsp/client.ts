@@ -92,7 +92,7 @@ function estimateJdtlsHeapSize(root: string): string {
         if (count >= max) return;
         if (entry.isDirectory()) {
           if (!SKIP_DIRS.has(entry.name)) countWalk(join(dir, entry.name), depth + 1);
-        } else if (entry.isFile() && entry.name.endsWith(".java")) {
+        } else if (entry.isFile() && entry.name.toLowerCase().endsWith(".java")) {
           count++;
         }
       }
@@ -147,6 +147,29 @@ type PendingHandler = { resolve: (value: unknown) => void; reject: (error: Error
 
 function abortError(): Error {
   return new Error("Operation aborted");
+}
+
+function waitForShared<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise;
+  if (signal.aborted) return Promise.reject(abortError());
+  return new Promise<T>((resolve, reject) => {
+    const cleanup = () => signal.removeEventListener("abort", onAbort);
+    const onAbort = () => {
+      cleanup();
+      reject(abortError());
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => {
+        cleanup();
+        resolve(value);
+      },
+      (error) => {
+        cleanup();
+        reject(error);
+      },
+    );
+  });
 }
 
 function serverConfigFingerprint(server: LspServerConfig): string {
@@ -254,6 +277,7 @@ export class LspClient {
   private readonly onActivity: () => void;
   private stopping = false;
   private stopPromise: Promise<void> | undefined;
+  private retryDelayWake: (() => void) | null = null;
 
   constructor(private readonly root: string, private readonly server: LspServerConfig, options: { onActivity?: () => void } = {}) {
     this.requestTimeoutMs = server.requestTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS;
@@ -325,6 +349,10 @@ export class LspClient {
     let lastError: Error | null = null;
     for (let attempt = 0; attempt < MAX_INIT_RETRIES; attempt++) {
       if (this.stopping) throw new Error("LSP client stopped");
+      if (this.isDeadOrStopped()) {
+        lastError = this.transportFailure ?? new Error("LSP client not alive");
+        break;
+      }
       try {
         result = await this.send("initialize", initParams);
         lastError = null;
@@ -332,7 +360,10 @@ export class LspClient {
       } catch (error) {
         if (this.stopping) throw error;
         lastError = error as Error;
-        await new Promise((resolve) => setTimeout(resolve, INIT_RETRY_DELAY_MS));
+        if (this.isDeadOrStopped() || attempt + 1 >= MAX_INIT_RETRIES) break;
+        await this.waitForInitRetryDelay();
+        if (this.stopping) throw new Error("LSP client stopped");
+        if (this.isDeadOrStopped()) break;
       }
     }
     if (lastError) throw new Error(`LSP initialize failed for ${this.server.command.join(" ")}: ${lastError.message}`);
@@ -400,7 +431,7 @@ export class LspClient {
     const absPath = resolve(filePath);
     if (this.openedFiles.has(absPath)) return;
     const { text, fingerprint } = readLspTextFile(absPath);
-    const languageId = EXT_TO_LANG[extname(absPath)] || "plaintext";
+    const languageId = EXT_TO_LANG[extname(absPath).toLowerCase()] || "plaintext";
     this.fileVersions.set(absPath, 1);
     this.fileFingerprints.set(absPath, fingerprint);
     this.fileContents.set(absPath, text);
@@ -479,6 +510,7 @@ export class LspClient {
     const terminator = this.terminator;
     const gracefulDeadline = Date.now() + Math.max(0, shutdownGraceMs);
     this.stopping = true;
+    this.wakeInitRetryDelay();
     this.rejectAllPending("LSP client stopped");
 
     if (proc && proc.exitCode === null && !proc.killed) {
@@ -611,8 +643,38 @@ export class LspClient {
     }
   }
 
+  private isDeadOrStopped(): boolean {
+    return this.stopping
+      || this.transportFailure !== null
+      || (this.proc !== null && (this.proc.exitCode !== null || this.proc.killed));
+  }
+
+  private wakeInitRetryDelay(): void {
+    const wake = this.retryDelayWake;
+    this.retryDelayWake = null;
+    wake?.();
+  }
+
+  private waitForInitRetryDelay(): Promise<void> {
+    if (this.isDeadOrStopped()) return Promise.resolve();
+    return new Promise((resolve) => {
+      let done = false;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        clearTimeout(timer);
+        if (this.retryDelayWake === finish) this.retryDelayWake = null;
+        resolve();
+      };
+      const timer = setTimeout(finish, INIT_RETRY_DELAY_MS);
+      timer.unref?.();
+      this.retryDelayWake = finish;
+    });
+  }
+
   private recordTransportFailure(reason: string): void {
     if (!this.transportFailure) this.transportFailure = new Error(reason);
+    this.wakeInitRetryDelay();
     this.rejectAllPending(this.transportFailure.message);
   }
 
@@ -724,19 +786,21 @@ export class LspManager {
    * the current request's `ctx.cwd` so that switching projects never reuses
    * a previous project's server table.
    */
-  async getClient(filePath: string, resolver: LspDiscoveryResolver): Promise<LspClient> {
+  async getClient(filePath: string, resolver: LspDiscoveryResolver, signal?: AbortSignal): Promise<LspClient> {
+    if (signal?.aborted) throw abortError();
     const server = resolver.findServerForFile(filePath);
     const root = resolver.findWorkspaceRoot(filePath, server);
     const key = `${root}::${server.id}::${serverConfigFingerprint(server)}`;
     const generation = this.generation;
     const retirement = this.retiringClients.get(key);
-    if (retirement) await retirement;
+    if (retirement) await waitForShared(retirement, signal);
+    if (signal?.aborted) throw abortError();
     this.noteActivity(key);
     let client = this.clients.get(key);
     if (!client || !client.isAlive()) {
       const pending = this.pendingClients.get(key);
       if (pending) {
-        client = await pending.promise;
+        client = await waitForShared(pending.promise, signal);
       } else {
         const staleClient = client;
         const nextClient = new LspClient(root, server, {
@@ -766,12 +830,16 @@ export class LspManager {
           } finally {
             if (this.pendingClients.get(key)?.promise === boot) this.pendingClients.delete(key);
             this.noteActivity(key);
+            if (this.clients.size === 0) this.clearIdleTimer();
           }
         })();
+        // Prevent unhandled rejections if every waiter aborts before a shared boot fails.
+        void boot.catch(() => undefined);
         this.pendingClients.set(key, { client: nextClient, promise: boot });
-        client = await boot;
+        client = await waitForShared(boot, signal);
       }
     }
+    if (signal?.aborted) throw abortError();
     client.syncExternalChanges(filePath);
     return client;
   }
@@ -796,6 +864,18 @@ export class LspManager {
     this.scheduleIdleCheck();
   }
 
+  private armIdleTimer(delayMs: number): void {
+    this.idleCheckTimer = setTimeout(() => this.runIdleCheck(), delayMs);
+    this.idleCheckTimer.unref?.();
+  }
+
+  private clearIdleTimer(): void {
+    if (this.idleCheckTimer) {
+      clearTimeout(this.idleCheckTimer);
+      this.idleCheckTimer = null;
+    }
+  }
+
   /**
    * Arm the eviction timer if it isn't already. Activity does not replace an
    * existing timer; when that check fires, it uses the latest timestamps and
@@ -803,7 +883,7 @@ export class LspManager {
    */
   private scheduleIdleCheck(): void {
     if (this.idleCheckTimer) return;
-    this.idleCheckTimer = setTimeout(() => this.runIdleCheck(), this.idleTimeoutMs);
+    this.armIdleTimer(this.idleTimeoutMs);
   }
 
   /**
@@ -848,7 +928,7 @@ export class LspManager {
       }
       if (earliest !== Number.POSITIVE_INFINITY) {
         const delay = Math.max(0, earliest + this.idleTimeoutMs - now);
-        this.idleCheckTimer = setTimeout(() => this.runIdleCheck(), delay);
+        this.armIdleTimer(delay);
       }
     }
   }
@@ -861,10 +941,7 @@ export class LspManager {
 
   async shutdownAll(): Promise<void> {
     this.generation++;
-    if (this.idleCheckTimer) {
-      clearTimeout(this.idleCheckTimer);
-      this.idleCheckTimer = null;
-    }
+    this.clearIdleTimer();
 
     const clients = new Set<LspClient>([
       ...this.clients.values(),

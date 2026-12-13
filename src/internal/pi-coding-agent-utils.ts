@@ -242,10 +242,9 @@ const TOOLS: Record<SupportedTool, ToolConfig> = {
   },
 };
 
-const TOOLS_DIR = getBinDir();
 const NETWORK_TIMEOUT_MS = 10_000;
 const DOWNLOAD_TIMEOUT_MS = 120_000;
-const toolInstallPromises = new Map<SupportedTool, Promise<string | undefined>>();
+const toolInstallPromises = new Map<string, Promise<string | undefined>>();
 
 export function resolveManagedToolAssetName(
   tool: SupportedTool,
@@ -297,7 +296,7 @@ function logWarn(silent: boolean, msg: string): void {
 function commandExists(cmd: string): boolean {
   try {
     const result = spawnSync(cmd, ["--version"], { stdio: "pipe" });
-    return result.error === undefined || result.error === null;
+    return !result.error && result.status === 0;
   } catch {
     return false;
   }
@@ -318,7 +317,7 @@ function isUsableManagedBinary(filePath: string): boolean {
 export function getToolPath(tool: SupportedTool): string | null {
   const config = TOOLS[tool];
   if (!config) return null;
-  const localPath = join(TOOLS_DIR, config.binaryName + (process.platform === "win32" ? ".exe" : ""));
+  const localPath = join(getBinDir(), config.binaryName + (process.platform === "win32" ? ".exe" : ""));
   if (isUsableManagedBinary(localPath)) return localPath;
   for (const systemBinaryName of config.systemBinaryNames) {
     if (commandExists(systemBinaryName)) return systemBinaryName;
@@ -431,27 +430,26 @@ function extractZipArchive(archivePath: string, extractDir: string, assetName: s
   throw new Error(`Failed to extract ${assetName}: ${failures.join("; ")}`);
 }
 
-async function downloadTool(tool: SupportedTool, destination?: string): Promise<string> {
+async function downloadTool(tool: SupportedTool, destination?: string, toolsDir: string = getBinDir()): Promise<string> {
   const config = TOOLS[tool];
   if (!config) throw new Error(`Unknown tool: ${tool}`);
   const plat = process.platform;
   const architecture = process.arch;
 
-  let version = await getLatestVersion(config.repo);
-  if (tool === "fd" && plat === "darwin" && architecture === "x64") {
-    version = "10.3.0";
-  }
+  const version = tool === "fd" && plat === "darwin" && architecture === "x64"
+    ? "10.3.0"
+    : await getLatestVersion(config.repo);
 
   const assetName = resolveManagedToolAssetName(tool, version, plat, architecture);
   if (!assetName) throw new Error(`Unsupported platform: ${plat}/${architecture}`);
 
-  mkdirSync(TOOLS_DIR, { recursive: true });
+  mkdirSync(toolsDir, { recursive: true });
   const downloadUrl = `https://github.com/${config.repo}/releases/download/${config.tagPrefix}${version}/${assetName}`;
   const installNonce = `${process.pid}_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
-  const archivePath = join(TOOLS_DIR, `download_tmp_${config.binaryName}_${installNonce}_${assetName}`);
-  const extractDir = join(TOOLS_DIR, `extract_tmp_${config.binaryName}_${installNonce}`);
+  const archivePath = join(toolsDir, `download_tmp_${config.binaryName}_${installNonce}_${assetName}`);
+  const extractDir = join(toolsDir, `extract_tmp_${config.binaryName}_${installNonce}`);
   const binaryExt = plat === "win32" ? ".exe" : "";
-  const binaryPath = destination ?? join(TOOLS_DIR, config.binaryName + binaryExt);
+  const binaryPath = destination ?? join(toolsDir, config.binaryName + binaryExt);
 
   try {
     await downloadFile(downloadUrl, archivePath);
@@ -493,7 +491,7 @@ async function downloadTool(tool: SupportedTool, destination?: string): Promise<
 
 // A legacy fd cannot honor .gitignore outside repositories. Keep a separate
 // managed binary for that case rather than replacing the user's existing fd.
-let compatibleFdInstall: Promise<string | undefined> | undefined;
+const compatibleFdInstalls = new Map<string, Promise<string | undefined>>();
 
 async function supportsNoRequireGit(fdPath: string, signal?: AbortSignal): Promise<boolean> {
   if (signal?.aborted) throw new Error("Operation aborted");
@@ -506,26 +504,27 @@ async function supportsNoRequireGit(fdPath: string, signal?: AbortSignal): Promi
 
 /** Find or install an fd able to respect .gitignore outside Git repositories. */
 export async function ensureFdNoRequireGit(fdPath: string, signal?: AbortSignal): Promise<string | undefined> {
-  const compatiblePath = join(TOOLS_DIR, `fd-pi-base-compat${process.platform === "win32" ? ".exe" : ""}`);
+  const toolsDir = getBinDir();
+  const compatiblePath = join(toolsDir, `fd-pi-base-compat${process.platform === "win32" ? ".exe" : ""}`);
   const candidates = [fdPath, ...(isUsableManagedBinary(compatiblePath) ? [compatiblePath] : []), "fd", "fdfind"];
   for (const candidate of new Set(candidates)) {
     if (await supportsNoRequireGit(candidate, signal)) return candidate;
   }
   if (isOfflineModeEnabled() || process.platform === "android") return undefined;
 
-  let install = compatibleFdInstall;
+  let install = compatibleFdInstalls.get(compatiblePath);
   if (!install) {
     install = (async () => {
       try {
-        const installed = await downloadTool("fd", compatiblePath);
+        const installed = await downloadTool("fd", compatiblePath, toolsDir);
         return await supportsNoRequireGit(installed) ? installed : undefined;
       } catch {
         return undefined;
       }
     })();
-    compatibleFdInstall = install;
+    compatibleFdInstalls.set(compatiblePath, install);
     void install.finally(() => {
-      if (compatibleFdInstall === install) compatibleFdInstall = undefined;
+      if (compatibleFdInstalls.get(compatiblePath) === install) compatibleFdInstalls.delete(compatiblePath);
     });
   }
   return waitForInstall(install, signal);
@@ -562,12 +561,14 @@ export async function ensureTool(tool: SupportedTool, silent = false, signal?: A
     return undefined;
   }
 
-  let installPromise = toolInstallPromises.get(tool);
+  const toolsDir = getBinDir();
+  const installKey = `${toolsDir}::${tool}`;
+  let installPromise = toolInstallPromises.get(installKey);
   if (!installPromise) {
     installPromise = (async () => {
       logInfo(silent, `${config.name} not found. Downloading...`);
       try {
-        const path = await downloadTool(tool);
+        const path = await downloadTool(tool, undefined, toolsDir);
         logInfo(silent, `${config.name} installed to ${path}`);
         return path;
       } catch (e) {
@@ -575,13 +576,13 @@ export async function ensureTool(tool: SupportedTool, silent = false, signal?: A
         return undefined;
       }
     })();
-    toolInstallPromises.set(tool, installPromise);
+    toolInstallPromises.set(installKey, installPromise);
     void installPromise.then(
       () => {
-        if (toolInstallPromises.get(tool) === installPromise) toolInstallPromises.delete(tool);
+        if (toolInstallPromises.get(installKey) === installPromise) toolInstallPromises.delete(installKey);
       },
       () => {
-        if (toolInstallPromises.get(tool) === installPromise) toolInstallPromises.delete(tool);
+        if (toolInstallPromises.get(installKey) === installPromise) toolInstallPromises.delete(installKey);
       },
     );
   }

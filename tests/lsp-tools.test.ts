@@ -363,4 +363,59 @@ describe("lsp tools", () => {
       lspManager.getClient = original;
     }
   });
+
+  it("returns accurate validation diagnostics on direct calls missing path, query, or target", async () => {
+    // Intent: direct programmatic calls can bypass TypeBox schema checks; missing or invalid
+    // required arguments must fail fast with actionable diagnostics before touching LspManager.
+    const registry = createToolRegistry();
+    registerLspTools(registry.pi as any);
+    const original = lspManager.getClient.bind(lspManager);
+    let getClientCalls = 0;
+    lspManager.getClient = async () => {
+      getClientCalls += 1;
+      return mockLspClient({ workspaceSymbols: async () => [] });
+    };
+    try {
+      const gotoNoPath = await registry.getTool("lsp_goto_definition").execute("1", { line: 1 }, undefined, undefined, { cwd: process.cwd() });
+      expect(gotoNoPath.isError).toBe(true);
+      expect(getText(gotoNoPath)).toBe("Error: path is required.");
+
+      const gotoBlankPath = await registry.getTool("lsp_goto_definition").execute("1", { path: "   ", line: 1 }, undefined, undefined, { cwd: process.cwd() });
+      expect(gotoBlankPath.isError).toBe(true);
+      expect(getText(gotoBlankPath)).toBe("Error: path must be a non-empty string.");
+
+      const symNoPath = await registry.getTool("lsp_workspace_symbols").execute("1", { query: "Foo" }, undefined, undefined, { cwd: process.cwd() });
+      expect(symNoPath.isError).toBe(true);
+      expect(getText(symNoPath)).toBe("Error: path is required.");
+
+      const symNoQuery = await registry.getTool("lsp_workspace_symbols").execute("1", { path: "src/App.java" }, undefined, undefined, { cwd: process.cwd() });
+      expect(symNoQuery.isError).toBe(true);
+      expect(getText(symNoQuery)).toBe("Error: query is required.");
+
+      const symBadQuery = await registry.getTool("lsp_workspace_symbols").execute("1", { path: "src/App.java", query: 123 }, undefined, undefined, { cwd: process.cwd() });
+      expect(symBadQuery.isError).toBe(true);
+      expect(getText(symBadQuery)).toBe("Error: query must be a string.");
+
+      const decompileNoPath = await registry.getTool("lsp_java_decompile").execute("1", { target: "jdt://x" }, undefined, undefined, { cwd: process.cwd() });
+      expect(decompileNoPath.isError).toBe(true);
+      expect(getText(decompileNoPath)).toBe("Error: path is required.");
+
+      const decompileNoTarget = await registry.getTool("lsp_java_decompile").execute("1", { path: "src/App.java" }, undefined, undefined, { cwd: process.cwd() });
+      expect(decompileNoTarget.isError).toBe(true);
+      expect(getText(decompileNoTarget)).toBe("Error: target is required.");
+
+      const decompileBlankTarget = await registry.getTool("lsp_java_decompile").execute("1", { path: "src/App.java", target: "  " }, undefined, undefined, { cwd: process.cwd() });
+      expect(decompileBlankTarget.isError).toBe(true);
+      expect(getText(decompileBlankTarget)).toBe("Error: target must be a non-empty string.");
+
+      expect(getClientCalls).toBe(0);
+
+      // Empty string query remains valid per LSP workspace/symbol specification.
+      const emptyQuery = await registry.getTool("lsp_workspace_symbols").execute("1", { path: "src/App.java", query: "" }, undefined, undefined, { cwd: process.cwd() });
+      expect(emptyQuery.isError).not.toBe(true);
+      expect(getClientCalls).toBe(1);
+    } finally {
+      lspManager.getClient = original;
+    }
+  });
 });

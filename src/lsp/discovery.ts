@@ -86,6 +86,12 @@ function isPathLikeCommand(value: string): boolean {
   return isHomeShortcutPath(value) || value.includes("/") || value.includes("\\");
 }
 
+function matchesExtension(extensions: readonly string[], filePath: string): boolean {
+  const ext = extname(filePath).toLowerCase();
+  if (!ext) return false;
+  return extensions.some((candidate) => candidate.trim().toLowerCase() === ext);
+}
+
 /**
  * Resolves LSP server configuration and command paths for a specific
  * `LspDiscoveryConfig` snapshot. Each instance owns its own caches, so two
@@ -177,7 +183,7 @@ export class LspDiscoveryResolver {
 
   /** Check if an LSP server command is reachable. Honors explicit overrides. */
   isServerInstalled(command: string[]): boolean {
-    if (command.length === 0) return false;
+    if (command.length === 0 || command[0]!.trim().length === 0) return false;
     const cacheKey = this.serverInstallCacheKey(command);
     if (this.serverInstalledCache.has(cacheKey)) return this.serverInstalledCache.get(cacheKey) ?? false;
     const command0 = command[0];
@@ -200,9 +206,8 @@ export class LspDiscoveryResolver {
   }
 
   supportsLsp(filePath: string): LspSupportInfo {
-    const ext = extname(filePath);
     for (const [id, config] of Object.entries(this.config.servers ?? {})) {
-      if (!config.extensions.includes(ext)) continue;
+      if (!matchesExtension(config.extensions, filePath)) continue;
       const command = this.resolveCommand(config.command);
       if (!this.isServerInstalled(command)) {
         return { supported: true, language: id, available: false, reason: "not-installed" };
@@ -281,9 +286,8 @@ export class LspDiscoveryResolver {
   }
 
   findServerForFile(filePath: string): LspServerConfig {
-    const ext = extname(filePath);
     for (const [id, config] of Object.entries(this.config.servers ?? {})) {
-      if (config.extensions.includes(ext)) {
+      if (matchesExtension(config.extensions, filePath)) {
         const command = this.resolveCommand(config.command);
         if (!this.isServerInstalled(command)) {
           throw new Error(
