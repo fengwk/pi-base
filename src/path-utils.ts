@@ -1,8 +1,9 @@
 import { homedir } from "node:os";
-import { join, posix, win32 } from "node:path";
+import path, { join, posix, win32 } from "node:path";
 import { fileURLToPath } from "node:url";
 
-export function pathApiForPlatform(platform: NodeJS.Platform = process.platform): typeof posix | typeof win32 {
+export function pathApiForPlatform(platform?: NodeJS.Platform): typeof posix | typeof win32 {
+  if (platform === undefined) return path;
   return platform === "win32" ? win32 : posix;
 }
 
@@ -40,7 +41,7 @@ export function isHomeShortcutPath(value: string): boolean {
 export function resolveToolPath(
   input: string,
   cwd: string,
-  platform: NodeJS.Platform = process.platform,
+  platform?: NodeJS.Platform,
 ): { rawPath: string; absolutePath: string } {
   const rawPath = stripAtPrefix(input);
   const expanded = expandHomePath(normalizeSlashes(rawPath));
@@ -51,16 +52,16 @@ export function resolveToolPath(
 export function resolveLspToolPath(
   input: string,
   cwd: string,
-  platform: NodeJS.Platform = process.platform,
+  platform?: NodeJS.Platform,
 ): { rawPath: string; absolutePath: string } {
   if (input.startsWith("file://")) {
-    const localPath = fileURLToPath(input, { windows: platform === "win32" });
+    const localPath = fileURLToPath(input, { windows: (platform ?? (path.sep === "\\" ? "win32" : "posix")) === "win32" });
     return { rawPath: input, absolutePath: pathApiForPlatform(platform).resolve(localPath) };
   }
   return resolveToolPath(input, cwd, platform);
 }
 
-export function resolveToCwd(filePath: string, cwd: string, platform: NodeJS.Platform = process.platform): string {
+export function resolveToCwd(filePath: string, cwd: string, platform?: NodeJS.Platform): string {
   return resolveToolPath(filePath, cwd, platform).absolutePath;
 }
 
@@ -72,7 +73,7 @@ export function resolveToCwd(filePath: string, cwd: string, platform: NodeJS.Pla
 export function relativePathWithinRoot(
   root: string,
   target: string,
-  platform: NodeJS.Platform = process.platform,
+  platform?: NodeJS.Platform,
 ): string | undefined {
   const pathApi = pathApiForPlatform(platform);
   const rel = pathApi.relative(pathApi.resolve(root), pathApi.resolve(target));
@@ -99,7 +100,7 @@ export function describeToolWorkdirForDisplay(workdir: unknown, cwd?: string): {
 export function resolveToolWorkdir(
   workdir: unknown,
   cwd: string,
-  platform: NodeJS.Platform = process.platform,
+  platform?: NodeJS.Platform,
 ): ResolvedToolWorkdir {
   if (workdir === undefined || workdir === null) return { rawWorkdir: ".", cwd, usedDefault: true };
   const { rawPath: rawWorkdir, absolutePath } = resolveToolPath(String(workdir), cwd, platform);

@@ -1,5 +1,6 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { lstat, realpath } from "node:fs/promises";
+import { sep as nativePathSep } from "node:path";
 import { analyzeBashSurfaceCommand, buildBashSurfaceCandidates } from "./bash-command-analyzer.js";
 import { type LoadedPiBaseSettings, type PermissionAction, type PermissionConfig, type PermissionRuleEntry } from "./config.js";
 import {
@@ -95,8 +96,8 @@ function isWindowsDriveOrUncPath(value: string): boolean {
 
 function resolvePathSyntaxPlatform(platform: NodeJS.Platform, cwd: string, hasCustomFs: boolean): NodeJS.Platform {
   if (platform !== "win32") return platform;
-  if (process.platform === "win32" || hasCustomFs || isWindowsDriveOrUncPath(cwd)) return "win32";
-  return process.platform;
+  if (nativePathSep === "\\" || hasCustomFs || isWindowsDriveOrUncPath(cwd)) return "win32";
+  return "linux";
 }
 
 function resolveTrustedRoot(cwd: string, loaded: LoadedPiBaseSettings, syntaxPlatform: NodeJS.Platform): string {
