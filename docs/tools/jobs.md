@@ -17,17 +17,19 @@
 
 Read each outcome in request order, even if the tool reports an error. A stop initiated by this call sends **no separate receipt**. If completion, failure or timeout won first, its own result still arrives. Repeating a cancellation does not send another result. A lost or unknown ID is not proof that a process exited.
 
-If cleanup is **unconfirmed**, the process may still be running. Check the PID, command and log before restarting; never stop a process based only on a historical PID. A detached process with unconfirmed cleanup remains listed.
+If cleanup is **unconfirmed**, the process may still be running. A historical PID alone cannot establish process identity or status. A detached process with unconfirmed cleanup remains listed.
 
 ## User controls
 
-**Inspect results.** `/jobs` lists active work and services. After a job ends, look in the transcript of the session that started it. The receipt previews the end of shell output or the beginning of a subagent report. Press `Ctrl+O` (the default expand key) to see the full receipt delivered to the Agent, without rereading a log or rerunning the job.
+**Inspect results.** `/jobs` lists active work and services. After a job ends, look in the transcript of the session that started it. Each receipt defaults to a single title line, even for failures and timeouts. A batch stop stays together, with unconfirmed stops counted separately. Expand for the saved details, including the source and individual outcomes. This does not read logs, change history or wake the model.
+
+In full-screen mode, click a title to toggle just that item. Pi's `app.tools.expand` (default `Ctrl+O`) toggles the entire view, overriding individual choices. New items follow the view setting. The `/subagent` panel has its own setting. The keyboard works without a mouse.
 
 **Compaction and recovery.** The TUI shows relevant jobs for each event:
 
-- **Jobs at compaction** lists direct jobs and visible detached services at that moment. Press `Ctrl+O` for the full snapshot; scroll up past a long summary if needed. Use `/jobs` for live status.
+- **Jobs at compaction** counts direct jobs and visible detached services separately at that moment. Expand for the full snapshot; scroll up past a long summary if needed. Use `/jobs` for live status.
 - After a fork, **not inherited** means the new session will not receive a result for that start record. On reopen, resume, reload, or `/tree`, **untracked** means no result is expected on this branch, not that a process has exited. A notice appears above the editor until the reminder is recorded in the transcript. Expand it for log paths or subagent session IDs.
-- When you reopen a session after a normal quit, **stop requested on exit** identifies a shutdown request rather than a missing result. If you see **stop unconfirmed**, verify process state before restarting.
+- When you reopen a session after a normal quit, **stop requested on exit** identifies a shutdown request rather than a missing result. **Stop unconfirmed** means cleanup could not be verified.
 
 **Interrupt a run.** Esc in the root TUI or RPC `abort` interrupts the active root run, including foreground commands and unfinished launches. It withdraws queued subagent steers not yet written to the child session. Already dispatched shell and subagent jobs keep running under their original owners and timeout rules. Established detached processes also continue, with no timeout or receipt.
 
@@ -36,5 +38,6 @@ If cleanup is **unconfirmed**, the process may still be running. Check the PID, 
 **Stop work explicitly.**
 
 - Open `/jobs` or `/subagent` in the root TUI. Press `x` to stop the selected job and its managed descendants, or the selected detached process. `X` stops all managed jobs in the root tree, never detached processes. The model can request stops with `jobs({ action: "cancel", ids: ["jb_…"] })`.
+- User stops go to the direct owner. Stopping only a descendant can wake its active subagent owner, not the root. Stopping the owner instead leaves a record in its session for each managed child stopped as a consequence, including the original trigger when known. These records do not wake the stopped owner.
 - `/subagent <id-or-prefix>` opens a session by full ID or unique prefix, with or without `se_`.
 - `/new`, `/resume`, `/fork` and `/reload` wait for managed cleanup or report failure in the old session. Quitting Pi may hand off termination without confirming exit. `/tree` stops only jobs whose start records are absent from the destination path. None of these actions stops detached processes.

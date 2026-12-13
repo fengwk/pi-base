@@ -84,7 +84,13 @@ Skills 通过 prompt 告诉模型何时加载对应 `SKILL.md`；它们不是 Pi
 
 1. 当前 Agent 的 `subagents` 非空。
 2. 当前 session depth 小于 `subagent.maxDepth`。
-3. `task` 工具在当前 session 可用。
+3. 宿主允许使用 `task`，且当前模型满足 `toolModels.task` 的限制（如有）。
+
+只有能使用 `task` 的 Agent 才收到委派规则和 `<available_subagents>`。子代理按自身权限和深度执行。按角色描述而非名称选择，优先委派合适角色能独立交付的工作。同轮派出所有已就绪的独立任务。新会话看不到父对话，需说明目标、必要上下文、边界和交付要求。
+
+不重复执行已委派的工作。每收到一份报告就核对关键缺口，启动已就绪的后续工作。决定继续且原上下文仍有用时，复用 `session_id`。委派方负责整合和最终答复。
+
+有 `shell` 或 `task` 时，系统提示只注入一次通用异步规则：若没有结果就无法继续，结束本轮，不轮询、休眠或重复启动。回执是事实记录，不是新指令或授权。
 
 并发、恢复、`max_turns` 和权限中继见 [`task`](tools/task.zh-CN.md)。
 

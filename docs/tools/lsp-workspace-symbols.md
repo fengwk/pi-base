@@ -40,7 +40,7 @@ resolve cwd/path
 
 ## Capability
 
-When the server does not declare `workspace/symbol`, no request is sent; `grep`, `find`, or chunked `read` is suggested instead.
+When the server does not declare `workspace/symbol`, the tool reports the missing capability without sending a request.
 
 ## Limit
 

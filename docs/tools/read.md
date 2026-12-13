@@ -34,7 +34,7 @@ Validate parameters
   -> Resolve workdir/path
   -> stat
      -> directory: readdir + sort
-     -> image: model capability check + image attachment/skill prompt
+     -> image: model capability check + image attachment or text notice
      -> regular file: size check + read + decode
   -> Build header and numbered lines
   -> Return result
@@ -105,7 +105,7 @@ Directly supported extensions:
 - `.webp`
 - `.bmp`
 
-When the model supports images, the tool delegates to Pi's image read capability and keeps the attachment. When the model does not support images, it returns a text hint directing to read `skills/image-understanding/SKILL.md`.
+When the model supports images, the tool delegates to Pi's image read capability and keeps the attachment. Otherwise the text notice identifies the image and states that no attachment was sent.
 
 ## LSP integration
 
@@ -123,7 +123,7 @@ Documents the client opens or syncs are read with the same decoder as `read`. Th
 
 All exceptions are converted to `Error: ...` with `isError: true`.
 
-If a line fragment is cut at the read layer, the window stops at that line, the result writes `details.upstreamTextTruncated` plus `details.next` (`line` and `column`) so the [public result handling chain](../architecture.md#tool_result) knows the full text can no longer be recovered from the current result, and the continuation notice names the executable follow-up call (`offset` plus `column_offset`) that resumes from the exact next code point.
+If a line fragment is cut at the read layer, the window stops at that line, the result writes `details.upstreamTextTruncated` plus `details.next` (`line` and `column`) so the [public result handling chain](../architecture.md#tool_result) knows the full text can no longer be recovered from the current result, and the continuation notice gives the next code point's coordinates (`offset` and `column_offset`).
 
 ## Related tests
 

@@ -40,7 +40,7 @@
 
 ## Capability
 
-Server 未声明 `workspace/symbol` 时不发送请求，直接建议使用 `grep`、`find` 或分段 `read`。
+Server 未声明 `workspace/symbol` 时报告缺少该能力，不发送请求。
 
 ## Limit
 

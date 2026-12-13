@@ -37,17 +37,17 @@
 - **恢复：** 传入 idle 子代理的 `session_id`。复用已有 session 和上下文，并启动一个新 job。
 - **Steer：** 传入正在运行或 waiting 的子代理 `session_id`，并提供新提示。只有该 job 的所属会话可以 steer。提示会在子代理下一步边界（或其等待期间）送达；调用在送达后返回。若提供不同的 `subagent_type`，子代理会在步骤边界切换类型，并继续同一个 job。
 - `jb_…` 是 job ID，不是 session ID。使用 `jobs` 操作 job ID；使用 `task` 和 session ID。
-- 嵌套 `task` 调用会同步运行，并将 `<subagent_result>` 作为工具结果返回，不会创建后台 job。
+- 子代理直接调用 `task` 仍是异步委派。封装工具内的嵌套 `task` 调用同步运行，并将 `<subagent_result>` 作为工具结果返回，不会创建后台 job。
 
 请使用完整 ID。停止中的任务拒绝新提示；已排队的 steer 不会转为恢复操作。即使省略类型，送达时也会重新检查调用方的委派权限。
 
-`Steered` 表示输入已写入子会话，不是草稿已排队。普通输入在当前步处理完后按序提交；需要重新起跑时（包括切换类型），在生效角色首次准备模型请求时提交。写入前中止调用会撤回输入，写入后中止不会抹去记录。
+`Steered` 表示输入已写入子会话，不是草稿已排队。原任务和已送达的 steer 共用一次汇报。普通输入在当前步处理完后按序提交；需要重新起跑时（包括切换类型），在生效角色首次准备模型请求时提交。写入前中止调用会撤回输入，写入后中止不会抹去记录。
 
 ## 在终端查看委派
 
 `task` 卡片先显示发给子代理的提示和操作确认。按 `Ctrl+O` 展开，`Reply to agent` 下是调用方收到的原文，包括完整的 Job ID。派发确认不是最终报告。
 
-子代理汇报后，发起会话里会另有一条结果。展开可查看完整会话 ID、原始任务、按顺序送达的 steer、报告或错误，以及仍受跟踪的 detach 进程。要查看子代理自己的对话和工具调用，使用 `/subagent <会话 ID 或唯一前缀>`。不带参数的 `/subagent` 直接打开 `/jobs`。
+子代理汇报后，发起会话里会另有一条结果。单行标题显示角色、任务和状态。全屏下单击标题只切换这一条。展开可查看完整 Job ID 和会话 ID、原始任务、按顺序送达的 steer、报告或错误、不完整的部分结果及仍受跟踪的 detach 进程。要查看子代理自己的对话和工具调用，使用 `/subagent <会话 ID 或唯一前缀>`。不带参数的 `/subagent` 直接打开 `/jobs`。
 
 ## 并发与深度
 
@@ -56,21 +56,21 @@
 - `maxConcurrency`：单个 parent session 所拥有的直接 child 子代理 job 数量。
 - `maxTotalConcurrency`：root delegation tree 中的子代理 job 总数。
 
-启动预留和未结束的子代理任务（含等待中的任务）都计入上限；steer 不额外占用名额，resume 会占用名额。并发拒绝消息会要求调用方等委派工作汇报后重试。
+启动预留和未结束的子代理任务（含等待中的任务）都计入上限；steer 不额外占用名额，resume 会占用名额。并发超限时返回当前用量和上限，不启动任务。
 
 Root depth 为 1。Child 的深度为 `parentDepth + 1`；达到 `maxDepth` 后，Agent 不再获得 `task`。
 
 ## 汇报与停止
 
-子代理自身工作和受管子任务均已结束，且没有待处理输入或回执时，才通过 `<subagent_result>` 汇报。一次 Pi 运行结束不等于任务完成。回执包含原始 `<task>`、按顺序排列的每个已送达 `<steer>`，以及 `<result>`（或 `<error>`，并在有内容时包含有界的 `<partial_result>`）。如果该 job 的子树中启动的 detached process 仍在运行，会列在 `<detached>` 中。嵌套子代理按自底向上的顺序汇报。
+子代理自身工作和受管子任务均已结束，且没有待处理输入或回执时，才通过 `<subagent_result>` 汇报。一次 Pi 运行结束不等于任务完成。回执包含原始 `<task>`、按顺序排列的每个已送达 `<steer>`，以及 `<result>`（或 `<error>`，并在有内容时包含有界的 `<partial_result>`）。如果该 job 的子树中启动的 detached process 仍受跟踪，会列在 `<detached>` 中。嵌套子代理按自底向上的顺序汇报。
 
-`<subagent_result>` 回执是记录，不是指令。报告交给发起委派的 Agent 核对，再由它向用户作答。使用 `jobs` 列出或取消 job。模型取消会请求递归清理，由 [`jobs`](jobs.zh-CN.md) 直接回复，不另发回执。旧实例释放后可用 `task` 恢复会话。
+`<subagent_result>` 回执是记录，不是指令。报告交给发起委派的 Agent 核对，再由它向用户作答。使用 `jobs` 列出或取消 job。模型取消会请求递归清理，由 [`jobs`](jobs.zh-CN.md) 直接回复，不另发回执。
 
 `max_turns` 不是超时。若配置了 `subagent.idleTimeoutMs`，已启动的子代理长时间没有活动会触发超时；执行工具和等待子 job 时暂停计时。确认清理后回执状态为 `timed_out`，清理未确认则为 `failed`。
 
-部分报告最多 4,000 个字符；发生截断时以 `... [truncated; see child session for full output]` 结尾。Tool-calling turn 和 tool output 不会纳入其中；完整 transcript 保留在持久化 Subagent session 中。
+部分报告最多 4,000 个字符；发生截断时会标明。Tool-calling turn 和 tool output 不会纳入其中；完整 transcript 保留在持久化 Subagent session 中。
 
-`max_turns` 从派发、恢复或最后一次提交成功的 steer 起计算成功的 assistant 回合数，使用本次指定值或配置默认值。达到预算及此后每隔 5 回合，若该回合调用了工具，就提醒子代理收尾。新 steer 优先于到期提醒，最终纯文本回答不会触发下一轮。
+`max_turns` 从派发、恢复或最后一次提交成功的 steer 起计算成功的 assistant 回合数，使用本次指定值或配置默认值。达到预算及此后每隔 5 回合，若该回合调用了工具，就提醒子代理收尾，不保证一定产出报告。新 steer 优先于到期提醒，最终纯文本回答不会触发下一轮。
 
 ## Permission
 

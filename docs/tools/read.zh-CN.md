@@ -34,7 +34,7 @@
   -> 解析 workdir/path
   -> stat
      -> directory: readdir + 排序
-     -> image: 模型能力判断 + 图片附件/skill 提示
+     -> image: 模型能力判断 + 图片附件或文本说明
      -> regular file: 大小检查 + 读取 + 解码
   -> 构造 header 和 numbered lines
   -> 返回结果
@@ -105,7 +105,7 @@ lsp: supported|unsupported
 - `.webp`
 - `.bmp`
 
-模型支持图片时委托 Pi 的图片 read 能力并保留附件。模型不支持时返回文本提示，引导读取 `skills/image-understanding/SKILL.md`。
+模型支持图片时委托 Pi 的图片 read 能力并保留附件。模型不支持时用文本标明图片位置和附件未发送的事实。
 
 ## LSP 集成
 
@@ -123,7 +123,7 @@ lsp: supported|unsupported
 
 所有异常转换为 `Error: ...` 和 `isError: true`。
 
-如果某行的片段在 read 层被截断，窗口在该行停止，结果写入 `details.upstreamTextTruncated` 和 `details.next`（`line` 与 `column`），使[公共结果处理链](../architecture.zh-CN.md#tool_result)知道完整文本已经无法从当前结果恢复；续读提示给出可执行的后续调用（`offset` 加 `column_offset`），从精确的下一个码点继续。
+如果某行的片段在 read 层被截断，窗口在该行停止，结果写入 `details.upstreamTextTruncated` 和 `details.next`（`line` 与 `column`），使[公共结果处理链](../architecture.zh-CN.md#tool_result)知道完整文本已经无法从当前结果恢复；续读提示给出下一个码点的精确坐标（`offset` 和 `column_offset`）。
 
 ## 相关测试
 
