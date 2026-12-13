@@ -10,11 +10,14 @@ import { describeToolWorkdirForDisplay, resolveToolPath, resolveToolWorkdir } fr
 import { createGracefulTerminator } from "./process-termination.js";
 import { formatOptionalArgs, shortenHomePath, styleAccent, styleMuted, styleOutput, styleToolTitle } from "./render.js";
 import {
-  BINARY_PROBE_BYTES,
   BinaryFileError,
   type DecodedTextFile,
+  MAX_TEXT_FILE_BYTES,
+  TEXT_FILE_PROBE_BYTES,
+  type TextFileMetadata,
   decodeTextFile,
   formatTextFileError,
+  inspectTextFilePrefix,
   looksLikeBinary,
 } from "./text-codec.js";
 import { createTimeoutSignal, parsePositiveNumber, parseTimeoutSeconds } from "./timeout.js";
@@ -23,13 +26,24 @@ const DEFAULT_LIMIT = 100;
 const DEFAULT_TIMEOUT_SECONDS = 15;
 /** Declarations and invalid UTF-8 (decoded as U+FFFD by the pre-pass). */
 const DECODE_CANDIDATE_PATTERN = "coding[:=]|charset|<\\?xml|pageEncoding|\\x{FFFD}";
+/** Leading NUL catches UTF-32LE (sniffed as UTF-16LE + NUL) and UTF-32BE BOMs in PCRE2 --text mode. */
+const PCRE2_DECODE_CANDIDATE_PATTERN = `^\\x00|${DECODE_CANDIDATE_PATTERN}|\\r`;
+const FALLBACK_TEXT_CANDIDATE_PATTERN = `${DECODE_CANDIDATE_PATTERN}|\\r(?:[^\\n]|\\z)`;
+const FALLBACK_UTF32_CANDIDATE_PATTERN = "^\\x00";
 const NOT_SEARCHED_NOTICE_LIMIT = 10;
 /** Decoded-text searches run as separate ripgrep processes, so keep the fan-out bounded. */
 const DECODED_SEARCH_CONCURRENCY = 8;
+/** Total raw bytes allowed in flight across concurrent full-file decodes. */
+const MAX_CONCURRENT_DECODE_BYTES = MAX_TEXT_FILE_BYTES;
 // Displayed budget per line, counted in Unicode code points so surrogate
 // pairs are never split when excerpts are cut.
 const GREP_MAX_LINE_LENGTH = 500;
 export type GrepFactory = (cwd: string) => { execute: (toolCallId: string, params: any, signal?: AbortSignal, onUpdate?: any, ctx?: any) => Promise<any> };
+
+function parseGrepLimit(value: unknown, defaultValue: number): number {
+  const parsed = parsePositiveNumber(value, "limit", defaultValue);
+  return Math.max(1, Math.floor(parsed));
+}
 
 function explainRegexParseError(message: string, literal: boolean): string {
   if (literal || !/\bregex parse error\b/i.test(message)) return message;
@@ -57,15 +71,105 @@ export function formatGrepCall(args: any, theme: any, cwd?: string): string {
   return `${styleToolTitle(theme, "grep")} ${styleOutput(theme, pattern)} ${styleMuted(theme, "in")} ${styleAccent(theme, searchPath)}${workdir}${styleOutput(theme, suffix)}`;
 }
 
-/** The built-in grep implementation reads files itself, so only its binary verdict comes from the codec. */
-async function hasBinaryPrefix(filePath: string): Promise<boolean> {
+interface FilePrefixProbe {
+  size: number;
+  prefix: Buffer;
+  /** True when EOF was reached during the bounded read, so `prefix` holds the full file. */
+  eof: boolean;
+}
+
+/** Reads at most `TEXT_FILE_PROBE_BYTES` from a file along with its size in one open handle. */
+async function probeFilePrefix(filePath: string | Buffer): Promise<FilePrefixProbe> {
   const handle = await open(filePath, "r");
   try {
-    const prefix = Buffer.allocUnsafe(BINARY_PROBE_BYTES);
-    const { bytesRead } = await handle.read(prefix, 0, prefix.length, 0);
-    return looksLikeBinary(prefix.subarray(0, bytesRead));
+    const fileStat = await handle.stat();
+    const prefix = Buffer.allocUnsafe(TEXT_FILE_PROBE_BYTES);
+    let offset = 0;
+    let eof = false;
+    while (offset < prefix.length) {
+      const { bytesRead } = await handle.read(prefix, offset, prefix.length - offset, offset);
+      if (bytesRead === 0) {
+        eof = true;
+        break;
+      }
+      offset += bytesRead;
+    }
+    return { size: fileStat.size, prefix: prefix.subarray(0, offset), eof };
   } finally {
     await handle.close().catch(() => undefined);
+  }
+}
+
+/** The built-in grep implementation reads files itself, so only its binary verdict comes from the codec. */
+async function hasBinaryPrefix(filePath: string): Promise<boolean> {
+  const { prefix } = await probeFilePrefix(filePath);
+  return looksLikeBinary(prefix);
+}
+
+/** Caps both worker fan-out and total in-flight raw bytes across concurrent decoded-file reads. */
+export class DecodeMemoryBudget {
+  private activeTasks = 0;
+  private activeBytes = 0;
+  private waiters: Array<{
+    cost: number;
+    resolve: () => void;
+    cleanup: () => void;
+  }> = [];
+
+  constructor(
+    private readonly maxConcurrency: number,
+    private readonly maxBytes: number,
+  ) {}
+
+  private canStart(cost: number): boolean {
+    return this.activeTasks < this.maxConcurrency
+      && (this.activeTasks === 0 || this.activeBytes + cost <= this.maxBytes);
+  }
+
+  private drain(): void {
+    for (let index = 0; index < this.waiters.length; ) {
+      const waiter = this.waiters[index]!;
+      if (!this.canStart(waiter.cost)) {
+        index++;
+        continue;
+      }
+      this.waiters.splice(index, 1);
+      waiter.cleanup();
+      this.activeTasks++;
+      this.activeBytes += waiter.cost;
+      waiter.resolve();
+    }
+  }
+
+  async run<T>(rawCost: number, signal: AbortSignal | undefined, fn: () => Promise<T>): Promise<T> {
+    if (signal?.aborted) throw new Error("Operation aborted");
+    const cost = Math.min(Math.max(1, rawCost), this.maxBytes);
+    if (this.canStart(cost)) {
+      this.activeTasks++;
+      this.activeBytes += cost;
+    } else {
+      await new Promise<void>((resolve, reject) => {
+        const onAbort = () => {
+          const idx = this.waiters.indexOf(entry);
+          if (idx >= 0) this.waiters.splice(idx, 1);
+          reject(new Error("Operation aborted"));
+        };
+        const entry = {
+          cost,
+          resolve,
+          cleanup: () => signal?.removeEventListener("abort", onAbort),
+        };
+        signal?.addEventListener("abort", onAbort, { once: true });
+        this.waiters.push(entry);
+      });
+    }
+    try {
+      return await fn();
+    } finally {
+      this.activeTasks--;
+      this.activeBytes -= cost;
+      this.drain();
+    }
   }
 }
 
@@ -183,40 +287,95 @@ function parseRipgrepMatchEvent(line: string, options: GrepSearchOptions): Ripgr
   };
 }
 
+interface RipgrepPathListResult {
+  paths: Map<string, Buffer>;
+  code: number | null;
+  stderr: string;
+  error?: Error;
+  stoppedByCaller: boolean;
+}
+
 /** Collect NUL-delimited paths without losing non-UTF-8 filename bytes. */
 function listRipgrepPaths(
   rgPath: string, args: string[], options: GrepSearchOptions, signal?: AbortSignal, required = false,
-): { result: Promise<{ paths: Map<string, Buffer>; code: number | null; stderr: string }>; stop: () => void } {
-  if (signal?.aborted) throw new Error("Operation aborted");
+): { result: Promise<RipgrepPathListResult>; stop: () => void } {
+  if (signal?.aborted) {
+    return {
+      result: required
+        ? Promise.reject(new Error("Operation aborted"))
+        : Promise.resolve({ paths: new Map(), code: null, stderr: "", error: new Error("Operation aborted"), stoppedByCaller: false }),
+      stop: () => undefined,
+    };
+  }
   const child = spawn(rgPath, args, {
-    cwd: options.absolutePath,
+    cwd: options.searchPathIsDirectory ? options.absolutePath : undefined,
     stdio: ["ignore", "pipe", "pipe"],
   });
   const terminator = createGracefulTerminator(child);
   const chunks: Buffer[] = [];
   let stderr = "";
+  let settled = false;
+  let stoppedByCaller = false;
   child.stdout.on("data", (chunk: Buffer) => chunks.push(chunk));
   child.stderr?.on("data", (chunk) => { stderr += chunk.toString(); });
-  const stop = () => terminator.terminate();
-  signal?.addEventListener("abort", stop, { once: true });
-  const result = new Promise<{ paths: Map<string, Buffer>; code: number | null; stderr: string }>((resolve, reject) => {
+  const onAbort = () => terminator.terminate();
+  const stop = () => {
+    stoppedByCaller = true;
+    terminator.terminate();
+  };
+  const cleanup = () => {
+    signal?.removeEventListener("abort", onAbort);
+    terminator.cleanup();
+  };
+  if (signal?.aborted) onAbort();
+  else signal?.addEventListener("abort", onAbort, { once: true });
+
+  const parsePaths = (): Map<string, Buffer> => {
+    const paths = new Map<string, Buffer>();
+    for (const entry of Buffer.concat(chunks).toString("latin1").split("\0")) {
+      if (!entry) continue;
+      const filePathBytes = absolutePathBytes(Buffer.from(entry, "latin1"), options);
+      paths.set(filePathBytes.toString("latin1"), filePathBytes);
+    }
+    return paths;
+  };
+
+  const result = new Promise<RipgrepPathListResult>((resolve, reject) => {
+    const settle = (fn: () => void) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      fn();
+    };
     child.on("error", (error) => {
-      if (required) reject(new Error(`Failed to run ripgrep: ${error.message}`));
+      const wrapped = new Error(`Failed to run ripgrep: ${error.message}`);
+      settle(() => {
+        if (required) reject(wrapped);
+        else resolve({ paths: new Map(), code: null, stderr, error: wrapped, stoppedByCaller });
+      });
     });
-    child.on("close", (code) => {
-      signal?.removeEventListener("abort", stop);
-      terminator.cleanup();
-      if (required && (signal?.aborted || (code !== 0 && code !== 1))) {
-        reject(new Error(signal?.aborted ? "Operation aborted" : stderr.trim() || `ripgrep exited with code ${code}`));
-        return;
-      }
-      const paths = new Map<string, Buffer>();
-      for (const entry of Buffer.concat(chunks).toString("latin1").split("\0")) {
-        if (!entry) continue;
-        const filePathBytes = absolutePathBytes(Buffer.from(entry, "latin1"), options);
-        paths.set(filePathBytes.toString("latin1"), filePathBytes);
-      }
-      resolve({ paths, code, stderr });
+    child.on("close", (code, exitSignal) => {
+      settle(() => {
+        if (signal?.aborted) {
+          const aborted = new Error("Operation aborted");
+          if (required) reject(aborted);
+          else resolve({ paths: new Map(), code, stderr, error: aborted, stoppedByCaller });
+          return;
+        }
+        const paths = parsePaths();
+        if (code !== 0 && code !== 1) {
+          const failure = new Error(
+            stderr.trim() || (code !== null ? `ripgrep exited with code ${code}` : `ripgrep terminated by signal ${exitSignal ?? "unknown"}`),
+          );
+          if (required) {
+            reject(failure);
+            return;
+          }
+          resolve({ paths, code, stderr, error: stoppedByCaller ? undefined : failure, stoppedByCaller });
+          return;
+        }
+        resolve({ paths, code, stderr, stoppedByCaller });
+      });
     });
   });
   return { result, stop };
@@ -256,34 +415,56 @@ async function directoryFilter(rgPath: string, options: GrepSearchOptions, signa
   return { args: [], batches: utf8BatchChunks(utf8Paths).map((chunk) => chunk.map((file) => file.absolutePath)), bytePaths };
 }
 
+interface DecodeCandidateScanResult {
+  paths: Map<string, Buffer>;
+  preScanError?: string;
+}
+
 function scanDecodeCandidates(rgPath: string, options: GrepSearchOptions, filter: DirectoryFilter, signal?: AbortSignal) {
-  const args = ["--no-config", ...filter.args, "--files-with-matches", "--ignore-case", "--encoding", "utf-8", "--null"];
-  let scan: ReturnType<typeof listRipgrepPaths> | undefined;
+  const baseArgs = ["--no-config", ...filter.args, "--files-with-matches", "--ignore-case", "--encoding", "utf-8", "--null"];
+  let activeScan: ReturnType<typeof listRipgrepPaths> | undefined;
   let stopped = false;
-  const candidates = (async () => {
+  const candidates = (async (): Promise<DecodeCandidateScanResult> => {
     // Node cannot pass byte filenames to rg; let the bounded codec pass read them directly.
     const paths = new Map(filter.bytePaths);
+    let preScanError: string | undefined;
     let usePcre2 = true;
-    const startScan = (batch: string[]) => listRipgrepPaths(rgPath, [
-      ...args, ...(usePcre2 ? ["--crlf", "--pcre2"] : ["--multiline"]), "--",
-      `${DECODE_CANDIDATE_PATTERN}|${usePcre2 ? "\\r" : "\\r(?:[^\\n]|\\z)"}`, ...batch,
-    ], options, signal);
+    const recordFailure = (res: RipgrepPathListResult) => {
+      if (stopped || signal?.aborted || !res.error) return;
+      preScanError ??= res.error.message;
+    };
+    const runScan = (extraArgs: string[], pattern: string, batch: string[]) => {
+      activeScan = listRipgrepPaths(rgPath, [...baseArgs, ...extraArgs, "--", pattern, ...batch], options, signal);
+      return activeScan.result;
+    };
     for (const batch of filter.batches) {
       if (stopped || signal?.aborted) break;
-      // PCRE2 lets CRLF mode match a literal lone CR without buffering the full file.
-      scan = startScan(batch);
-      let result = await scan.result;
-      if (usePcre2 && result.code === 2 && /PCRE2 is not available/i.test(result.stderr) && !stopped && !signal?.aborted) {
-        // Builds without PCRE2 use an EOF-aware multiline regex instead.
-        usePcre2 = false;
-        scan = startScan(batch);
-        result = await scan.result;
+      if (usePcre2) {
+        // PCRE2 + --crlf streams line-by-line without buffering whole files, and --text lets
+        // leading-NUL detection catch UTF-32LE/BE BOMs while decodeCandidates drops binaries via an 8 KiB probe.
+        const result = await runScan(["--text", "--crlf", "--pcre2"], PCRE2_DECODE_CANDIDATE_PATTERN, batch);
+        if (result.code === 2 && /PCRE2 is not available/i.test(result.stderr) && !stopped && !signal?.aborted) {
+          usePcre2 = false;
+        } else {
+          for (const [key, bytes] of result.paths) paths.set(key, bytes);
+          recordFailure(result);
+          continue;
+        }
       }
-      for (const [key, bytes] of result.paths) paths.set(key, bytes);
+      if (stopped || signal?.aborted) break;
+      // Builds without PCRE2 keep text multiline scanning without --text (fast binary skip),
+      // plus a fast line-mode --text pass for UTF-32 BOM leading NULs.
+      const textResult = await runScan(["--multiline"], FALLBACK_TEXT_CANDIDATE_PATTERN, batch);
+      for (const [key, bytes] of textResult.paths) paths.set(key, bytes);
+      recordFailure(textResult);
+      if (stopped || signal?.aborted) break;
+      const bomResult = await runScan(["--text"], FALLBACK_UTF32_CANDIDATE_PATTERN, batch);
+      for (const [key, bytes] of bomResult.paths) paths.set(key, bytes);
+      recordFailure(bomResult);
     }
-    return paths;
+    return { paths, preScanError };
   })();
-  return { candidates, stop: () => { stopped = true; scan?.stop(); } };
+  return { candidates, stop: () => { stopped = true; activeScan?.stop(); } };
 }
 
 interface DecodedCandidates {
@@ -330,12 +511,12 @@ interface Utf8BatchResult {
 }
 
 /**
- * `--max-count` only accepts an integer, while `limit` may be fractional. The
- * bound stays at least the effective limit so truncation detection is unchanged.
+ * `--max-count` requires an integer; request `limit + 1` so lookahead
+ * truncation detection works identically across batched and stdin searches.
  */
 function perFileMatchBound(limit: number): string {
-  const bound = Math.max(1, Math.ceil(limit + 1));
-  return String(Number.isFinite(bound) ? bound : Math.trunc(Number.MAX_SAFE_INTEGER));
+  const bound = Math.min(Math.max(1, Math.floor(limit)) + 1, Number.MAX_SAFE_INTEGER);
+  return String(bound);
 }
 
 /** True when ripgrep's file search would not count lines the way read does. */
@@ -435,23 +616,50 @@ async function searchInvalidUtf8Files(
       continue;
     }
     for (const candidate of chunk) {
-      grouped.set(candidate.fileKey, await searchDecodedFile(rgPath, candidate, options, signal, skipped));
+      grouped.set(candidate.fileKey, await searchDecodedFile(rgPath, candidate, fixedArgs, options, signal, skipped));
     }
   }
   return grouped;
 }
 
-/** Searches one decoded file, recording it as not searched when it cannot be read. */
+/** Searches one decoded file, recording it as not searched when it cannot be read or exceeds 64 MiB. */
 async function searchDecodedFile(
   rgPath: string,
   resolved: ResolvedGrepPath,
+  utf8BatchFixedArgs: readonly string[],
   options: GrepSearchOptions,
   signal: AbortSignal | undefined,
   skipped: Map<string, string>,
 ): Promise<GrepMatch[]> {
+  let probe: FilePrefixProbe;
+  try {
+    probe = await probeFilePrefix(resolved.filePathBytes);
+  } catch {
+    skipped.set(resolved.fileKey, resolved.absolutePath);
+    return [];
+  }
+  if (probe.size > MAX_TEXT_FILE_BYTES) {
+    if (!isUtf8(resolved.filePathBytes)) {
+      skipped.set(resolved.fileKey, resolved.absolutePath);
+      return [];
+    }
+    try {
+      const single = await searchUtf8Batch(rgPath, [...utf8BatchFixedArgs, resolved.absolutePath], options, signal);
+      if (single.partial) {
+        skipped.set(resolved.fileKey, resolved.absolutePath);
+        return [];
+      }
+      return single.matches;
+    } catch (error) {
+      if (signal?.aborted) throw error;
+      skipped.set(resolved.fileKey, resolved.absolutePath);
+      return [];
+    }
+  }
   let decoded: DecodedTextFile;
   try {
-    decoded = decodeTextFile(await readFile(resolved.filePathBytes), resolved.absolutePath);
+    const bytes = probe.eof ? probe.prefix : await readFile(resolved.filePathBytes);
+    decoded = decodeTextFile(bytes, resolved.absolutePath);
   } catch (error) {
     if (!(error instanceof BinaryFileError)) skipped.set(resolved.fileKey, resolved.absolutePath);
     return [];
@@ -466,6 +674,30 @@ async function searchDecodedFile(
   }
 }
 
+type LargeUtf8ProbeOutcome = "valid-utf8" | "invalid-utf8" | "lone-cr" | "error";
+
+/** Classifies a >64 MiB UTF-8 file with streaming rg so plain/invalid UTF-8 never loads into Node RAM. */
+async function probeLargeUtf8File(
+  rgPath: string,
+  absolutePath: string,
+  options: GrepSearchOptions,
+  signal?: AbortSignal,
+): Promise<LargeUtf8ProbeOutcome> {
+  const baseArgs = ["--no-config", "--files-with-matches", "--encoding", "utf-8", "--null"];
+  let crRes = await listRipgrepPaths(rgPath, [...baseArgs, "--crlf", "--pcre2", "--", "\\r", absolutePath], options, signal).result;
+  if (crRes.code === 2 && /PCRE2 is not available/i.test(crRes.stderr) && !signal?.aborted) {
+    crRes = await listRipgrepPaths(rgPath, [...baseArgs, "--multiline", "--", "\\r(?:[^\\n]|\\z)", absolutePath], options, signal).result;
+  }
+  if (signal?.aborted) throw new Error("Operation aborted");
+  if (crRes.error) return "error";
+  if (crRes.code === 0) return "lone-cr";
+
+  const invalidRes = await listRipgrepPaths(rgPath, [...baseArgs, "--", "\\x{FFFD}", absolutePath], options, signal).result;
+  if (signal?.aborted) throw new Error("Operation aborted");
+  if (invalidRes.error) return "error";
+  return invalidRes.code === 0 ? "invalid-utf8" : "valid-utf8";
+}
+
 async function decodeCandidates(
   rgPath: string,
   paths: Map<string, Buffer>,
@@ -477,36 +709,74 @@ async function decodeCandidates(
   const skipped = new Map<string, string>();
   const invalidUtf8: ResolvedGrepPath[] = [];
   const entries = [...paths.entries()];
+  const budget = new DecodeMemoryBudget(DECODED_SEARCH_CONCURRENCY, MAX_CONCURRENT_DECODE_BYTES);
+
   const decodeOne = async ([fileKey, filePathBytes]: [string, Buffer]): Promise<void> => {
-    let decoded: DecodedTextFile;
-    let bytes: Buffer;
+    if (signal?.aborted) throw new Error("Operation aborted");
+    const resolved = resolvedGrepPath(filePathBytes);
+    let probe: FilePrefixProbe;
+    let metadata: TextFileMetadata;
     try {
-      bytes = await readFile(filePathBytes);
-      decoded = decodeTextFile(bytes, filePathBytes.toString("utf8"));
+      probe = await probeFilePrefix(filePathBytes);
+      metadata = inspectTextFilePrefix(probe.prefix, resolved.absolutePath);
     } catch (error) {
       // Binary files are not text at all; other rejections mean the file cannot be searched as text.
       if (error instanceof BinaryFileError) replacements.set(fileKey, []);
-      else skipped.set(fileKey, filePathBytes.toString("utf8"));
+      else skipped.set(fileKey, resolved.absolutePath);
       return;
     }
-    const resolved = resolvedGrepPath(filePathBytes);
-    // Non-UTF-8 declarations/BOMs and lone CR differ from the main file search.
-    if (decoded.encoding.name !== "UTF-8" || needsNormalizedLineSearch(decoded.text)) {
-      replacements.set(fileKey, await searchDecodedText(rgPath, decoded.text, resolved, options, signal));
+
+    if (probe.size > MAX_TEXT_FILE_BYTES) {
+      if (metadata.encoding.name !== "UTF-8" || !isUtf8(filePathBytes)) {
+        skipped.set(fileKey, resolved.absolutePath);
+        return;
+      }
+      const outcome = await probeLargeUtf8File(rgPath, resolved.absolutePath, options, signal);
+      if (outcome === "valid-utf8") return;
+      if (outcome === "invalid-utf8") {
+        invalidUtf8.push(resolved);
+        return;
+      }
+      skipped.set(fileKey, resolved.absolutePath);
       return;
     }
-    // Valid UTF-8 needs no replacement unless an explicit byte path was left
-    // out of the main search because Node cannot pass its name as an argument.
-    if (isUtf8(bytes) && !bytePaths?.has(fileKey)) return;
-    if (!isUtf8(filePathBytes)) {
-      replacements.set(fileKey, await searchDecodedText(rgPath, decoded.text, resolved, options, signal));
-      return;
-    }
-    invalidUtf8.push(resolved);
+
+    await budget.run(probe.size, signal, async () => {
+      let bytes: Buffer;
+      let decoded: DecodedTextFile;
+      try {
+        bytes = probe.eof ? probe.prefix : await readFile(filePathBytes);
+        decoded = decodeTextFile(bytes, resolved.absolutePath);
+      } catch (error) {
+        if (error instanceof BinaryFileError) replacements.set(fileKey, []);
+        else skipped.set(fileKey, resolved.absolutePath);
+        return;
+      }
+      // Non-UTF-8 declarations/BOMs and lone CR differ from the main file search.
+      if (decoded.encoding.name !== "UTF-8" || needsNormalizedLineSearch(decoded.text)) {
+        replacements.set(fileKey, await searchDecodedText(rgPath, decoded.text, resolved, options, signal));
+        return;
+      }
+      // Valid UTF-8 needs no replacement unless an explicit byte path was left
+      // out of the main search because Node cannot pass its name as an argument.
+      if (isUtf8(bytes) && !bytePaths?.has(fileKey)) return;
+      if (!isUtf8(filePathBytes)) {
+        replacements.set(fileKey, await searchDecodedText(rgPath, decoded.text, resolved, options, signal));
+        return;
+      }
+      invalidUtf8.push(resolved);
+    });
   };
-  for (let offset = 0; offset < entries.length; offset += DECODED_SEARCH_CONCURRENCY) {
-    await Promise.all(entries.slice(offset, offset + DECODED_SEARCH_CONCURRENCY).map((entry) => decodeOne(entry)));
-  }
+
+  let nextIndex = 0;
+  const workerCount = Math.min(DECODED_SEARCH_CONCURRENCY, entries.length);
+  await Promise.all(Array.from({ length: workerCount }, async () => {
+    while (nextIndex < entries.length) {
+      if (signal?.aborted) throw new Error("Operation aborted");
+      const entry = entries[nextIndex++]!;
+      await decodeOne(entry);
+    }
+  }));
   if (invalidUtf8.length > 0) {
     invalidUtf8.sort((left, right) => left.fileKey < right.fileKey ? -1 : left.fileKey > right.fileKey ? 1 : 0);
     for (const [fileKey, matches] of await searchInvalidUtf8Files(rgPath, invalidUtf8, options, signal, skipped)) {
@@ -877,6 +1147,7 @@ async function formatGrepResult(
   matches: readonly GrepMatch[],
   limitReached: boolean,
   skippedPaths: readonly string[],
+  preScanError?: string,
 ): Promise<any> {
   const outputLines: string[] = [];
   const fileCache = new Map<string, Promise<string[]>>();
@@ -885,9 +1156,13 @@ async function formatGrepResult(
   const readFileLines = async (match: GrepMatch) => {
     let linesPromise = fileCache.get(match.fileKey);
     if (!linesPromise) {
-      linesPromise = readFile(match.filePathBytes)
-        .then((buffer) => decodeTextFile(buffer, match.absolutePath).text)
-        .then((content) => content.replace(/\r\n/g, "\n").replace(/\r/g, "\n").split("\n"))
+      linesPromise = stat(match.filePathBytes)
+        .then((fileStat) => {
+          if (fileStat.size > MAX_TEXT_FILE_BYTES) return [] as string[];
+          return readFile(match.filePathBytes)
+            .then((buffer) => decodeTextFile(buffer, match.absolutePath).text)
+            .then((content) => content.replace(/\r\n/g, "\n").replace(/\r/g, "\n").split("\n"));
+        })
         .catch(() => [] as string[]);
       fileCache.set(match.fileKey, linesPromise);
     }
@@ -916,9 +1191,10 @@ async function formatGrepResult(
     outputLines.push(`${displayPath}:${match.lineNumber}: ${text}`);
   }
 
+  const incomplete = skippedPaths.length > 0 || Boolean(preScanError);
   let output = outputLines.length > 0
     ? outputLines.join("\n")
-    : skippedPaths.length > 0 ? "No matches found in searched files" : "No matches found";
+    : incomplete ? "No matches found in searched files" : "No matches found";
   const details: Record<string, unknown> = {};
   const notices: string[] = [];
   if (limitReached) {
@@ -931,6 +1207,14 @@ async function formatGrepResult(
   }
   if (skippedPaths.length > 0) {
     notices.push(`Search incomplete; Not searched: ${formatNotSearchedPaths(skippedPaths)}`);
+  }
+  if (preScanError) {
+    notices.push(
+      `${skippedPaths.length > 0 ? "" : "Search incomplete; "}encoding candidate pre-scan failed (${preScanError}); non-UTF-8 or lone-CR files may have been missed`,
+    );
+  }
+  if (incomplete) {
+    details.searchIncomplete = true;
   }
   if (notices.length > 0) output += `\n\n[${notices.join(". ")}]`;
 
@@ -947,10 +1231,46 @@ async function formatGrepResult(
  */
 async function executeSingleFileSearch(rgPath: string, options: GrepSearchOptions, signal?: AbortSignal): Promise<any> {
   if (options.existingFile) {
+    let probe: FilePrefixProbe;
+    let metadata: TextFileMetadata;
+    try {
+      probe = await probeFilePrefix(options.absolutePath);
+      metadata = inspectTextFilePrefix(probe.prefix, options.absolutePath);
+    } catch (error) {
+      return {
+        content: [{ type: "text" as const, text: `Error: ${formatTextFileError(error, options.displayPath, "searched")} grep only supports searching text files or directories.` }],
+        isError: true,
+      };
+    }
+
+    const resolved = resolvedGrepPath(Buffer.from(options.absolutePath, "utf8"));
+    if (probe.size > MAX_TEXT_FILE_BYTES) {
+      if (metadata.encoding.name !== "UTF-8") {
+        return {
+          content: [{ type: "text" as const, text: `Error: ${options.displayPath} is larger than the 64 MiB grep decode safety limit.` }],
+          isError: true,
+        };
+      }
+      const outcome = await probeLargeUtf8File(rgPath, options.absolutePath, options, signal);
+      if (outcome === "lone-cr" || outcome === "error") {
+        return {
+          content: [{ type: "text" as const, text: `Error: ${options.displayPath} is larger than the 64 MiB grep decode safety limit.` }],
+          isError: true,
+        };
+      }
+      if (outcome === "invalid-utf8") {
+        const skipped = new Map<string, string>();
+        const matches = [...(await searchInvalidUtf8Files(rgPath, [resolved], options, signal, skipped)).values()].flat();
+        return formatGrepResult(options, matches.slice(0, options.limit), matches.length > options.limit, [...skipped.values()]);
+      }
+      const matches = await searchFiles(rgPath, options, signal);
+      return formatGrepResult(options, matches.slice(0, options.limit), matches.length > options.limit, []);
+    }
+
     let decoded: DecodedTextFile | null = null;
     let searchDecoded = false;
     try {
-      const bytes = await readFile(options.absolutePath);
+      const bytes = probe.eof ? probe.prefix : await readFile(options.absolutePath);
       decoded = decodeTextFile(bytes, options.absolutePath);
       searchDecoded = decoded.encoding.name !== "UTF-8" || !isUtf8(bytes) || needsNormalizedLineSearch(decoded.text);
     } catch (error) {
@@ -960,7 +1280,6 @@ async function executeSingleFileSearch(rgPath: string, options: GrepSearchOption
       };
     }
     if (searchDecoded && decoded) {
-      const resolved = resolvedGrepPath(Buffer.from(options.absolutePath, "utf8"));
       // Lone CR and a non-UTF-8 file name cannot use the file search; everything
       // else undeclared searches the file itself, exactly like the directory batch.
       if (decoded.encoding.name === "UTF-8" && isUtf8(resolved.filePathBytes) && !needsNormalizedLineSearch(decoded.text)) {
@@ -995,21 +1314,27 @@ async function executeGrepSearch(rgPath: string, options: GrepSearchOptions, sig
     return matches;
   };
   let rawMatches: GrepMatch[];
-  let candidates: Map<string, Buffer>;
+  let scanResult: DecodeCandidateScanResult;
   try {
-    [rawMatches, candidates] = await Promise.all([searchBatches(), scan.candidates]);
+    [rawMatches, scanResult] = await Promise.all([searchBatches(), scan.candidates]);
   } finally {
     scan.stop();
   }
   if (signal?.aborted) throw new Error("Operation aborted");
-  const decoded = await decodeCandidates(rgPath, candidates, options, signal, filter.bytePaths);
+  const decoded = await decodeCandidates(rgPath, scanResult.paths, options, signal, filter.bytePaths);
   let matches = mergeDecodedMatches(rawMatches, decoded);
   // Refill only if decoding removed enough of the early-stopped prefix to lose the lookahead.
   if (rawMatches.length > options.limit && matches.length <= options.limit) {
     const remaining = await searchBatches((key) => decoded.replacements.has(key) || decoded.skipped.has(key));
     matches = mergeDecodedMatches(remaining, decoded);
   }
-  return formatGrepResult(options, matches.slice(0, options.limit), matches.length > options.limit, [...decoded.skipped.values()].sort());
+  return formatGrepResult(
+    options,
+    matches.slice(0, options.limit),
+    matches.length > options.limit,
+    [...decoded.skipped.values()].sort(),
+    scanResult.preScanError,
+  );
 }
 
 export async function executeGrep(toolCallId: string, params: any, signal?: AbortSignal, onUpdate?: any, ctx: any = {}, createBuiltInGrepTool?: GrepFactory): Promise<any> {
@@ -1020,7 +1345,7 @@ export async function executeGrep(toolCallId: string, params: any, signal?: Abor
     const { rawPath, absolutePath } = resolveToolPath(String(params.path ?? ""), cwd);
     if (!rawPath) throw new Error("path is required.");
     const timeoutSeconds = parseTimeoutSeconds(params.timeout_seconds, "timeout_seconds", DEFAULT_TIMEOUT_SECONDS);
-    const limit = parsePositiveNumber(params.limit, "limit", DEFAULT_LIMIT);
+    const limit = parseGrepLimit(params.limit, DEFAULT_LIMIT);
     const multiline = params.multiline === true;
 
     const timeout = createTimeoutSignal(signal, timeoutSeconds);

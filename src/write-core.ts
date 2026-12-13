@@ -1,18 +1,19 @@
 import { withFileMutationQueue } from "@earendil-works/pi-coding-agent";
-import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
+import { mkdir, open, stat, writeFile } from "node:fs/promises";
 import { dirname } from "node:path";
 import { describeToolWorkdirForDisplay, resolveToolPath, resolveToolWorkdir } from "./path-utils.js";
 import { shortenHomePath, styleAccent, styleMuted, styleOutput, styleToolTitle } from "./render.js";
 import { throwIfAborted, throwIfAbortedAfter } from "./runtime.js";
 import {
-  type DecodedTextFile,
-  type TextBomKind,
-  type TextEncoding,
-  decodeTextFile,
+  EncodingDeclarationConflictError,
+  TEXT_FILE_PROBE_BYTES,
+  type TextFileMetadata,
   encodeTextFile,
   formatTextFileError,
+  inspectTextFilePrefix,
   resolveContentEncoding,
   resolveDeclaredEncoding,
+  resolveDeclaredEncodingForBytes,
 } from "./text-codec.js";
 
 export function formatWriteSuccess(rawPath: string, existed: boolean): string {
@@ -20,28 +21,55 @@ export function formatWriteSuccess(rawPath: string, existed: boolean): string {
   return `${action} ${rawPath} successfully.`;
 }
 
-/** The encoding the rewritten file must use: an existing BOM wins, then the new content's declaration. */
-function resolveWriteEncoding(
+/** Encodes the rewritten file: an existing BOM wins, then the new content's declaration in encoded bytes. */
+function encodeWriteOutput(
   absolutePath: string,
   rawPath: string,
   content: string,
-  existing: DecodedTextFile | undefined,
-): { encoding: TextEncoding; bom: TextBomKind } {
+  existing: TextFileMetadata | undefined,
+): Buffer {
   if (!existing || existing.bom === "none") {
     const target = resolveContentEncoding(content, absolutePath);
-    const contentDeclares = resolveDeclaredEncoding(content, absolutePath, target.bom);
-    const existingDeclares = existing && resolveDeclaredEncoding(existing.text, absolutePath, existing.bom);
+    const output = encodeTextFile(content, target.encoding, target.bom);
+    const contentBody = content.startsWith("\uFEFF") ? content.slice(1) : content;
+    const contentDeclares = resolveDeclaredEncodingForBytes(output, contentBody, absolutePath, target.bom);
+    const existingDeclares = existing?.declared;
     if (existingDeclares && !contentDeclares && existingDeclares.name !== "UTF-8") {
       throw new Error(
         `The new content removes the ${existingDeclares.name} declaration of ${rawPath}. `
         + "An explicit encoding declaration is required for this rewrite.",
       );
     }
-    return target;
+    if (target.bom === "none" && target.encoding.name !== "UTF-8" && contentDeclares?.name !== target.encoding.name) {
+      throw new EncodingDeclarationConflictError(
+        `Declared text encoding ${target.encoding.name} for ${rawPath} falls outside the declaration byte window when encoded in ${target.encoding.name}.`,
+      );
+    }
+    return output;
   }
   // A declaration may omit byte order, but it must still agree with the existing BOM.
   resolveDeclaredEncoding(content, absolutePath, existing.bom);
-  return { encoding: existing.encoding, bom: existing.bom };
+  return encodeTextFile(content, existing.encoding, existing.bom);
+}
+
+async function readExistingPrefix(absolutePath: string, signal?: AbortSignal): Promise<Buffer> {
+  const handle = await throwIfAbortedAfter(open(absolutePath, "r"), signal);
+  try {
+    const buffer = Buffer.allocUnsafe(TEXT_FILE_PROBE_BYTES);
+    let offset = 0;
+    while (offset < buffer.length) {
+      throwIfAborted(signal);
+      const { bytesRead } = await throwIfAbortedAfter(
+        handle.read(buffer, offset, buffer.length - offset, offset),
+        signal,
+      );
+      if (bytesRead === 0) break;
+      offset += bytesRead;
+    }
+    return buffer.subarray(0, offset);
+  } finally {
+    await handle.close().catch(() => undefined);
+  }
 }
 
 function isFileNotFoundError(error: unknown): boolean {
@@ -125,21 +153,20 @@ export async function executeWrite(
     const content = params.content;
     const { existed } = await withFileMutationQueue(absolutePath, async () => {
       throwIfAborted(signal);
-      let existing: DecodedTextFile | undefined;
+      let existing: TextFileMetadata | undefined;
       try {
         const currentStat = await throwIfAbortedAfter(stat(absolutePath), signal);
         if (!currentStat.isFile()) throw new Error(`${rawPath} is not a regular file. write supports regular text files only.`);
-        const currentBytes = await throwIfAbortedAfter(readFile(absolutePath), signal);
+        const prefixBytes = await readExistingPrefix(absolutePath, signal);
         try {
-          existing = decodeTextFile(currentBytes, absolutePath);
+          existing = inspectTextFilePrefix(prefixBytes, absolutePath);
         } catch (error) {
           throw new Error(`${formatTextFileError(error, rawPath, "written")} write supports text files only.`);
         }
       } catch (error) {
         if (!isFileNotFoundError(error)) throw error;
       }
-      const { encoding, bom } = resolveWriteEncoding(absolutePath, rawPath, content, existing);
-      const output = encodeTextFile(content, encoding, bom);
+      const output = encodeWriteOutput(absolutePath, rawPath, content, existing);
       await throwIfAbortedAfter(mkdir(dirname(absolutePath), { recursive: true }), signal);
       // Once the write starts, let it settle and report the committed result. A post-write abort
       // cannot roll the file back and must not hide the mutation from downstream bookkeeping.

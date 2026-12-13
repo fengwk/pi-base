@@ -12,8 +12,10 @@ const RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 const TRUNCATION_DIR_PREFIX = "pi-base-truncation-";
 const PROCESS_TRUNCATION_DIR_PREFIX = `${TRUNCATION_DIR_PREFIX}${process.pid}-`;
 const MAX_HINT_OUTPUT_PATH_BYTES = 4 * 1024;
+const SINGLE_LINE_PREVIEW_MAX_BYTES = 1024;
+const OMITTED_OUTPUT_PATH_HINT = "(path omitted; stored in details.truncation.outputPath)";
 
-const BASH_TRUNCATION_HINT_REGEX = /\[Showing lines \d+-\d+ of \d+\. Full output: .*?\]/i;
+const BASH_TRUNCATION_HINT_REGEX = /\[Showing (?:lines \d+-\d+ of \d+|last [^\r\n\]]+?)\. Full output: [^\r\n\]]+\]/i;
 let truncationDirState: { baseDir: string; promise: Promise<string> } | undefined;
 
 function sanitizeToolNameForFilename(toolName: string): string {
@@ -113,25 +115,59 @@ async function writeFullOutput(text: string, toolName: string): Promise<string> 
 function formatOutputPathForHint(outputPath: string): string {
   return Buffer.byteLength(outputPath, "utf8") <= MAX_HINT_OUTPUT_PATH_BYTES && !/[\r\n]/.test(outputPath)
     ? outputPath
-    : "(path omitted; stored in details.truncation.outputPath)";
+    : OMITTED_OUTPUT_PATH_HINT;
 }
 
-function buildTruncationHint(totalBytes: number, totalLines: number, outputPath: string | undefined, isError: boolean): string {
+function formatStorageFailureReason(error: unknown): string {
+  const raw = error instanceof Error ? error.message : typeof error === "string" ? error : "";
+  const cleaned = raw.slice(0, 512).replace(/[\r\n]+/g, " ").trim();
+  return cleaned ? `${cleaned}${raw.length > 512 ? "…" : ""}` : "";
+}
+
+function buildTruncationHint(
+  toolName: string,
+  totalBytes: number,
+  totalLines: number,
+  outputPath: string | undefined,
+  saveError: string | undefined,
+  isError: boolean,
+  partialGrepList: boolean,
+): string {
   const prefix = isError ? "The error output was truncated." : "The tool call succeeded but the output was truncated.";
-  return outputPath
-    ? `${prefix} Full output (${totalBytes} bytes, ${totalLines} lines) saved to: ${formatOutputPathForHint(outputPath)}`
-    : `${prefix} Full output could not be saved to temporary storage (${totalBytes} bytes, ${totalLines} lines).`;
+  if (outputPath) {
+    if (toolName === "grep" && partialGrepList) {
+      return `${prefix} Complete formatted match list (${totalBytes} bytes, ${totalLines} lines; does not restore omitted or unsearched matches) saved to: ${formatOutputPathForHint(outputPath)}`;
+    }
+    return `${prefix} Full output (${totalBytes} bytes, ${totalLines} lines) saved to: ${formatOutputPathForHint(outputPath)}`;
+  }
+  const reason = saveError ? `: ${saveError}` : "";
+  return `${prefix} Full output could not be saved to temporary storage (${totalBytes} bytes, ${totalLines} lines)${reason}.`;
 }
 
-function buildUpstreamRetruncationHint(outputPath: string | undefined, fullOutputError: unknown): string {
+function buildUpstreamRetruncationHint(
+  toolName: string,
+  truncated: TruncationResult,
+  fullOutputError: unknown,
+): string {
+  if (truncated.savedFormattedOutput && truncated.outputPath) {
+    if (toolName === "grep") {
+      return `The formatted grep output exceeded pi-base's final output limit (some lines or matches were already truncated by grep). Complete formatted match list (${truncated.totalBytes} bytes, ${truncated.totalLines} lines; does not restore truncated line tails or omitted/unsearched matches) saved to: ${formatOutputPathForHint(truncated.outputPath)}`;
+    }
+    return `The upstream tool had already truncated this output, and the remaining preview exceeded pi-base's final output limit. Complete formatted preview (${truncated.totalBytes} bytes, ${truncated.totalLines} lines; does not restore upstream-omitted content) saved to: ${formatOutputPathForHint(truncated.outputPath)}`;
+  }
+  if (!truncated.outputPath && truncated.saveError) {
+    if (toolName === "grep") {
+      return `The formatted grep output exceeded pi-base's final output limit (some lines or matches were already truncated by grep). Could not save the formatted match list to temporary storage (${truncated.totalBytes} bytes, ${truncated.totalLines} lines): ${truncated.saveError}.`;
+    }
+    return `The upstream tool had already truncated this output, and the remaining preview exceeded pi-base's final output limit. Could not save the formatted preview to temporary storage (${truncated.totalBytes} bytes, ${truncated.totalLines} lines): ${truncated.saveError}.`;
+  }
   const prefix = "The upstream tool had already truncated this output, and the remaining preview exceeded pi-base's final output limit.";
-  if (outputPath) {
-    return `${prefix} Full upstream output: ${formatOutputPathForHint(outputPath)}`;
+  if (truncated.outputPath) {
+    return `${prefix} Full upstream output: ${formatOutputPathForHint(truncated.outputPath)}`;
   }
   // The upstream footer might be discarded to fit the final budget. Carry over a bounded reason.
-  const error = typeof fullOutputError === "string" ? fullOutputError : "";
-  const reason = error.slice(0, 512).replace(/[\r\n]+/g, " ").trim();
-  const failure = reason ? ` Could not save the full output: ${reason}${error.length > 512 ? "…" : ""}.` : "";
+  const reason = formatStorageFailureReason(fullOutputError);
+  const failure = reason ? ` Could not save the full output: ${reason}.` : "";
   return `${prefix}${failure || " No full output path was provided."}`;
 }
 
@@ -158,25 +194,38 @@ function countLines(text: string): number {
 interface TruncationResult {
   truncated: boolean;
   outputPath?: string;
+  saveError?: string;
+  savedFormattedOutput?: boolean;
   totalLines: number;
   totalBytes: number;
   /**
    * True when our handler observed the output was already truncated by an
    * earlier layer (for example Pi's built-in bash output or read/grep line
-   * formatting). In that case we do not have the full text, so we do not
-   * write to a `pi-base-truncation-*` directory. If the earlier layer exposed its own
-   * full-output path, we preserve it in
-   * `details.truncation.outputPath`.
+   * formatting). If an upstream full-output path already exists, we preserve
+   * it in `details.truncation.outputPath`; if none exists and the formatted
+   * output exceeds the final budget, we persist that formatted output without
+   * claiming it restores upstream-omitted content.
    */
   alreadyTruncated: boolean;
 }
 
+function cleanExtractedOutputPath(candidate: string | undefined): string | undefined {
+  const trimmed = candidate?.trim();
+  if (!trimmed || trimmed === OMITTED_OUTPUT_PATH_HINT) return undefined;
+  return trimmed;
+}
+
 function extractUpstreamOutputPath(text: string): string | undefined {
-  const fullOutputMatch = text.match(/Full output:\s*(\S+?)(?:\]|$)/i);
-  if (fullOutputMatch?.[1]) return fullOutputMatch[1];
-  const savedToMatch = text.match(/saved to:\s*(\S+)/i);
-  if (savedToMatch?.[1]) return savedToMatch[1];
-  return undefined;
+  const bracketed = text.match(/\[[^\r\n\]]*\.\s*Full output:\s*([^\r\n\]]+?)\s*\]/i);
+  const fromBracketed = cleanExtractedOutputPath(bracketed?.[1]);
+  if (fromBracketed) return fromBracketed;
+
+  const fullOutputLine = text.match(/(?:^|[\r\n])\s*Full output:\s*([^\r\n]+?)\s*(?:\r?\n|$)/i);
+  const fromFullOutput = cleanExtractedOutputPath(fullOutputLine?.[1]);
+  if (fromFullOutput) return fromFullOutput;
+
+  const savedTo = text.match(/\bsaved to:\s*([^\r\n]+?)\s*(?:\r?\n|$)/i);
+  return cleanExtractedOutputPath(savedTo?.[1]);
 }
 
 function extractDetailsOutputPath(details: any): string | undefined {
@@ -189,32 +238,59 @@ async function truncateTextOutput(
   toolName: string,
   alreadyTruncatedByUpstream = false,
   upstreamOutputPath?: string,
+  preserveUpstreamStorageFailure = false,
 ): Promise<TruncationResult> {
   const totalLines = countLines(text);
   const totalBytes = Buffer.byteLength(text, "utf8");
+  const exceedsFinalLimit = totalLines > MAX_LINES || totalBytes > MAX_BYTES;
   alreadyTruncatedByUpstream = alreadyTruncatedByUpstream || ((toolName === "shell" || toolName === "bash") && BASH_TRUNCATION_HINT_REGEX.test(text));
   if (alreadyTruncatedByUpstream) {
-    return {
-      truncated: true,
-      outputPath: upstreamOutputPath ?? extractUpstreamOutputPath(text),
-      totalLines,
-      totalBytes,
-      alreadyTruncated: true,
-    };
+    const existingOutputPath = upstreamOutputPath ?? extractUpstreamOutputPath(text);
+    if (!exceedsFinalLimit || existingOutputPath || preserveUpstreamStorageFailure) {
+      return {
+        truncated: true,
+        outputPath: existingOutputPath,
+        totalLines,
+        totalBytes,
+        alreadyTruncated: true,
+      };
+    }
+    try {
+      const outputPath = await writeFullOutput(text, toolName);
+      return {
+        truncated: true,
+        outputPath,
+        savedFormattedOutput: true,
+        totalLines,
+        totalBytes,
+        alreadyTruncated: true,
+      };
+    } catch (error) {
+      return {
+        truncated: true,
+        saveError: formatStorageFailureReason(error) || "temporary storage unavailable",
+        totalLines,
+        totalBytes,
+        alreadyTruncated: true,
+      };
+    }
   }
-  if (totalLines <= MAX_LINES && totalBytes <= MAX_BYTES) {
+  if (!exceedsFinalLimit) {
     return { truncated: false, totalLines, totalBytes, alreadyTruncated: false };
   }
 
   let outputPath: string | undefined;
+  let saveError: string | undefined;
   try {
     outputPath = await writeFullOutput(text, toolName);
-  } catch {
+  } catch (error) {
     // Keep the bounded preview even when auxiliary full-output storage is unavailable.
+    saveError = formatStorageFailureReason(error) || undefined;
   }
   return {
     truncated: true,
     outputPath,
+    saveError,
     totalLines,
     totalBytes,
     alreadyTruncated: false,
@@ -234,6 +310,39 @@ interface TextPreview {
   usedBytes: number;
 }
 
+function truncateSingleLineToUtf8Bytes(line: string, maxBytes: number): { content: string; usedBytes: number } {
+  if (maxBytes <= 0 || line.length === 0) return { content: "", usedBytes: 0 };
+  let offset = 0;
+  let usedBytes = 0;
+  while (offset < line.length) {
+    const code = line.charCodeAt(offset);
+    let unitLength = 1;
+    let byteWidth: number;
+    if (code >= 0xd800 && code <= 0xdbff) {
+      const next = line.charCodeAt(offset + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) {
+        unitLength = 2;
+        byteWidth = 4;
+      } else {
+        // Lone surrogates encode to 3-byte U+FFFD in UTF-8.
+        byteWidth = 3;
+      }
+    } else if (code >= 0xdc00 && code <= 0xdfff) {
+      byteWidth = 3;
+    } else if (code <= 0x7f) {
+      byteWidth = 1;
+    } else if (code <= 0x7ff) {
+      byteWidth = 2;
+    } else {
+      byteWidth = 3;
+    }
+    if (usedBytes + byteWidth > maxBytes) break;
+    usedBytes += byteWidth;
+    offset += unitLength;
+  }
+  return { content: line.slice(0, offset), usedBytes };
+}
+
 function buildTextPreview(text: string, maxLines: number, maxBytes: number): TextPreview {
   if (maxLines <= 0 || maxBytes <= 0) {
     return { content: "", usedLines: 0, usedBytes: 0 };
@@ -246,6 +355,16 @@ function buildTextPreview(text: string, maxLines: number, maxBytes: number): Tex
     const line = lines[lineIndex] ?? "";
     const size = Buffer.byteLength(line, "utf8") + (lineIndex > 0 ? 1 : 0);
     if (bytes + size > maxBytes) {
+      if (lineIndex === 0) {
+        const prefix = truncateSingleLineToUtf8Bytes(line, Math.min(maxBytes, SINGLE_LINE_PREVIEW_MAX_BYTES));
+        if (prefix.usedBytes > 0) {
+          return {
+            content: prefix.content,
+            usedLines: 1,
+            usedBytes: prefix.usedBytes,
+          };
+        }
+      }
       break;
     }
     preview.push(line);
@@ -316,11 +435,15 @@ export async function applyUnifiedOutputTruncation<TDetails>(toolName: string, r
       || details?.linesTruncated === true
       || ((toolName === "shell" || toolName === "bash") && typeof details?.fullOutputPath === "string" && details.fullOutputPath.length > 0),
   );
+  const hasUpstreamShellStorageError = (toolName === "shell" || toolName === "bash")
+    && typeof details?.fullOutputError === "string"
+    && details.fullOutputError.length > 0;
   const truncated = await truncateTextOutput(
     combined,
     toolName,
     declaredUpstreamTruncation,
     extractDetailsOutputPath(details),
+    hasUpstreamShellStorageError,
   );
   if (!truncated.truncated) return { result, truncated: false };
 
@@ -335,9 +458,19 @@ export async function applyUnifiedOutputTruncation<TDetails>(toolName: string, r
     };
   }
 
+  const partialGrepList = toolName === "grep"
+    && (details?.matchLimitReached !== undefined || details?.searchIncomplete === true);
   const hint = truncated.alreadyTruncated
-    ? buildUpstreamRetruncationHint(truncated.outputPath, (toolName === "shell" || toolName === "bash") ? details?.fullOutputError : undefined)
-    : buildTruncationHint(truncated.totalBytes, truncated.totalLines, truncated.outputPath, inferToolResultIsError(toolName, result));
+    ? buildUpstreamRetruncationHint(toolName, truncated, hasUpstreamShellStorageError ? details?.fullOutputError : undefined)
+    : buildTruncationHint(
+      toolName,
+      truncated.totalBytes,
+      truncated.totalLines,
+      truncated.outputPath,
+      truncated.saveError,
+      inferToolResultIsError(toolName, result),
+      partialGrepList,
+    );
   const unit = truncated.totalBytes > MAX_BYTES ? "bytes" : "lines";
   const maximumRemoved = unit === "bytes" ? truncated.totalBytes : truncated.totalLines;
   const maximumFooter = buildTruncationFooter(maximumRemoved, unit, hint);

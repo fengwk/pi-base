@@ -346,4 +346,125 @@ describe("text encoding safety", () => {
     expect(edit.isError).not.toBe(true);
     expect(await readFile(file)).toEqual(Buffer.from("beta\n\uFFFD\n", "utf8"));
   });
+
+  it("edits multi-byte UTF-8 HTML and JSP files whose late charset meta lies past 1024 bytes", async () => {
+    // Intent: F1 — read decodes these files as UTF-8 because the declaration starts past byte 1024;
+    // edit must measure the same encoded byte window so editing the body succeeds while pulling
+    // the declaration inside 1024 bytes is rejected.
+    const root = await createTempWorkspace();
+    const registry = tools();
+    const htmlPath = join(root, "late-meta.html");
+    const html = `<!doctype html><html><head><title>${"中".repeat(400)}</title><meta charset="windows-1252"></head><body>state=old</body></html>\n`;
+    await writeFile(htmlPath, Buffer.from(html, "utf8"));
+
+    const readHtml = await run(registry, "read", root, { path: "late-meta.html" });
+    expect(readHtml.isError).not.toBe(true);
+    expect(getText(readHtml)).not.toContain("encoding:");
+
+    const editHtml = await run(registry, "edit", root, {
+      path: "late-meta.html",
+      edits: [{ old_string: "state=old", new_string: "state=new" }],
+    });
+    expect(editHtml.isError).not.toBe(true);
+    expect(await readFile(htmlPath, "utf8")).toBe(html.replace("state=old", "state=new"));
+
+    // Pulling the meta tag inside the first 1024 UTF-8 bytes would change effective encoding.
+    const shiftIntoWindow = await run(registry, "edit", root, {
+      path: "late-meta.html",
+      edits: [{ old_string: "中".repeat(400), new_string: "title" }],
+    });
+    expect(shiftIntoWindow.isError).toBe(true);
+    expect(getText(shiftIntoWindow)).toContain("would change from UTF-8 to windows-1252");
+
+    // Same byte-window consistency for JSP files.
+    const jspPath = join(root, "late-page.jsp");
+    const jsp = `<%@ page language="java" %><%-- ${"中".repeat(400)} --%><%@ page pageEncoding="windows-1252" %>\nstate=old\n`;
+    await writeFile(jspPath, Buffer.from(jsp, "utf8"));
+    const editJsp = await run(registry, "edit", root, {
+      path: "late-page.jsp",
+      edits: [{ old_string: "state=old", new_string: "state=new" }],
+    });
+    expect(editJsp.isError).not.toBe(true);
+    expect(await readFile(jspPath, "utf8")).toBe(jsp.replace("state=old", "state=new"));
+  });
+
+  it("rejects an edit that pushes a GBK HTML charset meta past the 1024-byte window", async () => {
+    // Intent: F1 — 400 CJK chars take 800 GBK bytes (meta inside 1024 bytes), while 520 CJK chars
+    // take 1040 GBK bytes (meta outside 1024 bytes, though still < 1024 UTF-16 units).
+    const root = await createTempWorkspace();
+    const registry = tools();
+    const file = join(root, "gbk-window.html");
+    const html = `<!doctype html><html><head><title>${"中".repeat(400)}</title><meta charset="gbk"></head><body>中文 state=old</body></html>\n`;
+    const original = iconv.encode(html, "gbk");
+    await writeFile(file, original);
+
+    const bodyEdit = await run(registry, "edit", root, {
+      path: "gbk-window.html",
+      edits: [{ old_string: "state=old", new_string: "state=new" }],
+    });
+    expect(bodyEdit.isError).not.toBe(true);
+    const updated = iconv.encode(html.replace("state=old", "state=new"), "gbk");
+    expect(await readFile(file)).toEqual(updated);
+
+    const pushPastWindow = await run(registry, "edit", root, {
+      path: "gbk-window.html",
+      edits: [{ old_string: "中".repeat(400), new_string: "中".repeat(520) }],
+    });
+    expect(pushPastWindow.isError).toBe(true);
+    expect(getText(pushPastWindow)).toContain("would change from GBK to UTF-8");
+    expect(await readFile(file)).toEqual(updated);
+  });
+
+  it("preserves a body-leading U+FEFF during edit and refuses edits that would change the file BOM", async () => {
+    // Intent: F1 — edit works on decoded body text (not whole-file BOM requests), so a literal
+    // leading U+FEFF in a BOM-marked file must not be silently dropped, and an edit that would
+    // introduce or alter a file BOM must be explicitly rejected.
+    const root = await createTempWorkspace();
+    const registry = tools();
+
+    // 1. UTF-8 BOM file whose body itself starts with U+FEFF: editing later text preserves both.
+    const doubleFeff = join(root, "double-feff.txt");
+    const initialDouble = Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from("\uFEFFstate=old\n", "utf8")]);
+    await writeFile(doubleFeff, initialDouble);
+    const editDouble = await run(registry, "edit", root, {
+      path: "double-feff.txt",
+      edits: [{ old_string: "state=old", new_string: "state=new" }],
+    });
+    expect(editDouble.isError).not.toBe(true);
+    expect(await readFile(doubleFeff)).toEqual(
+      Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from("\uFEFFstate=new\n", "utf8")]),
+    );
+
+    // 2. BOM-less UTF-8 file: prepending U+FEFF or exposing U+FEFF at offset 0 would add a UTF-8 BOM.
+    const noBom = join(root, "plain.txt");
+    const noBomBytes = Buffer.from("prefix\n\uFEFFstate=old\n", "utf8");
+    await writeFile(noBom, noBomBytes);
+    const addBom = await run(registry, "edit", root, {
+      path: "plain.txt",
+      edits: [{ old_string: "prefix", new_string: "\uFEFFchanged" }],
+    });
+    expect(addBom.isError).toBe(true);
+    expect(getText(addBom)).toContain("byte order mark");
+    expect(await readFile(noBom)).toEqual(noBomBytes);
+
+    const exposeBom = await run(registry, "edit", root, {
+      path: "plain.txt",
+      edits: [{ old_string: "prefix\n", new_string: "" }],
+    });
+    expect(exposeBom.isError).toBe(true);
+    expect(getText(exposeBom)).toContain("byte order mark");
+    expect(await readFile(noBom)).toEqual(noBomBytes);
+
+    // 3. UTF-16LE BOM file: replacing start with NUL would turn FF FE into FF FE 00 00 (UTF-32LE BOM).
+    const utf16 = join(root, "wide.txt");
+    const utf16Bytes = Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from("alpha\n", "utf16le")]);
+    await writeFile(utf16, utf16Bytes);
+    const turnIntoUtf32 = await run(registry, "edit", root, {
+      path: "wide.txt",
+      edits: [{ old_string: "alpha", new_string: "\u0000alpha" }],
+    });
+    expect(turnIntoUtf32.isError).toBe(true);
+    expect(getText(turnIntoUtf32)).toContain("byte order mark");
+    expect(await readFile(utf16)).toEqual(utf16Bytes);
+  });
 });

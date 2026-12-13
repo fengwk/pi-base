@@ -1,6 +1,6 @@
 import { beforeAll, describe, expect, it } from "vitest";
 import { existsSync } from "node:fs";
-import { readFile, writeFile } from "node:fs/promises";
+import { open, readFile, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { registerWriteTool } from "../src/write.js";
 import { createTempWorkspace, createToolRegistry, getText, writeWorkspaceFile } from "./helpers.js";
@@ -176,6 +176,93 @@ describe("write behavior", () => {
     expect(result.isError).not.toBe(true);
     expect(getText(result)).toContain("Created observer.txt successfully.");
     expect(await readFile(target, "utf8")).toBe("written\n");
+  });
+
+  it("probes only a bounded prefix when overwriting an oversized existing text or binary file", async () => {
+    // Intent: F3 — overwriting an existing file over 64 MiB must determine binary status and
+    // existing declarations from a bounded prefix without loading the full file into memory.
+    const root = await createTempWorkspace();
+    const registry = createToolRegistry();
+    registerWriteTool(registry.pi as any);
+
+    // 1. Oversized declared GBK file (sparse >2 GiB on Linux so full readFile throws ERR_FS_FILE_TOO_LARGE):
+    // dropping the declaration must still be refused via bounded prefix inspection.
+    const sparseOffset = process.platform === "linux" ? 2150 * 1024 * 1024 : 65 * 1024 * 1024;
+    const gbkFile = join(root, "huge.py");
+    const gbkHandle = await open(gbkFile, "w");
+    try {
+      const header = Buffer.from(`# coding: gbk\n${"a".repeat(8100)}\n`, "ascii");
+      await gbkHandle.write(header, 0, header.length, 0);
+      await gbkHandle.write(Buffer.from("\n"), 0, 1, sparseOffset);
+    } finally {
+      await gbkHandle.close();
+    }
+    const gbkBefore = (await stat(gbkFile)).size;
+
+    const refused = await registry.getTool("write").execute(
+      "write-huge-gbk-drop",
+      { path: "huge.py", content: "plain\n" },
+      undefined,
+      undefined,
+      { cwd: root },
+    );
+    expect(refused.isError).toBe(true);
+    expect(getText(refused)).toContain("removes the GBK declaration");
+    expect((await stat(gbkFile)).size).toBe(gbkBefore);
+
+    const accepted = await registry.getTool("write").execute(
+      "write-huge-gbk-keep",
+      { path: "huge.py", content: "# coding: gbk\n中文\n" },
+      undefined,
+      undefined,
+      { cwd: root },
+    );
+    expect(accepted.isError).not.toBe(true);
+    expect((await stat(gbkFile)).size).toBeLessThan(100);
+
+    // 2. Oversized binary file (sparse >2 GiB on Linux with early NUL): rejected without touching file.
+    const binFile = join(root, "huge.bin");
+    const binHandle = await open(binFile, "w");
+    try {
+      const header = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x01, 0x02, 0x03]);
+      await binHandle.write(header, 0, header.length, 0);
+      await binHandle.write(Buffer.from([0x01]), 0, 1, sparseOffset);
+    } finally {
+      await binHandle.close();
+    }
+    const binBefore = (await stat(binFile)).size;
+
+    const binRefused = await registry.getTool("write").execute(
+      "write-huge-bin",
+      { path: "huge.bin", content: "text\n" },
+      undefined,
+      undefined,
+      { cwd: root },
+    );
+    expect(binRefused.isError).toBe(true);
+    expect(getText(binRefused)).toContain("is a binary file");
+    expect((await stat(binFile)).size).toBe(binBefore);
+  });
+
+  it("refuses a write whose declared encoding pushes the declaration past the byte window", async () => {
+    // Intent: F1 — 400 'ß' characters take 800 UTF-8 bytes (< 1024) but 1600 GB18030 bytes (> 1024),
+    // so writing GB18030 bytes would drop the declaration on read-back; write must reject instead.
+    const root = await createTempWorkspace();
+    const registry = createToolRegistry();
+    registerWriteTool(registry.pi as any);
+    const html = `<!doctype html><html><head><title>${"ß".repeat(400)}</title><meta charset="gb18030"></head><body>ok</body></html>\n`;
+
+    const result = await registry.getTool("write").execute(
+      "write-gb18030-window",
+      { path: "conflict.html", content: html },
+      undefined,
+      undefined,
+      { cwd: root },
+    );
+
+    expect(result.isError).toBe(true);
+    expect(getText(result)).toContain("declaration byte window");
+    expect(existsSync(join(root, "conflict.html"))).toBe(false);
   });
 
   describe("formatWriteCall collapsed preview", () => {

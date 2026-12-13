@@ -1,4 +1,4 @@
-import { readFile, stat, utimes, writeFile } from "node:fs/promises";
+import { open, readFile, stat, utimes, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import { registerEditTool } from "../src/edit.js";
@@ -250,5 +250,28 @@ describe("edit batches", () => {
     expect(text).toContain("Edit 2 [replace_all]");
     expect(text).toContain("alpha");
     expect(text).toContain("beta");
+  });
+
+  it("refuses files larger than the 64 MiB safety limit before loading them", async () => {
+    // Intent: F3 — edit must enforce the same 64 MiB whole-file ceiling as read without
+    // loading oversized files into memory or modifying them.
+    const root = await createTempWorkspace();
+    const file = join(root, "huge.txt");
+    const handle = await open(file, "w");
+    try {
+      await handle.write(Buffer.from("alpha\n"), 0, 6, 0);
+      await handle.write(Buffer.from("\n"), 0, 1, 65 * 1024 * 1024);
+    } finally {
+      await handle.close();
+    }
+    const before = await stat(file);
+    const result = await createEdit().execute("batch-huge", {
+      path: "huge.txt",
+      edits: [{ old_string: "alpha", new_string: "beta" }],
+    }, undefined, undefined, { cwd: root });
+
+    expect(result.isError).toBe(true);
+    expect(getText(result)).toContain("64 MiB");
+    expect((await stat(file)).size).toBe(before.size);
   });
 });
