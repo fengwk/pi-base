@@ -115,7 +115,7 @@ export function isJobWakePaused(id: string): boolean {
   return sessions.get(id)?.wakePaused === true;
 }
 
-export function resumeJobWake(id: string): void {
+function resumeJobWake(id: string): void {
   const b = sessions.get(id);
   if (!b?.wakePaused) return;
   b.wakePaused = false;

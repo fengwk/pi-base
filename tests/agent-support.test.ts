@@ -7,7 +7,6 @@ import type { Skill } from "@earendil-works/pi-coding-agent";
 import { formatSkillsForPrompt } from "@earendil-works/pi-coding-agent";
 import piBaseExtension from "../index.js";
 import { AGENT_STATE_ENTRY, registerAgentSupport } from "../src/agent-support.js";
-import { CREATE_GOAL_TOOL_NAME, GET_GOAL_TOOL_NAME, UPDATE_GOAL_TOOL_NAME } from "../src/goal/index.js";
 import { DEPTH_ENTRY, ROOT_SESSION_ENTRY, rootSessionEntryData } from "../src/subagent/depth.js";
 import { buildSystemPrompt, buildSystemPromptSections, createTempWorkspace, createToolRegistry } from "./helpers.js";
 
@@ -22,7 +21,7 @@ const BASE_TOOL_NAMES = [
   "lsp_workspace_symbols",
   "lsp_java_decompile",
 ] as const;
-const DEFAULT_AGENT_TOOL_NAMES = [...BASE_TOOL_NAMES, CREATE_GOAL_TOOL_NAME, "jobs"];
+const DEFAULT_AGENT_TOOL_NAMES = [...BASE_TOOL_NAMES, "jobs"];
 const BUILT_IN_PREAMBLE = "You are a coding assistant. Help the user work with code and verify the results.";
 
 function makeSkill(name: string, description: string, options?: { disableModelInvocation?: boolean }): Skill {
@@ -470,7 +469,7 @@ Editor prompt.
 
   it("adds model-managed tools without repeating them in an explicit Agent allowlist", async () => {
     // Intent: the selected model controls these tools in both the loadout and the execution
-    // guard, without granting unrelated tools or changing the runtime conditions for task/Goal.
+    // guard, without granting unrelated tools or changing the runtime conditions for task.
     const root = await createTempWorkspace();
     const agentDir = await createTempWorkspace();
     const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
@@ -484,7 +483,6 @@ Editor prompt.
           web_search: ["xai/grok-4.7*"],
           url_context: [],
           task: ["xai/*"],
-          get_goal: ["xai/*"],
         },
         yolo: true,
       });
@@ -1249,43 +1247,6 @@ Headless prompt.
       expect(warn).not.toHaveBeenCalled();
     } finally {
       warn.mockRestore();
-      if (previousAgentDir === undefined) {
-        delete process.env.PI_CODING_AGENT_DIR;
-      } else {
-        process.env.PI_CODING_AGENT_DIR = previousAgentDir;
-      }
-    }
-  });
-
-  it("allows explicit agent tool policies to opt into create_goal", async () => {
-    // Intent: runtime-owned goal tools must not silently broaden an explicit allowlist, while an
-    // agent that names create_goal must retain it and receive read/update controls once active.
-    const root = await createTempWorkspace();
-    const agentDir = await createTempWorkspace();
-    const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
-
-    process.env.PI_CODING_AGENT_DIR = agentDir;
-    try {
-      await writeAgentFile(
-        agentDir,
-        "goal-capable.md",
-        `---
-name: goal-capable
-tools: [create_goal]
----
-
-Goal-capable prompt.
-`,
-      );
-
-      const registry = createToolRegistry();
-      piBaseExtension(registry.pi as any);
-      await registry.runCommand("agent", "goal-capable", { cwd: root });
-      expect(registry.getActiveTools()).toEqual([CREATE_GOAL_TOOL_NAME]);
-
-      await registry.runCommand("goal", "Finish the explicit goal", { cwd: root });
-      expect(registry.getActiveTools()).toEqual([CREATE_GOAL_TOOL_NAME, GET_GOAL_TOOL_NAME, UPDATE_GOAL_TOOL_NAME]);
-    } finally {
       if (previousAgentDir === undefined) {
         delete process.env.PI_CODING_AGENT_DIR;
       } else {

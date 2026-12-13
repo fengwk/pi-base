@@ -23,8 +23,6 @@ export interface PiBaseNotifyPayload {
 export interface RegisterNotifySupportOptions {
   loadSettings?: (cwd: string) => LoadedPiBaseSettings;
   sendNotification?: (payload: PiBaseNotifyPayload, ctx: ExtensionContext) => Promise<void>;
-  /** Read after goal's agent_settled handler to suppress completions that will auto-continue. */
-  isGoalActive?: () => boolean;
   hasUnfinishedJobs?: (sessionId: string) => boolean;
 }
 
@@ -52,7 +50,6 @@ export function registerNotifySupport(
 ): NotifySupportHooks {
   const loadSettings = options.loadSettings;
   const sendNotification = options.sendNotification ?? createShellNotificationSender(loadSettings);
-  const isGoalActive = options.isGoalActive ?? (() => false);
   const suppressCompletedUntil = new Map<string, number>();
   const pendingAgentEndNotifications = new Map<string, PendingAgentEndNotification>();
   // Sessions that already emitted a permission notification for their current turn.
@@ -110,7 +107,7 @@ export function registerNotifySupport(
     if (!sessionID) return;
     const payload = takePendingNotification(sessionID);
     if (!payload || event.aborted) return;
-    if (payload.kind === "session.completed" && (isGoalActive() || options.hasUnfinishedJobs?.(sessionID))) return;
+    if (payload.kind === "session.completed" && options.hasUnfinishedJobs?.(sessionID)) return;
     const suppressedUntil = suppressCompletedUntil.get(payload.sessionID) ?? 0;
     if (payload.kind === "session.completed" && Date.now() < suppressedUntil) return;
     suppressCompletedUntil.delete(payload.sessionID);

@@ -5,7 +5,6 @@ import { initTheme, SessionManager } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import { expect, it, vi } from "vitest";
 import { AGENT_STATE_ENTRY, beginSubagentSwitch } from "../src/agent-support.js";
-import { createGoalState, GOAL_STATE_ENTRY_TYPE } from "../src/goal/state.js";
 import piBaseExtension from "../src/index-impl.js";
 import { setup } from "./support/offline-session.js";
 
@@ -24,17 +23,15 @@ it.each([false, true])("reconciles historical declarations before the next provi
   }, "tui");
   const sm = session.sessionManager;
   sm.appendCustomEntry(AGENT_STATE_ENTRY, { name: "reader" });
-  sm.appendCustomEntry(GOAL_STATE_ENTRY_TYPE, { goal: { ...createGoalState("old", null), status: "paused" }, statusBarEnabled: true });
   sm.appendMessage({ role: "system", content: [], timestamp: Date.now(),
-    toolsAdded: ["bash", "task", "jobs", "read", "get_goal", "update_goal"].map((name) => ({ name, description: name, parameters: Type.Object({}) })),
+    toolsAdded: ["bash", "task", "jobs", "read"].map((name) => ({ name, description: name, parameters: Type.Object({}) })),
   });
   const target = sm.appendCustomMessageEntry("checkpoint", "checkpoint", true);
-  sm.appendCustomEntry(GOAL_STATE_ENTRY_TYPE, { goal: createGoalState("active", null), statusBarEnabled: true });
   const active = sm.appendCustomMessageEntry("checkpoint", "active", true);
   await session.prompt("/agent parent");
   expect(pi.getActiveTools()).toContain("task");
   await session.navigateTree(active);
-  expect(pi.getActiveTools()).toEqual(expect.arrayContaining(["get_goal", "read", "update_goal"]));
+  expect(pi.getActiveTools()).toContain("read");
   await session.navigateTree(target);
   const activeTools = pi.getActiveTools();
   if (explicit) expect(activeTools).toEqual(["read"]);
@@ -42,7 +39,7 @@ it.each([false, true])("reconciles historical declarations before the next provi
   const names = getCurrentTools(requests[0].messages).map((tool) => tool.name);
   expect(names.sort()).toEqual(activeTools.sort());
   expect(names).toContain("read");
-  for (const retired of ["bash", "task", "get_goal", "update_goal"]) expect(names).not.toContain(retired);
+  for (const retired of ["bash", "task"]) expect(names).not.toContain(retired);
   expect(names.includes("jobs")).toBe(names.includes("shell"));
   expect(JSON.stringify(requests[0].messages)).toContain("READER ROLE");
   await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
