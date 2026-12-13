@@ -173,6 +173,48 @@ describe("agent-tool-policy", () => {
     });
     expect(noJobsPolicy.declared).toEqual(["shell"]);
     expect(noJobsPolicy.missingJobs).toBe(true);
+
+    // Explicit allowlist with respectOrigin acts as an authorization ceiling: narrows to origin,
+    // blocks unlisted tools, suppresses managed/task re-injection, and admits newly registered ceiling tools.
+    const ceilingPolicy = evaluateAgentToolPolicy({
+      agent: { tools: ["read", "shell", "search_only"], subagents: ["worker"] },
+      availableTools: [...available, makeTool("late_mcp"), makeTool("unlisted")],
+      model,
+      origin: ["read", "unlisted"],
+      rules: { root_only: ["anthropic/*"], late_mcp: ["anthropic/*"] },
+      runtimeOwned,
+      taskToolName: "task",
+      canDelegateNow: true,
+      policyOptions: {
+        respectOrigin: true,
+        includeManaged: false,
+        injectTask: false,
+        admitFromCeiling: new Set(["late_mcp", "task", "unlisted"]),
+      },
+    });
+    expect(ceilingPolicy.declared).toEqual(["read", "late_mcp"]);
+    expect(ceilingPolicy.callable("shell")).toBe(true);
+    expect(ceilingPolicy.callable("unlisted")).toBe(false);
+
+    // excludeFromExpansion prevents re-adding Run-start filtered tools (including jobs/task/managed)
+    // while keeping origin-loaded deferred tools and admitting late tools absent from excludeFromExpansion.
+    const turnPolicy = evaluateAgentToolPolicy({
+      agent: { tools: ["read", "shell", "search_only", "late_mcp"], subagents: ["worker"] },
+      availableTools: [...available, makeTool("late_mcp")],
+      model,
+      origin: ["read", "search_only"],
+      rules: { root_only: ["anthropic/*"] },
+      runtimeOwned,
+      taskToolName: "task",
+      canDelegateNow: true,
+      policyOptions: {
+        includeManaged: false,
+        injectTask: false,
+        excludeFromExpansion: new Set(["shell", "jobs", "task", "root_only", "search_only"]),
+      },
+    });
+    expect(turnPolicy.declared).toEqual(["read", "search_only", "late_mcp"]);
+    expect(turnPolicy.missingJobs).toBe(false);
   });
 
   it("evaluates model patterns, skill filters, allowlist diffs, tool comparisons, and branch tool history", () => {

@@ -6,10 +6,25 @@ import type { ToolModelsConfig } from "./config.js";
 export type RegisteredToolInfo = ReturnType<ExtensionAPI["getAllTools"]>[number];
 
 export interface ToolPolicyOptions {
-  /** Include toolModels-managed tools absent from an implicit origin (transitions/model changes). */
+  /** Include toolModels-managed tools absent from origin (transitions/model changes). */
   includeManaged?: boolean;
-  /** Inject `task` automatically for delegating implicit agents even if absent from origin. */
+  /** Inject `task` automatically for delegating agents even if absent from origin. */
   injectTask?: boolean;
+  /**
+   * Treat an explicit `agent.tools` allowlist as an authorization ceiling over `origin`
+   * rather than expanding `origin` back to the full allowlist.
+   */
+  respectOrigin?: boolean;
+  /**
+   * Tools that may still be admitted from an explicit agent's ceiling even when `respectOrigin`
+   * is enabled and the tool is absent from `origin` (e.g. late-registered tools).
+   */
+  admitFromCeiling?: ReadonlySet<string>;
+  /**
+   * Tools already registered at Run start that were filtered out before the Run began;
+   * never re-expand them when absent from `origin`, while still keeping them if `origin` includes them.
+   */
+  excludeFromExpansion?: ReadonlySet<string>;
 }
 
 export interface ToolPolicyInput {
@@ -73,17 +88,51 @@ export function evaluateAgentToolPolicy({
   const registered = new Map(availableTools.map((tool) => [tool.name, tool]));
   const eligible = (name: string) => registered.has(name) && isToolAllowedForModel(rules, name, model);
   const managed = (name: string) => Boolean(rules && Object.hasOwn(rules, name));
-  const includeManaged = agent.tools !== undefined || policyOptions.includeManaged !== false;
-  const injectTask = agent.tools !== undefined || policyOptions.injectTask !== false;
-  const selected = agent.tools ?? origin;
-  const candidates = new Set(selected.filter((name) => !runtimeOwned.has(name)));
-  if (includeManaged) {
+  const respectOrigin = policyOptions.respectOrigin === true;
+  const excluded = policyOptions.excludeFromExpansion;
+  const isExcluded = (name: string) => Boolean(excluded?.has(name));
+  const includeManaged = (agent.tools !== undefined && !respectOrigin) || policyOptions.includeManaged !== false;
+  const injectTask = (agent.tools !== undefined && !respectOrigin) || policyOptions.injectTask !== false;
+
+  let authorized: Set<string> | undefined;
+  if (agent.tools !== undefined) {
+    authorized = new Set(agent.tools.filter((name) => !runtimeOwned.has(name)));
     for (const name of registered.keys()) {
-      if (managed(name) && !runtimeOwned.has(name)) candidates.add(name);
+      if (managed(name) && !runtimeOwned.has(name)) authorized.add(name);
+    }
+    if (canDelegateNow && taskToolName) authorized.add(taskToolName);
+  }
+
+  const candidates = new Set<string>();
+  if (agent.tools !== undefined && !respectOrigin) {
+    for (const name of agent.tools) {
+      if (runtimeOwned.has(name)) continue;
+      if (isExcluded(name) && !origin.includes(name)) continue;
+      candidates.add(name);
+    }
+  } else {
+    for (const name of origin) {
+      if (runtimeOwned.has(name)) continue;
+      if (authorized && !authorized.has(name)) continue;
+      candidates.add(name);
     }
   }
-  if (canDelegateNow && taskToolName && (injectTask || origin.includes(taskToolName))) {
+  if (includeManaged) {
+    for (const name of registered.keys()) {
+      if (!managed(name) || runtimeOwned.has(name)) continue;
+      if (isExcluded(name) && !origin.includes(name)) continue;
+      candidates.add(name);
+    }
+  }
+  if (canDelegateNow && taskToolName
+    && (origin.includes(taskToolName) || (injectTask && !isExcluded(taskToolName)))) {
     candidates.add(taskToolName);
+  }
+  if (authorized && policyOptions.admitFromCeiling?.size) {
+    for (const name of authorized) {
+      if (runtimeOwned.has(name)) continue;
+      if (policyOptions.admitFromCeiling.has(name)) candidates.add(name);
+    }
   }
   // Native search can load deferred/codemode tools, but registration alone never declares them.
   const declarable = (name: string) => {
@@ -91,7 +140,9 @@ export function evaluateAgentToolPolicy({
     return !exposure || exposure === "direct" || exposure === "model-only" || origin.includes(name);
   };
   const declared = [...candidates].filter((name) => eligible(name) && declarable(name));
-  const needsJobs = runtimeOwned.has("jobs") && (declared.includes("shell") || declared.includes("task"));
+  const needsJobs = runtimeOwned.has("jobs")
+    && (!isExcluded("jobs") || origin.includes("jobs"))
+    && (declared.includes("shell") || declared.includes("task"));
   if (needsJobs && eligible("jobs") && declarable("jobs")) {
     // Keep the startup fallback's stable order; role changes append jobs after the chosen tools.
     const position = !agent.tools && origin === defaultToolNames ? origin.indexOf("jobs") : -1;
@@ -101,7 +152,7 @@ export function evaluateAgentToolPolicy({
     if (!eligible(name) || (nested && registered.get(name)?.exposure === "model-only")) return false;
     if (runtimeOwned.has(name)) return declared.includes(name);
     // Implicit agents and native search may call allowed tools outside the direct declaration.
-    return !agent.tools || candidates.has(name);
+    return !authorized || authorized.has(name);
   };
   return { declared, callable, rules, missingJobs: needsJobs && !declared.includes("jobs") };
 }

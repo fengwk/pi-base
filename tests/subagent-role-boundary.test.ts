@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createAssistantMessageEventStream, getCurrentTools, type AssistantMessage, type TranscriptContext } from "@earendil-works/pi-ai";
-import { DefaultResourceLoader, initTheme, ModelRuntime, SessionManager, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { AgentSession, DefaultResourceLoader, initTheme, ModelRuntime, SessionManager, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { expect, it, vi } from "vitest";
 import piBaseExtension from "../src/index-impl.js";
 import { AGENT_STATE_ENTRY } from "../src/agent-support.js";
@@ -13,7 +13,7 @@ import { adaptChild, createRealSubagentFactory } from "../src/subagent/adapter.j
 import { readDepth, readRootSessionId } from "../src/subagent/depth.js";
 import { setSubagentPermissionHost, clearSubagentPermissionHost } from "../src/subagent/permission-host.js";
 import { runSubagent } from "../src/subagent/runner.js";
-import { findSubagentSessionPath, readPersistedAgentType } from "../src/subagent/session-view.js";
+import { findSubagentSessionPath, getPersistedSubagentView, readPersistedAgentType } from "../src/subagent/session-view.js";
 import { getSteerQueue } from "../src/subagent/steer.js";
 import { cleanups, gate, setup } from "./support/offline-session.js";
 
@@ -452,9 +452,9 @@ it("keeps persisted resume history clean across failed/withdrawn resumes and com
   await childWithdrawn.dispose();
   const afterWithdrawnText = await readFile(filePath, "utf8");
   expect(afterWithdrawnText.startsWith(baselineText)).toBe(true);
-  // Pi's _recordSelection appended thinking_level_change="high" before agent.prompt threw withdrawn,
-  // and shutdown restored thinking_level_change="low" append-only without truncating the file.
-  expect(afterWithdrawnText.length).toBeGreaterThan(baselineText.length);
+  // Pi 1.9+ _recordSelection appends thinking_level_change="high" before agent.prompt throws withdrawn
+  // (Pi 1.2.0 does not), and shutdown rewinds append-only without ever truncating the file.
+  expect(afterWithdrawnText.length).toBeGreaterThanOrEqual(baselineText.length);
   const reopenedAfterWithdrawn = SessionManager.open(filePath);
   expect(readPersistedAgentType(reopenedAfterWithdrawn.getBranch())).toBe("worker");
   expect(readDepth({ sessionManager: reopenedAfterWithdrawn })).toBe(2);
@@ -463,7 +463,7 @@ it("keeps persisted resume history clean across failed/withdrawn resumes and com
   expect(reopenedAfterWithdrawn.buildSessionContext().thinkingLevel).toBe("low");
 
   // 3b) Resume withdrawn at prepareRequest (after Pi already emitted system + user messages for reviewer):
-  // file is never truncated, system message is attributed to reviewer, and shutdown appends worker to restore effective role.
+  // file is never truncated, active branch rewinds append-only to priorLeafId, and persisted view/entries restore worker.
   let checks = 0;
   const childWithdrawnAtPrepare = await factory.resume({
     ctx: makeParentCtx("root-2"), sessionId: initial.sessionId, agentType: "reviewer", childDepth: 4,
@@ -473,22 +473,164 @@ it("keeps persisted resume history clean across failed/withdrawn resumes and com
   await childWithdrawnAtPrepare.dispose();
   const afterPrepareWithdrawText = await readFile(filePath, "utf8");
   expect(afterPrepareWithdrawText.startsWith(afterWithdrawnText)).toBe(true);
+  expect(afterPrepareWithdrawText.length).toBeGreaterThan(afterWithdrawnText.length);
   const reopenedAfterPrepareWithdraw = SessionManager.open(filePath);
   expect(readPersistedAgentType(reopenedAfterPrepareWithdraw.getBranch())).toBe("worker");
+  expect(readPersistedAgentType(reopenedAfterPrepareWithdraw.getEntries())).toBe("worker");
   expect(readDepth({ sessionManager: reopenedAfterPrepareWithdraw })).toBe(2);
   expect(readRootSessionId({ sessionManager: reopenedAfterPrepareWithdraw })).toBe("root-1");
   expect(reopenedAfterPrepareWithdraw.buildSessionContext().model).toEqual({ provider: "resume-test", modelId: "m1" });
   expect(reopenedAfterPrepareWithdraw.buildSessionContext().thinkingLevel).toBe("low");
+  expect(JSON.stringify(reopenedAfterPrepareWithdraw.buildSessionContext().messages)).not.toContain("withdrawn at prepare");
+  const persistedView = getPersistedSubagentView(cwd, initial.sessionId);
+  expect(persistedView && persistedView !== "ambiguous" ? persistedView.source.agentType : undefined).toBe("worker");
 
-  // 4) Committed resume writes new role, depth, root, model, thinkingLevel on first real request.
+  // 4) Committed resume writes new role, depth, root, model, thinkingLevel on first real request,
+  // and the next Provider request MUST NOT replay the withdrawn user instruction.
   const committed = await runSubagent(makeParentCtx("root-2"), {
     sessionId: initial.sessionId, agentType: "reviewer", prompt: "real review", childDepth: 4,
   }, factory);
   expect(committed).toMatchObject({ state: "completed", report: "reply-m2" });
+  const nextProviderUsers = requests.at(-1)?.messages.filter(m => m.role === "user");
+  expect(JSON.stringify(nextProviderUsers)).toContain("seed work");
+  expect(JSON.stringify(nextProviderUsers)).toContain("real review");
+  expect(JSON.stringify(nextProviderUsers)).not.toContain("withdrawn at prepare");
+  expect(JSON.stringify(nextProviderUsers)).not.toContain("withdrawn prompt");
   const reopenedAfterCommit = SessionManager.open(filePath);
   expect(readPersistedAgentType(reopenedAfterCommit.getBranch())).toBe("reviewer");
   expect(readDepth({ sessionManager: reopenedAfterCommit })).toBe(4);
   expect(readRootSessionId({ sessionManager: reopenedAfterCommit })).toBe("root-2");
   expect(reopenedAfterCommit.buildSessionContext().model).toEqual({ provider: "resume-test", modelId: "m2" });
   expect(reopenedAfterCommit.buildSessionContext().thinkingLevel).toBe("high");
+});
+
+it("surfaces resume rollback write failures after disposing the session so runner reports unconfirmed cleanup", async () => {
+  // Intent: P0-5 — restorePriorSelection write failures must not be swallowed during shutdown;
+  // session.dispose() still runs, and runSubagent surfaces cleanup: "unconfirmed" with the failure detail.
+  const root = await mkdtemp(join(tmpdir(), "pi-resume-rollback-fail-"));
+  cleanups.push(() => rm(root, { recursive: true, force: true }));
+  const cwd = join(root, "project");
+  const agentDir = join(root, "agent");
+  await mkdir(cwd, { recursive: true });
+  await mkdir(join(agentDir, "agents"), { recursive: true });
+  await writeFile(join(agentDir, "settings.json"), JSON.stringify({
+    extensions: [], retry: { enabled: false }, compaction: { enabled: false },
+  }));
+  await writeFile(join(agentDir, "agents", "worker.md"), "---\nname: worker\nmodel: rb-fail/m1\nthinkingLevel: low\ntools: [read]\n---\nWORKER");
+  await writeFile(join(agentDir, "agents", "reviewer.md"), "---\nname: reviewer\nmodel: rb-fail/m2\nthinkingLevel: high\ntools: [read, grep]\n---\nREVIEWER");
+  vi.stubEnv("PI_CODING_AGENT_DIR", agentDir);
+  cleanups.push(() => { vi.unstubAllEnvs(); });
+
+  const runtime = await ModelRuntime.create({
+    authPath: join(agentDir, "auth.json"), modelsPath: null, modelsStorePath: join(agentDir, "models-store.json"),
+    refreshOnCreate: true, allowModelNetwork: false,
+  });
+  runtime.registerProvider("rb-fail", {
+    api: "openai-completions", apiKey: "local-test-only", baseUrl: "http://invalid.local",
+    models: [
+      { id: "m1", name: "M1", reasoning: true, input: ["text"], contextWindow: 100000, maxTokens: 1000, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } },
+      { id: "m2", name: "M2", reasoning: true, input: ["text"], contextWindow: 100000, maxTokens: 1000, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } },
+    ],
+    streamSimple(model) {
+      const response: AssistantMessage = {
+        role: "assistant", api: model.api, provider: model.provider, model: model.id,
+        usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+        stopReason: "stop", content: [{ type: "text", text: `ok-${model.id}` }], timestamp: Date.now(),
+      };
+      const stream = createAssistantMessageEventStream();
+      stream.push({ type: "start", partial: response });
+      stream.push({ type: "done", reason: "stop", message: response });
+      return stream;
+    },
+  });
+
+  let onTurnStart: (() => void) | undefined;
+  const origReload = DefaultResourceLoader.prototype.reload;
+  const origGetExtensions = DefaultResourceLoader.prototype.getExtensions;
+  const extraLoader = new WeakMap<DefaultResourceLoader, DefaultResourceLoader>();
+  const reloadSpy = vi.spyOn(DefaultResourceLoader.prototype, "reload").mockImplementation(async function (this: DefaultResourceLoader) {
+    if (extraLoader.has(this)) return origReload.call(this);
+    const inner = new DefaultResourceLoader({
+      cwd, agentDir, noContextFiles: true, noSkills: true, noPromptTemplates: true,
+      extensionFactories: [{
+        name: "pi-base",
+        factory: (api: ExtensionAPI) => {
+          piBaseExtension(api);
+          api.on("turn_start", () => { onTurnStart?.(); });
+        },
+      }],
+    });
+    extraLoader.set(inner, inner);
+    extraLoader.set(this, inner);
+    await origReload.call(inner);
+  });
+  const getExtSpy = vi.spyOn(DefaultResourceLoader.prototype, "getExtensions").mockImplementation(function (this: DefaultResourceLoader) {
+    const inner = extraLoader.get(this);
+    const res = origGetExtensions.call(inner ?? this);
+    for (const ext of res.extensions) {
+      if (ext.tools.has("task")) ext.resolvedPath = CURRENT_ENTRY;
+    }
+    return res;
+  });
+  cleanups.push(() => { reloadSpy.mockRestore(); getExtSpy.mockRestore(); });
+
+  const runtimeConfigs: Record<string, { model: { provider: string; modelId: string }; thinkingLevel: "low" | "high" }> = {
+    worker: { model: { provider: "rb-fail", modelId: "m1" }, thinkingLevel: "low" },
+    reviewer: { model: { provider: "rb-fail", modelId: "m2" }, thinkingLevel: "high" },
+  };
+  const factory = createRealSubagentFactory({
+    getContextFilePolicy: () => ({ agentDir, noContextFiles: true }),
+    resolveAgentRuntimeConfig: name => runtimeConfigs[name],
+  });
+  const makeParentCtx = (sessionId: string): ExtensionContext => ({
+    cwd,
+    isProjectTrusted: () => false,
+    model: runtime.getModel("rb-fail", "m1"),
+    modelRegistry: {
+      runtime,
+      find: (p: string, id: string) => runtime.getModel(p, id),
+      hasConfiguredAuth: () => true,
+    },
+    sessionManager: { getSessionId: () => sessionId, getEntries: () => [] },
+  } as unknown as ExtensionContext);
+
+  const initial = await runSubagent(makeParentCtx("root-rb"), {
+    agentType: "worker", prompt: "seed", childDepth: 2,
+  }, factory);
+  expect(initial).toMatchObject({ state: "completed", report: "ok-m1" });
+  const filePath = findSubagentSessionPath(cwd, initial.sessionId)!;
+  const baselineText = await readFile(filePath, "utf8");
+
+  const controller = new AbortController();
+  const origAppend = SessionManager.prototype.appendCustomEntry;
+  let injectFault = false;
+  const appendSpy = vi.spyOn(SessionManager.prototype, "appendCustomEntry").mockImplementation(function (this: SessionManager, customType: string, data?: unknown) {
+    if (injectFault) throw new Error("Injected rollback disk write failure");
+    return origAppend.call(this, customType, data);
+  });
+  const disposeSpy = vi.spyOn(AgentSession.prototype, "dispose");
+  cleanups.push(() => { appendSpy.mockRestore(); disposeSpy.mockRestore(); });
+
+  // Abort after agent.prompt has persisted system/user entries (advancing leafId) but before prepareRequest commits.
+  onTurnStart = () => {
+    injectFault = true;
+    controller.abort();
+  };
+
+  const failed = await runSubagent(makeParentCtx("root-rb-2"), {
+    sessionId: initial.sessionId,
+    agentType: "reviewer",
+    prompt: "aborted before commit",
+    childDepth: 4,
+    signal: controller.signal,
+  }, factory);
+
+  expect(failed).toMatchObject({
+    sessionId: initial.sessionId,
+    state: "error",
+    cleanup: "unconfirmed",
+    error: expect.stringMatching(/Stop unconfirmed.*Injected rollback disk write failure/s),
+  });
+  expect(disposeSpy).toHaveBeenCalledTimes(1);
+  expect((await readFile(filePath, "utf8")).startsWith(baselineText)).toBe(true);
 });
