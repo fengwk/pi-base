@@ -6,6 +6,7 @@ import {
   observeAgentSettled,
   onCompactionInterrupt,
   onSessionAbort,
+  registerDeferredWakeGate,
   type AgentSettlementFrame,
   type AgentSettlementObserver,
   type AgentSettlementOutcome,
@@ -107,6 +108,7 @@ export function detachSession(id: string): void {
   const binding = sessions.get(id);
   sessions.delete(id);
   if (!binding) return;
+  binding.wakePending = undefined;
   clearRunAbort(binding);
   binding.unsubscribe?.();
   binding.recheck?.("recheck");
@@ -288,6 +290,32 @@ function send(b: Binding, item: Receipt, triggerTurn: boolean): Promise<void> {
       details: payload.details,
       settlementToken: settlement?.token,
     };
+    const currentAttempt = attempt;
+    registerDeferredWakeGate(b.ctx, payload, () => {
+      if (sessions.get(b.id) !== b) return { action: "drop" };
+      reconcile(b);
+      if (b.wakePending !== currentAttempt) return { action: "drop" };
+      if (b.interruptingCompact || b.sdk?.isCompacting) {
+        b.wakePending = undefined;
+        currentAttempt.item.wakeAttempts = 0;
+        schedule(b);
+        return { action: "drop" };
+      }
+      if (!active(b)) {
+        b.wakePending = undefined;
+        if (!currentAttempt.item.input.endedJobIds.length) void send(b, currentAttempt.item, false);
+        void flush(b, false);
+        return { action: "drop" };
+      }
+      if (currentAttempt.item.input.endedJobIds.length && !b.outbox.includes(currentAttempt.item)) {
+        b.wakePending = undefined;
+        return { action: "drop" };
+      }
+      const refreshed = message(currentAttempt.item);
+      currentAttempt.jobIds = [...currentAttempt.item.input.endedJobIds];
+      currentAttempt.details = refreshed.details;
+      return { action: "proceed", message: refreshed };
+    });
     b.wakePending = attempt;
   }
   let sent: Promise<void>;

@@ -188,7 +188,7 @@ describe("agent-tool-policy", () => {
       policyOptions: {
         mode: "constrain",
         admit: new Set(["late_mcp", "task", "unlisted"]),
-        deriveJobs: false,
+        deriveJobs: "never",
       },
     });
     expect(ceilingPolicy.declared).toEqual(["read", "late_mcp"]);
@@ -196,8 +196,9 @@ describe("agent-tool-policy", () => {
     expect(ceilingPolicy.callable("shell")).toBe(true);
     expect(ceilingPolicy.callable("unlisted")).toBe(false);
 
-    // "constrain" mode with deriveJobs: true restores jobs when admitting a model-unblocked task;
-    // with deriveJobs: false it preserves origin-loaded deferred tools without auto-adding omitted jobs.
+    // "constrain" mode defaults to deriveJobs: "on-admit": restores jobs when a starter (task) is
+    // genuinely newly admitted, but does NOT reopen omitted jobs when shell was already in origin
+    // and the admitted task candidate stayed blocked by toolModels.
     const restoredTaskPolicy = evaluateAgentToolPolicy({
       agent: { tools: ["read"], subagents: ["worker"] },
       availableTools: [...available, makeTool("task")],
@@ -210,11 +211,28 @@ describe("agent-tool-policy", () => {
       policyOptions: {
         mode: "constrain",
         admit: new Set(["task"]),
-        deriveJobs: true,
       },
     });
     expect(restoredTaskPolicy.declared).toEqual(["read", "task", "jobs"]);
     expect(restoredTaskPolicy.modelBlocked).toEqual([]);
+
+    const blockedStarterPolicy = evaluateAgentToolPolicy({
+      agent: { tools: ["read", "shell"], subagents: ["worker"] },
+      availableTools: [...available, makeTool("task")],
+      model: makeModel("openai", "gpt-5"),
+      origin: ["read", "shell"],
+      rules: { task: [] },
+      runtimeOwned,
+      taskToolName: "task",
+      canDelegateNow: true,
+      policyOptions: {
+        mode: "constrain",
+        admit: new Set(["task"]),
+      },
+    });
+    expect(blockedStarterPolicy.declared).toEqual(["read", "shell"]);
+    expect(blockedStarterPolicy.modelBlocked).toEqual(["task"]);
+    expect(blockedStarterPolicy.missingJobs).toBe(false);
 
     const turnPolicy = evaluateAgentToolPolicy({
       agent: { tools: ["read", "shell", "search_only", "late_mcp"], subagents: ["worker"] },
@@ -228,7 +246,7 @@ describe("agent-tool-policy", () => {
       policyOptions: {
         mode: "constrain",
         admit: new Set(["late_mcp"]),
-        deriveJobs: false,
+        deriveJobs: "never",
       },
     });
     expect(turnPolicy.declared).toEqual(["read", "search_only", "shell", "late_mcp"]);

@@ -1594,3 +1594,186 @@ it.each(TASK_MODEL_SWITCH_MATRIX)(
     expect(h.errors).toEqual([]);
   },
 );
+
+const DYNAMIC_TOOL_MODELS_MATRIX = (["direct", "model-only"] as const).flatMap((exposure) =>
+  (["reader", "default"] as const).flatMap((role) =>
+    (["late", "mid", "removed"] as const).map((timing) => ({ exposure, role, timing })),
+  ),
+);
+
+it.each(DYNAMIC_TOOL_MODELS_MATRIX)(
+  "restores dynamically registered toolModels-managed tools on allowed model without undoing external removals ($exposure / $role / $timing)",
+  async ({ exposure, role, timing }) => {
+    // Intent: P1-2 Round 5 — direct/model-only tools registered after session_start or during
+    // tool_execution_end while blocked by toolModels on m1 must become declared AND callable on m2,
+    // while removing the tool on allowed m2 must stay removed across subsequent model switches.
+    let register!: () => void;
+    let called = 0;
+    const h = await openMultiModelPolicySession({
+      bind: "error",
+      settings: { yolo: true, toolModels: { late_managed: ["contract/m2"] } },
+      steps: [
+        { toolCall: "read", args: { path: "input.txt" } },
+        { text: "end-m1" },
+        { toolCall: "late_managed" },
+        { text: "end-m2" },
+      ],
+      hook(api) {
+        register = () => {
+          api.registerTool({
+            name: "late_managed",
+            label: "Late m2",
+            description: "Tool allowed only on m2",
+            exposure,
+            parameters: Type.Object({}),
+            async execute() {
+              called++;
+              return { content: [{ type: "text", text: "late-ok" }], details: {} };
+            },
+          });
+        };
+        if (timing === "removed") register();
+        if (timing === "mid") {
+          api.on("tool_execution_end", (event) => {
+            if (event.toolName === "read") register();
+          });
+        }
+      },
+    });
+    if (role === "reader") await h.session.prompt("/agent reader");
+    if (timing === "late") register();
+    await h.session.prompt("request m1");
+    await h.session.setModel(h.runtime.getModel("contract", "m2")!);
+    if (timing === "removed") {
+      h.session.setActiveToolsByName(["read"]);
+      await h.session.setModel(h.runtime.getModel("contract", "m1")!);
+      await h.session.setModel(h.runtime.getModel("contract", "m2")!);
+    }
+    await h.session.prompt("request m2");
+
+    expect(h.errors).toEqual([]);
+    expect(h.requests.slice(0, 2).map((r) => r.tools.includes("late_managed"))).toEqual([false, false]);
+    expect(h.requests[2]!.tools.includes("late_managed")).toBe(timing !== "removed");
+    expect(called).toBe(timing === "removed" ? 0 : 1);
+  },
+);
+
+it("does not auto-declare deferred/codemode or unauthorized dynamic tools while preserving prior modelHiddenTools entries", async () => {
+  // Intent: P1-2 Round 5 negative controls — deferred/codemode toolModels tools and unauthorized
+  // dynamic tools must never be promoted on model_select, and blocking a new dynamic tool during a
+  // turn must not erase an already model-hidden tool like task.
+  let registerAll!: () => void;
+  const h = await openMultiModelPolicySession({
+    bind: "error",
+    settings: {
+      yolo: true,
+      toolModels: {
+        task: ["contract/m2"],
+        late_managed: ["contract/m2"],
+        late_deferred: ["contract/m2"],
+        late_codemode: ["contract/m2"],
+      },
+    },
+    steps: [
+      { toolCall: "read", args: { path: "input.txt" } },
+      { text: "end-m1" },
+      { text: "end-m2" },
+    ],
+    hook(api) {
+      registerAll = () => {
+        for (const [name, exposure] of [
+          ["late_managed", "direct"],
+          ["late_deferred", "deferred"],
+          ["late_codemode", "codemode"],
+          ["unlisted_extra", "direct"],
+        ] as const) {
+          api.registerTool({
+            name,
+            label: name,
+            description: name,
+            exposure,
+            parameters: Type.Object({}),
+            async execute() { return { content: [{ type: "text", text: name }], details: {} }; },
+          });
+        }
+      };
+      api.on("tool_execution_end", (event) => {
+        if (event.toolName === "read") registerAll();
+      });
+    },
+  });
+  await writeFile(
+    join(h.agentDir, "agents", "parent.md"),
+    "---\nname: parent\ntools: [read]\nsubagents: [reader]\n---\nPARENT\n",
+  );
+  await h.session.prompt("/agent parent");
+  await h.session.prompt("m1 turn");
+  expect(h.requests[0]!.tools).toEqual(["read"]);
+
+  await h.session.setModel(h.runtime.getModel("contract", "m2")!);
+  await h.session.prompt("m2 turn");
+  expect(h.requests.at(-1)!.tools).toEqual(["jobs", "late_managed", "read", "task"]);
+  expect(h.requests.at(-1)!.hasDelegation).toBe(true);
+  expect(h.errors).toEqual([]);
+});
+
+const DERIVED_JOBS_MATRIX = (["sdk", "hook"] as const).flatMap((pick) =>
+  (["none", "unused", "task-never", "task-m2"] as const).map((veto) => ({ pick, veto })),
+);
+
+it.each(DERIVED_JOBS_MATRIX)(
+  "does not reopen externally removed jobs on model_select unless a job starter is newly admitted ($pick / $veto)",
+  async ({ pick, veto }) => {
+    // Intent: P1-3 Round 5 — when shell is active and jobs was explicitly omitted by the host or a
+    // post-extension, an always-blocked task candidate (toolModels.task: []) must NOT re-add jobs on
+    // model_select, whereas unblocking task on m2 (task-m2) legitimately derives jobs alongside task.
+    let edit = pick === "hook";
+    const toolModels = veto === "none"
+      ? {}
+      : veto === "unused"
+        ? { write: [] as string[] }
+        : { task: veto === "task-never" ? ([] as string[]) : ["contract/m2"] };
+    const h = await openMultiModelPolicySession({
+      bind: "error",
+      settings: { yolo: true, toolModels },
+      steps: [
+        { toolCall: "jobs", args: { action: "list" } },
+        { text: "end-m1" },
+        { toolCall: "jobs", args: { action: "list" } },
+        { text: "end-m2" },
+      ],
+      hook(api) {
+        api.on("before_agent_start", (event) => {
+          if (edit) {
+            edit = false;
+            event.systemPromptOptions.selectedTools = ["read", "shell"];
+          }
+        });
+      },
+    });
+    await writeFile(
+      join(h.agentDir, "agents", "parent.md"),
+      "---\nname: parent\ntools: [read, shell]\nsubagents: [reader]\n---\nPARENT\n",
+    );
+    await h.session.prompt("/agent parent");
+    if (pick === "sdk") h.session.setActiveToolsByName(["read", "shell"]);
+    await h.session.prompt("request m1");
+    await h.session.setModel(h.runtime.getModel("contract", "m2")!);
+    await h.session.prompt("request m2");
+
+    const textOf = (idx: number) => {
+      const result = h.requests[idx]?.result as { content?: Array<{ text?: string }> } | undefined;
+      return result?.content?.[0]?.text ?? "";
+    };
+    expect(h.errors).toEqual([]);
+    expect(h.requests[0]!.tools).toEqual(["read", "shell"]);
+    expect(textOf(1)).toContain("Tool jobs not found");
+    if (veto === "task-m2") {
+      expect(h.requests[2]!.tools).toEqual(["jobs", "read", "shell", "task"]);
+      expect(textOf(3)).toContain("No jobs are running.");
+    } else {
+      expect(h.requests[2]!.tools).toEqual(["read", "shell"]);
+      expect(textOf(3)).toContain("Tool jobs not found");
+    }
+  },
+);

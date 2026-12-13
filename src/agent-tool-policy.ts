@@ -20,10 +20,14 @@ export interface ToolPolicyOptions {
    */
   admit?: ReadonlySet<string>;
   /**
-   * Whether runtime-owned `jobs` may be derived automatically when `shell`/`task` is declared
-   * even if absent from `origin` (default `true`).
+   * Controls when runtime-owned `jobs` may be derived if absent from `origin`:
+   * - `"always"` (default in `"apply"` mode): derive whenever `shell` or `task` is declared.
+   * - `"on-admit"` (default in `"constrain"` mode): derive only when a job starter (`shell` or `task`)
+   *   is newly admitted into `declared` (absent from `origin`), preserving explicit `jobs` removals
+   *   when existing starters stay unchanged or admitted candidates remain model-blocked.
+   * - `"never"`: never add `jobs` when absent from `origin`.
    */
-  deriveJobs?: boolean;
+  deriveJobs?: "always" | "on-admit" | "never";
 }
 
 export interface ToolPolicyInput {
@@ -90,7 +94,7 @@ export function evaluateAgentToolPolicy({
   const eligible = (name: string) => registered.has(name) && isToolAllowedForModel(rules, name, model);
   const managed = (name: string) => Boolean(rules && Object.hasOwn(rules, name));
   const mode = policyOptions.mode ?? "apply";
-  const deriveJobs = policyOptions.deriveJobs !== false;
+  const deriveJobs = policyOptions.deriveJobs ?? (mode === "apply" ? "always" : "on-admit");
 
   let authorized: Set<string> | undefined;
   if (agent.tools !== undefined) {
@@ -137,9 +141,14 @@ export function evaluateAgentToolPolicy({
     if (isToolAllowedForModel(rules, name, model)) declared.push(name);
     else modelBlocked.push(name);
   }
+  const starterNames = taskToolName ? ["shell", taskToolName] : ["shell", "task"];
+  const hasDeclaredStarter = starterNames.some((name) => declared.includes(name));
+  const hasNewlyAdmittedStarter = starterNames.some((name) => declared.includes(name) && !origin.includes(name));
+  const canDeriveJobs = deriveJobs === "always"
+    || (deriveJobs === "on-admit" && hasNewlyAdmittedStarter);
   const needsJobs = runtimeOwned.has("jobs")
-    && (deriveJobs || origin.includes("jobs"))
-    && (declared.includes("shell") || declared.includes("task"));
+    && hasDeclaredStarter
+    && (origin.includes("jobs") || canDeriveJobs);
   if (needsJobs && eligible("jobs") && declarable("jobs")) {
     // Keep the startup fallback's stable order; role changes append jobs after the chosen tools.
     const position = !agent.tools && origin === defaultToolNames ? origin.indexOf("jobs") : -1;

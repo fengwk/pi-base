@@ -10,6 +10,16 @@ type Runner = AgentSession["extensionRunner"];
 type ToolGuidelines = Readonly<Record<string, readonly string[]>>;
 type StartSelectedTools = readonly string[];
 type StartToolsClamp = (options: { selectedTools: string[] }, before: readonly string[] | undefined) => void;
+type CustomMessagePayload = Parameters<AgentSession["sendCustomMessage"]>[0];
+
+export type DeferredCustomMessageDecision =
+  | { action: "proceed"; message?: CustomMessagePayload }
+  | { action: "drop" };
+
+interface DeferredMessageGateEntry {
+  armed: boolean;
+  onDeferred: () => DeferredCustomMessageDecision;
+}
 
 type PiBaseExtensionRecord = {
   tools: Map<string, { definition?: object }>;
@@ -55,6 +65,8 @@ interface SessionBinding {
   clampStartTools?: StartToolsClamp;
   startedRunner?: Runner;
   reloadFallbackCleanup?: () => void;
+  deferredGates?: WeakMap<object, DeferredMessageGateEntry>;
+  deferredGateCleanup?: () => void;
 }
 
 type PrepareRunSession = {
@@ -105,6 +117,7 @@ export function observePiSessions(): void {
         bindings.set(this.sessionManager, binding);
         installPrepareRunCleanup(binding);
         installReloadSessionStartFallback(binding);
+        installDeferredCustomMessageGate(binding);
       }
     }
     const sessionManager = this.sessionManager;
@@ -350,6 +363,58 @@ function disposeSessionBinding(binding: SessionBinding): void {
   binding.prepareRunCleanup = undefined;
   binding.reloadFallbackCleanup?.();
   binding.reloadFallbackCleanup = undefined;
+  binding.deferredGateCleanup?.();
+  binding.deferredGateCleanup = undefined;
+}
+
+function installDeferredCustomMessageGate(binding: SessionBinding): void {
+  if (binding.deferredGateCleanup) return;
+  const session = binding.session;
+  if (typeof session.sendCustomMessage !== "function") return;
+  const hadOwn = Object.hasOwn(session, "sendCustomMessage");
+  const original = session.sendCustomMessage;
+  const gates = binding.deferredGates ?? new WeakMap<object, DeferredMessageGateEntry>();
+  binding.deferredGates = gates;
+  let active = true;
+  const wrapped: typeof original = function (this: AgentSession, message, options) {
+    if (!active || !message || typeof message !== "object") {
+      return original.call(this, message, options);
+    }
+    const entry = gates.get(message);
+    if (!entry) return original.call(this, message, options);
+    if (!entry.armed) {
+      entry.armed = true;
+      return original.call(this, message, options);
+    }
+    gates.delete(message);
+    const decision = entry.onDeferred();
+    if (decision.action === "drop") return Promise.resolve();
+    return original.call(this, decision.message ?? message, options);
+  };
+  session.sendCustomMessage = wrapped;
+  binding.deferredGateCleanup = () => {
+    if (!active) return;
+    active = false;
+    if (session.sendCustomMessage === wrapped) {
+      if (hadOwn) session.sendCustomMessage = original;
+      else delete (session as Partial<AgentSession>).sendCustomMessage;
+    }
+  };
+}
+
+/**
+ * Re-validate a triggerTurn custom message deferred inside Pi's _emitAgentSettled loop
+ * right before Pi's deferred callback invokes sendCustomMessage -> _startRun.
+ */
+export function registerDeferredWakeGate(
+  ctx: SessionContext,
+  message: CustomMessagePayload,
+  onDeferred: () => DeferredCustomMessageDecision,
+): void {
+  const binding = getBinding(ctx);
+  if (!binding || binding.active === false) return;
+  installDeferredCustomMessageGate(binding);
+  binding.deferredGates?.set(message, { armed: false, onDeferred });
 }
 
 async function emitPiBaseReloadStart(session: AgentSession): Promise<void> {

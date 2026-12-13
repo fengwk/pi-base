@@ -14,9 +14,15 @@ import { cleanups, customEntries, gate, setup, type Step } from "./support/offli
 
 observePiSessions();
 
-async function fixture(steps: Step[], hooks?: (pi: ExtensionAPI) => void, mode: ExtensionContext["mode"] = "tui") {
+async function fixture(
+  steps: Step[],
+  hooks?: (pi: ExtensionAPI) => void,
+  mode: ExtensionContext["mode"] = "tui",
+  pre?: (pi: ExtensionAPI) => void,
+) {
   const ids: string[] = [];
   const h = await setup([{ toolCall: "shell" }, { text: "started" }, ...steps], (pi) => {
+    pre?.(pi);
     registerJobSupport(pi);
     hooks?.(pi);
     pi.registerTool({
@@ -899,15 +905,15 @@ it("does not reschedule or report when closing while a wake fails with a queued 
   expect(endedIds).toEqual([h.id, h.ids[1]]);
 });
 
-it("flushes quietly without waking when an earlier deferred action was aborted before wake A fails with B queued", async () => {
-  // Intent: if user abort pauses automatic wakes while A is queued and B arrives before A fails,
-  // releasing wakePending must honor wakePaused by persisting A and B quietly with zero extra turns.
+it("suppresses a queued deferred wake before _startRun when an earlier deferred action aborts and commits A and B quietly", async () => {
+  // Intent: once user abort pauses automatic wakes during an earlier deferred Run, a queued deferred
+  // wake A must NEVER enter _startRun/_checkCompaction; both A and any subsequently arriving B must
+  // be persisted quietly with zero extra turns until a user prompt resumes automatic wakes.
   const error = vi.spyOn(console, "error").mockImplementation(() => {});
   cleanups.push(() => { error.mockRestore(); });
-  const injected = new Error("deferred wake failed after abort");
   let armed = false;
   let queued = false;
-  let failWakeA = false;
+  let checkCompactionAfterAbort = 0;
   const h = await fixture([{ toolCall: "shell" }, { text: "two" }, { block: true }, { text: "user resumed" }], (pi) => {
     pi.on("agent_settled", () => {
       if (!armed || queued || h.ids.length < 2) return;
@@ -918,12 +924,9 @@ it("flushes quietly without waking when an earlier deferred action was aborted b
   });
   const sessionInternal = h.session as unknown as { _checkCompaction: (...args: unknown[]) => Promise<boolean> };
   const originalCheck = sessionInternal._checkCompaction;
+  let abortedStarted = false;
   vi.spyOn(sessionInternal, "_checkCompaction").mockImplementation(async function (this: unknown, ...args: unknown[]) {
-    if (failWakeA) {
-      failWakeA = false;
-      expect(finishJob(h.ids[1], "completed", "PAUSED ARRIVED B")).toBe(true);
-      throw injected;
-    }
+    if (abortedStarted) checkCompactionAfterAbort++;
     return originalCheck.apply(this, args);
   });
 
@@ -931,13 +934,13 @@ it("flushes quietly without waking when an earlier deferred action was aborted b
   const run = h.session.prompt("second");
   // Wait for the earlier deferred extension action (request #5, index 4) to block.
   await expect.poll(() => h.requests.length).toBe(5);
-  failWakeA = true;
-  await Promise.all([
-    h.session.abort(),
-    expect(run).rejects.toBe(injected),
-  ]);
+  abortedStarted = true;
+  await Promise.all([h.session.abort(), run]);
+  expect(finishJob(h.ids[1], "completed", "PAUSED ARRIVED B")).toBe(true);
   await h.session.waitForIdle();
 
+  expect(checkCompactionAfterAbort).toBe(0);
+  expect(error).not.toHaveBeenCalled();
   expect(isJobWakePaused(h.owner)).toBe(true);
   expect(jobRegistry.owned(h.owner)).toHaveLength(0);
   expect(h.session.isIdle).toBe(true);
@@ -1279,5 +1282,258 @@ it("keeps mixed quiet-carrier failures bounded (no spin without C, no wake for p
     expect(reqText).toContain("PREPARE-FAIL-A");
     expect(reqText).toContain("PREPARE-FAIL-B");
     expect(hasPendingJobWake(h.owner)).toBe(false);
+  }
+});
+
+const DEFERRED_ABORT_SINGLE_MATRIX = (["tui", "rpc"] as const).flatMap((mode) =>
+  (["user", "custom"] as const).flatMap((extension) =>
+    (["natural", "quiet", "late"] as const).map((result) => ({ mode, extension, result })),
+  ),
+);
+
+it.each(DEFERRED_ABORT_SINGLE_MATRIX)(
+  "commits an already-queued deferred job wake quietly without starting a Run after an earlier deferred Run aborts ($mode / $extension / $result)",
+  async ({ mode, extension, result }) => {
+    // Intent: P0-1 Round 5 — when an earlier deferred extension Run X aborts (setting wakePaused),
+    // an already-queued deferred Job wake Y must NOT enter _startRun; it commits quietly once and
+    // stays paused until a subsequent user message delivers.
+    const h = await fixture(
+      [{ text: "finish first user run" }, { block: true }, { text: "unexpected wake or manual" }, { text: "manual" }],
+      undefined,
+      mode,
+    );
+    let queued = false;
+    h.pi.on("agent_settled", async () => {
+      if (queued) return;
+      queued = true;
+      if (extension === "user") h.pi.sendUserMessage("OTHER-X");
+      else h.pi.sendMessage({ customType: "other-ext", content: "OTHER-X", display: false }, { triggerTurn: true });
+      if (result === "natural") expect(finishJob(h.id, "completed", "DEFERRED-SINGLE-RECEIPT")).toBe(true);
+      if (result === "quiet") await stopJobs([h.id], "user", "jobs_panel");
+    });
+
+    const run = h.session.prompt("second");
+    await expect.poll(() => h.requests.length).toBe(4);
+    expect(JSON.stringify(h.requests[3])).toContain("OTHER-X");
+    await Promise.all([run, h.session.abort()]);
+    await h.session.waitForIdle();
+    if (result === "late") expect(finishJob(h.id, "completed", "DEFERRED-SINGLE-RECEIPT")).toBe(true);
+    await h.session.waitForIdle();
+
+    expect(isJobWakePaused(h.owner)).toBe(true);
+    expect(h.requests).toHaveLength(4);
+    expect(h.results()).toHaveLength(1);
+    expect(pendingJobOutcomes(h.owner).size).toBe(0);
+    expect(hasPendingJobWake(h.owner)).toBe(false);
+
+    await h.session.prompt("manual reset");
+    expect(isJobWakePaused(h.owner)).toBe(false);
+    expect(h.requests).toHaveLength(5);
+    expect(h.results()).toHaveLength(1);
+    if (result !== "quiet") {
+      expect(JSON.stringify(h.requests[4])).toContain("DEFERRED-SINGLE-RECEIPT");
+    }
+  },
+);
+
+const DEFERRED_ABORT_BATCH_MATRIX = (["tui", "rpc"] as const).flatMap((mode) =>
+  (["wake-last", "quiet-last", "natural-only"] as const).flatMap((order) =>
+    ([true, false] as const).map((abort) => ({ mode, order, abort })),
+  ),
+);
+
+it.each(DEFERRED_ABORT_BATCH_MATRIX)(
+  "honors abort pause for queued mixed/natural batches without breaking non-aborted wakes ($mode / $order / abort=$abort)",
+  async ({ mode, order, abort }) => {
+    // Intent: P0-1 Round 5 — across wake-last, quiet-last, and natural-only batches queued behind an
+    // earlier extension Run X, aborting X suppresses Y and commits all receipts quietly once (including
+    // subsequent arrivals), while a non-aborted X still lets deferred Y run normally.
+    let armed = false;
+    let queued = false;
+    let batched = false;
+    const h = await fixture(
+      [
+        { toolCall: "shell" }, { text: "second" },
+        { toolCall: "shell" }, { text: "third" },
+        abort ? { block: true } : { text: "other ext" },
+        { text: "wake or manual" },
+        { text: "manual" },
+      ],
+      undefined,
+      mode,
+      (pi) => {
+        pi.on("agent_settled", () => {
+          if (!armed || queued || !batched) return;
+          queued = true;
+          void h.session.sendCustomMessage(
+            { customType: "other-ext", content: "OTHER-X", display: false },
+            { triggerTurn: true },
+          );
+        });
+      },
+    );
+    await h.session.prompt("second");
+    h.pi.on("agent_before_settle", async () => {
+      if (!armed || batched || h.ids.length !== 3) return;
+      batched = true;
+      if (order === "quiet-last") expect(finishJob(h.ids[0], "completed", "BATCH-NATURAL-A")).toBe(true);
+      if (order === "natural-only") expect(finishJob(h.ids[1], "completed", "BATCH-NATURAL-B")).toBe(true);
+      else await stopJobs([h.ids[1]], "user", "jobs_panel");
+      if (order !== "quiet-last") expect(finishJob(h.ids[0], "completed", "BATCH-NATURAL-A")).toBe(true);
+    });
+
+    armed = true;
+    const run = h.session.prompt("third");
+    if (abort) {
+      await expect.poll(() => h.requests.length).toBe(7);
+      await Promise.all([h.session.abort(), run]);
+    } else {
+      await run;
+    }
+    await h.session.waitForIdle();
+
+    const recorded = () => h.results().flatMap((entry) =>
+      ((entry.details as { endedJobIds?: string[] })?.endedJobIds ?? []).map((id) => h.ids.indexOf(id)),
+    ).sort();
+    expect(recorded()).toEqual([0, 1]);
+    expect(isJobWakePaused(h.owner)).toBe(abort);
+    expect(pendingJobOutcomes(h.owner).size).toBe(0);
+    expect(hasPendingJobWake(h.owner)).toBe(false);
+    expect(h.requests).toHaveLength(abort ? 7 : 8);
+
+    expect(finishJob(h.ids[2], "completed", "BATCH-LATE-C")).toBe(true);
+    await h.session.waitForIdle();
+    expect(recorded()).toEqual([0, 1, 2]);
+    expect(h.requests).toHaveLength(abort ? 7 : 9);
+
+    await h.session.prompt("manual");
+    expect(isJobWakePaused(h.owner)).toBe(false);
+    expect(h.requests).toHaveLength(abort ? 8 : 10);
+    expect(recorded()).toEqual([0, 1, 2]);
+  },
+);
+
+it("commits receipts arriving during an aborted earlier Run alongside the suppressed deferred wake, and drops stale deferred wakes on branch switch or shutdown", async () => {
+  // Intent: P0-1 Round 5 boundary controls — (1) a second job finishing during aborted Run X is
+  // also flushed quietly when Y is suppressed; (2) a deferred wake invalidated by branch switch or
+  // shutdown is dropped cleanly without starting a stale Run.
+  // 1) Job B completes during aborted Run X before deferred wake A fires.
+  {
+    let armed = false;
+    let queued = false;
+    const h = await fixture([{ toolCall: "shell" }, { text: "two" }, { block: true }, { text: "resumed" }], (pi) => {
+      pi.on("agent_settled", () => {
+        if (!armed || queued || h.ids.length < 2) return;
+        queued = true;
+        void h.session.sendCustomMessage(
+          { customType: "other-ext", content: "BLOCKING-X", display: false },
+          { triggerTurn: true },
+        );
+        expect(finishJob(h.ids[0], "completed", "SUPPRESSED-A")).toBe(true);
+      });
+    });
+    armed = true;
+    const run = h.session.prompt("second");
+    await expect.poll(() => h.requests.length).toBe(5);
+    expect(finishJob(h.ids[1], "completed", "ARRIVED-DURING-X-B")).toBe(true);
+    await Promise.all([h.session.abort(), run]);
+    await h.session.waitForIdle();
+
+    expect(isJobWakePaused(h.owner)).toBe(true);
+    expect(h.requests).toHaveLength(5);
+    expect(pendingJobOutcomes(h.owner).size).toBe(0);
+    expect(hasPendingJobWake(h.owner)).toBe(false);
+    const endedIds = h.results().flatMap((entry) => ((entry.details as { endedJobIds?: string[] })?.endedJobIds ?? []));
+    expect([...endedIds].sort()).toEqual([h.ids[0], h.ids[1]].sort());
+
+    await h.session.prompt("resume");
+    expect(isJobWakePaused(h.owner)).toBe(false);
+    expect(JSON.stringify(h.requests[5])).toContain("SUPPRESSED-A");
+    expect(JSON.stringify(h.requests[5])).toContain("ARRIVED-DURING-X-B");
+  }
+
+  // 2) Shutdown/detach occurring before deferred wake fires drops the stale wake without starting a Run.
+  {
+    let armed = false;
+    let queued = false;
+    const h = await fixture([{ text: "first" }, { text: "other" }, { text: "should-not-run" }], (pi) => {
+      pi.on("agent_settled", () => {
+        if (!armed || queued) return;
+        queued = true;
+        void h.session.sendCustomMessage(
+          { customType: "other-ext", content: "CLOSING-X", display: false },
+          { triggerTurn: true },
+        );
+        expect(finishJob(h.id, "completed", "SHUTDOWN-RECEIPT")).toBe(true);
+      });
+      pi.on("before_agent_start", (event) => {
+        if (event.messageType === "custom" && event.message.customType === "other-ext") {
+          detachSession(h.owner);
+        }
+      });
+    });
+    armed = true;
+    await h.session.prompt("second");
+    await h.session.waitForIdle();
+    expect(h.requests).toHaveLength(4);
+    expect(h.results()).toHaveLength(0);
+  }
+
+  // 3) Branch switch before deferred wake fires drops the stale wake without leaking onto the other branch.
+  {
+    let armed = false;
+    let queued = false;
+    const h = await fixture([{ text: "other" }, { text: "should-not-run" }], (pi) => {
+      pi.on("agent_settled", () => {
+        if (!armed || queued) return;
+        queued = true;
+        void h.session.sendCustomMessage(
+          { customType: "other-ext", content: "NAV-X", display: false },
+          { triggerTurn: true },
+        );
+        expect(finishJob(h.id, "completed", "STALE-BRANCH-RECEIPT")).toBe(true);
+      });
+    });
+    const rootEntryId = h.session.sessionManager.getEntries()[0]!.id;
+    let switched = false;
+    h.pi.on("agent_settled", () => {
+      if (!queued || switched) return;
+      switched = true;
+      h.session.sessionManager.branch(rootEntryId);
+    });
+    armed = true;
+    await h.session.prompt("second");
+    await h.session.waitForIdle();
+    expect(switched).toBe(true);
+    expect(h.requests).toHaveLength(4);
+    expect(h.results()).toHaveLength(0);
+  }
+
+  // 4) Manual compact interrupting an earlier deferred Run defers the queued Job wake cleanly until compact finishes.
+  {
+    let armed = false;
+    let queued = false;
+    const h = await fixture([{ text: "second" }, { block: true }, { text: "summary" }, { text: "post-compact-wake" }], (pi) => {
+      pi.on("agent_settled", () => {
+        if (!armed || queued) return;
+        queued = true;
+        void h.session.sendCustomMessage(
+          { customType: "other-ext", content: "COMPACT-X", display: false },
+          { triggerTurn: true },
+        );
+        expect(finishJob(h.id, "completed", "DEFERRED-AFTER-COMPACT")).toBe(true);
+      });
+    });
+    armed = true;
+    const run = h.session.prompt("second");
+    await expect.poll(() => h.requests.length).toBe(4);
+    await h.session.compact();
+    await run;
+    await h.session.waitForIdle();
+    expect(h.requests).toHaveLength(6);
+    expect(JSON.stringify(h.requests[4])).not.toContain("DEFERRED-AFTER-COMPACT");
+    expect(JSON.stringify(h.requests[5])).toContain("DEFERRED-AFTER-COMPACT");
+    expect(h.results()).toHaveLength(1);
+    expect(isJobWakePaused(h.owner)).toBe(false);
   }
 });
