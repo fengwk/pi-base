@@ -1,10 +1,10 @@
 import { execFileSync } from "node:child_process";
-import { mkdir, readFile, symlink, writeFile } from "node:fs/promises";
+import { mkdir, open, readFile, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import iconv from "iconv-lite";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import piBaseExtension from "../index.js";
-import { executeGrep } from "../src/grep-core.js";
+import { DecodeMemoryBudget, executeGrep } from "../src/grep-core.js";
 import { createTempWorkspace, createToolRegistry, getText } from "./helpers.js";
 
 const fakeToolState = vi.hoisted(() => ({ rgPath: "", acquisitionDelayMs: 0 }));
@@ -1159,5 +1159,329 @@ if (process.argv.includes("--files-with-matches")) {
     expect((result as any).details?.matchLimitReached).toBe(2);
     const matchLines = getText(result).split("\n").filter((line) => line.includes("alpha"));
     expect(matchLines).toHaveLength(2);
+  });
+
+  it.each([false, true])("finds UTF-32LE and UTF-32BE BOM matches in directory searches (pcre2Fallback=%s)", async (pcre2Fallback) => {
+    // Intent: F2 — ripgrep skips UTF-32 as binary; directory candidate discovery must detect
+    // UTF-32LE and UTF-32BE BOMs in both PCRE2 and non-PCRE2 fallback modes while honoring
+    // include, ignore, raw-byte paths, and skipping true binary files without full decoding.
+    const root = await createTempWorkspace();
+    fakeToolState.rgPath = "rg";
+    if (pcre2Fallback) {
+      const wrapper = join(root, "rg");
+      await writeFile(wrapper, `#!/usr/bin/env node
+const args = process.argv.slice(2);
+if (args.includes("--pcre2")) {
+  console.error("PCRE2 is not available in this build of ripgrep");
+  process.exitCode = 2;
+} else {
+  process.exitCode = require("node:child_process").spawnSync("rg", args, { stdio: "inherit" }).status;
+}
+`, { mode: 0o755 });
+      fakeToolState.rgPath = wrapper;
+    }
+    await mkdir(join(root, "sub"), { recursive: true });
+    await writeFile(join(root, ".gitignore"), "ignored-u32.txt\n");
+    const u32le = Buffer.concat([Buffer.from([0xff, 0xfe, 0x00, 0x00]), iconv.encode("needle 1\nneedle 2\nneedle 3\n", "utf-32le")]);
+    const u32be = Buffer.concat([Buffer.from([0x00, 0x00, 0xfe, 0xff]), iconv.encode("needle 1\nneedle 2\nneedle 3\n", "utf-32be")]);
+    await writeFile(join(root, "u32le.txt"), u32le);
+    await writeFile(join(root, "sub", "u32be.txt"), u32be);
+    await writeFile(join(root, "ignored-u32.txt"), u32le);
+    // Binary file with early NUL must be skipped cleanly, never appearing in Not searched.
+    await writeFile(join(root, "binary.dat"), Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x01, 0x02, 0x03]));
+    // UTF-32 BOM followed by a decoded NUL character is also binary.
+    await writeFile(join(root, "u32-binary.dat"), Buffer.concat([Buffer.from([0xff, 0xfe, 0x00, 0x00]), Buffer.from([0x00, 0x00, 0x00, 0x00])]));
+
+    const singleLe = await executeGrep("grep-u32le-single", { path: "u32le.txt", pattern: "needle" }, undefined, undefined, { cwd: root });
+    const singleBe = await executeGrep("grep-u32be-single", { path: "sub/u32be.txt", pattern: "needle" }, undefined, undefined, { cwd: root });
+    expect(getText(singleLe).split("\n")).toHaveLength(3);
+    expect(getText(singleBe).split("\n")).toHaveLength(3);
+
+    const dirAll = await executeGrep("grep-u32-dir", { path: ".", pattern: "needle" }, undefined, undefined, { cwd: root });
+    expect(dirAll.isError).not.toBe(true);
+    const dirText = getText(dirAll);
+    expect(dirText).toContain("u32le.txt:1: needle 1");
+    expect(dirText).toContain("u32le.txt:3: needle 3");
+    expect(dirText).toContain("sub/u32be.txt:1: needle 1");
+    expect(dirText).toContain("sub/u32be.txt:3: needle 3");
+    expect(dirText).not.toContain("ignored-u32.txt");
+    expect(dirText).not.toContain("Search incomplete");
+
+    // Path include narrows to sub/*.txt only.
+    const dirInclude = await executeGrep("grep-u32-include", { path: ".", pattern: "needle", include: "sub/*.txt" }, undefined, undefined, { cwd: root });
+    expect(dirInclude.isError).not.toBe(true);
+    expect(getText(dirInclude)).toContain("sub/u32be.txt:1: needle 1");
+    expect(getText(dirInclude)).not.toContain("u32le.txt");
+  });
+
+  it.skipIf(process.platform !== "linux")("finds UTF-32 BOM matches in files with non-UTF-8 byte filenames", async () => {
+    // Intent: F2 — raw-byte filenames must stay searchable for UTF-32 BOM files in directory mode.
+    const root = await createTempWorkspace();
+    fakeToolState.rgPath = "rg";
+    const rawFile = Buffer.concat([Buffer.from(join(root, "u32-")), Buffer.from([0xff]), Buffer.from(".txt")]);
+    await writeFile(rawFile, Buffer.concat([Buffer.from([0xff, 0xfe, 0x00, 0x00]), iconv.encode("hello\nneedle\n", "utf-32le")]));
+
+    const result = await executeGrep("grep-u32-byte-name", { path: ".", pattern: "needle" }, undefined, undefined, { cwd: root });
+    expect(result.isError).not.toBe(true);
+    expect(getText(result)).toBe("u32-\uFFFD.txt:2: needle");
+  });
+
+  it("reports Search incomplete instead of swallowing optional encoding pre-scan failures", async () => {
+    // Intent: F2 — when the optional candidate pre-pass fails (non-PCRE2 exit 2), grep must not
+    // silently claim complete results or bare "No matches found".
+    const root = await createTempWorkspace();
+    const rgPath = join(root, "bin", "rg");
+    await mkdir(join(root, "bin"), { recursive: true });
+    await writeFile(rgPath, `#!/usr/bin/env node
+const args = process.argv.slice(2);
+if (args.includes("--files-with-matches")) {
+  console.error("pre-scan disk failure");
+  process.exit(2);
+}
+if (args.includes("--json")) {
+  process.exit(1);
+}
+process.exit(2);
+`, { mode: 0o755 });
+    fakeToolState.rgPath = rgPath;
+    await writeFile(join(root, "legacy.py"), iconv.encode("# coding: gbk\n中文\n", "gbk"));
+
+    const result = await executeGrep("grep-prescan-fail", { path: ".", pattern: "中文" }, undefined, undefined, { cwd: root });
+    expect(result.isError).not.toBe(true);
+    const text = getText(result);
+    expect(text).toContain("No matches found in searched files");
+    expect(text).toContain("Search incomplete");
+    expect(text).toContain("pre-scan disk failure");
+  });
+
+  it("fails required directory enumeration cleanly when ripgrep cannot be spawned", async () => {
+    // Intent: F2 — required path listing in listRipgrepPaths must settle once with a clear error
+    // on spawn failure without hanging or leaking listeners.
+    const root = await createTempWorkspace();
+    fakeToolState.rgPath = join(root, "does-not-exist-rg");
+
+    const result = await executeGrep("grep-spawn-enoent", {
+      path: ".",
+      pattern: "alpha",
+      include: "src/*.ts",
+    }, undefined, undefined, { cwd: root });
+
+    expect(result.isError).toBe(true);
+    expect(getText(result)).toContain("Failed to run ripgrep");
+  });
+
+  it("floors positive fractional limits to an effective integer >= 1 in results, notices, and metadata", async () => {
+    // Intent: F2 — limit=0.5 must return 1 match (never "No matches found"), and both 0.5 and 1.5
+    // must report effective integer 1 in matchLimitReached and notices.
+    const root = await createTempWorkspace();
+    fakeToolState.rgPath = "rg";
+    await writeFile(join(root, "sample.txt"), "alpha 1\nalpha 2\nalpha 3\n", "utf8");
+
+    for (const rawLimit of [0.5, "0.5", 1.5, "1.5"] as const) {
+      for (const target of ["sample.txt", "."] as const) {
+        const result = await executeGrep(`grep-frac-${rawLimit}-${target}`, {
+          path: target,
+          pattern: "alpha",
+          limit: rawLimit,
+        }, undefined, undefined, { cwd: root });
+
+        expect(result.isError).not.toBe(true);
+        const text = getText(result);
+        expect(text).toContain("sample.txt:1: alpha 1");
+        expect(text).not.toContain("alpha 2");
+        expect(text).toContain("1 matches limit reached");
+        expect((result as any).details?.matchLimitReached).toBe(1);
+      }
+    }
+  });
+
+  it("enforces the 64 MiB decode limit on single-file and directory decoded grep candidates", async () => {
+    // Intent: F3 — non-UTF-8 files over 64 MiB must fail explicitly in single-file grep and appear
+    // in Not searched in directory grep without loading the whole file into memory, while oversized
+    // binary files are silently skipped.
+    const root = await createTempWorkspace();
+    fakeToolState.rgPath = "rg";
+
+    // Sparse 65 MiB declared GBK file with > 8 KiB non-NUL text prefix
+    const hugeGbk = join(root, "huge-gbk.py");
+    const gbkHandle = await open(hugeGbk, "w");
+    try {
+      const header = Buffer.from(`# coding: gbk\n${"a".repeat(8100)}\n`, "ascii");
+      await gbkHandle.write(header, 0, header.length, 0);
+      await gbkHandle.write(Buffer.from("\n"), 0, 1, 65 * 1024 * 1024);
+    } finally {
+      await gbkHandle.close();
+    }
+
+    // Sparse 65 MiB UTF-32LE BOM file with > 8 KiB non-NUL body prefix
+    const hugeU32 = join(root, "huge-u32.txt");
+    const u32Handle = await open(hugeU32, "w");
+    try {
+      const header = Buffer.concat([Buffer.from([0xff, 0xfe, 0x00, 0x00]), iconv.encode(`${"a".repeat(2050)}\n`, "utf-32le")]);
+      await u32Handle.write(header, 0, header.length, 0);
+      await u32Handle.write(iconv.encode("b\n", "utf-32le"), 0, 8, 65 * 1024 * 1024);
+    } finally {
+      await u32Handle.close();
+    }
+
+    // Sparse 65 MiB binary file with early NUL
+    const hugeBin = join(root, "huge.bin");
+    const binHandle = await open(hugeBin, "w");
+    try {
+      const header = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x01, 0x02, 0x03]);
+      await binHandle.write(header, 0, header.length, 0);
+      await binHandle.write(Buffer.from([0x01]), 0, 1, 65 * 1024 * 1024);
+    } finally {
+      await binHandle.close();
+    }
+
+    await writeFile(join(root, "small.txt"), "needle\n", "utf8");
+
+    const singleGbk = await executeGrep("grep-single-huge-gbk", { path: "huge-gbk.py", pattern: "needle" }, undefined, undefined, { cwd: root });
+    expect(singleGbk.isError).toBe(true);
+    expect(getText(singleGbk)).toContain("64 MiB");
+
+    const singleU32 = await executeGrep("grep-single-huge-u32", { path: "huge-u32.txt", pattern: "needle" }, undefined, undefined, { cwd: root });
+    expect(singleU32.isError).toBe(true);
+    expect(getText(singleU32)).toContain("64 MiB");
+
+    const dir = await executeGrep("grep-dir-huge", { path: ".", pattern: "needle" }, undefined, undefined, { cwd: root });
+    expect(dir.isError).not.toBe(true);
+    const dirText = getText(dir);
+    expect(dirText).toContain("small.txt:1: needle");
+    expect(dirText).toContain("Search incomplete; Not searched:");
+    expect(dirText).toContain(hugeGbk);
+    expect(dirText).toContain(hugeU32);
+    expect(dirText).not.toContain(hugeBin);
+  });
+
+  it("persists the complete formatted match list when registered grep output has linesTruncated and exceeds 50 KiB", async () => {
+    // Intent: F3 — real registered grep producing ~60 KiB of excerpted long lines (linesTruncated=true)
+    // must still persist the complete formatted match list to temporary storage for recovery.
+    const root = await createTempWorkspace();
+    await installFakeRg(root);
+    const filePath = join(root, "long-lines.txt");
+    await writeFile(filePath, "match\n", "utf8");
+    process.env.PI_BASE_FAKE_RG_FILE = filePath;
+    process.env.PI_BASE_FAKE_RG_TEXT = `${"x".repeat(700)}\n`;
+    process.env.PI_BASE_FAKE_RG_COUNT = "120";
+    const registry = createToolRegistry();
+    piBaseExtension(registry.pi as any);
+
+    const result = await registry.getTool("grep").execute(
+      "grep-excerpt-overflow",
+      { workdir: ".", path: "long-lines.txt", pattern: "x", limit: 120 },
+      undefined,
+      undefined,
+      { cwd: root },
+    );
+
+    expect(result.isError).not.toBe(true);
+    const outputPath = (result as any).details?.truncation?.outputPath;
+    const preview = getText(result);
+    expect(outputPath).toBeTruthy();
+    expect(Buffer.byteLength(preview, "utf8")).toBeLessThanOrEqual(50 * 1024);
+    expect((result as any).details?.linesTruncated).toBe(true);
+    const saved = await readFile(outputPath, "utf8");
+    expect(Buffer.byteLength(saved, "utf8")).toBeGreaterThan(50 * 1024);
+    expect(saved.split("\n").filter((line) => line.startsWith("long-lines.txt:"))).toHaveLength(120);
+  });
+
+  it("caps concurrent decoded-file raw bytes in DecodeMemoryBudget and cancels queued waiters on abort", async () => {
+    // Intent: F3 — concurrent decode workers must not load 8x60 MiB simultaneously; queued tasks
+    // wait until in-flight bytes drop within budget and abort promptly if cancelled while queued.
+    const budget = new DecodeMemoryBudget(4, 100);
+    let inFlightBytes = 0;
+    let peakBytes = 0;
+    const order: string[] = [];
+
+    const runTask = (name: string, cost: number, delayMs: number, signal?: AbortSignal) =>
+      budget.run(cost, signal, async () => {
+        inFlightBytes += cost;
+        peakBytes = Math.max(peakBytes, inFlightBytes);
+        order.push(`start:${name}`);
+        await new Promise((resolve) => setTimeout(resolve, delayMs));
+        order.push(`end:${name}`);
+        inFlightBytes -= cost;
+        return name;
+      });
+
+    const controller = new AbortController();
+    const p1 = runTask("a", 60, 40);
+    const p2 = runTask("b", 60, 10);
+    const p3 = runTask("c", 30, 10);
+    const pAborted = runTask("aborted", 60, 10, controller.signal);
+    controller.abort();
+
+    await expect(pAborted).rejects.toThrow("Operation aborted");
+    const results = await Promise.all([p1, p2, p3]);
+    expect(results).toEqual(["a", "b", "c"]);
+    expect(peakBytes).toBeLessThanOrEqual(100);
+    expect(order.indexOf("start:b")).toBeGreaterThan(order.indexOf("end:a"));
+    await expect(budget.run(10, controller.signal, async () => "never")).rejects.toThrow("Operation aborted");
+  });
+
+  it("streams >64 MiB valid and invalid UTF-8 files while enforcing the 64 MiB decode cap on lone-CR files", async () => {
+    // Intent: F3 — streaming rg must not impose a blanket 64 MiB cap on ordinary or invalid UTF-8,
+    // whereas >64 MiB lone-CR files that require whole-file Node normalization must fail explicitly
+    // in single-file mode and appear in Not searched in directory mode.
+    const root = await createTempWorkspace();
+    fakeToolState.rgPath = "rg";
+    const chunk = Buffer.from(`${"a".repeat(1023)}\n`, "ascii"); // 1 KiB line
+    const writeBig = async (name: string, head: Buffer, tail: Buffer) => {
+      const file = join(root, name);
+      const handle = await open(file, "w");
+      try {
+        await handle.write(head);
+        const block = Buffer.concat(Array.from({ length: 1024 }, () => chunk)); // 1 MiB
+        for (let i = 0; i < 65; i++) await handle.write(block);
+        await handle.write(tail);
+      } finally {
+        await handle.close();
+      }
+      return file;
+    };
+
+    // Valid UTF-8 >64 MiB mentioning "charset" (so directory pre-pass also inspects it as a candidate).
+    const bigValid = await writeBig("big-valid.txt", Buffer.from("// charset note\n"), Buffer.from("needle_valid\n"));
+    const singleValid = await executeGrep("grep-big-valid-single", { path: "big-valid.txt", pattern: "needle_valid" }, undefined, undefined, { cwd: root });
+    expect(singleValid.isError).not.toBe(true);
+    expect(getText(singleValid)).toContain("big-valid.txt:");
+    expect(getText(singleValid)).toContain("needle_valid");
+
+    const dirValid = await executeGrep("grep-big-valid-dir", { path: ".", pattern: "needle_valid" }, undefined, undefined, { cwd: root });
+    expect(dirValid.isError).not.toBe(true);
+    expect(getText(dirValid)).toContain("big-valid.txt:");
+    expect(getText(dirValid)).not.toContain("Search incomplete");
+
+    // Invalid UTF-8 >64 MiB: streams via rg --encoding utf-8 in both single-file and directory mode.
+    await writeBig("big-invalid.txt", Buffer.concat([Buffer.from("bad"), Buffer.from([0xff]), Buffer.from("\n")]), Buffer.from("needle_invalid\n"));
+    const singleInvalid = await executeGrep("grep-big-invalid-single", { path: "big-invalid.txt", pattern: "needle_invalid" }, undefined, undefined, { cwd: root });
+    expect(singleInvalid.isError).not.toBe(true);
+    expect(getText(singleInvalid)).toContain("needle_invalid");
+
+    const dirInvalid = await executeGrep("grep-big-invalid-dir", { path: ".", pattern: "needle_invalid" }, undefined, undefined, { cwd: root });
+    expect(dirInvalid.isError).not.toBe(true);
+    expect(getText(dirInvalid)).toContain("big-invalid.txt:");
+    expect(getText(dirInvalid)).not.toContain("Search incomplete");
+
+    // Lone CR >64 MiB: cannot normalize without loading >64 MiB into Node RAM.
+    const bigCr = await writeBig("big-cr.txt", Buffer.from("first\rsecond\n"), Buffer.from("needle_cr\n"));
+    const singleCr = await executeGrep("grep-big-cr-single", { path: "big-cr.txt", pattern: "needle_cr" }, undefined, undefined, { cwd: root });
+    expect(singleCr.isError).toBe(true);
+    expect(getText(singleCr)).toContain("64 MiB");
+
+    const dirCr = await executeGrep("grep-big-cr-dir", { path: ".", pattern: "needle_cr" }, undefined, undefined, { cwd: root });
+    expect(dirCr.isError).not.toBe(true);
+    expect(getText(dirCr)).toContain("Search incomplete; Not searched:");
+    expect(getText(dirCr)).toContain(bigCr);
+
+    // Disk fallback when rg omits line text must also skip loading >64 MiB files into memory.
+    await installFakeRg(root);
+    process.env.PI_BASE_FAKE_RG_FILE = bigValid;
+    process.env.PI_BASE_FAKE_RG_NO_LINES = "1";
+    const fallbackResult = await executeGrep("grep-big-nolines", { path: ".", pattern: "needle_valid" }, undefined, undefined, { cwd: root });
+    expect(fallbackResult.isError).not.toBe(true);
+    expect(getText(fallbackResult)).toContain("(unable to read file)");
   });
 });
