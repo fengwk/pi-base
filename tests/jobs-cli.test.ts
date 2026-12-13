@@ -53,18 +53,23 @@ beforeEach(() => {
   writeFileSync(join(root, "agent/settings.json"), JSON.stringify({
     // Skip the first-run overlay that otherwise consumes Esc. Allow compact on a tiny transcript.
     radiusIntroShown: true, compaction: { enabled: false, keepRecentTokens: 1 }, retry: { enabled: false },
+    // Child sessions discover pi-base independently of the CLI's explicit -e.
+    extensions: [extension],
   }));
 });
 
 function launch(mode: "print" | "json" | "rpc" | "tui", scenario = "hold") {
   const args = [process.execPath, cli, "--offline", "--no-extensions", "--no-mcp", "--approve",
     "-e", extension, "-e", provider, "--model", "jobs-local/fixture", "--session", session];
+  if (scenario === "tui-task") args.push("--agent", "parent");
   if (mode === "rpc" || mode === "json") args.push("--mode", mode);
   if (mode === "print") args.push("--print");
   if (mode !== "rpc") args.push("begin");
   // util-linux script provides the PTY required by Pi; exec makes the CLI its direct child.
+  // Keep both the expanded reply and the later receipt in the viewport.
+  const size = scenario === "tui-task" ? "stty rows 48 cols 120 && " : "";
   const command = mode === "tui"
-    ? ["/usr/bin/script", "-qec", `exec ${args.map(s => `'${s.replaceAll("'", "'\\''")}'`).join(" ")}`, "/dev/null"]
+    ? ["/usr/bin/script", "-qec", `${size}exec ${args.map(s => `'${s.replaceAll("'", "'\\''")}'`).join(" ")}`, "/dev/null"]
     : args;
   output = errors = "";
   closed = false;
@@ -152,6 +157,8 @@ async function finish(mode: "rpc" | "tui", nextCall: number, interrupted = false
   writeFileSync(file("release"), "");
   await wait("worker completion", () => !alive(worker()!) && records().results.length > 0);
   naturalReceipt();
+  // Intent: both automatic and quiet delivery show the shell output before any new user input.
+  if (mode === "tui") await wait("shell output in transcript", () => output.includes("WORKER_FINISHED"));
   if (interrupted) {
     // A racing automatic wake would consume this request number without the user prompt.
     expect(existsSync(file(`request-${nextCall}`))).toBe(false);
@@ -302,6 +309,32 @@ describe.skipIf(process.platform === "win32")("Pi CLI managed jobs", () => {
     await wait("active Esc", () => existsSync(file("active-escape")));
     await ready("aborted-3");
     await finish("tui", 4, true);
+  }, timeout);
+
+  // Intent: the root transcript shows the child's report separately from the expanded tool acknowledgment.
+  it.skipIf(process.platform !== "linux" || !existsSync("/usr/bin/script"))("TUI expands the task reply and the delivered job result", async () => {
+    const agents = join(root, "agent/agents");
+    mkdirSync(agents);
+    writeFileSync(join(agents, "parent.md"), "---\nname: parent\nsubagents: [worker]\n---\nDelegate once.\n");
+    writeFileSync(join(agents, "worker.md"), "---\nname: worker\ntools: []\n---\nReport findings.\n");
+    launch("tui", "tui-task");
+    await wait("agent processed the report", () => output.includes("FINAL_ANSWER"));
+    expect(output).toContain("dispatched worker");
+    expect(output).toContain("CHILD_REPORT");
+    expect(output).not.toContain("Dispatched to new subagent");
+    expect(output).not.toContain("LAST_DETAIL");
+    output = "";
+    child.stdin.write("\x0f"); // Ctrl+O
+    await wait("expanded reply and receipt", () => output.includes("Dispatched to new subagent") && output.includes("LAST_DETAIL"));
+    expect(output).not.toContain("<system_reminder>");
+    child.stdin.write("\x04");
+    await exit();
+    // Intent: replay reads the saved messages, not the completed job's runtime state.
+    launch("tui", "resume");
+    await wait("restored transcript", () => output.includes("REOPENED") && output.includes("CHILD_REPORT"));
+    expect(output).toContain("dispatched worker");
+    child.stdin.write("\x04");
+    await exit();
   }, timeout);
 
   // Intent: exercise Pi's real overlay focus, modal return, selected command, quiet stop and editor restoration.

@@ -1,5 +1,6 @@
 import type { ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import { isRootSession, readRootSessionId } from "./depth.js";
+import { loadRuntimePiBaseSettings } from "../runtime-settings.js";
 import { parseSessionRef } from "../jobs/ids.js";
 import { jobRegistry, type SubagentJob } from "../jobs/registry.js";
 import { createOverlayHost, type CommandHost } from "../jobs/ui/overlay.js";
@@ -35,7 +36,7 @@ export function registerSubagentCommand(
   const show = createOverlayHost(pi);
   let commandOpen = false;
   pi.registerCommand("subagent", {
-    description: "View a subagent session",
+    description: "Open /jobs, or view a subagent session by ID or prefix",
     handler: async (args: string, ctx: ExtensionCommandContext) => {
       if (!ctx.hasUI || ctx.mode !== "tui" || !isRootSession(ctx)) {
         ctx.ui.notify("/subagent requires the root interactive UI.", "warning");
@@ -72,7 +73,10 @@ export function registerSubagentCommand(
             }
             source = fallback.source;
           }
-          return new SubagentSessionPanel({ tui, theme, keybindings, viewportKeybindings, done: close, sessionId, source, jobRegistry });
+          return new SubagentSessionPanel({
+            tui, theme, keybindings, viewportKeybindings, done: close, sessionId, source, jobRegistry,
+            renderConfig: loadRuntimePiBaseSettings(ctx.cwd).settings.render,
+          });
         });
       } finally {
         commandOpen = false;

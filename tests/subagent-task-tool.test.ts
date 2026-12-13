@@ -113,6 +113,13 @@ describe("task tool", () => {
     const history = render(tool.renderResult(result, {}, {}, {}));
     expect(history).toContain("dispatched worker");
     expect(history).not.toContain("completed");
+    // Intent: expansion reveals the exact acknowledgment, not a reconstructed status or final report.
+    expect(history).toContain("ctrl+o to expand");
+    expect(history).not.toContain("Its report arrives");
+    const expanded = render(tool.renderResult(result, { expanded: true }, {}, {}));
+    expect(expanded).toContain("Reply to agent");
+    expect(expanded.replace(/\s+/g, " ")).toContain(text(result).replace(/\s+/g, " "));
+    expect(expanded).not.toContain("ctrl+o to expand");
   });
 
   it("returns interrupted assistant text together with the terminal error", async () => {
@@ -194,6 +201,10 @@ describe("task tool", () => {
 
     expect(result.isError).toBeFalsy();
     expect(text(result)).toContain("Resumed the subagent as new job");
+    // Intent: the resume reply names the new job but the UI must also identify the reused session.
+    const expanded = render(tool.renderResult(result, { expanded: true }, {}, {}));
+    expect(expanded).toContain("se_saved");
+    expect(expanded).toContain(text(result).split("\n")[0]);
     expect(calls).toEqual(["refresh", "allowlist", "exists", "resume", "refresh", "allowlist", "exists"]);
   });
 
@@ -518,6 +529,11 @@ describe("task tool", () => {
     expect(result).toMatchObject({ details: { taskAction: { action: "steer", previousType: "worker", agentType: "other", jobId: job.id } } });
     expect(result).not.toHaveProperty("details.job");
     expect(render(tool.renderResult(result, {}, {}, {}))).toContain("→ other");
+    // Intent: distinguish a committed role switch from dispatching a second job.
+    const expanded = render(tool.renderResult(result, { expanded: true }, {}, {}));
+    expect(expanded).toContain("se_steer-child");
+    expect(expanded).toContain(`Steered job ${job.id}`);
+    expect(expanded).toContain("now as other");
     expect(queue.delivered).toEqual(["new direction"]);
   });
 

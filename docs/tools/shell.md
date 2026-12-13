@@ -93,6 +93,7 @@ The `shell` renderer:
 - The streaming status shows elapsed time.
 - The completed status shows total duration.
 - Collapsed successful results keep trailing output first.
+- A background command's receipt appears separately in the originating session. Press `Ctrl+O` to see the command, the output delivered to the Agent, and any nonzero exit code or timeout note. If the receipt only contains the tail, use the indicated log path for the full output.
 - Errors keep a limited amount of diagnostics even when configured for zero lines.
 - When the upstream result already contains `fullOutputPath` or a truncation footer, the renderer does not add similar information again.
 

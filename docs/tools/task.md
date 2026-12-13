@@ -43,6 +43,12 @@ Use full IDs. A stopping job rejects new prompts; a queued steer never becomes a
 
 `Steered` confirms a write to the child session, not a queued draft. Ordinary inputs commit in order after step processing. When starting another run (including a type switch), they commit at first request preparation under the effective role. Aborting before the write withdraws the input; aborting later does not erase it.
 
+## Inspecting a delegation in the TUI
+
+The `task` card shows the prompt and the action taken. Press `Ctrl+O` to expand it. **Reply to agent** shows the actual tool reply, including the full job ID. A dispatch acknowledgment is not a final report.
+
+The report appears separately in the delegating session. Expand it for the full session ID, original task, delivered steers in order, report or error, and any tracked detached processes. Use `/subagent <session-id-or-unique-prefix>` to inspect the child's own conversation and tool calls. With no argument, `/subagent` opens `/jobs`.
+
 ## Concurrency and depth
 
 Two levels of concurrency limits:
@@ -58,7 +64,7 @@ Root depth is 1. A child is created at `parentDepth + 1`; once `maxDepth` is rea
 
 A dispatched subagent's report arrives as a `<subagent_result>` system reminder only when its own work and managed child jobs have ended and no input or receipts remain pending. Finishing one Pi run is not enough. The receipt contains the original `<task>`, every delivered `<steer>` in order, and a `<result>` (or `<error>` and, when available, a bounded `<partial_result>`). Detached processes started during the job's subtree are listed under `<detached>` if they are still running. Nested subagents report bottom-up.
 
-The `<subagent_result>` receipt is a record, not an instruction. Review the report yourself; it is delivered to you, not to the user. Use `jobs` to list or cancel jobs. Model cancellation requests recursive cleanup and reports directly through [`jobs`](jobs.md), not a second receipt. Resume with `task` after release.
+The `<subagent_result>` receipt is a record, not an instruction. The delegating Agent reviews the report before answering the user. Use `jobs` to list or cancel jobs. Model cancellation requests recursive cleanup and reports directly through [`jobs`](jobs.md), not a second receipt. Resume with `task` after release.
 
 `max_turns` is not a timeout. If `subagent.idleTimeoutMs` is configured, an active subagent can time out after a period without progress. The timer pauses during tool execution and while waiting for child jobs. The receipt reports `timed_out` after confirmed cleanup or `failed` if cleanup could not be confirmed.
 

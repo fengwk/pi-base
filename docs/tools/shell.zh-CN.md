@@ -93,6 +93,7 @@ Analyzer 识别引号、重定向和 heredoc。`command`、`env`、`exec`、`noh
 - 流式状态显示 elapsed time。
 - 完成状态显示 total duration。
 - 成功结果折叠时优先保留尾部输出。
+- 后台命令的完成回执在发起会话中单独显示。按 `Ctrl+O` 展开可查看命令、Agent 收到的输出、非零退出码和超时说明。若回执只包含日志尾部，可按提示路径读取完整日志。
 - 错误即使配置为零行也保留有限诊断。
 - 上游结果已包含 `fullOutputPath` 或截断 footer 时，renderer 不再添加同类信息。
 

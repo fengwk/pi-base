@@ -19,9 +19,10 @@ import {
   visibleWidth,
 } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
+import type { RenderConfig } from "../config.js";
 import type { JobRegistry } from "../jobs/registry.js";
 import { JOB_REMINDER_MESSAGE, JOB_RESULT_MESSAGE, JOB_STEER_MESSAGE } from "../jobs/records.js";
-import { firstLine } from "../jobs/ui/format.js";
+import { expandHint, firstLine } from "../jobs/ui/format.js";
 import { createJobMessageComponent } from "../jobs/ui/messages.js";
 import type {
   SubagentActiveTool,
@@ -39,18 +40,16 @@ class ExpandableJobMessageComponent implements Component {
   private child: Component | undefined;
 
   constructor(
-    private readonly customType: string,
-    private readonly content: CustomMessage["content"],
-    private readonly details: unknown,
+    private readonly create: (expanded: boolean) => Component | undefined,
     private expanded: boolean,
   ) {
-    this.child = createJobMessageComponent(customType, content, details, expanded);
+    this.child = create(expanded);
   }
 
   setExpanded(expanded: boolean): void {
     if (this.expanded === expanded) return;
     this.expanded = expanded;
-    this.child = createJobMessageComponent(this.customType, this.content, this.details, expanded);
+    this.child = this.create(expanded);
   }
 
   render(width: number): string[] {
@@ -126,6 +125,7 @@ export class SubagentSessionPanel implements Component {
   private readonly tui: TUI;
   private readonly theme: Theme;
   private readonly keybindings: KeybindingsManager;
+  private readonly renderConfig?: RenderConfig;
   private readonly done: () => void;
   private readonly sessionId: string;
   private readonly source: SubagentViewSource;
@@ -148,6 +148,7 @@ export class SubagentSessionPanel implements Component {
     tui: TUI;
     theme: Theme;
     keybindings: KeybindingsManager;
+    renderConfig?: RenderConfig;
     done: () => void;
     sessionId: string;
     source: SubagentViewSource;
@@ -157,6 +158,7 @@ export class SubagentSessionPanel implements Component {
     this.tui = options.tui;
     this.theme = options.theme;
     this.keybindings = options.keybindings;
+    this.renderConfig = options.renderConfig;
     this.done = options.done;
     this.sessionId = options.sessionId;
     this.source = options.source;
@@ -201,16 +203,14 @@ export class SubagentSessionPanel implements Component {
     this.transcript.addChild(new UserMessageComponent(text, getMarkdownTheme(), 0));
   }
 
-  private addJobMessage(message: Extract<SubagentViewMessage, { role: "custom" }>): void {
+  private addJobMessage(message: CustomMessage): void {
     if (message.customType !== JOB_STEER_MESSAGE
       && message.customType !== JOB_RESULT_MESSAGE
       && message.customType !== JOB_REMINDER_MESSAGE) return;
-    const component = new ExpandableJobMessageComponent(
-      message.customType,
-      message.content,
-      message.details,
-      this.toolsExpanded,
-    );
+    const component = new ExpandableJobMessageComponent(expanded => createJobMessageComponent(message, expanded, {
+      theme: this.theme, render: this.renderConfig,
+      hint: expandHint({ keyText: () => this.keybindings.getKeys("app.tools.expand").join("/") }),
+    }), this.toolsExpanded);
     this.jobMessageComponents.add(component);
     if (this.transcript.children.length > 0) this.transcript.addChild(new Spacer(1));
     this.transcript.addChild(component);

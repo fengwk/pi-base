@@ -5,7 +5,7 @@ import { TASK_TOOL_NAME } from "./constants.js";
 import { readDepth, readRootSessionId } from "./depth.js";
 import { jobRegistry, type SubagentJob } from "../jobs/registry.js";
 import { isJobId, isNestedCall, parseSessionRef, sessionRef, shortId } from "../jobs/ids.js";
-import { plainText } from "../jobs/ui/format.js";
+import { expandHint, plainText } from "../jobs/ui/format.js";
 import type { JobStartRecord, TaskAction } from "../jobs/records.js";
 import { getSteerQueue } from "./steer.js";
 import {
@@ -113,12 +113,13 @@ function dimBlock(text: string, theme: Theme): string {
     .join("\n");
 }
 
-function actionLabel(action: TaskAction): string {
-  const session = `se_${shortId(action.sessionId)}`;
-  const label = action.action === "dispatch" ? `⟳ dispatched ${action.agentType} · ${session}`
-    : action.action === "resume" ? `⟳ resumed ${session}`
-    : `↪ steered ${session}${action.previousType ? ` → ${action.agentType}` : ""}`;
-  return plainText(`${label} · jb_${shortId(action.jobId)}`);
+function actionLabel(action: TaskAction, expanded: boolean): string {
+  const label = action.action === "dispatch" ? `⟳ dispatched ${action.agentType}`
+    : action.action === "resume" ? `⟳ resumed ${action.agentType}`
+    : `↪ steered ${action.previousType ? `${action.previousType} → ` : ""}${action.agentType}`;
+  // The reply names the job in every case, but names the session only on dispatch.
+  if (expanded) return plainText(action.action === "dispatch" ? label : `${label} · ${sessionRef(action.sessionId)}`);
+  return plainText(`${label} · se_${shortId(action.sessionId)} · jb_${shortId(action.jobId)}`);
 }
 
 function isTextContentItem(item: unknown): item is { type?: unknown; text?: unknown } {
@@ -239,7 +240,13 @@ function renderFinalResult(
   deps: Pick<SubagentTaskToolDeps, "getCollapsedResultLines" | "getCollapsedResultMaxChars">,
 ) {
   const action = (result as { details?: TaskToolDetails }).details?.taskAction;
-  if (action && !isError) return new Text(title(theme, actionLabel(action)), 0, 0);
+  if (action && !isError) {
+    const header = title(theme, actionLabel(action, !!expanded));
+    const body = expanded
+      ? `\n\n${paint(theme, "muted", "Reply to agent")}\n${paint(theme, "toolOutput", plainText(textContent(result)))}`
+      : paint(theme, "muted", expandHint(context));
+    return new Text(`\n${header}${body}`, 0, 0);
+  }
   const parsed = extractRunResult(result);
   if (!parsed && !isError) return new Text(plainText(textContent(result)), 0, 0);
   const state = parsed?.state ?? "error";

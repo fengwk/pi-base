@@ -15,6 +15,13 @@ export function plainText(text: string): string {
 
 export const firstLine = (text: string): string => plainText(text.split("\n", 1)[0]);
 
+/** Pi 1.2 does not pass keybinding hints to renderers. An explicitly unbound key stays hidden. */
+export function expandHint(context?: object): string {
+  const hints = context as { keyText?(id: "app.tools.expand"): string } | undefined;
+  const key = hints?.keyText?.("app.tools.expand") ?? "ctrl+o";
+  return key ? ` · ${key} to expand` : "";
+}
+
 export function duration(start: number, now: number): string {
   const seconds = Math.max(0, Math.floor((now - start) / 1000));
   const minutes = Math.floor(seconds / 60);

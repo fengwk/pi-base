@@ -20,16 +20,22 @@ export default function fixture(pi) {
       const start = call === 1 && scenario !== "resume";
       const request = JSON.stringify(context.messages);
       writeFileSync(`request-${call}`, request);
-      const received = request.includes("WORKER_FINISHED");
+      const task = scenario === "tui-task";
+      const received = request.includes(task ? "CHILD_REPORT" : "WORKER_FINISHED");
       const mode = scenario === "foreground" ? {} : scenario === "detach" ? { detach: true } : { background: true };
-      const text = scenario === "resume" ? "REOPENED" : received ? "FINAL_ANSWER" : call === 2 ? "WAITING" : "SUMMARY";
+      const last = context.messages.at(-1);
+      // The parent's receipt repeats the task; only the child sees the prompt on its own.
+      const child = task && last?.role === "user" && (typeof last.content === "string"
+        ? last.content === "Check fixture" : last.content.some(block => block.text === "Check fixture"));
+      const text = child ? "CHILD_REPORT\nsecond\nthird\nLAST_DETAIL"
+        : scenario === "resume" ? "REOPENED" : received ? "FINAL_ANSWER" : call === 2 ? "WAITING" : "SUMMARY";
       const message = {
         role: "assistant", api: model.api, provider: model.provider, model: model.id, timestamp: Date.now(),
         usage: { input: 10, output: 10, cacheRead: 0, cacheWrite: 0, totalTokens: 20,
           cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
         stopReason: start ? "toolUse" : "stop",
-        content: start ? [{ type: "toolCall", name: "shell", id: "launch",
-          arguments: { command: "exec node worker.mjs", ...mode } }] : [{ type: "text", text }],
+        content: start ? [{ type: "toolCall", name: task ? "task" : "shell", id: "launch",
+          arguments: task ? { subagent_type: "worker", prompt: "Check fixture" } : { command: "exec node worker.mjs", ...mode } }] : [{ type: "text", text }],
       };
       stream.push({ type: "start", partial: message });
       if ((["active", "detach"].includes(scenario) && call === 2) || (scenario === "tui" && call === 3)) {

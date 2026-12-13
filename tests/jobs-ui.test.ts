@@ -1,4 +1,4 @@
-import { writeFile } from "node:fs/promises";
+import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { initTheme, type ExtensionAPI, type ExtensionCommandContext, type Theme } from "@earendil-works/pi-coding-agent";
 import { type Component, type KeybindingsManager, type TUI, visibleWidth } from "@earendil-works/pi-tui";
@@ -7,7 +7,8 @@ import piBaseExtension from "../index.js";
 import { startJob } from "../src/jobs/control.js";
 import { stopDetached as stopDetachedProcess } from "../src/jobs/shell-jobs.js";
 import { jobRegistry, type DetachedProcess, type ShellJob, type SubagentJob } from "../src/jobs/registry.js";
-import { JOB_REMINDER_MESSAGE, JOB_RESULT_MESSAGE, JOB_STEER_MESSAGE } from "../src/jobs/records.js";
+import { JOB_REMINDER_MESSAGE, JOB_RESULT_MESSAGE, JOB_STEER_MESSAGE, systemReminder } from "../src/jobs/records.js";
+import { formatRunResult } from "../src/subagent/receipt.js";
 import { registerJobsCommand } from "../src/jobs/ui/command.js";
 import { JOBS_WIDGET_KEY, renderJobsWidget } from "../src/jobs/ui/widget.js";
 import { getLiveSubagentView, getPersistedSubagentView, type SubagentViewSource } from "../src/subagent/runner.js";
@@ -339,6 +340,91 @@ it("tracks detach cleanup, exit and terminal-safe text in the list, widget and d
     expect(ui.render()).toContain("detached · exited");
     expect(vi.getTimerCount()).toBe(0);
   } finally { ui.close(); }
+});
+
+function receiptView(content: string, details: unknown, expanded = false): string {
+  const registry = createToolRegistry();
+  piBaseExtension(registry.pi as never);
+  const component = registry.getMessageRenderer(JOB_RESULT_MESSAGE)(
+    { content: systemReminder(content), details }, { expanded, keyText: () => "alt+o" }, {},
+  );
+  return component.render(120).map((line: string) => line.trimEnd()).join("\n");
+}
+
+it("previews the report and expands the original task and each steer in delivery order", () => {
+  // Intent: formatting an actual receipt must not interpret quoted tags in the report as markup.
+  const job = agent({ id: "jb_full-agent1" });
+  const report = "Found <result> & &lt;literal&gt;\nsecond\nthird\nfinal detail";
+  const block = formatRunResult({ sessionId: job.sessionId, state: "completed", report }, "Check A & B", job, ["first input", "second input"]);
+  const details = { jobs: [{ ...job, outcome: "completed", durationMs: 2500 }] };
+  const preview = receiptView(block, details);
+  expect(preview).toContain("explorer completed · 2s");
+  expect(preview).toContain("Found <result> & &lt;literal&gt;");
+  expect(preview).toContain("alt+o to expand");
+  expect(preview).not.toMatch(/Check A|first input|final detail|system_reminder/);
+  const full = receiptView(block, details, true);
+  expect(full).toContain(job.id);
+  expect(full).toContain("se_child");
+  expect(full).toMatch(/Task.*Check A & B.*Steer.*first input.*Steer.*second input.*Result/s);
+  expect(full).toContain(report);
+  expect(full).not.toMatch(/system_reminder|subagent_result|<steer>|to expand/);
+});
+
+it("shows shell output, exit status and timeout information without opening the log", () => {
+  // Intent: the tail is useful by default; expansion preserves the full delivered output and timeout note.
+  const job = shell({ id: "jb_full-123456" });
+  const block = `<shell_result job_id="${job.id}" state="timed_out" exit_code="143">\n<command>run &amp;&amp; check</command>\n<output>\nfirst line\n2\n3\nlast &lt;/output&gt;\n</output>\nKilled after reaching timeout_seconds (3).\n</shell_result>`;
+  const details = { jobs: [{ ...job, outcome: "timed_out" }] };
+  const preview = receiptView(block, details);
+  expect(preview).toContain("timed out");
+  expect(preview).toContain("last </output>");
+  expect(preview).not.toContain("first line");
+  const full = receiptView(block, details, true);
+  expect(full).toContain(job.id);
+  expect(full).toContain("143");
+  expect(full).toMatch(/Command.*run && check.*Output.*first line.*last <\/output>.*timeout_seconds \(3\)/s);
+  expect(full).not.toContain("<shell_result");
+});
+
+it("honors per-tool preview limits without hiding diagnostics or changing expanded results", async () => {
+  // Intent: suppressing task previews still allows a user to inspect the report and see failures.
+  const cwd = await createTempWorkspace();
+  await mkdir(join(cwd, ".pi"), { recursive: true });
+  await writeFile(join(cwd, ".pi/pi-base.json"), JSON.stringify({ render: {
+    collapsedToolResultLines: { task: 0 }, collapsedToolResultMaxChars: { shell: 3 },
+  } }));
+  const registry = createToolRegistry();
+  piBaseExtension(registry.pi as never);
+  await registry.emit("session_start", { reason: "startup" }, { cwd });
+  try {
+    const render = (job: ShellJob | SubagentJob, field: string, expanded = false, outcome = "completed") => {
+      const content = systemReminder(`<${job.kind}_result job_id="${job.id}" state="${outcome}">\n${field}\n</${job.kind}_result>`);
+      return registry.getMessageRenderer(JOB_RESULT_MESSAGE)(
+        { content, details: { jobs: [{ ...job, outcome }] } }, { expanded }, {},
+      ).render(100).join("\n");
+    };
+    expect(render(agent(), "<result>success</result>")).not.toContain("success");
+    expect(render(agent(), "<result>success</result>", true)).toContain("success");
+    expect(render(agent(), "<error>connection lost</error>", false, "failed")).toContain("Error: connection lost");
+    expect(render(shell(), "<output>earlier 🔧ok</output>")).toContain("…🔧ok");
+    expect(render(shell(), "<output>\n\n</output>")).toContain("(no output)");
+  } finally {
+    await registry.emit("session_shutdown", { reason: "quit" }, { cwd });
+  }
+});
+
+it("keeps errors, partial results and detached services associated with the right stopped jobs", () => {
+  // Intent: a combined stop receipt carries both safety warnings and useful partial work.
+  const job = agent();
+  jobRegistry.addDetached({ ...detached, ownerSessionId: job.sessionId }, { sessions: [job.sessionId], jobs: [job.id] });
+  const block = formatRunResult({ sessionId: job.sessionId, state: "cancelled", partialReport: "partial work" }, "inspect", job);
+  const failure = '<shell_result job_id="jb_test" state="failed">\n<error>Check PID 17\x1b[31m\x07</error>\n</shell_result>';
+  const content = `Some background jobs could not be confirmed stopped.\n${block}\n${failure}`;
+  const details = { reason: "user", jobs: [{ ...job, outcome: "cancelled" }, { ...shell(), id: "jb_test", outcome: "failed" }] };
+  expect(receiptView(content, details)).toContain("you stopped 1 job · 1 job may still be running");
+  const full = receiptView(content, details, true);
+  expect(full).toMatch(/could not be confirmed.*jb_agent1.*Partial result.*partial work.*Detached.*PID 123.*jb_test.*Error.*Check PID 17/s);
+  expect(full).not.toMatch(/\x1b|\x07|<partial_result>|<detached>|<error>/);
 });
 
 it("registers receipt, reminder and steer summaries with expanded text", () => {

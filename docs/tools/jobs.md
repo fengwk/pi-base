@@ -21,6 +21,8 @@ If cleanup is **unconfirmed**, the process may still be running. Check the PID, 
 
 ## User controls
 
+**Inspect results.** `/jobs` lists active work and services. After a job ends, look in the transcript of the session that started it. The receipt previews the end of shell output or the beginning of a subagent report. Press `Ctrl+O` (the default expand key) to see the full receipt delivered to the Agent, without rereading a log or rerunning the job.
+
 **Interrupt a run.** Esc in the root TUI or RPC `abort` interrupts the active root run, including foreground commands and unfinished launches. It withdraws queued subagent steers not yet written to the child session. Already dispatched shell and subagent jobs keep running under their original owners and timeout rules. Established detached processes also continue, with no timeout or receipt.
 
 **After interruption**, queued and later receipts are recorded once without waking the root. The model sees those results with your next message, which also restores automatic wake-ups for future receipts. A plain message does **not** resume a paused Goal; `/goal resume` restores both the Goal and wake-ups. When the root is idle, neither Esc nor RPC `abort` changes jobs or wake-ups. After a normal run, receipts can still wake the root.
