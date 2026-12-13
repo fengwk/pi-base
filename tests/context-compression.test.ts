@@ -62,6 +62,20 @@ function toolExchange(toolName: string, toolCallId: string, args: any, result: a
 }
 
 describe("context compression", () => {
+  it("omits failed and interrupted assistant drafts even without compression", async () => {
+    // Intent: incomplete tool calls must not consume the next request's estimated token budget.
+    const registry = createToolRegistry({ cwd: await createTempWorkspace() });
+    piBaseExtension(registry.pi as never);
+    const user = userMessage("continue");
+    const reply = assistantTextMessage("kept");
+    const messages = [user,
+      { ...assistantToolCallMessage("write", "call", { content: "x".repeat(100_000) }), stopReason: "aborted" },
+      { ...assistantTextMessage("unfinished"), stopReason: "error" }, reply];
+    const result = await registry.emit("context", { messages });
+    expect(result?.messages).toEqual([user, reply]);
+    expect(messages).toHaveLength(4);
+  });
+
   it("does not introduce dedicated footer markers when contextCompression is configured", async () => {
     const root = await createTempWorkspace();
     await mkdir(join(root, ".pi"), { recursive: true });

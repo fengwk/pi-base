@@ -291,6 +291,15 @@ export default function piBaseExtension(pi: ExtensionAPI, options: PiBaseExtensi
     isToolActivatable: (tool) => !isReplacedBuiltinTool(tool) && tool.name !== "bash",
     runtimeOwnedToolNames: ["jobs"],
   });
+  pi.on("context", ({ messages }) => {
+    // Exclude incomplete drafts before estimating the request. Pi would also replay retired
+    // automation messages as user instructions. Keep both in the saved transcript only.
+    const kept = messages.filter(message => {
+      if (message.role === "assistant") return message.stopReason !== "aborted" && message.stopReason !== "error";
+      return message.role !== "custom" || message.customType !== "pi-base-goal-control";
+    });
+    if (kept.length !== messages.length) return { messages: kept };
+  });
   registerJobSupport(pi);
   // Stop jobs before awaiting shared LSP shutdown; a late result must not wake the outgoing session.
   pi.on("session_shutdown", async (_event, ctx) => {

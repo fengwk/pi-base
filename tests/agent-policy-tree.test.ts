@@ -24,8 +24,11 @@ it.each([false, true])("reconciles historical declarations before the next provi
   const sm = session.sessionManager;
   sm.appendCustomEntry(AGENT_STATE_ENTRY, { name: "reader" });
   sm.appendMessage({ role: "system", content: [], timestamp: Date.now(),
-    toolsAdded: ["bash", "task", "jobs", "read"].map((name) => ({ name, description: name, parameters: Type.Object({}) })),
+    toolsAdded: ["bash", "task", "jobs", "read", "create_goal", "get_goal", "update_goal"].map((name) => ({ name, description: name, parameters: Type.Object({}) })),
   });
+  // Intent: historical automation is a transcript record, not a fresh user instruction.
+  sm.appendCustomMessageEntry("another-extension", "OTHER MESSAGE", true);
+  const legacy = sm.appendCustomMessageEntry("pi-base-goal-control", "STALE CONTINUATION", true);
   const target = sm.appendCustomMessageEntry("checkpoint", "checkpoint", true);
   const active = sm.appendCustomMessageEntry("checkpoint", "active", true);
   await session.prompt("/agent parent");
@@ -39,7 +42,11 @@ it.each([false, true])("reconciles historical declarations before the next provi
   const names = getCurrentTools(requests[0].messages).map((tool) => tool.name);
   expect(names.sort()).toEqual(activeTools.sort());
   expect(names).toContain("read");
-  for (const retired of ["bash", "task"]) expect(names).not.toContain(retired);
+  for (const retired of ["bash", "task", "create_goal", "get_goal", "update_goal"]) expect(names).not.toContain(retired);
+  const userContent = JSON.stringify(requests[0].messages.filter(message => message.role === "user"));
+  expect(userContent).not.toContain("STALE CONTINUATION");
+  expect(userContent).toContain("OTHER MESSAGE");
+  expect(sm.getBranch().find(entry => entry.id === legacy)).toMatchObject({ content: "STALE CONTINUATION" });
   expect(names.includes("jobs")).toBe(names.includes("shell"));
   expect(JSON.stringify(requests[0].messages)).toContain("READER ROLE");
   await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
