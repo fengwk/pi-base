@@ -274,7 +274,7 @@ describe("text codec", () => {
     expect(error).toBeInstanceOf(UnrepresentableTextError);
     expect(error?.message).toBe(
       'The resulting text cannot be encoded in GBK: "\uFFFD" (U+FFFD) on line 2. '
-      + "U+FFFD (\uFFFD) marks bytes that could not be decoded; replace it with text that GBK can encode.",
+      + "U+FFFD (\uFFFD) can represent bytes that could not be decoded.",
     );
   });
 

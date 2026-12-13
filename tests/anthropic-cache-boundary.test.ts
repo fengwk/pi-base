@@ -3,9 +3,9 @@ import piBaseExtension from "../index.js";
 import { applyAnthropicCompressionBoundaryCacheMarker } from "../src/anthropic-cache-boundary.js";
 import { createToolRegistry } from "./helpers.js";
 
-const GENERIC_TOOL_OUTPUT_PLACEHOLDER = "[context compression: older tool output omitted. Re-run the tool if you need those details.]";
-const WRITE_EDIT_OUTPUT_PLACEHOLDER = "[context compression: older tool output omitted. If you need those details, re-check the current state or retrieve the relevant context again.]";
-const BASH_OUTPUT_PLACEHOLDER = "[context compression: older tool output omitted. If you need those details, re-check the current state, or re-run the command only if it is safe to do so.]";
+const GENERIC_TOOL_OUTPUT_PLACEHOLDER = "[context compression: older tool output omitted.]";
+const WRITE_EDIT_OUTPUT_PLACEHOLDER = "[context compression: older file mutation output omitted.]";
+const BASH_OUTPUT_PLACEHOLDER = "[context compression: older shell output omitted.]";
 
 function basePayload(placeholder = GENERIC_TOOL_OUTPUT_PLACEHOLDER) {
   return {

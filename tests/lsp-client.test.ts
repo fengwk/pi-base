@@ -159,7 +159,7 @@ describe("LspClient internals", () => {
       const c = new LspClient("/tmp/demo", { id: "x", command: ["x"], extensions: [".x"], requestTimeoutMs: 90000 } as any);
       expect((c as any).requestTimeoutMs).toBe(90000);
     });
-    it("rejects with a helpful hint when the request times out", async () => {
+    it("reports the method, timeout and server without configuration advice", async () => {
       vi.useFakeTimers();
       try {
         const c = new LspClient("/tmp/demo", { id: "gopls", command: ["gopls"], extensions: [".go"], requestTimeoutMs: 100 } as any);
@@ -173,7 +173,7 @@ describe("LspClient internals", () => {
         await vi.advanceTimersByTimeAsync(50);
         expect(settled).toBe(false);
         await vi.advanceTimersByTimeAsync(60);
-        await expect(promise).rejects.toThrow(/Increase lsp\.servers\.gopls\.requestTimeoutMs/);
+        await expect(promise).rejects.toThrow(/^LSP request timeout \(workspace\/symbol\) after 100ms\. Server: gopls\.$/);
         expect(decodeMessage(writes[1]!)).toEqual({
           jsonrpc: "2.0",
           method: "$/cancelRequest",
@@ -795,7 +795,7 @@ describe("LspClient internals", () => {
       const stopSpy = vi.spyOn(LspClient.prototype, "stop").mockResolvedValue(undefined);
       try {
         // resolverA rejects because the binary is not installed.
-        await expect(lspManager.getClient(filePath, resolverA)).rejects.toThrow(/is not installed/);
+        await expect(lspManager.getClient(filePath, resolverA)).rejects.toThrow(`LSP server 'ts' is unavailable for ${filePath}. Command 'definitely-missing-binary-a'`);
         // resolverB rejects because no servers are configured.
         await expect(lspManager.getClient(filePath, resolverB)).rejects.toThrow(/No LSP server configured/);
         // Neither call should have started a client.

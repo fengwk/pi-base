@@ -165,7 +165,7 @@ export async function executeLspGotoDefinition(params: any, signal: AbortSignal 
     const resolver = getResolverForPath(params.path, cwd, resolverFactory);
     const client = await withAbort(manager.getClient(filePath, resolver), signal);
     if (!client.supportsMethod("textDocument/definition")) {
-      return { content: [{ type: "text" as const, text: `Error: LSP server '${client.serverId()}' does not advertise go-to-definition. Try grep or read to locate definitions manually.` }], isError: true };
+      return { content: [{ type: "text" as const, text: `Error: LSP server '${client.serverId()}' does not advertise go-to-definition.` }], isError: true };
     }
     const result = await client.definition(filePath, line, character, signal);
     return { content: [{ type: "text" as const, text: formatLocations(result) }] };
@@ -183,7 +183,7 @@ export async function executeLspWorkspaceSymbols(params: any, signal: AbortSigna
     const resolver = getResolverForPath(params.path, cwd, resolverFactory);
     const client = await withAbort(manager.getClient(filePath, resolver), signal);
     if (!client.supportsMethod("workspace/symbol")) {
-      return { content: [{ type: "text" as const, text: `Error: LSP server '${client.serverId()}' does not advertise workspace/symbol support. Try grep, find, or read with offset/limit instead.` }], isError: true };
+      return { content: [{ type: "text" as const, text: `Error: LSP server '${client.serverId()}' does not advertise workspace/symbol support.` }], isError: true };
     }
     const result = await client.workspaceSymbols(params.query, signal);
     return { content: [{ type: "text" as const, text: formatWorkspaceSymbols(result, limit) }] };

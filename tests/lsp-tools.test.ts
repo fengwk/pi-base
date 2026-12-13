@@ -4,6 +4,7 @@ import { pathToFileURL } from "node:url";
 import { registerLspTools } from "../src/lsp/tools.js";
 import { withAbort } from "../src/lsp/tool-helpers.js";
 import { lspManager } from "../src/lsp/client.js";
+import { LspDiscoveryResolver } from "../src/lsp/discovery.js";
 import { createTempWorkspace, createToolRegistry, getText, writeWorkspaceFile } from "./helpers.js";
 
 /**
@@ -28,6 +29,23 @@ describe("lsp tools", () => {
     await expect(withAbort(Promise.reject(new Error("failed")), controller.signal)).rejects.toThrow("failed");
     controller.abort();
     await expect(withAbort(new Promise(() => undefined), controller.signal)).rejects.toThrow("Operation aborted");
+  });
+
+  it("returns discovery failures as tool errors without a settings example", async () => {
+    // Intent: a non-executable command must not produce installation advice or echo server arguments.
+    const root = await createTempWorkspace();
+    const binary = await writeWorkspaceFile(root, "server.txt", "not executable");
+    const resolver = new LspDiscoveryResolver({
+      servers: { ts: { command: [binary, "--private-arg"], extensions: [".ts"] } },
+    });
+    const registry = createToolRegistry();
+    registerLspTools(registry.pi as never, { resolverFactory: () => resolver });
+    const result = await registry.getTool("lsp_goto_definition").execute("1", { path: "example.ts", line: 1 }, undefined, undefined, { cwd: root });
+    expect(result.isError).toBe(true);
+    expect(getText(result)).toBe(
+      `Error: LSP server 'ts' is unavailable for ${join(root, "example.ts")}. Command '${binary}' must be available on PATH `
+      + "or be an absolute executable path (~/..., $HOME/..., and ${HOME}/... are supported).",
+    );
   });
 
   it("supports goto_definition with explicit line", async () => {
@@ -75,8 +93,7 @@ describe("lsp tools", () => {
       const result = await registry.getTool("lsp_goto_definition").execute("1", { workdir: ".", path: "src/example.ts", line: 1, character: 0 }, undefined, undefined, { cwd: process.cwd() });
       expect(result.isError).toBe(true);
       const text = getText(result);
-      expect(text).toContain("does not advertise go-to-definition");
-      expect(text).toContain("mock-server");
+      expect(text).toBe("Error: LSP server 'mock-server' does not advertise go-to-definition.");
     } finally {
       lspManager.getClient = original;
     }
@@ -200,8 +217,7 @@ describe("lsp tools", () => {
       const result = await registry.getTool("lsp_workspace_symbols").execute("1", { workdir: ".", path: "src/App.java", query: "App" }, undefined, undefined, { cwd: process.cwd() });
       expect(result.isError).toBe(true);
       const text = getText(result);
-      expect(text).toContain("does not advertise workspace/symbol support");
-      expect(text).toContain("mock-server");
+      expect(text).toBe("Error: LSP server 'mock-server' does not advertise workspace/symbol support.");
     } finally {
       lspManager.getClient = original;
     }

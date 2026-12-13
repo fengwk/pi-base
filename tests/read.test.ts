@@ -16,7 +16,7 @@ describe("read tool", () => {
     const resolver = new LspDiscoveryResolver({
       servers: {
         typescript: {
-          command: ["typescript-language-server", "--stdio"],
+          command: [join(root, "missing-ts-server"), "--stdio"],
           extensions: [".ts", ".tsx"],
         },
       },
@@ -38,8 +38,8 @@ describe("read tool", () => {
     expect(text).not.toContain("path: src/example.ts");
     expect(text).toContain("2|two");
     expect(text).toContain("3|three");
-    expect(text).toContain("3|three\n\n[Showing lines 2-3 of 4. Re-run read with offset=4 to continue.]");
-    expect(text).toContain("lsp: file type supported, but server not installed (typescript)");
+    expect(text).toContain("3|three\n\n[Showing lines 2-3 of 4. Next: offset=4.]");
+    expect(text).toContain("lsp: file type supported, but server not installed or command unavailable (typescript)");
     expect(text).not.toContain("kind: file");
     expect(text).not.toContain("encoding:");
   });
@@ -124,7 +124,7 @@ describe("read tool", () => {
     const result = await registry.getTool("read").execute("1", { workdir: ".", path: "src/long.txt" }, undefined, undefined, { cwd: root });
     expect(result.details?.upstreamTextTruncated).toBe(true);
     expect(getText(result).split("\n")).toContain(`1|${"x".repeat(2000)}`);
-    expect(getText(result)).toContain("Re-run read with offset=1, column_offset=2001");
+    expect(getText(result)).toContain("Next: offset=1, column_offset=2001");
   });
 
   it("waits for in-flight file mutations before reading file contents", async () => {
@@ -392,7 +392,7 @@ describe("read tool", () => {
       ]);
       expect(result.isError).toBe(true);
       expect(getText(result)).toContain("larger than the 64 MiB read safety limit");
-      expect(getText(result)).toContain("Use grep");
+      expect(getText(result)).toContain("This limit also applies to reads with offset or limit.");
     } finally {
       releaseMutation();
       await blocker;

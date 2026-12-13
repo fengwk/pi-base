@@ -69,7 +69,7 @@ function assertTextFileSize(rawPath: string, size: number): void {
   if (size <= MAX_TEXT_FILE_BYTES) return;
   throw new Error(
     `${rawPath} is larger than the 64 MiB read safety limit. `
-    + "Use grep to locate relevant text or narrow the target before reading; offset/limit cannot safely load this whole file.",
+    + "This limit also applies to reads with offset or limit.",
   );
 }
 
@@ -155,7 +155,7 @@ function formatReadCall(args: any, theme: any, cwd?: string): string {
 function formatLspStatus(lsp: LspSupportInfo): string {
   if (!lsp.supported) return "lsp: unsupported";
   if (lsp.available) return `lsp: supported (${lsp.language})`;
-  return `lsp: file type supported, but server not installed (${lsp.language})`;
+  return `lsp: file type supported, but server not installed or command unavailable (${lsp.language})`;
 }
 
 interface ReadNextPosition {
@@ -176,13 +176,13 @@ function buildReadNotices(args: {
     const rest = next.line < args.totalLines ? `; lines after ${next.line} were not shown` : "";
     return [
       `[Line ${next.line} was cut at column ${next.column}${rest}. `
-      + `Re-run read with offset=${next.line}, column_offset=${next.column} to continue this line.]`,
+      + `Next: offset=${next.line}, column_offset=${next.column}.]`,
     ];
   }
   if (args.end >= args.start) {
-    return [`[Showing lines ${args.start}-${args.end} of ${args.totalLines}. Re-run read with offset=${next.line} to continue.]`];
+    return [`[Showing lines ${args.start}-${args.end} of ${args.totalLines}. Next: offset=${next.line}.]`];
   }
-  return [`[Line ${next.line} was not displayed within the output budget. Re-run read with offset=${next.line} to continue.]`];
+  return [`[Line ${next.line} was not displayed within the output budget. Next: offset=${next.line}.]`];
 }
 
 function buildDisplayedFileLines(text: string): { lines: string[]; endsWithNewline: boolean } {

@@ -21,8 +21,8 @@ afterEach(() => {
   else process.env.PI_BASE_GLOBAL_SETTINGS_PATH = previousGlobalSettingsPath;
 });
 
-const GENERIC_TOOL_OUTPUT_PLACEHOLDER = "[context compression: older tool output omitted. Re-run the tool if you need those details.]";
-const BASH_OUTPUT_PLACEHOLDER = "[context compression: older tool output omitted. If you need those details, re-check the current state, or re-run the command only if it is safe to do so.]";
+const GENERIC_TOOL_OUTPUT_PLACEHOLDER = "[context compression: older tool output omitted.]";
+const BASH_OUTPUT_PLACEHOLDER = "[context compression: older shell output omitted.]";
 
 function userMessage(text: string) {
   return { role: "user", content: [{ type: "text", text }], timestamp: Date.now() };

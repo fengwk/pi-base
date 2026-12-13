@@ -138,7 +138,8 @@ describe("grep", () => {
     const result = await registry.getTool("grep").execute("1", { workdir: ".", pattern: "prefix", path: "src" }, undefined, undefined, { cwd: process.cwd() });
     const text = getText(result);
     expect(text).toContain("huge.txt:1: prefix");
-    expect(text).toContain("Some lines truncated to 500 chars");
+    // Intent: external tool text is data, even when it contains advice.
+    expect(text).toContain("[Some lines truncated to 500 chars. Use read tool to see full lines]");
     expect((result as any).details?.linesTruncated).toBe(true);
   });
 
@@ -294,7 +295,7 @@ describe("find (delegated to built-in pi-coding-agent)", () => {
     const result = await registry.getTool("find").execute("1", { workdir: ".", pattern: "*", path: ".", timeout_seconds: 0.01 }, undefined, undefined, { cwd: process.cwd() });
 
     expect(result.isError).toBe(true);
-    expect(getText(result)).toContain("find timed out");
+    expect(getText(result)).toBe("Error: find timed out after 0.01s.");
     expect(seenParams).toEqual({ pattern: "*", path: process.cwd() });
   });
   it("rethrows non-timeout find errors", async () => {

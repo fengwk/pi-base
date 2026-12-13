@@ -177,7 +177,7 @@ export function registerFindTool(
         const { cwd } = resolveToolWorkdir(params?.workdir, ctx.cwd ?? process.cwd());
         const { rawPath, absolutePath } = resolveToolPath(typeof params?.path === "string" ? params.path : "", cwd);
         if (!rawPath.trim()) {
-          throw new Error('find requires an explicit `path` argument. Specify the directory to search in (use "." for the current working directory).');
+          throw new Error('find requires an explicit `path` argument. There is no default search directory.');
         }
         const scopedTool = createToolDefinition(cwd);
         const timeoutSeconds = params.timeout_seconds === undefined ? undefined : parseTimeoutSeconds(params.timeout_seconds, "timeout_seconds", 1);
@@ -192,7 +192,7 @@ export function registerFindTool(
             return {
               content: [{
                 type: "text" as const,
-                text: `Error: find timed out after ${timeoutSeconds}s.\nHint: Narrow the path or pattern first. If a broad scan is truly necessary, rerun find with a larger timeout_seconds value.`,
+                text: `Error: find timed out after ${timeoutSeconds}s.`,
               }],
               isError: true,
             };

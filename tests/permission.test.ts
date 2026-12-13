@@ -222,7 +222,8 @@ describe("permission guard", () => {
     );
 
     expect(result.isError).toBe(true);
-    expect(getText(result)).toContain("no interactive UI is available");
+    expect(getText(result)).toContain("Permission approval is required for write, but no interactive UI is available.");
+    expect(getText(result)).not.toMatch(/Update |\/reload/);
     expect(getText(result)).toContain(`${root}/.pi/pi-base.json`);
   });
 
@@ -586,8 +587,8 @@ describe("permission guard", () => {
       { cwd: root, hasUI: false },
     );
     expect(deniedBeforeChange.isError).toBe(true);
-    expect(getText(deniedBeforeChange)).toContain("Permission denied for write");
-    expect(getText(deniedBeforeChange)).toContain("run /reload for the change to take effect");
+    expect(getText(deniedBeforeChange)).toContain("Permission denied for write by policy.");
+    expect(getText(deniedBeforeChange)).not.toMatch(/Update |\/reload/);
 
     await writeProjectSettings(root, { permission: { write: "allow" } });
 

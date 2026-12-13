@@ -2,6 +2,7 @@ import { type AgentToolResult } from "@earendil-works/pi-coding-agent";
 import { chmod, lstat, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { inferToolResultIsError } from "./tool-result.js";
 
 const MAX_LINES = 2000;
 const MAX_BYTES = 50 * 1024;
@@ -112,25 +113,26 @@ async function writeFullOutput(text: string, toolName: string): Promise<string> 
 function formatOutputPathForHint(outputPath: string): string {
   return Buffer.byteLength(outputPath, "utf8") <= MAX_HINT_OUTPUT_PATH_BYTES && !/[\r\n]/.test(outputPath)
     ? outputPath
-    : "(path omitted; see details.truncation.outputPath)";
+    : "(path omitted; stored in details.truncation.outputPath)";
 }
 
-function buildTruncationHint(totalBytes: number, totalLines: number, outputPath: string | undefined): string {
+function buildTruncationHint(totalBytes: number, totalLines: number, outputPath: string | undefined, isError: boolean): string {
+  const prefix = isError ? "The error output was truncated." : "The tool call succeeded but the output was truncated.";
   return outputPath
-    ? `The tool call succeeded but the output was truncated. Full output (${totalBytes} bytes, ${totalLines} lines) saved to: ${formatOutputPathForHint(outputPath)}\nUse grep to search the full content or read with offset/limit to inspect specific sections.`
-    : `The tool call succeeded but the output was truncated. Full output could not be saved to temporary storage (${totalBytes} bytes, ${totalLines} lines).\nRe-run the tool with a narrower scope if you need the omitted content.`;
+    ? `${prefix} Full output (${totalBytes} bytes, ${totalLines} lines) saved to: ${formatOutputPathForHint(outputPath)}`
+    : `${prefix} Full output could not be saved to temporary storage (${totalBytes} bytes, ${totalLines} lines).`;
 }
 
 function buildUpstreamRetruncationHint(outputPath: string | undefined, fullOutputError: unknown): string {
   const prefix = "The upstream tool had already truncated this output, and the remaining preview exceeded pi-base's final output limit.";
   if (outputPath) {
-    return `${prefix} Full upstream output: ${formatOutputPathForHint(outputPath)}\nUse grep to search the full content or read with offset/limit to inspect specific sections.`;
+    return `${prefix} Full upstream output: ${formatOutputPathForHint(outputPath)}`;
   }
   // The upstream footer might be discarded to fit the final budget. Carry over a bounded reason.
   const error = typeof fullOutputError === "string" ? fullOutputError : "";
   const reason = error.slice(0, 512).replace(/[\r\n]+/g, " ").trim();
   const failure = reason ? ` Could not save the full output: ${reason}${error.length > 512 ? "…" : ""}.` : "";
-  return `${prefix}${failure}\nRe-run the tool with a narrower scope if you need the omitted content.`;
+  return `${prefix}${failure || " No full output path was provided."}`;
 }
 
 function buildTruncationFooter(removed: number, unit: "bytes" | "lines", hint: string): string {
@@ -335,7 +337,7 @@ export async function applyUnifiedOutputTruncation<TDetails>(toolName: string, r
 
   const hint = truncated.alreadyTruncated
     ? buildUpstreamRetruncationHint(truncated.outputPath, (toolName === "shell" || toolName === "bash") ? details?.fullOutputError : undefined)
-    : buildTruncationHint(truncated.totalBytes, truncated.totalLines, truncated.outputPath);
+    : buildTruncationHint(truncated.totalBytes, truncated.totalLines, truncated.outputPath, inferToolResultIsError(toolName, result));
   const unit = truncated.totalBytes > MAX_BYTES ? "bytes" : "lines";
   const maximumRemoved = unit === "bytes" ? truncated.totalBytes : truncated.totalLines;
   const maximumFooter = buildTruncationFooter(maximumRemoved, unit, hint);
