@@ -1,4 +1,3 @@
-import { AsyncLocalStorage } from "node:async_hooks";
 import { AgentSession, DefaultResourceLoader, type ContextWithSystemEvent, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 
 import { PI_BASE_MODULE_INSTANCE_MARKER, TASK_TOOL_NAME } from "./subagent/constants.js";
@@ -74,8 +73,12 @@ function getBinding(ctx: SessionContext): SessionBinding | undefined {
   return sessionPrototype()[BINDINGS]?.get(ctx.sessionManager);
 }
 
+export function getSessionRunner(ctx: SessionContext): Runner | undefined {
+  return getBinding(ctx)?.session.extensionRunner;
+}
+
 export function getStartToolGuidelines(ctx: SessionContext): ToolGuidelines | undefined {
-  const runner = getBinding(ctx)?.session.extensionRunner;
+  const runner = getSessionRunner(ctx);
   return runner && sessionPrototype()[START_TOOL_GUIDELINES]?.get(runner);
 }
 
@@ -115,41 +118,6 @@ export function getContextFilePolicy(ctx: SessionContext): ContextFilePolicy | u
   const { agentDir, noContextFiles } = loader as unknown as Partial<ContextFilePolicy>;
   if (typeof agentDir === "string" && typeof noContextFiles === "boolean") return { agentDir, noContextFiles };
   return undefined;
-}
-
-const sdkResumeScope = new AsyncLocalStorage<object>();
-const switchingSdkSessions = new WeakSet<object>();
-
-/** Pi 1.8 reads the destination directory from the outgoing manager, not the SDK profile. */
-export async function withSdkResumeDir<T>(
-  manager: SessionContext["sessionManager"],
-  resolveDirectory: ((preview?: boolean) => string) | undefined,
-  resume: () => Promise<T>,
-): Promise<T> {
-  const getCustomDir = "getCustomSessionDir" in manager ? manager.getCustomSessionDir : undefined;
-  // Older hosts already use the selected file's parent directory and do not have this accessor.
-  if (!resolveDirectory || typeof getCustomDir !== "function") return resume();
-  if (switchingSdkSessions.has(manager)) throw new Error("A session switch is already in progress");
-  // Reject an unusable destination before handing control to Pi's fatal-error path.
-  resolveDirectory(true);
-
-  const property = "getCustomSessionDir";
-  const original = Object.getOwnPropertyDescriptor(manager, property);
-  const scope = {};
-  // Scope the override to this switch, so other calls on this manager, and other SDK profiles
-  // in the same process, keep their own directory. Do not change Pi's directory fields or env.
-  Object.defineProperty(manager, property, {
-    configurable: true,
-    value: () => sdkResumeScope.getStore() === scope ? resolveDirectory() : getCustomDir.call(manager),
-  });
-  switchingSdkSessions.add(manager);
-  try {
-    return await sdkResumeScope.run(scope, resume);
-  } finally {
-    if (original) Object.defineProperty(manager, property, original);
-    else Reflect.deleteProperty(manager, property);
-    switchingSdkSessions.delete(manager);
-  }
 }
 
 export function setRequestPromptProjection(ctx: SessionContext, projectRequest?: RequestProjection): void {

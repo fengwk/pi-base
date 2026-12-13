@@ -159,6 +159,12 @@ The implementation is in [`src/tool-result.ts`](../src/tool-result.ts), [`src/to
 | `/yolo` | Toggle the current runtime's Permission bypass without writing back to configuration | [Configuration reference](configuration.md#yolo) |
 | `/resume-all` | Pick a session across projects in the current Agent directory, or from the explicitly configured flat session directory | [`src/resume-all.ts`](../src/resume-all.ts) |
 
+### Resuming a session across projects
+
+`/resume-all` remembers the selected session ID, not just the path. [The switch adapter](../src/resume-session.ts) checks it when the picker closes and again when Pi opens the file after `session_before_switch`. If the file moved, was replaced by another session, or has no verifiable header in the first 1 MiB, the current session stays open. Reopen the picker to refresh the list.
+
+In an SDK profile, the effective working directory at open time determines where future sessions are stored. This includes Pi's recovery choice for a missing directory. An imported session remains discoverable before its project's storage directory exists. Explicit flat storage stays flat.
+
 ## Shared tool structure
 
 Static tools share the following execution layering:

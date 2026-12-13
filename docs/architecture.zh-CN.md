@@ -158,6 +158,12 @@ tool result
 | `/yolo` | 切换当前运行时的 Permission bypass，不写回配置 | [配置参考](configuration.zh-CN.md#yolo) |
 | `/resume-all` | 在当前 Agent 目录下跨项目选择会话；显式指定扁平会话目录时只列该目录 | [`src/resume-all.ts`](../src/resume-all.ts) |
 
+### 跨项目恢复会话
+
+`/resume-all` 同时记录所选会话的 ID 和路径。[切换适配器](../src/resume-session.ts)在选择结束时核对 ID，在 Pi 执行完 `session_before_switch`、实际打开文件时再次核对。如果文件已移走、被其他会话替换，或前 1 MiB 内没有可验证的会话头，则保留当前会话。重新打开选择器即可刷新列表。
+
+使用独立 SDK 配置目录时，后续新会话的存储位置由实际打开时的工作目录决定，包括原目录不存在时在 Pi 中选择的恢复目录。即使目标项目尚未创建存储目录，仍能找到导入的历史会话。显式指定的扁平会话目录不变。
+
 ## 工具公共结构
 
 静态工具共享以下执行分层：

@@ -1,9 +1,10 @@
-import { lstat, mkdir, mkdtemp, readdir, rmdir, symlink, utimes, writeFile } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, readdir, readFile, rename, rmdir, symlink, utimes, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  AgentSessionRuntime,
   createAgentSession,
   createAgentSessionFromServices,
   createAgentSessionRuntime,
@@ -14,13 +15,23 @@ import {
   SessionSelectorComponent,
   type AgentSession,
   type CreateAgentSessionRuntimeFactory,
+  type ExtensionFactory,
   type ExtensionUIContext,
 } from "@earendil-works/pi-coding-agent";
 import piBaseExtension from "../index.js";
-import { formatResumeAllChoice } from "../src/resume-all.js";
+import { formatResumeAllChoice, registerResumeAllCommand } from "../src/resume-all.js";
 import { createTempWorkspace, createToolRegistry } from "./helpers.js";
 
 const ORIGINAL_LIST_ALL = SessionManager.listAll;
+const originalOpen = SessionManager.open;
+const originalFork = SessionManager.forkFrom;
+const originalSwitch = AgentSessionRuntime.prototype.switchSession;
+
+function expectHostRestored() {
+  expect(SessionManager.open).toBe(originalOpen);
+  expect(SessionManager.forkFrom).toBe(originalFork);
+  expect(AgentSessionRuntime.prototype.switchSession).toBe(originalSwitch);
+}
 
 afterEach(() => {
   (SessionManager as unknown as { listAll: typeof ORIGINAL_LIST_ALL }).listAll = ORIGINAL_LIST_ALL;
@@ -64,6 +75,17 @@ function appendConversation(session: SessionManager, name: string, userText: str
   } as any);
   session.appendSessionInfo(name);
   return session.getSessionFile()!;
+}
+
+function runtimeFactory(modelRuntime: ModelRuntime, hooks: ExtensionFactory): CreateAgentSessionRuntimeFactory {
+  return async ({ cwd, agentDir, sessionManager, sessionStartEvent }) => {
+    const services = await createAgentSessionServices({
+      cwd, agentDir, modelRuntime,
+      resourceLoaderOptions: { noExtensions: true, noSkills: true, noContextFiles: true, extensionFactories: [piBaseExtension, hooks] },
+    });
+    const result = await createAgentSessionFromServices({ services, sessionManager, sessionStartEvent });
+    return { ...result, services, diagnostics: services.diagnostics };
+  };
 }
 
 describe("resume-all command", () => {
@@ -292,53 +314,59 @@ describe("resume-all command", () => {
     expect(switched).toEqual([sessionB]);
   });
 
-  it.each([
-    { mode: "in-memory", recovery: undefined, format: undefined },
-    { mode: "persisted", recovery: undefined, format: undefined },
-    { mode: "persisted", recovery: "continue", format: undefined },
-    { mode: "persisted", recovery: "fork", format: undefined },
-    { mode: "persisted", recovery: undefined, format: "file URL" },
-    { mode: "persisted", recovery: undefined, format: "home shorthand" },
-  ])("keeps SDK history and new writes after $mode resume (recovery: $recovery, import: $format)", async ({ mode, recovery, format }) => {
+  it.each<{
+    name: string;
+    inMemory?: boolean;
+    recovery?: "continue" | "fork";
+    format?: "file URL" | "home shorthand" | "relative path";
+    restoreInHook?: boolean;
+  }>([
+    { name: "an in-memory resume", inMemory: true },
+    { name: "a persisted resume" },
+    { name: "continuing in the current cwd", recovery: "continue" },
+    { name: "forking into the current cwd", recovery: "fork" },
+    { name: "a file URL import", format: "file URL" },
+    { name: "a home shorthand import", format: "home shorthand" },
+    { name: "a relative path import", format: "relative path" },
+    { name: "a hook reads storage before restoring the target cwd", restoreInHook: true },
+  ])("keeps SDK history and new writes after $name", async ({ inMemory, recovery, format, restoreInHook }) => {
+    // Intent: the effective cwd at the native open, not the picker or a hook, determines future storage.
     await withTempAgentDir(async (defaultAgentDir) => {
       const agentDir = await createTempWorkspace();
       const cwd = join(agentDir, "a");
       const otherCwd = format === "home shorthand" ? await mkdtemp(join(homedir(), "sdk-resume-")) : join(agentDir, "project b");
       await Promise.all([mkdir(cwd), mkdir(otherCwd, { recursive: true })]);
-      const rawCwd = format === "home shorthand" ? `~/${basename(otherCwd)}` : format ? pathToFileURL(otherCwd).href : otherCwd;
+      const rawCwd = format ? {
+        "file URL": pathToFileURL(otherCwd).href,
+        "home shorthand": `~/${basename(otherCwd)}`,
+        "relative path": ".",
+      }[format] : otherCwd;
       const modelRuntime = await ModelRuntime.create({
         authPath: join(agentDir, "auth.json"), modelsPath: null, modelsStorePath: join(agentDir, "models-store.json"), allowModelNetwork: false,
       });
       const { session: sdkA } = await createAgentSession({ cwd, agentDir, modelRuntime });
-      const { session: sdkB } = await createAgentSession({ cwd: otherCwd, agentDir, modelRuntime });
       const fileA = appendConversation(sdkA.sessionManager, "SDK A", "offline alpha");
-      const outgoing = mode === "in-memory" ? SessionManager.inMemory(cwd) : sdkA.sessionManager;
+      const outgoing = inMemory ? SessionManager.inMemory(cwd) : sdkA.sessionManager;
       const originalDir = outgoing.getCustomSessionDir();
       sdkA.dispose();
-      const target = sdkB.sessionManager;
-      sdkB.dispose();
       const outside = appendConversation(SessionManager.create(otherCwd), "Default profile", "unrelated");
       const resumedDirs: string[] = [];
-      let rejectSwitch = false;
-      const createRuntime: CreateAgentSessionRuntimeFactory = async ({ cwd, agentDir, sessionManager, sessionStartEvent }) => {
-        const services = await createAgentSessionServices({
-          cwd, agentDir, modelRuntime,
-          resourceLoaderOptions: { noExtensions: true, noSkills: true, noContextFiles: true, extensionFactories: [
-            piBaseExtension,
-            (pi) => {
-              pi.on("session_before_switch", (event) => ({ cancel: event.reason === "resume" && rejectSwitch }));
-              pi.on("session_start", (event, ctx) => {
-                if (event.reason === "resume") resumedDirs.push(ctx.sessionManager.getSessionDir());
-              });
-            },
-          ] },
+      const probeDir = join(agentDir, "independent");
+      let startupDir: string | undefined;
+      let beforeResume = async () => ({ cancel: false });
+      const createRuntime = runtimeFactory(modelRuntime, (pi) => {
+        pi.on("session_before_switch", (event) => event.reason === "resume" ? beforeResume() : undefined);
+        pi.on("session_start", (event, ctx) => {
+          if (event.reason !== "resume") return;
+          resumedDirs.push(ctx.sessionManager.getSessionDir());
+          if (restoreInHook) startupDir = SessionManager.open(fileB, probeDir).getSessionDir();
         });
-        const result = await createAgentSessionFromServices({ services, sessionManager, sessionStartEvent });
-        return { ...result, services, diagnostics: services.diagnostics };
-      };
+      });
       let fileB: string;
       if (!format) {
-        fileB = appendConversation(target, "SDK B", "offline beta");
+        const { session: sdkB } = await createAgentSession({ cwd: otherCwd, agentDir, modelRuntime });
+        fileB = appendConversation(sdkB.sessionManager, "SDK B", "offline beta");
+        sdkB.dispose();
       } else {
         // The actual importer accepts these cwd encodings and preserves them in the stored JSONL.
         const portable = SessionManager.inMemory(otherCwd);
@@ -347,20 +375,22 @@ describe("resume-all command", () => {
         const source = join(agentDir, "portable.jsonl");
         const entries = [{ ...portable.getHeader(), cwd: rawCwd }, ...portable.getEntries()];
         await writeFile(source, entries.map((entry) => JSON.stringify(entry)).join("\n") + "\n");
-        const importer = await createAgentSessionRuntime(createRuntime, { cwd: otherCwd, agentDir, sessionManager: target });
+        // Import into A so the selected file's parent cannot stand in for B's write directory.
+        const importer = await createAgentSessionRuntime(createRuntime, { cwd, agentDir, sessionManager: outgoing });
         try {
-          expect(await importer.importFromJsonl(source)).toEqual({ cancelled: false });
+          expect(await importer.importFromJsonl(source, format === "relative path" ? otherCwd : undefined)).toEqual({ cancelled: false });
           expect(importer.cwd).toBe(otherCwd);
           expect(importer.session.sessionManager.getHeader()?.cwd).toBe(rawCwd);
           fileB = importer.session.sessionManager.getSessionFile()!;
-          expect(dirname(fileB)).toBe(target.getSessionDir());
+          expect(dirname(fileB)).toBe(dirname(fileA));
         } finally {
           await importer.dispose();
         }
       }
-      if (recovery) await rmdir(otherCwd);
-      const expectedDir = dirname(recovery ? fileA : fileB);
-      rejectSwitch = true;
+      if (recovery || restoreInHook) await rmdir(otherCwd);
+      // Use Pi's project directory name without creating B's storage just to calculate a path.
+      const expectedDir = recovery ? dirname(fileA) : join(agentDir, "sessions", basename(dirname(outside)));
+      beforeResume = async () => ({ cancel: true });
       const runtime = await createAgentSessionRuntime(createRuntime, { cwd, agentDir, sessionManager: outgoing });
       const useTui = Boolean(recovery || format === "file URL");
       const seen: string[][] = [];
@@ -380,9 +410,9 @@ describe("resume-all command", () => {
         handleFatalRuntimeError(_message: string, error: unknown) { throw error; },
         async promptForMissingSessionCwd(error: { issue: { fallbackCwd: string } }) {
           recoveryChoices.push(error.issue.fallbackCwd);
-          // The host already selected the fallback. Recreating B while the prompt is open
-          // must not change where its explicit continue-in-A retry writes.
-          if (recovery === "continue") await mkdir(otherCwd);
+          // Pi already chose A. Restoring B while the prompt is open must not redirect
+          // either the continue retry or the fork's first write.
+          await mkdir(otherCwd);
           return recovery;
         },
         switchToForkedSession: interactive.switchToForkedSession,
@@ -428,6 +458,7 @@ describe("resume-all command", () => {
         await runner.getCommand("resume-all")!.handler("", runner.createCommandContext());
       };
       runtime.setRebindSession(bind);
+      const processCwd = format === "relative path" ? vi.spyOn(process, "cwd").mockReturnValue(cwd) : undefined;
       try {
         await bind(runtime.session);
         // Cancellation must leave the outgoing storage policy untouched.
@@ -436,8 +467,21 @@ describe("resume-all command", () => {
         expect(outgoing.getCustomSessionDir()).toBe(originalDir);
         expect(Object.hasOwn(outgoing, "getCustomSessionDir")).toBe(false);
 
-        rejectSwitch = false;
+        let hookDir: string | undefined;
+        beforeResume = async () => {
+          if (restoreInHook) {
+            runtime.session.sessionManager.getCustomSessionDir();
+            await mkdir(otherCwd);
+            // Intent: another extension may inspect the same file inside a before-switch hook.
+            hookDir = SessionManager.open(fileB, probeDir).getSessionDir();
+          }
+          // Pi opens the file after this hook: "." now means B, not A as it did during the preview.
+          processCwd?.mockReturnValue(otherCwd);
+          return { cancel: false };
+        };
         await resume();
+        if (restoreInHook) expect([hookDir, startupDir]).toEqual([probeDir, probeDir]);
+        expectHostRestored();
         expect(runtime.cwd).toBe(recovery ? cwd : otherCwd);
         expect(recoveryChoices).toEqual(recovery ? [cwd] : []);
         const resumedFile = runtime.session.sessionManager.getSessionFile()!;
@@ -455,6 +499,8 @@ describe("resume-all command", () => {
 
         choose = false;
         await resume();
+        expect(seen).toHaveLength(3);
+        if (format) await expect(lstat(expectedDir)).rejects.toMatchObject({ code: "ENOENT" });
         const history = seen[2].join("\n");
         if (useTui) {
           expect(history).toContain("SDK A");
@@ -472,12 +518,161 @@ describe("resume-all command", () => {
         await runtime.newSession();
         const newFile = appendConversation(runtime.session.sessionManager, "SDK new", "offline new history");
         expect(dirname(newFile)).toBe(expectedDir);
+        expect((await lstat(newFile)).isFile()).toBe(true);
         if (recovery) expect(await readdir(dirname(fileB))).toEqual([basename(fileB)]);
         expect(await readdir(dirname(outside))).toEqual([basename(outside)]);
+      } finally {
+        processCwd?.mockRestore();
+        await runtime.dispose();
+      }
+    });
+  });
+
+  it.each(["moved", "replaced", "new cwd", "linked directory", "fork prompt"] as const)("rechecks a selected file: %s", async (change) => {
+    // Intent: a stale selection must not replace the current session or modify a different file.
+    await withTempAgentDir(async () => {
+      const agentDir = await createTempWorkspace();
+      const [a, b, c] = ["a", "b", "c"].map(name => join(agentDir, name));
+      await Promise.all([a, b, c].map(dir => mkdir(dir)));
+      const modelRuntime = await ModelRuntime.create({
+        authPath: join(agentDir, "auth.json"), modelsPath: null, modelsStorePath: join(agentDir, "models-store.json"), allowModelNetwork: false,
+      });
+      const sdkManager = async (cwd: string) => {
+        const { session } = await createAgentSession({ cwd, agentDir, modelRuntime });
+        const manager = session.sessionManager;
+        session.dispose();
+        return manager;
+      };
+      const current = await sdkManager(a);
+      const target = await sdkManager(b);
+      const currentPath = appendConversation(current, "Current", "stay here");
+      const path = appendConversation(target, "Target", "keep this history");
+      if (change === "fork prompt") await rmdir(b);
+      const original = await readFile(path, "utf8");
+      const [header, ...entries] = original.split("\n");
+      const changed = [
+        JSON.stringify({ ...JSON.parse(header), ...(change === "new cwd" ? { cwd: c } : { id: current.getSessionId() }) }),
+        ...entries,
+      ].join("\n").trimEnd(); // Opening the replacement merely to check its ID would append a newline.
+      let hookDir: string | undefined;
+      const runtime = await createAgentSessionRuntime(runtimeFactory(modelRuntime, pi => {
+        pi.on("session_before_switch", async (event) => {
+          if (event.reason !== "resume" || change === "moved" || change === "fork prompt") return;
+          if (change === "new cwd") hookDir = SessionManager.open(path, a).getSessionDir();
+          if (change === "linked directory") {
+            const outside = join(agentDir, "outside");
+            await rename(dirname(path), outside);
+            await symlink(outside, dirname(path), "junction");
+          } else await writeFile(path, changed);
+        });
+      }), { cwd: a, agentDir, sessionManager: current });
+      try {
+        await runtime.session.bindExtensions({});
+        const registry = createToolRegistry({ cwd: a, hasUI: true });
+        registerResumeAllCommand(registry.pi, () => agentDir);
+        registry.setUI({ select: async (_title, items) => {
+          const choice = items.find(item => item.startsWith("Target —"));
+          expect(choice).toBeDefined();
+          if (change === "moved") await rename(path, path + ".moved");
+          return choice;
+        } });
+        // Intent: stale files cancel even behind the TUI's fatal-error handler; SDKs can pre-bind the runtime.
+        const fatal = vi.fn((_message: string, error: unknown) => { throw error; });
+        const interactive = InteractiveMode.prototype as unknown as {
+          handleResumeSession: typeof runtime.switchSession;
+          switchToForkedSession: unknown;
+        };
+        const useRecovery = change === "replaced" || change === "fork prompt";
+        const switchSession = vi.fn(useRecovery ? interactive.handleResumeSession.bind({
+          runtimeHost: runtime, sessionManager: current, clearStatusIndicator() {}, handleFatalRuntimeError: fatal,
+          switchToForkedSession: interactive.switchToForkedSession,
+          // Intent: recheck after a prompt so Pi cannot fork a session the user never picked.
+          async promptForMissingSessionCwd() { await writeFile(path, changed); return "fork"; },
+        }) : runtime.switchSession.bind(runtime));
+        const runner = runtime.session.extensionRunner;
+        const emit = runner.emit;
+        await registry.runCommand("resume-all", "", { cwd: a, mode: "rpc", sessionManager: current, switchSession });
+        expect(fatal).not.toHaveBeenCalled();
+        expect(runner.emit).toBe(emit);
+        expectHostRestored();
+
+        if (change === "new cwd") {
+          expect(hookDir).toBe(a);
+          expect(runtime.cwd).toBe(c);
+          expect(runtime.session.sessionManager.getSessionId()).toBe(target.getSessionId());
+          await runtime.newSession();
+          const next = appendConversation(runtime.session.sessionManager, "Next", "saved in C");
+          expect(dirname(next)).toBe((await sdkManager(c)).getSessionDir());
+          expect((await lstat(next)).isFile()).toBe(true);
+        } else {
+          expect(runtime.session.sessionManager).toBe(current);
+          expect(runtime.cwd).toBe(a);
+          expect(registry.getNotifications()).toEqual([{ variant: "warning", message: expect.stringContaining(path) }]);
+          if (change === "moved") {
+            expect(switchSession).not.toHaveBeenCalled();
+            await expect(lstat(path)).rejects.toMatchObject({ code: "ENOENT" });
+          } else {
+            expect(switchSession).toHaveBeenCalledOnce();
+            expect(await readFile(path, "utf8")).toBe(change === "linked directory" ? original : changed);
+            if (change === "fork prompt") expect(await readdir(dirname(currentPath))).toEqual([basename(currentPath)]);
+          }
+        }
       } finally {
         await runtime.dispose();
       }
     });
+  });
+
+  it("limits switch guards to overlapping commands and restores them even on errors", async () => {
+    // Intent: commands on distinct managers can overlap, but a stale row cannot slip through after one exits.
+    const cwd = await createTempWorkspace();
+    const flat = join(cwd, "sessions");
+    const current = SessionManager.create(cwd, flat);
+    const other = SessionManager.create(cwd, flat);
+    const path = appendConversation(current, "Picked", "offline");
+    const registry = createToolRegistry({ cwd, hasUI: true, ui: { select: (_title, items) => items[0] } });
+    registerResumeAllCommand(registry.pi);
+    expectHostRestored();
+    const run = (sessionManager: SessionManager, switchSession: () => Promise<{ cancelled: boolean }>) =>
+      registry.runCommand("resume-all", "", { mode: "rpc", sessionManager, switchSession });
+    const failure = new Error("host failure");
+    const broken = async () => { throw failure; };
+    await run(current, async () => {
+      await expect(run(current, broken)).rejects.toThrow("already in progress");
+      await expect(run(other, broken)).rejects.toBe(failure);
+      await rename(path, `${path}.moved`);
+      SessionManager.open(path);
+      throw new Error("stale selection was accepted");
+    });
+    expect(registry.getNotifications()).toEqual([{ variant: "warning", message: expect.stringContaining(path) }]);
+    expectHostRestored();
+    await rename(`${path}.moved`, path);
+    await expect(run(current, broken)).rejects.toBe(failure);
+    expectHostRestored();
+  });
+
+  it("bounds read-only header checks without breaking UTF-8 or malformed prefixes", async () => {
+    // Intent: a changed file can have an arbitrarily long line, but a split character in a real header is valid.
+    const cwd = await createTempWorkspace();
+    const current = SessionManager.create(cwd, join(cwd, "sessions"));
+    const path = appendConversation(current, "Picked", "offline");
+    const original = await readFile(path, "utf8");
+    const prefix = "bad\n\n";
+    const padded = JSON.stringify({ padding: "x".repeat(4095 - Buffer.byteLength(prefix + '{"padding":"')) + "界", ...current.getHeader() });
+    const registry = createToolRegistry({ cwd, hasUI: true });
+    registerResumeAllCommand(registry.pi);
+    const switchSession = vi.fn(async () => ({ cancelled: true }));
+    for (const padding of [prefix, " ".repeat(1024 * 1024)]) {
+      registry.setUI({ select: async (_title, items) => {
+        await writeFile(path, padding + padded);
+        return items[0];
+      } });
+      await registry.runCommand("resume-all", "", { mode: "rpc", sessionManager: current, switchSession });
+      expect(await readFile(path, "utf8")).toBe(padding + padded);
+      await writeFile(path, original);
+    }
+    expect(switchSession).toHaveBeenCalledOnce();
+    expect(registry.getNotifications().at(-1)).toMatchObject({ variant: "warning", message: expect.stringContaining(path) });
   });
 
   it.each([true, false])("keeps a flat directory isolated (known agentDir: %s)", async (knownAgentDir) => {
@@ -522,11 +717,10 @@ describe("resume-all command", () => {
     // Intent: non-TUI interactive contexts use a plain select picker; selected
     // labels must resolve back to the underlying session path.
     const root = await createTempWorkspace();
-    const selectedPath = join(root, "sessions", "b.jsonl");
-    (SessionManager as unknown as { listAll: typeof ORIGINAL_LIST_ALL }).listAll = (async () => [
-      { path: join(root, "sessions", "a.jsonl"), cwd: root, name: "Alpha Session", firstMessage: "alpha" },
-      { path: selectedPath, cwd: join(root, "other"), name: "Beta Session", firstMessage: "beta" },
-    ]) as any;
+    const flat = join(root, "sessions");
+    const current = SessionManager.create(root, flat);
+    appendConversation(current, "Alpha Session", "alpha");
+    const selectedPath = appendConversation(SessionManager.create(join(root, "other"), flat), "Beta Session", "beta");
 
     const selectedLabels: string[] = [];
     const switched: string[] = [];
@@ -542,6 +736,7 @@ describe("resume-all command", () => {
     await registry.runCommand("resume-all", "", {
       cwd: root,
       mode: "cli",
+      sessionManager: current,
       switchSession: async (sessionPath: string) => {
         switched.push(sessionPath);
         return { cancelled: true };
