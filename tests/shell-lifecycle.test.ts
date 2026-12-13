@@ -9,7 +9,7 @@ import { promisify } from "node:util";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { registerBashRendererTool } from "../src/bash-renderer-register.js";
 import { spawnShellCommand } from "../src/bash-operations.js";
-import { startBackgroundShell, startDetachedShell, stopDetached } from "../src/jobs/shell-jobs.js";
+import { cleanJobLogsOnce, startBackgroundShell, startDetachedShell, stopDetached } from "../src/jobs/shell-jobs.js";
 import { jobRegistry } from "../src/jobs/registry.js";
 import { stopSelectedJobs } from "../src/jobs/control.js";
 import * as delivery from "../src/jobs/delivery.js";
@@ -34,6 +34,38 @@ afterEach(async () => {
 });
 
 describe.skipIf(process.platform === "win32")("shell lifecycle", () => {
+  it("does not clean through a linked log root", async () => {
+    // Intent: startup retention must never remove files outside the real job log directory.
+    const outside = join(cwd, "outside");
+    const log = join(outside, owner, "jb_old.log");
+    await promises.mkdir(join(outside, owner), { recursive: true });
+    await writeFile(log, "unrelated");
+    await promises.utimes(log, 1, 1);
+    await promises.symlink(outside, join(cwd, "pi-base-jobs"), "dir");
+    await cleanJobLogsOnce();
+    expect(await readFile(log, "utf8")).toBe("unrelated");
+  });
+
+  it.each(["root", "session"])("refuses a linked %s before launching a job", async level => {
+    // Intent: a pre-existing link in the temporary directory must not redirect command output.
+    const root = join(cwd, "pi-base-jobs");
+    const outside = join(cwd, "outside");
+    await promises.mkdir(outside);
+    if (level === "session") await promises.mkdir(root, { mode: 0o700 });
+    await promises.symlink(outside, level === "root" ? root : join(root, owner), "dir");
+    await expect(startBackgroundShell({ ...options(), command: "echo unexpected" })).rejects.toThrow(/unsafe job log directory/i);
+    expect(await promises.readdir(outside)).toEqual([]);
+  });
+
+  it("refuses a job log root another user can write", async () => {
+    // Intent: even a real directory in shared temporary storage must be safe before creating a session.
+    const root = join(cwd, "pi-base-jobs");
+    await promises.mkdir(root);
+    await promises.chmod(root, 0o777);
+    await expect(startDetachedShell({ ...options(), command: "echo unexpected" })).rejects.toThrow(/unsafe job log directory/i);
+    expect(await promises.readdir(root)).toEqual([]);
+  });
+
   it.each([true, false])("keeps the first intent (timeout first: %s)", async timeoutFirst => {
     // Intent: fire the actual deadline callback on either side of the synchronous cancel claim.
     const send = vi.spyOn(delivery, "sendToSession");

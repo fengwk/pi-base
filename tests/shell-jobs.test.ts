@@ -63,9 +63,11 @@ describe("shell-job log retention", () => {
     const recentLog = join(keptDirectory, "recent.log");
     const unrelatedFile = join(keptDirectory, "notes.txt");
     const soleExpiredLog = join(expiredDirectory, "expired.log");
+    const serviceId = newJobId();
+    const liveLog = join(keptDirectory, `${serviceId}.log`);
     try {
-      await mkdir(root);
-      await Promise.all([mkdir(keptDirectory), mkdir(expiredDirectory), mkdir(emptyDirectory)]);
+      await mkdir(root, { mode: 0o700 });
+      await Promise.all([keptDirectory, expiredDirectory, emptyDirectory].map(path => mkdir(path, { mode: 0o700 })));
       await Promise.all([writeFile(expiredLog, "stale"), writeFile(recentLog, "recent"), writeFile(unrelatedFile, "not a log"), writeFile(soleExpiredLog, "stale")]);
       const now = Date.now();
       const old = new Date(now - 8 * 24 * 60 * 60 * 1000);
@@ -75,7 +77,13 @@ describe("shell-job log retention", () => {
         utimes(recentLog, recent, recent), utimes(unrelatedFile, old, old),
       ]);
 
+      // Intent: a reload still owns the quiet service, even if its last output predates the cutoff.
+      await writeFile(liveLog, "running");
+      await utimes(liveLog, old, old);
+      jobRegistry.addDetached({ id: serviceId, ownerSessionId: "session-keep", rootSessionId: "session-keep",
+        pid: 123, command: "service", workdir: cwd, outputPath: liveLog, startedAt: old.getTime() });
       await cleanJobLogsOnce();
+      await expect(readFile(liveLog, "utf8")).resolves.toBe("running");
       await expect(readFile(expiredLog)).rejects.toMatchObject({ code: "ENOENT" });
       await expect(readFile(soleExpiredLog)).rejects.toMatchObject({ code: "ENOENT" });
       await expect(readFile(recentLog, "utf8")).resolves.toBe("recent");
@@ -89,6 +97,7 @@ describe("shell-job log retention", () => {
       await cleanJobLogsOnce();
       await expect(readFile(addedAfterFirstCleanup, "utf8")).resolves.toBe("stale after first pass");
     } finally {
+      jobRegistry.removeDetached(serviceId);
       for (const [key, value] of Object.entries(oldEnv)) {
         if (value === undefined) delete process.env[key];
         else process.env[key] = value;

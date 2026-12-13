@@ -61,7 +61,7 @@ The local operations follow the command transport selected by `getShellConfig`: 
 - **Background (`background: true`):** returns immediately with a `jb_` job ID. The default timeout is 1800 seconds. Output is appended to a per-job log under the system temporary directory; completion or failure is delivered asynchronously as a `<shell_result>` receipt. Background mode is rejected for nested tool calls because they cannot receive later messages.
 - **Detach (`detach: true`):** starts a process independent of the session, waits about one second, then returns a `jb_` ID, PID, and log path if it is still running. It has no timeout and sends no completion result. Use `jobs` to cancel it. It cannot be combined with `background` or `timeout_seconds`.
 - Nested calls may use detach. If the process exits during startup, the reply includes its exit code and output instead of a running record. Nonzero exit, signal termination and spawn failure are errors.
-- A normal exit follows the shell leader. Plain `&` does not register a service. When stopping a background command, Pi requests termination of the group (tree on Windows), escalates after 3 seconds and waits up to 5 seconds total. If cleanup is unconfirmed, check the PID and log before restarting. Model cancellation reports directly through [`jobs`](jobs.md).
+- A normal exit follows the shell leader. Plain `&` does not register a service. With `detach`, run the service in the foreground of its own shell: a launcher that exits can leave an untracked child. When stopping a background command, Pi requests termination of the group (tree on Windows), escalates after 3 seconds and waits up to 5 seconds total. If cleanup is unconfirmed, check the PID and log before restarting. Model cancellation reports directly through [`jobs`](jobs.md).
 - After the foreground shell exits, the tool waits at most one second for remaining output. If a descendant still holds the pipes open, later output is discarded without closing the pipes or keeping Pi alive.
 
 Detached processes survive session switches and `/reload`. The launching session and its original ancestors can manage them again within the same Pi process. A fork or a new parent does not inherit access. Restarting Pi loses management handles, not necessarily the processes.
@@ -101,7 +101,7 @@ The `shell` renderer:
 - Invalid mode combinations, non-positive timeouts, and nested background calls are rejected before execution.
 - Spawn errors are converted to `Error: ...`.
 - Foreground timeout uses the `timeout:<seconds>` marker inside the operations and is converted into a user result by the upstream Bash tool, with the actual timeout limit included.
-- Background receipts read only a bounded tail (up to 2,000 lines / 50 KiB of output). Large logs show a path instead of an estimated line count. Unreadable output is flagged separately from exit status. Temporary logs older than seven days are eligible for cleanup.
+- Background receipts read only a bounded tail (up to 2,000 lines / 50 KiB of output). Large logs show a path instead of an estimated line count. Unreadable output is flagged separately from exit status. Startup cleanup skips linked directories and logs for jobs still tracked in this Pi process. After a restart, a detached service can keep running even if cleanup removes its log after seven days without output.
 - Abort uses the `aborted` marker.
 - Non-zero foreground command exits are returned by the upstream Bash tool with the exit code and output.
 

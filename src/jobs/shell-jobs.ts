@@ -1,5 +1,5 @@
 import { once } from "node:events";
-import { open, mkdir, readdir, rm, rmdir, stat } from "node:fs/promises";
+import { lstat, open, mkdir, readdir, rm, rmdir } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ChildProcess } from "node:child_process";
@@ -32,12 +32,23 @@ export interface ShellJobOptions {
 export interface DetachedShellOptions extends Omit<ShellJobOptions, "timeoutSeconds"> {}
 
 const logRoot = () => join(tmpdir(), "pi-base-jobs");
+
+// Both path components may predate this process. Never follow a link or trust a shared writable directory.
+async function safeLogDirectory(path: string): Promise<boolean> {
+  const info = await lstat(path);
+  return info.isDirectory() && (!process.geteuid || (info.uid === process.geteuid() && (info.mode & 0o022) === 0));
+}
+
 async function prepareLog(ownerSessionId: string, id: string): Promise<string> {
-  const directory = join(logRoot(), ownerSessionId);
   if (!ownerSessionId || ownerSessionId === "." || ownerSessionId === ".." || /[/\\]/.test(ownerSessionId)) {
     throw new Error("Invalid shell job owner session ID.");
   }
-  await mkdir(directory, { recursive: true, mode: 0o700 });
+  const root = logRoot();
+  const directory = join(root, ownerSessionId);
+  for (const path of [root, directory]) {
+    await mkdir(path, { recursive: true, mode: 0o700 });
+    if (!await safeLogDirectory(path)) throw new Error(`Unsafe job log directory: ${path}`);
+  }
   return join(directory, `${id}.log`);
 }
 
@@ -257,16 +268,21 @@ export async function cleanJobLogsOnce(): Promise<void> {
   logsCleaned = true;
   const root = logRoot();
   let sessions;
-  try { sessions = await readdir(root, { withFileTypes: true }); }
-  catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return; throw error; }
+  try {
+    if (!await safeLogDirectory(root)) return;
+    sessions = await readdir(root, { withFileTypes: true });
+  } catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return; throw error; }
   const cutoff = Date.now() - LOG_RETENTION_MS;
   for (const session of sessions) {
     if (!session.isDirectory()) continue;
     const directory = join(root, session.name);
+    if (!await safeLogDirectory(directory).catch(() => false)) continue;
     for (const entry of await readdir(directory, { withFileTypes: true }).catch(() => [])) {
       if (!entry.isFile() || !entry.name.endsWith(".log")) continue;
+      const id = entry.name.slice(0, -4);
+      if (jobRegistry.get(id) || jobRegistry.getDetached(id)) continue;
       const path = join(directory, entry.name);
-      try { const info = await stat(path); if (info.isFile() && info.mtimeMs < cutoff) await rm(path); }
+      try { const info = await lstat(path); if (info.isFile() && info.mtimeMs < cutoff) await rm(path); }
       catch { /* Concurrent process cleanup is harmless. */ }
     }
     try { await rmdir(directory); } catch { /* Keep directories that still contain logs. */ }
