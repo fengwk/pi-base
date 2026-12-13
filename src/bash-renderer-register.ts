@@ -5,11 +5,13 @@ import { shellSchema } from "./schemas/shell.js";
 import {
   buildBashRenderText,
   buildHostShellOptions,
+  createBashRenderTimerRegistry,
   formatBashCall,
   loadBashDescription,
   loadBashPromptSnippet,
   type BashDefinitionFactory,
   type BashFactory,
+  type BashRenderTimerRegistry,
 } from "./bash-renderer-core.js";
 import { resolveToolWorkdir } from "./path-utils.js";
 import { BACKGROUND_TIMEOUT_SECONDS, parseTimeoutSeconds, SHELL_TIMEOUT_SECONDS } from "./timeout.js";
@@ -37,28 +39,90 @@ function sessionShellEnv(ctx: ExtensionContext): NodeJS.ProcessEnv {
 
 export { buildHostShellOptionsFor, describeShellFor } from "./bash-renderer-core.js";
 
+const MAX_BUILTIN_CACHE_ENTRIES = 16;
+const headlessTimerRegistries = new Set<BashRenderTimerRegistry>();
+
+function getOrCreateBounded<V>(cache: Map<string, V>, key: string, create: (key: string) => V): V {
+  const existing = cache.get(key);
+  if (existing !== undefined) {
+    // Refresh recency for simple LRU eviction.
+    cache.delete(key);
+    cache.set(key, existing);
+    return existing;
+  }
+  if (cache.size >= MAX_BUILTIN_CACHE_ENTRIES) {
+    const oldest = cache.keys().next().value;
+    if (oldest !== undefined) cache.delete(oldest);
+  }
+  const value = create(key);
+  cache.set(key, value);
+  return value;
+}
+
 export function registerBashRendererTool(
-  pi: Pick<ExtensionAPI, "registerTool">,
+  pi: Pick<ExtensionAPI, "registerTool"> & Partial<Pick<ExtensionAPI, "on">>,
   options: { createBuiltInBashTool?: BashFactory; createBuiltInBashToolDefinition?: BashDefinitionFactory; getCollapsedResultLines?: any; getCollapsedResultMaxChars?: any } = {},
 ) {
   const shellOptions = buildHostShellOptions();
-  const builtins = new Map<string, { tool: ReturnType<BashFactory>; definition: ReturnType<BashDefinitionFactory> }>();
-  const getBuiltIn = (cwd: string) => {
-    let entry = builtins.get(cwd);
-    if (!entry) {
-      entry = {
-        tool: options.createBuiltInBashTool
-          ? options.createBuiltInBashTool(cwd)
-          : createBashTool(cwd, {
-              ...shellOptions,
-              operations: createGracefulBashOperations({ shellPath: shellOptions?.shellPath, maxPostExitWaitMs: 1_000 }),
-            }),
-        definition: options.createBuiltInBashToolDefinition ? options.createBuiltInBashToolDefinition(cwd) : {},
-      };
-      builtins.set(cwd, entry);
-    }
-    return entry;
+  const executionTools = new Map<string, ReturnType<BashFactory>>();
+  const renderDefinitions = new Map<string, ReturnType<BashDefinitionFactory>>();
+  const timerRegistry = createBashRenderTimerRegistry();
+
+  const clearCaches = () => {
+    executionTools.clear();
+    renderDefinitions.clear();
   };
+
+  const getBuiltInExecutionTool = (cwd: string): ReturnType<BashFactory> =>
+    getOrCreateBounded(executionTools, cwd, (dir): ReturnType<BashFactory> =>
+      options.createBuiltInBashTool
+        ? options.createBuiltInBashTool(dir)
+        : createBashTool(dir, {
+            ...shellOptions,
+            operations: createGracefulBashOperations({ shellPath: shellOptions?.shellPath, maxPostExitWaitMs: 1_000 }),
+          }) as ReturnType<BashFactory>);
+
+  const getBuiltInRenderDefinition = (cwd: string) =>
+    getOrCreateBounded(renderDefinitions, cwd, (dir) =>
+      options.createBuiltInBashToolDefinition ? options.createBuiltInBashToolDefinition(dir) : {});
+
+  if (typeof pi.on === "function") {
+    pi.on("session_start", (_event, ctx) => {
+      timerRegistry.clearAll();
+      clearCaches();
+      if (ctx?.hasUI === false) {
+        headlessTimerRegistries.add(timerRegistry);
+      } else {
+        headlessTimerRegistries.delete(timerRegistry);
+      }
+    });
+    pi.on("session_shutdown", () => {
+      timerRegistry.clearAll();
+      clearCaches();
+      headlessTimerRegistries.delete(timerRegistry);
+    });
+    pi.on("session_tree", () => {
+      timerRegistry.clearAll();
+    });
+    pi.on("agent_end", () => {
+      timerRegistry.clearAll();
+    });
+    pi.on("tool_execution_end", (event) => {
+      if (event?.toolCallId) timerRegistry.clearToolCall(event.toolCallId);
+    });
+    pi.on("tool_result", (event) => {
+      if (event?.toolName === "shell" && event?.toolCallId) {
+        timerRegistry.clearToolCall(event.toolCallId);
+      }
+    });
+    pi.on("ui_prompt_end", (event) => {
+      if (event?.kind === "custom") {
+        for (const registry of headlessTimerRegistries) {
+          registry.clearAll();
+        }
+      }
+    });
+  }
 
   const tool = {
     name: "shell",
@@ -83,19 +147,29 @@ export function registerBashRendererTool(
         // Pi renders the call first; redraw after the current result render completes.
         queueMicrotask(() => context.invalidate?.());
       }
-      const built = buildBashRenderText(result, renderOptions, theme, context, options.getCollapsedResultLines, options.getCollapsedResultMaxChars);
-      const builtIn = getBuiltIn(built.cwd);
+      const built = buildBashRenderText(
+        result,
+        renderOptions,
+        theme,
+        context,
+        options.getCollapsedResultLines,
+        options.getCollapsedResultMaxChars,
+        timerRegistry,
+      );
       const configuredCollapsedLines = options.getCollapsedResultLines?.(context?.cwd ?? process.cwd(), "shell");
-      if (configuredCollapsedLines === undefined && built.maxCollapsedChars === undefined && options.createBuiltInBashToolDefinition && builtIn.definition.renderResult) {
-        const builtInContext = {
-          ...context,
-          state: built.state,
-          invalidate: context?.invalidate ?? (() => undefined),
-        };
-        try {
-          return builtIn.definition.renderResult(result, renderOptions, theme, builtInContext);
-        } catch {
-          // Fall back when an injected test renderer cannot run.
+      if (configuredCollapsedLines === undefined && built.maxCollapsedChars === undefined && options.createBuiltInBashToolDefinition) {
+        const definition = getBuiltInRenderDefinition(built.cwd);
+        if (definition.renderResult) {
+          const builtInContext = {
+            ...context,
+            state: built.state,
+            invalidate: context?.invalidate ?? (() => undefined),
+          };
+          try {
+            return definition.renderResult(result, renderOptions, theme, builtInContext);
+          } catch {
+            // Fall back when an injected test renderer cannot run.
+          }
         }
       }
 
@@ -129,7 +203,7 @@ export function registerBashRendererTool(
           if (!result.details && result.isError) return errorResult(result.content);
           return { content: [{ type: "text" as const, text: result.content }], details: result.details };
         }
-        const builtIn = getBuiltIn(cwd);
+        const builtInTool = getBuiltInExecutionTool(cwd);
         // pi 0.82+ injects PI_* session env from ctx.sessionManager; unit/partial
         // contexts without a session must omit ctx so spawn does not throw.
         const bashCtx = ctx?.sessionManager
@@ -138,7 +212,7 @@ export function registerBashRendererTool(
               cwd: { configurable: true, enumerable: true, value: cwd },
             })
           : undefined;
-        return await builtIn.tool.execute(
+        return await builtInTool.execute(
           toolCallId,
           {
             command: params.command,
@@ -154,6 +228,8 @@ export function registerBashRendererTool(
           ? "\n\nTermination was requested. Exit of the entire process tree was not verified."
           : "";
         return errorResult(`Error: ${message}${status}`);
+      } finally {
+        timerRegistry.clearToolCall(toolCallId);
       }
     },
   };
