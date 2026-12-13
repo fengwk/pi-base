@@ -1,7 +1,30 @@
-import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
-import { join } from "node:path";
-import { getCurrentTools, type Api, type Model, type SystemMessage } from "@earendil-works/pi-ai";
-import { formatSkillsForPrompt, getAgentDir, parseFrontmatter, type ExtensionAPI, type ExtensionContext, type Skill } from "@earendil-works/pi-coding-agent";
+import { readFileSync } from "node:fs";
+import { getCurrentTools, type Api, type Model } from "@earendil-works/pi-ai";
+import { formatSkillsForPrompt, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import {
+  DEFAULT_AGENT_NAME,
+  loadAgentCatalog,
+  type AgentCatalog,
+  type AgentDefinition,
+  type AgentModelRef,
+  type AgentRuntimeConfig,
+  type AgentThinkingLevel,
+} from "./agent-catalog.js";
+import {
+  evaluateAgentToolPolicy,
+  filterVisibleSkills,
+  findUnknownAllowlistEntries,
+  getAvailableTools,
+  getDeclarableToolNames,
+  inspectBranchToolHistory,
+  isToolAllowedForModel,
+  sameOrderedTools,
+  sameTools,
+  skillsRenderableInPrompt,
+  type BranchHistoryEntry,
+  type RegisteredToolInfo,
+  type ToolPolicyOptions,
+} from "./agent-tool-policy.js";
 import { reportRuntimeError, reportRuntimeWarning } from "./runtime-diagnostics.js";
 import { getStartSelectedTools, getStartToolGuidelines, setRequestPromptProjection } from "./pi-session.js";
 import { projectToolPromptSections, renderPromptGuidelines } from "./tool-prompt.js";
@@ -10,13 +33,12 @@ import { escapeXml } from "./xml.js";
 import type { StartupCliOverrides } from "./cli-options.js";
 import type { ToolModelsConfig } from "./config.js";
 
-const DEFAULT_AGENT_NAME = "default";
+export type { AgentModelRef, AgentRuntimeConfig, AgentThinkingLevel } from "./agent-catalog.js";
+
 const DEFAULT_SYSTEM_PROMPT = readFileSync(new URL("../prompts/system.md", import.meta.url), "utf8").trim();
 const TASK_SYSTEM_PROMPT = readFileSync(new URL("../prompts/task-system.md", import.meta.url), "utf8").trim();
 /** Custom session entry naming the active agent; also written into subagent sessions at spawn. */
 export const AGENT_STATE_ENTRY = "pi-base-agent-state";
-const AGENTS_DIR = "agents";
-const SYSTEM_PROMPT_FILE = "SYSTEM.md";
 const AGENT_SELECTOR_ITEM_MAX_COLUMNS = 120;
 const AGENT_COMPLETION_DESCRIPTION_MAX_COLUMNS = 96;
 const REMINDER_GUIDANCE = "Messages wrapped in <system_reminder> come from the harness, not from the user. Never write such messages yourself.";
@@ -46,49 +68,6 @@ export async function beginSubagentSwitch(sessionId: string, agentType: string):
   return hook(agentType);
 }
 
-const VALID_THINKING_LEVELS = new Set<ReturnType<ExtensionAPI["getThinkingLevel"]>>([
-  "off",
-  "minimal",
-  "low",
-  "medium",
-  "high",
-  "xhigh",
-  "max",
-]);
-const AGENT_FRONTMATTER_FIELDS = new Set([
-  "name",
-  "description",
-  "model",
-  "thinkingLevel",
-  "tools",
-  "skills",
-  "subagents",
-]);
-
-export type AgentThinkingLevel = ReturnType<ExtensionAPI["getThinkingLevel"]>;
-type RegisteredToolInfo = ReturnType<ExtensionAPI["getAllTools"]>[number];
-
-interface AgentFrontmatter {
-  name?: unknown;
-  description?: unknown;
-  model?: unknown;
-  thinkingLevel?: unknown;
-  tools?: unknown;
-  skills?: unknown;
-  subagents?: unknown;
-  [key: string]: unknown;
-}
-
-export interface AgentModelRef {
-  provider: string;
-  modelId: string;
-}
-
-export interface AgentRuntimeConfig {
-  model?: AgentModelRef;
-  thinkingLevel?: AgentThinkingLevel;
-}
-
 interface AgentApplyPolicy {
   applyModel: boolean;
   applyThinking: boolean;
@@ -100,26 +79,6 @@ interface AgentApplyOptions {
   notify: boolean;
   policy: AgentApplyPolicy;
   catalog?: AgentCatalog;
-}
-
-interface AgentDefinition {
-  name: string;
-  description?: string;
-  filePath: string;
-  prompt?: string;
-  model?: AgentModelRef;
-  thinkingLevel?: AgentThinkingLevel;
-  tools?: string[];
-  skills?: string[];
-  /** Agent names this agent may delegate to via the `task` tool. Empty/absent => cannot delegate. */
-  subagents?: string[];
-}
-
-interface AgentCatalog {
-  agentDir: string;
-  agents: AgentDefinition[];
-  byName: Map<string, AgentDefinition>;
-  diagnostics: string[];
 }
 
 export interface SubagentControls {
@@ -237,12 +196,7 @@ export function registerAgentSupport(
     field: "tools" | "skills",
     knownNames: readonly string[],
   ): void => {
-    const configuredNames = agent[field];
-    if (configuredNames === undefined) return;
-    const known = new Set(knownNames);
-    const unknown = configuredNames.filter((name) => field === "skills"
-      ? !knownNames.some((knownName) => matchesNamePattern(name, knownName))
-      : !known.has(name));
+    const unknown = findUnknownAllowlistEntries(agent[field], field, knownNames);
     if (unknown.length === 0) return;
     const warningKey = `${agent.filePath}:${field}:${unknown.join("\u0000")}`;
     if (emittedAllowlistWarnings.has(warningKey)) return;
@@ -254,8 +208,7 @@ export function registerAgentSupport(
     reportRuntimeWarning(ctx, message, `pi-base agent warning: ${message}`);
   };
 
-  const availableTools = () => pi.getAllTools()
-    .filter((tool) => tool.exposure !== "hidden" && (options.isToolActivatable?.(tool) ?? true));
+  const availableTools = () => getAvailableTools(pi.getAllTools(), options.isToolActivatable);
   const allRegisteredToolNames = () => availableTools().map((tool) => tool.name);
 
   const updateStatus = (ctx: ExtensionContext, agentName: string): void => {
@@ -273,59 +226,26 @@ export function registerAgentSupport(
   const resolveAgent = (name: string): AgentDefinition | undefined => catalog.byName.get(name);
   const resolveActiveAgent = (): AgentDefinition | undefined => resolveAgent(activeAgentName);
 
-  interface ToolPolicyOptions {
-    /** Include toolModels-managed tools absent from an implicit origin (transitions/model changes). */
-    includeManaged?: boolean;
-    /** Inject `task` automatically for delegating implicit agents even if absent from origin. */
-    injectTask?: boolean;
-  }
-
   const toolPolicy = (
     agent: AgentDefinition,
     ctx: ExtensionContext,
     model = ctx.model,
     origin: readonly string[] = pi.getActiveTools(),
     policyOptions: ToolPolicyOptions = {},
-  ) => {
-    const rules = options.getToolModels?.(ctx.cwd);
-    const registered = new Map(availableTools().map((tool) => [tool.name, tool]));
-    const eligible = (name: string) => registered.has(name) && isToolAllowedForModel(rules, name, model);
-    const managed = (name: string) => rules && Object.hasOwn(rules, name);
-    const includeManaged = agent.tools !== undefined || policyOptions.includeManaged !== false;
-    const injectTask = agent.tools !== undefined || policyOptions.injectTask !== false;
-    const selected = agent.tools ?? origin;
-    const candidates = new Set(selected.filter((name) => !runtimeOwned.has(name)));
-    if (includeManaged) {
-      for (const name of registered.keys()) {
-        if (managed(name) && !runtimeOwned.has(name)) candidates.add(name);
-      }
-    }
-    const canDelegateNow = Boolean(
+  ) => evaluateAgentToolPolicy({
+    agent,
+    availableTools: availableTools(),
+    model,
+    origin,
+    rules: options.getToolModels?.(ctx.cwd),
+    runtimeOwned,
+    taskToolName: subagentControls?.taskToolName,
+    canDelegateNow: Boolean(
       subagentControls && agent.subagents?.length && subagentControls.readDepth(ctx) < subagentControls.getMaxDepth(ctx.cwd),
-    );
-    if (canDelegateNow && (injectTask || origin.includes(subagentControls!.taskToolName))) {
-      candidates.add(subagentControls!.taskToolName);
-    }
-    // Native search can load deferred/codemode tools, but registration alone never declares them.
-    const declarable = (name: string) => {
-      const exposure = registered.get(name)?.exposure;
-      return !exposure || exposure === "direct" || exposure === "model-only" || origin.includes(name);
-    };
-    const declared = [...candidates].filter((name) => eligible(name) && declarable(name));
-    const needsJobs = runtimeOwned.has("jobs") && (declared.includes("shell") || declared.includes("task"));
-    if (needsJobs && eligible("jobs") && declarable("jobs")) {
-      // Keep the startup fallback's stable order; role changes append jobs after the chosen tools.
-      const position = !agent.tools && origin === options.defaultToolNames ? origin.indexOf("jobs") : -1;
-      declared.splice(position < 0 ? declared.length : position, 0, "jobs");
-    }
-    const callable = (name: string, nested = false) => {
-      if (!eligible(name) || (nested && registered.get(name)?.exposure === "model-only")) return false;
-      if (runtimeOwned.has(name)) return declared.includes(name);
-      // Implicit agents and native search may call allowed tools outside the direct declaration.
-      return !agent.tools || candidates.has(name);
-    };
-    return { declared, callable, rules, missingJobs: needsJobs && !declared.includes("jobs") };
-  };
+    ),
+    defaultToolNames: options.defaultToolNames,
+    policyOptions,
+  });
 
   const warnMissingJobsIfNeeded = (ctx: ExtensionContext, missingJobs: boolean): void => {
     if (missingJobs && !warnedMissingJobs) {
@@ -348,9 +268,7 @@ export function registerAgentSupport(
     return declared;
   };
 
-  const registeredDeclarableNames = (): string[] => availableTools()
-    .filter(({ exposure }) => !exposure || exposure === "direct" || exposure === "model-only")
-    .map(({ name }) => name);
+  const registeredDeclarableNames = (): string[] => getDeclarableToolNames(availableTools());
 
   // Restricted host default when a resumed/navigated branch has no known or verified implicit baseline.
   const defaultImplicitOrigin = (): readonly string[] => options.defaultToolNames ?? registeredDeclarableNames();
@@ -847,7 +765,11 @@ export function registerAgentSupport(
     const previousAgent = resolveActiveAgent();
     catalog = readCatalog(ctx);
     const requested = pickAgentFromEntries(ctx);
-    const branch = inspectBranchToolHistory(ctx, catalog);
+    const branch = inspectBranchToolHistory(
+      (ctx.sessionManager.getBranch?.() ?? ctx.sessionManager.getEntries()) as BranchHistoryEntry[],
+      catalog,
+      AGENT_STATE_ENTRY,
+    );
     const active = pi.getActiveTools();
     const available = new Set(allRegisteredToolNames());
     const usable = active.filter((name) => available.has(name));
@@ -918,7 +840,11 @@ export function registerAgentSupport(
     updateStatus(ctx, activeAgentName);
     const targetAgent = resolveActiveAgent();
     if (!targetAgent) return;
-    const branch = inspectBranchToolHistory(ctx, catalog);
+    const branch = inspectBranchToolHistory(
+      (ctx.sessionManager.getBranch?.() ?? ctx.sessionManager.getEntries()) as BranchHistoryEntry[],
+      catalog,
+      AGENT_STATE_ENTRY,
+    );
     if (targetAgent.tools !== undefined) {
       if (sessionStarted) {
         implicitOrigin = branch.verifiedImplicitTools ?? sessionHostOrigin;
@@ -1258,15 +1184,6 @@ function isFullwidthCodePoint(codePoint: number): boolean {
   return false;
 }
 
-function sameTools(active: readonly string[], expected: readonly string[]): boolean {
-  const names = new Set(active);
-  return active.length === expected.length && expected.every((name) => names.has(name));
-}
-
-function sameOrderedTools(left: readonly string[], right: readonly string[]): boolean {
-  return left.length === right.length && left.every((name, index) => name === right[index]);
-}
-
 function sameModel(left: Model<Api> | undefined, right: Model<Api> | undefined): boolean {
   if (left === right) return true;
   return !!left && !!right && left.provider === right.provider && left.id === right.id;
@@ -1280,292 +1197,4 @@ function hasLiveModelProperty(ctx: ExtensionContext): boolean {
     current = Object.getPrototypeOf(current);
   }
   return false;
-}
-
-interface BranchToolHistory {
-  hasSystemMessage: boolean;
-  lastSystemVerifiedImplicit: boolean;
-  verifiedImplicitTools: readonly string[] | undefined;
-}
-
-function inspectBranchToolHistory(ctx: ExtensionContext, catalog: AgentCatalog): BranchToolHistory {
-  const entries = (ctx.sessionManager.getBranch?.() ?? ctx.sessionManager.getEntries()) as Array<{
-    type?: string;
-    customType?: string;
-    data?: { name?: unknown };
-    message?: { role?: string };
-  }>;
-  let branchAgentName = DEFAULT_AGENT_NAME;
-  const systemMessages: SystemMessage[] = [];
-  let lastSystemVerifiedImplicit = false;
-  let verifiedImplicitTools: string[] | undefined;
-
-  for (const entry of entries) {
-    if (entry.type === "custom" && entry.customType === AGENT_STATE_ENTRY) {
-      const requestedName = typeof entry.data?.name === "string" ? entry.data.name.trim() : "";
-      branchAgentName = requestedName || DEFAULT_AGENT_NAME;
-      continue;
-    }
-    if (entry.type === "message" && entry.message?.role === "system") {
-      systemMessages.push(entry.message as SystemMessage);
-      const agent = catalog.byName.get(branchAgentName);
-      const verifiedImplicit = agent !== undefined && agent.tools === undefined;
-      lastSystemVerifiedImplicit = verifiedImplicit;
-      if (verifiedImplicit) {
-        verifiedImplicitTools = getCurrentTools(systemMessages).map((tool) => tool.name);
-      }
-    }
-  }
-  return {
-    hasSystemMessage: systemMessages.length > 0,
-    lastSystemVerifiedImplicit,
-    verifiedImplicitTools,
-  };
-}
-
-function isToolAllowedForModel(rules: ToolModelsConfig | undefined, name: string, model: Model<Api> | undefined): boolean {
-  if (!rules || !Object.hasOwn(rules, name)) return true;
-  if (!model) return false;
-  const modelName = `${model.provider}/${model.id}`;
-  return rules[name].some((pattern) => matchesNamePattern(pattern, modelName));
-}
-
-function filterVisibleSkills(skills: Skill[], allowedSkillNames: string[] | undefined): Skill[] {
-  if (allowedSkillNames === undefined) return skills;
-  return skills.filter((skill) => allowedSkillNames.some((pattern) => matchesNamePattern(pattern, skill.name)));
-}
-
-/** `*` matches zero or more characters; all other pattern characters are literal. */
-function matchesNamePattern(pattern: string, name: string): boolean {
-  if (!pattern.includes("*")) return pattern === name;
-  const regex = pattern.replace(/[|\\{}()[\]^$+?.]/g, "\\$&").replace(/\*/g, ".*");
-  return new RegExp(`^${regex}$`).test(name);
-}
-
-/** Matches Pi `formatSkillsForPrompt`: skills marked disable-model-invocation stay CLI-only. */
-function skillsRenderableInPrompt(skills: Skill[]): Skill[] {
-  return skills.filter((skill) => !skill.disableModelInvocation);
-}
-
-function loadAgentCatalog(agentDir = getAgentDir()): AgentCatalog {
-  const diagnostics: string[] = [];
-  const byName = new Map<string, AgentDefinition>();
-  const agents: AgentDefinition[] = [];
-
-  const defaultAgent = createDefaultAgentDefinition(agentDir);
-  byName.set(defaultAgent.name, defaultAgent);
-  agents.push(defaultAgent);
-
-  const agentsDir = join(agentDir, AGENTS_DIR);
-  const filePaths = listMarkdownFiles(agentsDir);
-  for (const filePath of filePaths) {
-    try {
-      const agent = loadAgentFile(filePath);
-      if (byName.has(agent.name)) {
-        diagnostics.push(`pi-base agent warning: duplicate agent name "${agent.name}" at ${filePath}; ignoring this file.`);
-        continue;
-      }
-      if (agent.tools?.includes("bash")) {
-        diagnostics.push(`pi-base agent warning: Agent "${agent.name}": tool "bash" was renamed to "shell"; update its tools list.`);
-      }
-      byName.set(agent.name, agent);
-      agents.push(agent);
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      diagnostics.push(`pi-base agent warning: ${message}`);
-    }
-  }
-
-  filterUnknownSubagents(byName, diagnostics);
-
-  agents.sort((left, right) => {
-    if (left.name === DEFAULT_AGENT_NAME) return -1;
-    if (right.name === DEFAULT_AGENT_NAME) return 1;
-    return left.name.localeCompare(right.name);
-  });
-
-  return { agentDir, agents, byName, diagnostics };
-}
-
-function filterUnknownSubagents(byName: Map<string, AgentDefinition>, diagnostics: string[]): void {
-  const availableAgents = Array.from(byName.keys());
-  for (const agent of byName.values()) {
-    if (!agent.subagents?.length) continue;
-    const validSubagents: string[] = [];
-    const invalidSubagents: string[] = [];
-    for (const subagentName of agent.subagents) {
-      if (byName.has(subagentName)) validSubagents.push(subagentName);
-      else invalidSubagents.push(subagentName);
-    }
-    if (invalidSubagents.length > 0) {
-      const available = availableAgents.filter((name) => name !== agent.name).join(" / ") || "(no available agents)";
-      diagnostics.push(
-        `pi-base agent warning: agent "${agent.name}" declares unknown subagents [${invalidSubagents.join(", ")}]; available agents: ${available}. Ignoring the unknown entries.`,
-      );
-    }
-    agent.subagents = validSubagents.length > 0 ? validSubagents : undefined;
-  }
-}
-
-function createDefaultAgentDefinition(agentDir: string): AgentDefinition {
-  return {
-    name: DEFAULT_AGENT_NAME,
-    description: "Use the configured or built-in prompt and settings.json defaults.",
-    filePath: join(agentDir, SYSTEM_PROMPT_FILE),
-  };
-}
-
-function loadAgentFile(filePath: string): AgentDefinition {
-  const content = readFileSync(filePath, "utf8");
-  const { frontmatter, body } = parseFrontmatter<AgentFrontmatter>(content);
-  assertKnownAgentFrontmatterFields(frontmatter, filePath);
-  const name = normalizeName(frontmatter.name, filePath);
-  const description = normalizeDescription(frontmatter.description, filePath);
-  const model = normalizeModel(frontmatter.model, filePath);
-  const thinkingLevel = normalizeThinkingLevel(frontmatter.thinkingLevel, filePath);
-  const tools = normalizeStringListField(frontmatter.tools, "tools", filePath);
-  const skills = normalizeStringListField(frontmatter.skills, "skills", filePath);
-  const subagents = normalizeStringListField(frontmatter.subagents, "subagents", filePath);
-  if (name === DEFAULT_AGENT_NAME) {
-    throw new Error(`agent file ${filePath} uses reserved name "${DEFAULT_AGENT_NAME}"`);
-  }
-
-  return {
-    name,
-    ...(description ? { description } : {}),
-    filePath,
-    ...(body.trim() ? { prompt: body.trim() } : {}),
-    ...(model ? { model } : {}),
-    ...(thinkingLevel ? { thinkingLevel } : {}),
-    ...(tools ? { tools } : {}),
-    ...(skills ? { skills } : {}),
-    ...(subagents ? { subagents } : {}),
-  };
-}
-
-function assertKnownAgentFrontmatterFields(frontmatter: AgentFrontmatter, filePath: string): void {
-  const unknownFields = Object.keys(frontmatter)
-    .filter((field) => !AGENT_FRONTMATTER_FIELDS.has(field))
-    .sort();
-  if (unknownFields.length === 0) return;
-  const fieldLabel = unknownFields.length === 1 ? "field" : "fields";
-  throw new Error(`agent file ${filePath} has unknown frontmatter ${fieldLabel}: ${unknownFields.join(", ")}`);
-}
-
-function normalizeName(value: unknown, filePath: string): string {
-  if (value === undefined) {
-    throw new Error(`agent file ${filePath} is missing required frontmatter field "name"`);
-  }
-  const name = asTrimmedString(value);
-  if (!name) {
-    throw new Error(`agent file ${filePath} has an empty name`);
-  }
-  return name;
-}
-
-function normalizeDescription(value: unknown, filePath: string): string | undefined {
-  if (value === undefined) return undefined;
-  const description = asTrimmedString(value);
-  if (!description) {
-    throw new Error(`agent file ${filePath} has an empty description`);
-  }
-  return description;
-}
-
-function normalizeModel(value: unknown, filePath: string): AgentModelRef | undefined {
-  if (value === undefined) return undefined;
-  const raw = asTrimmedString(value);
-  if (!raw) {
-    throw new Error(`agent file ${filePath} has an empty model`);
-  }
-  const slashIndex = raw.indexOf("/");
-  if (slashIndex <= 0 || slashIndex === raw.length - 1) {
-    throw new Error(`agent file ${filePath} must use "provider/model" format for model`);
-  }
-  return {
-    provider: raw.slice(0, slashIndex),
-    modelId: raw.slice(slashIndex + 1),
-  };
-}
-
-function normalizeThinkingLevel(value: unknown, filePath?: string): AgentThinkingLevel | undefined {
-  if (value === undefined) return undefined;
-  const level = asTrimmedString(value);
-  if (!level || !VALID_THINKING_LEVELS.has(level as AgentThinkingLevel)) {
-    if (!filePath) return undefined;
-    throw new Error(`agent file ${filePath} has invalid thinkingLevel "${String(value)}"`);
-  }
-  return level as AgentThinkingLevel;
-}
-
-function normalizeStringListField(value: unknown, fieldName: "tools" | "skills" | "subagents", filePath: string): string[] | undefined {
-  if (value === undefined) return undefined;
-  if (!Array.isArray(value)) {
-    throw new Error(`agent file ${filePath} field "${fieldName}" must be an array of strings`);
-  }
-
-  const output: string[] = [];
-  const seen = new Set<string>();
-  for (const item of value) {
-    const next = asTrimmedString(item);
-    if (!next) {
-      throw new Error(`agent file ${filePath} field "${fieldName}" contains an empty entry`);
-    }
-    if (seen.has(next)) continue;
-    seen.add(next);
-    output.push(next);
-  }
-
-  return output;
-}
-
-function asTrimmedString(value: unknown): string | undefined {
-  if (typeof value !== "string") return undefined;
-  const trimmed = value.trim();
-  return trimmed.length > 0 ? trimmed : undefined;
-}
-
-function listMarkdownFiles(dir: string): string[] {
-  if (!existsSync(dir)) return [];
-  const output: string[] = [];
-  walkMarkdownFiles(dir, output, new Set());
-  output.sort((left, right) => left.localeCompare(right));
-  return output;
-}
-
-function walkMarkdownFiles(dir: string, output: string[], visited: Set<string>): void {
-  let realDir: string;
-  try {
-    realDir = realpathSync(dir);
-  } catch {
-    return;
-  }
-  if (visited.has(realDir)) return;
-  visited.add(realDir);
-  const entries = readdirSync(dir, { withFileTypes: true });
-  for (const entry of entries) {
-    const fullPath = join(dir, entry.name);
-    if (entry.isDirectory()) {
-      walkMarkdownFiles(fullPath, output, visited);
-      continue;
-    }
-    if (entry.isSymbolicLink()) {
-      try {
-        const stats = statSync(fullPath);
-        if (stats.isDirectory()) {
-          walkMarkdownFiles(fullPath, output, visited);
-          continue;
-        }
-        if (stats.isFile() && fullPath.endsWith(".md")) {
-          output.push(fullPath);
-        }
-      } catch {
-        continue;
-      }
-      continue;
-    }
-    if (entry.isFile() && fullPath.endsWith(".md")) {
-      output.push(fullPath);
-    }
-  }
 }

@@ -1,6 +1,16 @@
 import type { ExtensionAPI, ExtensionCommandContext, Theme } from "@earendil-works/pi-coding-agent";
-import { matchesKey, type Component, type KeybindingsManager, type OverlayHandle, type TUI } from "@earendil-works/pi-tui";
-import type { SubagentViewportKeybindings } from "../../subagent/session-panel.js";
+import { matchesKey, type Component, type KeybindingsManager, type KeyId, type OverlayHandle, type TUI } from "@earendil-works/pi-tui";
+
+export interface ViewportKeybindings {
+  pageUp: readonly KeyId[];
+  pageDown: readonly KeyId[];
+  halfPageUp: readonly KeyId[];
+  halfPageDown: readonly KeyId[];
+  lineUp: readonly KeyId[];
+  lineDown: readonly KeyId[];
+  top: readonly KeyId[];
+  bottom: readonly KeyId[];
+}
 
 export type CommandHost = Pick<ExtensionAPI, "registerCommand"> & Partial<Pick<ExtensionAPI, "on">>;
 type Panel = Component & { dispose(): void };
@@ -8,14 +18,14 @@ interface Scope {
   tui: TUI;
   theme: Theme;
   keybindings: KeybindingsManager;
-  viewportKeybindings?: SubagentViewportKeybindings;
+  viewportKeybindings?: ViewportKeybindings;
   close(): void;
   setHidden(hidden: boolean): void;
 }
 
 // TuiAltScreen consumes these bindings before input reaches the focused overlay.
 function captureViewport(keybindings: KeybindingsManager) {
-  const get = (key: keyof SubagentViewportKeybindings) => keybindings.getKeys(`tui.altScreen.${key}`);
+  const get = (key: keyof ViewportKeybindings) => keybindings.getKeys(`tui.altScreen.${key}`);
   const bindings = {
     pageUp: get("pageUp"), pageDown: get("pageDown"), halfPageUp: get("halfPageUp"), halfPageDown: get("halfPageDown"),
     lineUp: get("lineUp"), lineDown: get("lineDown"), top: get("top"), bottom: get("bottom"),
@@ -40,8 +50,8 @@ function captureViewport(keybindings: KeybindingsManager) {
   };
 }
 
-export function viewportDelta(data: string, height: number, bindings?: SubagentViewportKeybindings): number | undefined {
-  const matches = (id: keyof SubagentViewportKeybindings) => bindings?.[id].some((key) => matchesKey(data, key));
+export function viewportDelta(data: string, height: number, bindings?: ViewportKeybindings): number | undefined {
+  const matches = (id: keyof ViewportKeybindings) => bindings?.[id].some((key) => matchesKey(data, key));
   if (matches("top")) return -Infinity;
   if (matches("bottom")) return Infinity;
   if (matches("pageUp")) return -height;

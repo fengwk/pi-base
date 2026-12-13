@@ -1,10 +1,9 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { matchesKey, type Component, type TuiMouseEvent } from "@earendil-works/pi-tui";
-import type { SubagentViewportKeybindings } from "../../subagent/session-panel.js";
 import { sessionRef, shortId } from "../ids.js";
 import { jobRegistry, type Job } from "../registry.js";
 import { detachedState, duration, firstLine, frame, jobTree, plainText, withJobSummary, type DetachedEntry } from "./format.js";
-import { viewportDelta } from "./overlay.js";
+import { viewportDelta, type ViewportKeybindings } from "./overlay.js";
 
 export interface JobsStopActions {
   stopJobs(ids: string[]): Promise<unknown>;
@@ -15,7 +14,7 @@ type Entry = Job | DetachedEntry;
 type Disposable = Component & { dispose(): void };
 interface PanelOptions extends JobsStopActions {
   rootId: string;
-  viewportKeybindings?: SubagentViewportKeybindings;
+  viewportKeybindings?: ViewportKeybindings;
   ui: Pick<ExtensionContext["ui"], "confirm" | "notify">;
   requestRender(): void;
   height(): number;
