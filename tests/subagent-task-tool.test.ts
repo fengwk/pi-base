@@ -126,7 +126,7 @@ describe("task tool", () => {
     [undefined, "First line"],
     [" \t\n\x1b[0m\x07", "First line"],
     [" \x1b[31mCheck\x1b[0m\t\n files\x07 ", "Check files"],
-    ["🔧".repeat(81), "🔧".repeat(80)],
+    ["🔧".repeat(81), "🔧".repeat(79) + "…"],
   ])("uses a safe job label without changing the child prompt: %s", async (title, summary) => {
     // Intent: a short display label never replaces instructions passed to the child.
     const factory = fakeFactory();
@@ -138,10 +138,13 @@ describe("task tool", () => {
     const result = await tool.execute("start", args, undefined, undefined, ctx());
     expect(result).toMatchObject({ details: { job: { summary } } });
     expect(prompt.mock.calls[0][0]).toBe(args.prompt);
-    const collapsed = render(tool.renderCall(args, {}, {}));
+    const context = { args, state: {} };
+    expect(render(tool.renderCall(args, {}, context))).toContain("Second line");
+    tool.renderResult(result, {}, {}, context);
+    const collapsed = render(tool.renderCall(args, {}, context));
     expect(collapsed).toContain(summary);
     expect(collapsed.includes("Second line")).toBe(summary === "First line");
-    expect(render(tool.renderCall(args, {}, { expanded: true }))).toContain("Second line");
+    expect(render(tool.renderCall(args, {}, { ...context, expanded: true }))).toContain("Second line");
   });
 
   it("returns interrupted assistant text together with the terminal error", async () => {
@@ -559,7 +562,7 @@ describe("task tool", () => {
     expect(queue.delivered).toEqual(["new direction"]);
     // Intent: even a role switch cannot rename the job or hide the actual steer.
     expect(job.summary).toBe("Initial label");
-    const context = { state: {} };
+    const context = { args, state: {} };
     tool.renderResult(result, {}, {}, context);
     expect(render(tool.renderCall(args, {}, context))).toContain("new direction");
   });
@@ -928,7 +931,7 @@ describe("task tool", () => {
       const next = await tool.execute("next", args, undefined, undefined, ctx());
       // Intent: only a confirmed resume has a new label; history uses the saved action.
       expect(next).toMatchObject({ details: { job: { summary: "New label" } } });
-      const context = { state: {}, invalidate: vi.fn() };
+      const context = { args, state: {}, invalidate: vi.fn() };
       expect(render(tool.renderCall(args, {}, context))).toContain("second");
       tool.renderResult(next, {}, {}, context);
       await Promise.resolve();

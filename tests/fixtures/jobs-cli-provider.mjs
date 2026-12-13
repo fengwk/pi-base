@@ -38,7 +38,7 @@ export default function fixture(pi) {
           cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
         stopReason: start ? "toolUse" : "stop",
         content: start ? [{ type: "toolCall", name: task ? "task" : "shell", id: "launch",
-          arguments: task ? { subagent_type: "worker", prompt: "Check fixture" } : { command: "exec node worker.mjs", ...mode } }] : [{ type: "text", text }],
+          arguments: task ? { subagent_type: "worker", title: "Verify sample", prompt: "Check fixture" } : { command: "exec node worker.mjs", ...mode } }] : [{ type: "text", text }],
       };
       stream.push({ type: "start", partial: message });
       if ((["active", "detach"].includes(scenario) && call === 2) || (scenario === "tui" && call === 3)) {

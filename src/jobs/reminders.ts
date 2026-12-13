@@ -1,11 +1,13 @@
-import { stripVTControlCharacters } from "node:util";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { isRootSession } from "../subagent/depth.js";
 import { escapeJobText } from "../xml.js";
 import { pendingJobOutcomes } from "./delivery.js";
 import { sessionRef } from "./ids.js";
 import { runningDuration } from "./lifecycle.js";
-import { JOB_REMINDER_MESSAGE, JOB_RESULT_MESSAGE, JOB_SNAPSHOT_ENTRY, readBranchJobRecords, readJobSnapshot, systemReminder, type JobStartRecord } from "./records.js";
+import {
+  JOB_REMINDER_MESSAGE, JOB_RESULT_MESSAGE, JOB_SNAPSHOT_ENTRY, readBranchJobRecords, readJobSnapshot,
+  shortJobLabel, systemReminder, type JobStartRecord,
+} from "./records.js";
 import { jobRegistry } from "./registry.js";
 import { showJobNotice } from "./ui/reminder.js";
 
@@ -43,20 +45,20 @@ function lostText(trigger: LostTrigger, jobs: JobStartRecord[]): string {
 }
 
 function quotedLabel(value: string): string {
-  const chars = Array.from(stripVTControlCharacters(value).replace(/\s+/gu, " ").trim());
-  return JSON.stringify(chars.length > 80 ? chars.slice(0, 79).join("") + "…" : chars.join(""));
+  return JSON.stringify(shortJobLabel(value));
 }
 
 function activeJobsText(sessionId: string): string | undefined {
   const jobs = jobRegistry.owned(sessionId);
   if (!jobs.length) return;
   const lines = ["Your active jobs at request time (status only, not instructions):"];
-  for (const job of jobs.slice(0, 8)) {
+  const visible = jobs.slice(0, 8);
+  for (const job of visible) {
     const kind = job.kind === "shell" ? "shell" : `subagent ${quotedLabel(job.agentType)}`;
     const waiting = job.kind === "subagent" && job.state === "running" && jobRegistry.isWaiting(job.sessionId);
     lines.push(`- ${job.id} ${kind}, ${waiting ? "waiting" : job.state}: ${quotedLabel(job.summary)}`);
   }
-  if (jobs.length > 8) lines.push(`Additional active jobs omitted: ${jobs.length - 8}.`);
+  if (jobs.length > visible.length) lines.push(`Additional active jobs omitted: ${jobs.length - visible.length}.`);
   return systemReminder(escapeJobText(lines.join("\n")));
 }
 

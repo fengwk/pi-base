@@ -331,7 +331,7 @@ describe.skipIf(process.platform === "win32")("Pi CLI managed jobs", () => {
     launch("tui", "tui-task");
     await wait("agent processed the report", () => output.includes("FINAL_ANSWER"));
     expect(output).toContain("dispatched worker");
-    expect(output).toContain("worker · Check fixture");
+    expect(output).toContain("worker · Verify sample");
     expect(output).not.toContain("CHILD_REPORT");
     expect(output).not.toContain("Dispatched ");
     expect(output).not.toContain("LAST_DETAIL");
@@ -340,17 +340,18 @@ describe.skipIf(process.platform === "win32")("Pi CLI managed jobs", () => {
     child.stdin.write("\x0f"); // Ctrl+O
     await wait("expanded reply and receipt", () => output.includes("Dispatched ") && output.includes("LAST_DETAIL"));
     expect(output).toContain("CHILD_REPORT");
+    expect(output).toContain("Check fixture");
     expect(output).not.toContain("<system_reminder>");
     output = "";
     child.stdin.write("\x0f");
-    await wait("collapsed receipt", () => output.includes("worker · Check fixture"));
+    await wait("collapsed receipt", () => output.includes("worker · Verify sample"));
     expect(output).not.toContain("CHILD_REPORT");
     expect(readFileSync(session, "utf8")).toBe(saved);
     child.stdin.write("\x04");
     await exit();
     // Intent: replay reads the saved messages, not the completed job's runtime state.
     launch("tui", "resume");
-    await wait("restored transcript", () => output.includes("REOPENED") && output.includes("worker · Check fixture"));
+    await wait("restored transcript", () => output.includes("REOPENED") && output.includes("worker · Verify sample"));
     expect(output).not.toContain("CHILD_REPORT");
     expect(output).toContain("dispatched worker");
     child.stdin.write("\x04");

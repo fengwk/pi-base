@@ -6,7 +6,7 @@ import { readDepth, readRootSessionId } from "./depth.js";
 import { jobRegistry, type SubagentJob } from "../jobs/registry.js";
 import { isJobId, isNestedCall, parseSessionRef, sessionRef, shortId } from "../jobs/ids.js";
 import { expandHint, plainText } from "../jobs/ui/format.js";
-import type { JobStartRecord, TaskAction } from "../jobs/records.js";
+import { readJobStart, shortJobLabel, type JobStartRecord, type TaskAction } from "../jobs/records.js";
 import { getSteerQueue } from "./steer.js";
 import {
   formatRunResult,
@@ -73,11 +73,6 @@ function errorResult(text: string): { content: Array<{ type: "text"; text: strin
 
 function readString(value: unknown): string {
   return typeof value === "string" ? value.trim() : "";
-}
-
-function taskTitle(value: unknown): string {
-  const label = plainText(displayString(value).replace(/\s+/gu, " ")).replace(/ +/g, " ").trim();
-  return Array.from(label).slice(0, 80).join("").trimEnd();
 }
 
 function displayString(value: unknown): string {
@@ -176,7 +171,7 @@ function extractRunResult(result: unknown): RunResult | undefined {
   return undefined;
 }
 
-function renderTaskCall(args: Static<typeof taskSchema>, theme: Theme, lastComponent: unknown, label: string) {
+function renderTaskCall(args: Static<typeof taskSchema>, theme: Theme, lastComponent: unknown, label?: string) {
   const text = lastComponent instanceof Text ? lastComponent : new Text("", 0, 0);
   const prompt = displayString(args?.prompt);
   text.setText([
@@ -290,15 +285,15 @@ export function registerSubagentTaskTool(pi: Pick<ExtensionAPI, "registerTool">,
     parameters: taskSchema,
     executionMode: "parallel",
     renderCall(args: Static<typeof taskSchema>, theme, context) {
-      // A session reference may be a steer. Only the saved action confirms a resume.
-      const showTitle = !context.expanded && !context.isError && (!args?.session_id || context.state?.resumed);
-      return renderTaskCall(args ?? {}, theme, context.lastComponent, showTitle ? taskTitle(args?.title) : "");
+      // Until dispatch is confirmed, show the actual instructions, including during approval.
+      return renderTaskCall(args ?? {}, theme, context.lastComponent, context.expanded ? undefined : context.state?.jobTitle);
     },
     renderResult(result, renderOptions, theme, context) {
       if (renderOptions.isPartial) return new Text("", 0, 0);
-      const action = (result.details as TaskToolDetails | undefined)?.taskAction;
-      if (action?.action === "resume" && context.state && !context.state.resumed) {
-        context.state.resumed = true;
+      // Only dispatch/resume has a job start record. Pi renders the call before the result.
+      const label = shortJobLabel(readString(context.args?.title));
+      if (label && !context.isError && context.state && !context.state.jobTitle && readJobStart(result.details)?.kind === "subagent") {
+        context.state.jobTitle = label;
         queueMicrotask(() => context.invalidate?.());
       }
       return renderFinalResult(result, renderOptions.expanded, theme, context.isError, context, deps);
@@ -400,7 +395,7 @@ export function registerSubagentTaskTool(pi: Pick<ExtensionAPI, "registerTool">,
           validateAgent,
           onStarted: nested ? undefined : onStarted,
           prompt,
-          title: taskTitle(params.title),
+          title: shortJobLabel(readString(params.title)),
           sessionId,
           childDepth,
           idleTimeoutMs: deps.getIdleTimeoutMs(ctx.cwd),

@@ -45,6 +45,33 @@ it("waits for the last job before desktop completion", async () => {
   await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
 });
 
+it("shares a wake for results at one boundary and refreshes the job list for the next request", async () => {
+  // Intent: two completions are separate records, not two wakes or a barrier on a third job.
+  const { session, requests, pi } = await setup([{ text: "ready" }, { text: "working" }, { text: "done" }], piBaseExtension, "tui");
+  const a = startBackgroundJob(session), b = startBackgroundJob(session), c = startBackgroundJob(session);
+  pi.on("agent_settled", () => {
+    if (requests.length !== 1) return;
+    finishJob(a.id, "completed", "FIRST RESULT");
+    finishJob(b.id, "completed", "SECOND RESULT");
+  });
+  await session.prompt("begin");
+  await session.waitForIdle();
+  expect(requests).toHaveLength(2);
+  const contents = requests[1].messages.filter(m => m.role === "user").map(m => JSON.stringify(m.content));
+  expect(contents.filter(text => text.includes("FIRST RESULT"))).toHaveLength(1);
+  expect(contents.filter(text => text.includes("SECOND RESULT"))).toHaveLength(1);
+  const status = contents.filter(text => text.includes("Your active jobs at request time"));
+  expect(status).toEqual([expect.stringContaining(c.id)]);
+  expect(status[0]).not.toContain(a.id);
+  expect(status[0]).not.toContain(b.id);
+  finishJob(c.id, "completed", "LAST RESULT");
+  await session.waitForIdle();
+  expect(requests).toHaveLength(3);
+  expect(JSON.stringify(requests[2].messages.at(-1))).toContain("LAST RESULT");
+  expect(JSON.stringify(requests[2].messages)).not.toContain("Your active jobs at request time");
+  await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
+});
+
 it("stops jobs before yielding to shared LSP shutdown", async () => {
   // Intent: a finishing job must not restart the outgoing session while LSP clients are closing.
   const { session, requests } = await setup([], pi => piBaseExtension(pi), "tui", { uiContext: ui => ({ ...ui }) });

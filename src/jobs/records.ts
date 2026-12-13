@@ -1,6 +1,7 @@
 // Session records the background-jobs design relies on (docs/background-jobs-design.zh-CN.md §9.1, §12).
 // Reminders find lost jobs by matching these records on the current branch, so their shape is a contract.
 
+import { stripVTControlCharacters } from "node:util";
 import type { SessionEntry } from "@earendil-works/pi-coding-agent";
 import type { JobOutcome, StopCause, StopReason } from "./registry.js";
 
@@ -15,7 +16,7 @@ export interface TaskAction {
   agentType: string;
   previousType?: string;
 }
-/** Custom message carrying a lost-job or compaction reminder (§10.7). */
+/** Lost-job, compaction or request-only active job reminder (§10.7). */
 export const JOB_REMINDER_MESSAGE = "pi-base-job-reminder";
 /** Custom message carrying a steer inside the subagent session (§10.8). */
 export const JOB_STEER_MESSAGE = "pi-base-job-steer";
@@ -167,6 +168,13 @@ export function readJobResults(details: unknown): JobResultSummary[] {
       ...(cleanup ? { cleanup } : {}),
     }];
   });
+}
+
+/** Keep labels on one line, independently of the original command or task body. */
+export function shortJobLabel(text: string): string {
+  const label = stripVTControlCharacters(text).replace(/[\x00-\x08\x0e-\x1f\x7f-\x9f]/g, "").replace(/\s+/gu, " ").trim();
+  const chars = Array.from(label);
+  return chars.length > 80 ? chars.slice(0, 79).join("").trimEnd() + "…" : label;
 }
 
 /** Wraps harness-authored text for the model (§10). */

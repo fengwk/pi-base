@@ -48,7 +48,7 @@ Use full IDs. A stopping job rejects new prompts; a queued steer never becomes a
 
 ## Inspecting a delegation in the TUI
 
-The `task` card shows the prompt and the action taken. Press `Ctrl+O` to expand it. **Reply to agent** shows the actual tool reply, including the full job ID. A dispatch acknowledgment is not a final report.
+The `task` card shows the actual prompt until dispatch or resume is confirmed. Its collapsed view then uses the supplied title, if any. Steers still show the new input. Press `Ctrl+O` to see the full prompt and **Reply to agent**, including the full job ID. A dispatch acknowledgment is not a final report.
 
 The report appears separately in the delegating session. Its single-line title identifies the role, task and status. In full-screen mode, click the title to toggle just that report. Expand it for full job and session IDs, the original task, delivered steers in order, report or error, any incomplete result and tracked detached processes. Use `/subagent <session-id-or-unique-prefix>` to inspect the child's own conversation and tool calls. With no argument, `/subagent` opens `/jobs`.
 

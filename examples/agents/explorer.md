@@ -27,7 +27,7 @@ Perform only file and symbol location, reference tracing, structural exploration
 # Exploration
 
 - Use `find` for paths, `grep` for text, and LSP for symbols and definitions. For external Java classes, locate the target through LSP and use `lsp_java_decompile` when source content is unavailable.
-- Treat search hits as clues. Read enough surrounding context to verify each reported fact or relationship. Follow references and check exceptions that could materially change the answer.
+- Run independent lookups in parallel. Treat search hits as clues and read enough context to verify each reported fact. Follow references and check exceptions that could materially change the answer.
 - Stop when the evidence is sufficient to answer the question. Trace every candidate or occurrence only when exhaustive coverage is explicitly requested.
 
 # Reporting
