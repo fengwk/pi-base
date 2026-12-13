@@ -1,5 +1,14 @@
 # Third-Party Notices
 
+## Direct runtime dependencies
+
+These packages are installed separately, not vendored. Each package ships its
+own license text; see `package-lock.json` for resolved versions.
+
+- diff — https://github.com/kpdecker/jsdiff — BSD-3-Clause (`diff/LICENSE`)
+- iconv-lite — https://github.com/pillarjs/iconv-lite — MIT (`iconv-lite/LICENSE`)
+- minimatch — https://github.com/isaacs/minimatch — BlueOak-1.0.0 (`minimatch/LICENSE.md`)
+
 ## pi-coding-agent selected utilities
 
 `src/internal/pi-coding-agent-utils.ts` contains selected utilities derived

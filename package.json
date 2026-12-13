@@ -47,7 +47,12 @@
   "dependencies": {
     "diff": "^8.0.3",
     "iconv-lite": "^0.7.3",
-    "minimatch": "^11.0.3"
+    "minimatch": "^11.0.13"
+  },
+  "overrides": {
+    "@earendil-works/pi-coding-agent@1.9.1": {
+      "minimatch": "$minimatch"
+    }
   },
   "peerDependencies": {
     "@earendil-works/pi-ai": "^1.2.0",
