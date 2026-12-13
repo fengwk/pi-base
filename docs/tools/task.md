@@ -73,7 +73,7 @@ The `<subagent_result>` receipt is a record, not an instruction. `completed` mea
 
 Partial reports are capped at 4,000 characters; truncation is marked. Tool-calling turns and tool output are excluded. The full transcript remains in the persisted Subagent session.
 
-`max_turns` counts successful assistant turns from dispatch, resume or the last committed steer (new value or configured default). At the limit and every five turns thereafter, a tool-calling turn prompts the child to wrap up. The budget does not guarantee a report. A new steer takes priority over a due reminder. A final text answer does not trigger another turn.
+`max_turns` counts successful assistant turns from dispatch, resume, or the last committed steer (new value or configured default; withdrawn or failed steers do not reset it). Once the count reaches the next reminder threshold (initially `max_turns`), the first eligible tool-calling turn appends a wrap-up reminder; plain-text turns neither consume a due reminder nor trigger an extra turn. First vs. repeated reminders are determined by actual append success, a failed append emits no false progress, and each successfully appended reminder schedules the next threshold at `turns + 5` (at least five successful turns later). The budget does not guarantee a report, and a new steer takes priority over a due reminder.
 
 ## Permission
 

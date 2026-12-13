@@ -461,10 +461,10 @@ describe("createRealSubagentFactory", () => {
     expect(session.dispose).toHaveBeenCalledTimes(1);
   });
 
-  it("reopens matching legacy session files and refreshes the requested agent type on resume", async () => {
-    // Intent: resume must support pre-hash storage layouts and append a new
-    // agent-state entry so the latest agent config wins. Before the first new assistant response,
-    // the live panel must show the selected resume model rather than the old transcript model.
+  it("reopens matching legacy session files and commits the requested agent metadata at first real request", async () => {
+    // Intent: resume must support pre-hash storage layouts, expose provisional role/depth/root during binding
+    // without mutating persisted history prematurely, show the selected resume model in the live panel,
+    // and append the resumed metadata only once the first real request commits.
     const { createRealSubagentFactory, subagentSessionDir } = await import("../src/subagent/runner.js");
     const cwd = "/work/repo";
     const hashedDir = subagentSessionDir(cwd);
@@ -482,7 +482,19 @@ describe("createRealSubagentFactory", () => {
       model: "old-model",
       content: [{ type: "text", text: "resumed report" }],
     }], targetModel);
+    (session.agent as any).prepareRequest = vi.fn(async () => ({}));
+    (session.agent as any).prompt = vi.fn(async () => {
+      session.messages.push({ role: "user", content: [{ type: "text", text: "continue" }] });
+      await (session.agent as any).prepareRequest({}, undefined);
+    });
+    session.prompt.mockImplementation((async (text: string) => {
+      await (session.agent as any).prompt([{ role: "user", content: [{ type: "text", text }] }]);
+    }) as any);
     const manager = fakeManager("resumed-1");
+    let branchDuringBind: unknown[] = [];
+    session.bindExtensions.mockImplementation(async () => {
+      branchDuringBind = manager.getBranch();
+    });
     const ctx = fakeCtx(cwd, "parent-2");
     ctx.modelRegistry.find.mockReturnValue(targetModel);
     ctx.modelRegistry.hasConfiguredAuth.mockReturnValue(true);
@@ -499,11 +511,15 @@ describe("createRealSubagentFactory", () => {
 
     // Pi 1.8 uses the main session directory for forks unless the actual (possibly legacy) child directory is explicit.
     expect(mocked.sessionManagerOpen).toHaveBeenCalledWith(join(legacyDir, "agent_resumed-1.jsonl"), legacyDir);
-    expect(manager.appendCustomEntry).toHaveBeenNthCalledWith(1, "pi-base-agent-state", { name: "reviewer" });
-    expect(manager.appendCustomEntry).toHaveBeenNthCalledWith(2, DEPTH_ENTRY, { depth: 4 });
-    expect(manager.appendModelChange).toHaveBeenCalledWith("target-provider", "target-model");
-    expect(manager.appendThinkingLevelChange).toHaveBeenCalledWith("high");
-    expect(manager.appendCustomEntry).toHaveBeenNthCalledWith(3, ROOT_SESSION_ENTRY, { rootSessionId: "parent-2" });
+    expect(branchDuringBind).toEqual([
+      expect.objectContaining({ type: "custom", customType: "pi-base-agent-state", data: { name: "reviewer" } }),
+      expect.objectContaining({ type: "custom", customType: DEPTH_ENTRY, data: { depth: 4 } }),
+      expect.objectContaining({ type: "custom", customType: ROOT_SESSION_ENTRY, data: { rootSessionId: "parent-2" } }),
+    ]);
+    // No disk writes before the first real request commits.
+    expect(manager.appendCustomEntry).not.toHaveBeenCalled();
+    expect(manager.appendModelChange).not.toHaveBeenCalled();
+    expect(manager.appendThinkingLevelChange).not.toHaveBeenCalled();
     expect(mocked.createAgentSession).toHaveBeenCalledWith(expect.objectContaining({
       model: targetModel,
       thinkingLevel: "high",
@@ -511,6 +527,17 @@ describe("createRealSubagentFactory", () => {
     expect(child.view?.getModel?.()).toEqual({ provider: "target-provider", modelId: "target-model" });
     expect(session.prompt).not.toHaveBeenCalled();
     expect(child.collect()).toEqual({ report: "resumed report", toolCount: 0 });
+
+    // Drive prompt entry + first prepareRequest to verify deferred metadata commit.
+    const entered = vi.fn();
+    await child.prompt("continue", entered);
+    expect(entered).toHaveBeenCalledTimes(1);
+    expect(manager.appendCustomEntry).toHaveBeenNthCalledWith(1, "pi-base-agent-state", { name: "reviewer" });
+    expect(manager.appendCustomEntry).toHaveBeenNthCalledWith(2, DEPTH_ENTRY, { depth: 4 });
+    expect(manager.appendModelChange).toHaveBeenCalledWith("target-provider", "target-model");
+    expect(manager.appendThinkingLevelChange).toHaveBeenCalledWith("high");
+    expect(manager.appendCustomEntry).toHaveBeenNthCalledWith(3, ROOT_SESSION_ENTRY, { rootSessionId: "parent-2" });
+    await child.dispose();
   });
 
   it("requires exact ids and restores only the last valid persisted role", async () => {

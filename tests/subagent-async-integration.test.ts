@@ -555,4 +555,44 @@ describe("offline real-session async subagent integration", () => {
     expect(jobC.outcome).toBe("completed");
     expect(jobB.outcome).toBe("completed");
   });
+
+  it("resets soft-budget reminder state on committed steer so the next reminder is first, not repeated", async () => {
+    // Intent: E3 after a first reminder has fired, a committed steer resets reminded=false and nextReminderAt=maxTurns,
+    // while a withdrawn steer leaves the reminder state untouched.
+    const reachedTurn2 = gate(), releaseTurn2 = gate();
+    cleanups.push(releaseTurn2.open);
+    const parent = await setup([]);
+    const child = await setup([
+      { toolCall: "noop" }, // turn 1 -> budget 1 reached -> FIRST reminder appended
+      { toolCall: "noop" }, // turn 2 -> committed steer with maxTurns=1 resets budget & reminded=false
+      { toolCall: "noop" }, // turn 3 -> count=1/1 -> FIRST reminder again (NOT repeated)
+      { text: "done" },
+    ], pi => {
+      registerDelivery(pi);
+      pi.on("turn_end", async event => {
+        if (event.turnIndex === 1) {
+          reachedTurn2.open();
+          await releaseTurn2.wait;
+        }
+      });
+    }, "print", { persistedSession: true });
+    let job!: SubagentJob;
+    const run = runSubagent(context(parent.session), {
+      agentType: "worker", prompt: "start", childDepth: 1, maxTurns: 1, onStarted: j => { job = j; },
+    }, factory(child.session, "worker"));
+    await reachedTurn2.wait;
+    const queue = getSteerQueue(job.id)!;
+    const withdrawnController = new AbortController();
+    const withdrawn = queue.enqueue("WITHDRAWN-STEER", undefined, 50, withdrawnController.signal);
+    withdrawnController.abort();
+    expect((await withdrawn).delivered).toBe(false);
+    const committed = queue.enqueue("COMMITTED-STEER", undefined, 1);
+    releaseTurn2.open();
+    expect((await committed).delivered).toBe(true);
+    expect(await run).toMatchObject({ state: "completed", report: "done" });
+    const budgetEntries = customEntries(child.session, "pi-base-turn-budget");
+    expect(budgetEntries).toHaveLength(2);
+    expect(JSON.stringify(budgetEntries[0])).not.toContain("repeated reminder");
+    expect(JSON.stringify(budgetEntries[1])).not.toContain("repeated reminder");
+  });
 });

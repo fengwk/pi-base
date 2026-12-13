@@ -176,11 +176,13 @@ it("rolls back a real model change and persisted Agent selection", async () => {
   const sm = session.sessionManager;
   await session.prompt("seed");
   pi.setActiveTools(["read"]);
-  const rollback = await beginSubagentSwitch(sm.getSessionId(), "other");
+  const switched = await beginSubagentSwitch(sm.getSessionId(), "other");
+  expect(switched.ok).toBe(true);
+  if (!switched.ok) throw new Error(switched.error);
   expect(session.model?.id).toBe("other");
   expect(pi.getThinkingLevel()).toBe("high");
   expect(pi.getActiveTools().sort()).toEqual(["jobs", "shell"]);
-  await rollback();
+  await switched.rollback();
   expect(session.model?.id).toBe("fake");
   expect(pi.getThinkingLevel()).toBe("off");
   expect(pi.getActiveTools()).toEqual(["read"]);
@@ -868,14 +870,18 @@ it("handles model switch reentrancy, three failure modes, requestedThinkingLevel
   const sessionId = session.sessionId;
   const txNoAuth = vi.spyOn(session.modelRuntime, "hasConfiguredAuth").mockReturnValueOnce(false);
   const txNoAuthSetModel = vi.spyOn(session, "setModel");
-  await expect(beginSubagentSwitch(sessionId, "target")).rejects.toThrow("No auth configured");
+  await expect(beginSubagentSwitch(sessionId, "target")).resolves.toMatchObject({
+    ok: false, rollback: "confirmed", error: expect.stringContaining("No auth configured"),
+  });
   expect(txNoAuthSetModel).not.toHaveBeenCalled();
   expect(session.model?.id).toBe("fake");
   txNoAuth.mockRestore();
   txNoAuthSetModel.mockRestore();
 
   const txThrowBefore = vi.spyOn(session, "setModel").mockRejectedValueOnce(new Error("tx pre-mutate"));
-  await expect(beginSubagentSwitch(sessionId, "target")).rejects.toThrow("tx pre-mutate");
+  await expect(beginSubagentSwitch(sessionId, "target")).resolves.toMatchObject({
+    ok: false, rollback: "confirmed", error: expect.stringContaining("tx pre-mutate"),
+  });
   expect(txThrowBefore).toHaveBeenCalledTimes(1);
   expect(session.model?.id).toBe("fake");
   txThrowBefore.mockRestore();
@@ -885,11 +891,30 @@ it("handles model switch reentrancy, three failure modes, requestedThinkingLevel
     session.setThinkingLevel("high");
     throw new Error("tx post-mutate");
   });
-  await expect(beginSubagentSwitch(sessionId, "target")).rejects.toThrow("tx post-mutate");
+  await expect(beginSubagentSwitch(sessionId, "target")).resolves.toMatchObject({
+    ok: false, rollback: "confirmed", error: expect.stringContaining("tx post-mutate"),
+  });
   expect(txMutateThenThrow).toHaveBeenCalledTimes(2);
   expect(session.model?.id).toBe("fake");
   expect(session.thinkingLevel).toBe("off");
   txMutateThenThrow.mockRestore();
+
+  let unconfirmedCalls = 0;
+  const txRollbackFails = vi.spyOn(session, "setModel").mockImplementation(async (m) => {
+    unconfirmedCalls++;
+    if (unconfirmedCalls === 1) {
+      await setModelOrig(m);
+      throw new Error("tx mutated");
+    }
+    throw new Error("restore failed");
+  });
+  await expect(beginSubagentSwitch(sessionId, "target")).resolves.toMatchObject({
+    ok: false,
+    rollback: "unconfirmed",
+    error: expect.stringMatching(/tx mutated.*Rollback failed/),
+  });
+  txRollbackFails.mockRestore();
+  await setModelOrig(session.modelRuntime.getModel("contract", "fake")!);
   void extApi;
 
   // 3) requestedThinkingLevel diagnostic (CLI thinking override differs from agent.thinkingLevel).
@@ -918,11 +943,14 @@ it("handles model switch reentrancy, three failure modes, requestedThinkingLevel
     await r1.emit("session_start", { reason: "startup" });
     await r2.emit("session_start", { reason: "startup" });
     await r1.emit("session_shutdown", { reason: "reload" });
-    const rb = await beginSubagentSwitch("test-session", "reader");
+    const switched = await beginSubagentSwitch("test-session", "reader");
+    expect(switched.ok).toBe(true);
     expect(h2.getActiveAgentName()).toBe("reader");
-    await rb();
+    if (switched.ok) await switched.rollback();
     await r2.emit("session_shutdown", { reason: "quit" });
-    await expect(beginSubagentSwitch("test-session", "reader")).rejects.toThrow("No active pi-base agent switch hook");
+    await expect(beginSubagentSwitch("test-session", "reader")).resolves.toMatchObject({
+      ok: false, rollback: "unconfirmed", error: expect.stringContaining("No active pi-base agent switch hook"),
+    });
   } finally {
     if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
     else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
