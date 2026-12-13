@@ -709,6 +709,7 @@ play_with_backend() {
   # 播放器适配层：后续扩展其他系统时只需在这里新增分支
   local backend="$1"
   local file="$2"
+  local rc=0
 
   case "$backend" in
     paplay)
@@ -716,23 +717,23 @@ play_with_backend() {
         # Pulse/PipeWire 在 HDMI idle 唤醒时可能吞掉首段音频；先唤醒 sink 再播放。
         if command -v pactl >/dev/null 2>&1; then
           pactl suspend-sink @DEFAULT_SINK@ 0 >/dev/null 2>&1 || true
-          sleep "$PULSE_WAKEUP_SLEEP_SEC"
+          sleep "$PULSE_WAKEUP_SLEEP_SEC" >/dev/null 2>&1 || true
         fi
         # 不显式指定 --volume，使用系统当前默认音量与路由策略。
-        paplay --stream-name="pi-notify" "$file" >/dev/null 2>&1
-        return 0
+        paplay --stream-name="pi-notify" "$file" >/dev/null 2>&1 || rc=$?
+        return "$rc"
       fi
       ;;
     aplay)
       if command -v aplay >/dev/null 2>&1; then
-        aplay "$file" >/dev/null 2>&1
-        return 0
+        aplay "$file" >/dev/null 2>&1 || rc=$?
+        return "$rc"
       fi
       ;;
     ffplay)
       if command -v ffplay >/dev/null 2>&1; then
-        ffplay -nodisp -autoexit -loglevel quiet "$file" >/dev/null 2>&1
-        return 0
+        ffplay -nodisp -autoexit -loglevel quiet "$file" >/dev/null 2>&1 || rc=$?
+        return "$rc"
       fi
       ;;
   esac

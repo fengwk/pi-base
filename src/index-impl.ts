@@ -338,7 +338,14 @@ export default function piBaseExtension(pi: ExtensionAPI, options: PiBaseExtensi
     resolveSubagentInfo: (ctx) => {
       const depth = readDepth(ctx);
       if (depth <= ROOT_DEPTH) return undefined;
-      return { agentType: agentHandle.getActiveAgentName(), depth, rootSessionId: readRootSessionId(ctx) };
+      const originSessionId = ctx.sessionManager.getSessionId?.()?.trim();
+      return {
+        agentType: agentHandle.getActiveAgentName(),
+        depth,
+        rootSessionId: readRootSessionId(ctx),
+        ...(originSessionId ? { originSessionId } : {}),
+        originTurn: notifyHooks.getTurnNumber(ctx),
+      };
     },
   });
   registerResumeAllCommand(pi, (ctx) => contextFilePolicy(ctx)?.agentDir);
@@ -375,7 +382,11 @@ export default function piBaseExtension(pi: ExtensionAPI, options: PiBaseExtensi
           throw new Error("Subagent permission host is no longer active");
         }
         if (req.signal?.aborted) throw new Error("Operation aborted");
-        await notifyHooks.onPermissionAsked({ ctx });
+        await notifyHooks.onPermissionAsked({
+          ctx,
+          originSessionId: req.originSessionId,
+          originTurn: req.originTurn,
+        });
         if (req.signal?.aborted) throw new Error("Operation aborted");
         const summary = req.prompt.replace(/^Permission request:\s*/i, "");
         const title = truncatePermissionLine(`⟳ subagent「${req.agentType}」(depth ${req.depth}) requests permission: ${summary}`);

@@ -336,6 +336,193 @@ describe("notify support", () => {
     expect(payloads.every((payload) => payload.kind === "permission.requested" && payload.sessionID === "root-session-turn")).toBe(true);
   });
 
+  it("deduplicates relayed subagent permission notifications by origin session and turn without suppressing other subagents", async () => {
+    // Intent: concurrent or sequential subagents running under an idle root must not suppress each
+    // other's permission alerts, while multiple asks in the same subagent turn collapse into one alert
+    // and every operation still prompts for explicit user approval.
+    const root = await createTempWorkspace();
+    await writeProjectSettings(root, {
+      permission: { write: "ask" },
+      notify: { permissionAsked: true, agentEnd: false },
+    });
+
+    const payloads: PiBaseNotifyPayload[] = [];
+    let selectCalls = 0;
+    const rootRegistry = createToolRegistry({
+      hasUI: true,
+      cwd: root,
+      ui: {
+        select: async () => {
+          selectCalls += 1;
+          return "Yes";
+        },
+      },
+    });
+    piBaseExtension(rootRegistry.pi as any, {
+      notify: {
+        sendNotification: async (payload) => {
+          payloads.push(payload);
+        },
+      },
+    });
+    const rootCtx = {
+      cwd: root,
+      hasUI: true,
+      sessionManager: {
+        getSessionId: () => "root-multi-sub",
+        getSessionName: () => "Root Multi Sub",
+        getEntries: () => [],
+        getBranch: () => [],
+      },
+    };
+    await rootRegistry.emit("session_start", { reason: "startup" }, rootCtx);
+
+    // Two distinct headless subagents relaying to the same root session.
+    const subRegistryA = createToolRegistry({ hasUI: false, cwd: root });
+    piBaseExtension(subRegistryA.pi as any);
+    const subRegistryB = createToolRegistry({ hasUI: false, cwd: root });
+    piBaseExtension(subRegistryB.pi as any);
+
+    const makeSubCtx = (sessionId: string) => ({
+      cwd: root,
+      hasUI: false,
+      sessionManager: {
+        getSessionId: () => sessionId,
+        getSessionName: () => sessionId,
+        getEntries: () => [
+          { type: "custom", customType: "pi-base-subagent-depth", data: { depth: 2 } },
+          { type: "custom", customType: "pi-base-subagent-root-session", data: { rootSessionId: "root-multi-sub" } },
+        ],
+        getBranch: () => [],
+      },
+    });
+    const subCtxA = makeSubCtx("sub-session-a");
+    const subCtxB = makeSubCtx("sub-session-b");
+    await subRegistryA.emit("session_start", { reason: "startup" }, subCtxA);
+    await subRegistryB.emit("session_start", { reason: "startup" }, subCtxB);
+
+    // Subagent A turn 1: two writes -> 2 individual approval prompts, 1 notification.
+    await subRegistryA.emit("turn_start", { type: "turn_start", turnIndex: 0 }, subCtxA);
+    await subRegistryA.getTool("write").execute("a1", { path: "a1.txt", content: "1\n" }, undefined, undefined, subCtxA);
+    await subRegistryA.getTool("write").execute("a2", { path: "a2.txt", content: "2\n" }, undefined, undefined, subCtxA);
+    expect(selectCalls).toBe(2);
+    expect(payloads).toHaveLength(1);
+
+    // Subagent B turn 1 (same root turn): must NOT be suppressed by Subagent A.
+    await subRegistryB.emit("turn_start", { type: "turn_start", turnIndex: 0 }, subCtxB);
+    await subRegistryB.getTool("write").execute("b1", { path: "b1.txt", content: "3\n" }, undefined, undefined, subCtxB);
+    expect(selectCalls).toBe(3);
+    expect(payloads).toHaveLength(2);
+
+    // Subagent A advances to turn 2 (even without a root turn_start) -> notifies again.
+    await subRegistryA.emit("turn_start", { type: "turn_start", turnIndex: 1 }, subCtxA);
+    await subRegistryA.getTool("write").execute("a3", { path: "a3.txt", content: "4\n" }, undefined, undefined, subCtxA);
+    expect(selectCalls).toBe(4);
+    expect(payloads).toHaveLength(3);
+
+    // Subagent A starts a new run where Pi resets turnIndex back to 0 -> still treated as a new turn!
+    await subRegistryA.emit("turn_start", { type: "turn_start", turnIndex: 0 }, subCtxA);
+    await subRegistryA.getTool("write").execute("a4", { path: "a4.txt", content: "5\n" }, undefined, undefined, subCtxA);
+    expect(selectCalls).toBe(5);
+    expect(payloads).toHaveLength(4);
+
+    // Root's own turn is independent of subagent turns.
+    await rootRegistry.getTool("write").execute("r1", { path: "r1.txt", content: "6\n" }, undefined, undefined, rootCtx);
+    expect(selectCalls).toBe(6);
+    expect(payloads).toHaveLength(5);
+
+    // Root session shutdown resets relayed origin tracking so a reused session id notifies cleanly.
+    await rootRegistry.emit("session_shutdown", { reason: "quit" }, rootCtx);
+    await rootRegistry.emit("session_start", { reason: "startup" }, rootCtx);
+    await askSubagentPermissionHost({
+      agentType: "worker",
+      depth: 2,
+      rootSessionId: "root-multi-sub",
+      originSessionId: "sub-session-a",
+      originTurn: 3,
+      prompt: "Permission after root restart",
+    });
+    expect(payloads).toHaveLength(6);
+
+    expect(payloads.every((p) => p.kind === "permission.requested" && p.sessionID === "root-multi-sub")).toBe(true);
+  });
+
+  it("bounds tracked relayed origin sessions for long-lived root sessions", async () => {
+    // Intent: spawning many sequential subagents under one root session must not retain unbounded dedup entries.
+    const root = await createTempWorkspace();
+    const payloads: PiBaseNotifyPayload[] = [];
+    const registry = createToolRegistry({ hasUI: true, cwd: root });
+    const hooks = registerNotifySupport(registry.pi as any, {
+      loadSettings: () => ({ settings: { notify: { permissionAsked: true } } }) as never,
+      sendNotification: async (payload) => {
+        payloads.push(payload);
+      },
+    });
+    const ctx: any = {
+      cwd: root,
+      hasUI: true,
+      sessionManager: { getSessionId: () => "long-lived-root", getSessionName: () => "Root" },
+    };
+
+    for (let i = 0; i < 260; i += 1) {
+      await hooks.onPermissionAsked({ ctx, originSessionId: `sub-${i}`, originTurn: 1 });
+    }
+    expect(payloads).toHaveLength(260);
+    // The earliest subagent entry was evicted once the cap (256) was exceeded, while recent entries remain deduped.
+    await hooks.onPermissionAsked({ ctx, originSessionId: "sub-259", originTurn: 1 });
+    expect(payloads).toHaveLength(260);
+    await hooks.onPermissionAsked({ ctx, originSessionId: "sub-0", originTurn: 1 });
+    expect(payloads).toHaveLength(261);
+  });
+
+  it("does not let relayed subagent notification failure affect the permission decision", async () => {
+    // Intent: desktop notification failures during subagent permission relay must never block approval.
+    const root = await createTempWorkspace();
+    await writeProjectSettings(root, {
+      notify: { permissionAsked: true, agentEnd: false },
+    });
+    let selects = 0;
+    const registry = createToolRegistry({
+      hasUI: true,
+      cwd: root,
+      ui: {
+        select: async () => {
+          selects += 1;
+          return "Yes";
+        },
+      },
+    });
+    piBaseExtension(registry.pi as any, {
+      notify: {
+        sendNotification: async () => {
+          throw new Error("desktop notify boom");
+        },
+      },
+    });
+    const rootCtx = {
+      cwd: root,
+      hasUI: true,
+      sessionManager: {
+        getSessionId: () => "root-notify-err",
+        getSessionName: () => "Root Notify Err",
+        getEntries: () => [],
+        getBranch: () => [],
+      },
+    };
+    await registry.emit("session_start", { reason: "startup" }, rootCtx);
+
+    const allowed = await askSubagentPermissionHost({
+      agentType: "worker",
+      depth: 2,
+      rootSessionId: "root-notify-err",
+      originSessionId: "sub-err",
+      originTurn: 1,
+      prompt: "Permission request",
+    });
+    expect(allowed).toBe(true);
+    expect(selects).toBe(1);
+  });
+
   it("still sends a completion notification in yolo mode when the agent stops", async () => {
     // Intent: yolo removes permission prompts, so permission.requested never fires,
     // but when the agent actually stops the user still needs a desktop ping to come back.

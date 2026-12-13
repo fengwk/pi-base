@@ -9,6 +9,7 @@ import { onRetryScheduled } from "./pi-session.js";
 
 const DEFAULT_NOTIFY_COMMAND = [resolve(dirname(fileURLToPath(import.meta.url)), "..", "scripts", "notify.sh")];
 const SUPPRESS_COMPLETED_DEFAULT_MS = 5_000;
+const MAX_TRACKED_ORIGIN_SESSIONS = 256;
 
 export type PiBaseNotifyKind = "permission.requested" | "session.completed" | "session.error";
 
@@ -28,6 +29,10 @@ export interface RegisterNotifySupportOptions {
 
 export interface NotifyPermissionAskedInput {
   ctx: ExtensionContext;
+  /** Originating session id when a permission prompt is relayed from a subagent. */
+  originSessionId?: string;
+  /** Originating turn counter when a permission prompt is relayed from a subagent. */
+  originTurn?: number;
 }
 
 export interface NotifyPermissionRejectedInput {
@@ -37,6 +42,7 @@ export interface NotifyPermissionRejectedInput {
 export interface NotifySupportHooks {
   onPermissionAsked(input: NotifyPermissionAskedInput): Promise<void>;
   onPermissionRejected(input: NotifyPermissionRejectedInput): void;
+  getTurnNumber(ctx: ExtensionContext): number;
 }
 
 interface PendingAgentEndNotification {
@@ -52,12 +58,30 @@ export function registerNotifySupport(
   const sendNotification = options.sendNotification ?? createShellNotificationSender(loadSettings);
   const suppressCompletedUntil = new Map<string, number>();
   const pendingAgentEndNotifications = new Map<string, PendingAgentEndNotification>();
-  // Sessions that already emitted a permission notification for their current turn.
-  // A model round (one assistant message plus its whole tool-call batch) is a single
-  // "turn", and permission prompts within it are serialized, so we notify only once
-  // per turn. The marker is reset on the next `turn_start`, so this holds at most one
-  // entry per active session with no timers, time windows, or eviction bookkeeping.
-  const permissionNotifiedTurns = new Set<string>();
+  // Monotonic per-session turn counter (incremented on every `turn_start`, independent of
+  // Pi's per-run 0-based turnIndex) so repeated runs/steers never collide on turn 0.
+  const sessionTurnCounters = new Map<string, number>();
+  // Tracks the last notified turn per `(rootSessionId -> originSessionId)`.
+  // Direct asks use `rootSessionId` as the origin; relayed subagent asks use the subagent's
+  // own `originSessionId` and `originTurn`, so distinct subagents never suppress each other
+  // while repeated asks within the same originating turn collapse into one desktop alert.
+  const notifiedTurnsByRoot = new Map<string, Map<string, number>>();
+
+  function recordOriginNotified(rootSessionId: string, originSessionId: string, turn: number): boolean {
+    let origins = notifiedTurnsByRoot.get(rootSessionId);
+    if (!origins) {
+      origins = new Map<string, number>();
+      notifiedTurnsByRoot.set(rootSessionId, origins);
+    }
+    if (origins.get(originSessionId) === turn) return false;
+    if (origins.has(originSessionId)) {
+      origins.delete(originSessionId);
+    } else if (origins.size >= MAX_TRACKED_ORIGIN_SESSIONS) {
+      origins.delete(origins.keys().next().value!);
+    }
+    origins.set(originSessionId, turn);
+    return true;
+  }
 
   function takePendingNotification(sessionID: string): PiBaseNotifyPayload | undefined {
     const pending = pendingAgentEndNotifications.get(sessionID);
@@ -68,13 +92,16 @@ export function registerNotifySupport(
 
   pi.on("turn_start", async (_event, ctx) => {
     const sessionID = resolveSessionId(ctx);
-    if (sessionID) permissionNotifiedTurns.delete(sessionID);
+    if (!sessionID) return;
+    sessionTurnCounters.set(sessionID, (sessionTurnCounters.get(sessionID) ?? 0) + 1);
+    notifiedTurnsByRoot.get(sessionID)?.delete(sessionID);
   });
 
   pi.on("session_shutdown", async (_event, ctx) => {
     const sessionID = resolveSessionId(ctx);
     if (!sessionID) return;
-    permissionNotifiedTurns.delete(sessionID);
+    sessionTurnCounters.delete(sessionID);
+    notifiedTurnsByRoot.delete(sessionID);
     suppressCompletedUntil.delete(sessionID);
     takePendingNotification(sessionID);
   });
@@ -116,15 +143,17 @@ export function registerNotifySupport(
   });
 
   return {
-    async onPermissionAsked({ ctx }) {
+    async onPermissionAsked({ ctx, originSessionId, originTurn }) {
       if (!shouldNotifyForPermissionAsk(loadSettings?.(ctx.cwd)?.settings.notify, ctx)) return;
       const payload = buildPayload("permission.requested", ctx);
-      // Collapse a model round's whole tool-call batch into one alert: only the first
-      // permission ask of the current turn notifies. Subsequent asks in the same turn
-      // (e.g. 5 edits at once) are suppressed until the next turn_start resets the marker.
+      // Collapse a single originating session's tool-call batch within the same turn into
+      // one desktop alert while keeping distinct subagents and later turns independent.
       if (payload.sessionID) {
-        if (permissionNotifiedTurns.has(payload.sessionID)) return;
-        permissionNotifiedTurns.add(payload.sessionID);
+        const dedupOrigin = originSessionId?.trim() || payload.sessionID;
+        const dedupTurn = typeof originTurn === "number" && Number.isFinite(originTurn)
+          ? originTurn
+          : (sessionTurnCounters.get(payload.sessionID) ?? 0);
+        if (!recordOriginNotified(payload.sessionID, dedupOrigin, dedupTurn)) return;
       }
       await sendNotificationBestEffort(sendNotification, payload, ctx);
     },
@@ -136,6 +165,10 @@ export function registerNotifySupport(
       const payload = buildPayload("session.completed", ctx);
       if (!payload.sessionID) return;
       suppressCompletedUntil.set(payload.sessionID, Date.now() + window);
+    },
+    getTurnNumber(ctx) {
+      const sessionID = resolveSessionId(ctx);
+      return sessionID ? (sessionTurnCounters.get(sessionID) ?? 0) : 0;
     },
   };
 }

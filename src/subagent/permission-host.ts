@@ -3,6 +3,10 @@ export interface SubagentPermissionRequest {
   depth: number;
   /** Root session id that owns this delegation tree. Used to route asks to the correct UI host. */
   rootSessionId?: string;
+  /** Originating subagent session id, used to deduplicate notifications per source session. */
+  originSessionId?: string;
+  /** Originating subagent turn counter, used to deduplicate notifications per source turn. */
+  originTurn?: number;
   /** Fully-built permission prompt text; the host prepends an agent label and shows Yes/No. */
   prompt: string;
   signal?: AbortSignal;
