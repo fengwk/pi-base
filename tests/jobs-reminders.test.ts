@@ -115,18 +115,25 @@ describe("background job reminders with a real offline Pi session", () => {
 
     // Give the already-bound offline session a real UI context; rebinding emits session_start
     // against the existing transcript while the owned job remains in the process table.
-    const notifications: string[] = [];
+    // Intent: the banner survives a transcript redraw, then gives way to the committed reminder.
+    const notices: string[] = [];
     await h.session.bindExtensions({
       mode: "tui",
-      uiContext: { ...h.session.extensionRunner.getUIContext(), notify: (message) => { notifications.push(message); } },
+      uiContext: { ...h.session.extensionRunner.getUIContext(), setWidget: (_key, value) => {
+        const lines = typeof value === "function" ? value({} as never, {} as never).render(120) : value;
+        notices.push(lines?.join("\n") ?? "");
+      } },
     });
-    expect(notifications).toEqual(["2 background jobs from earlier in this conversation are no longer running."]);
+    expect(notices).toHaveLength(1);
+    expect(notices[0]).toMatch(/Session reopened.*shell, untracked.*npm run e2e.*explorer.*untracked.*Trace auth flow/s);
+    expect(notices[0]).not.toMatch(/already finished|still running|npm run dev|<system_reminder>/);
+    expect(branchReminderText(h)).toEqual([]);
     await h.session.prompt("continue");
 
     const reminder = branchReminderText(h);
     expect(reminder).toHaveLength(1);
     expect(reminder[0]).toContain("<system_reminder>");
-    expect(reminder[0]).toContain("pi restarted after an unexpected exit.");
+    expect(reminder[0]).toContain("Session reopened with missing job results");
     expect(reminder[0]).toContain("</system_reminder>");
     expect(reminder[0]).toContain("npm run e2e");
     expect(reminder[0]).toContain("/tmp/jobs/lost-shell.log");
@@ -147,9 +154,9 @@ describe("background job reminders with a real offline Pi session", () => {
     await h.session.prompt("check again");
     expect(customEntries(h.session, JOB_REMINDER_MESSAGE)).toHaveLength(1);
     const reminderMessages = h.requests.at(-1)!.messages.filter((message) =>
-      JSON.stringify(message).includes("pi restarted after an unexpected exit."));
+      JSON.stringify(message).includes("Session reopened with missing job results"));
     expect(reminderMessages).toHaveLength(1);
-    expect(notifications).toEqual(["2 background jobs from earlier in this conversation are no longer running."]);
+    expect(notices).toEqual([expect.stringContaining("Session reopened"), ""]);
   });
 
   it.each([
@@ -161,6 +168,14 @@ describe("background job reminders with a real offline Pi session", () => {
       firstLine: "This conversation was forked from another session.",
       tip: "Jobs started before the fork stay with that session",
     },
+    ...(["resume", "reload"] as const).map(reason => ({
+      name: reason,
+      trigger: async (session: Awaited<ReturnType<typeof setup>>) => {
+        await session.session.extensionRunner.emit({ type: "session_start", reason });
+      },
+      firstLine: reason === "resume" ? "This session was resumed" : "Extensions reloaded",
+      tip: "Untracked jobs will not report here.",
+    })),
     {
       name: "tree move",
       trigger: async (session: Awaited<ReturnType<typeof setup>>) => {
@@ -176,10 +191,10 @@ describe("background job reminders with a real offline Pi session", () => {
         await session.session.extensionRunner.emit({ type: "session_tree", newLeafId: startEntry.id, oldLeafId });
       },
       firstLine: "You moved to another point in this conversation.",
-      tip: "Jobs marked stopped will not report.",
+      tip: "Untracked jobs will not report here.",
     },
   ])("uses the $name reminder wording and records lost IDs", async ({ trigger, firstLine, tip }) => {
-    // Intent: fork and tree-navigation checks use their dedicated §10.7 lead/tip while retaining transcript IDs and shell output paths.
+    // Intent: distinguish navigation and reload from a crash, and preserve the job ID and log path.
     const seeds: StartSeed[] = [
       { name: "lost", kind: "shell", summary: "make build" },
     ];
@@ -196,6 +211,7 @@ describe("background job reminders with a real offline Pi session", () => {
     expect(text).toContain(firstLine);
     expect(text).toContain("</system_reminder>");
     expect(text).toContain(tip);
+    expect(text).not.toMatch(/unexpected exit|, stopped:/);
     expect(text).toContain("make build");
     expect(text).toContain("/tmp/jobs/lost.log");
     const details = customEntries(h.session, JOB_REMINDER_MESSAGE)[0] as { details?: { endedJobIds?: string[] } };
@@ -299,8 +315,8 @@ describe("background job reminders with a real offline Pi session", () => {
     const snapshot = h.session.sessionManager.getBranch().find((entry) => entry.type === "custom" && entry.customType === JOB_SNAPSHOT_ENTRY);
     const text = snapshot?.type === "custom" ? (snapshot.data as { text?: string } | undefined)?.text : undefined;
     expect(text).toContain("The conversation was just compacted.");
-    expect(text).toContain("Tip: These detached processes were still running at that point; cancel them with jobs when you no longer need them.");
-    expect(text).toContain("Detached processes (no result, run until cancelled):");
+    expect(text).toContain("Tip: These detached processes were tracked at compaction.");
+    expect(text).toContain("Detached processes (no result):");
     expect(text).toContain("PID 41235");
     expect(text).not.toContain("Jobs:");
   });

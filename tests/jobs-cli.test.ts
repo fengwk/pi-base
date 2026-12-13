@@ -234,11 +234,19 @@ describe.skipIf(process.platform === "win32")("Pi CLI managed jobs", () => {
     await exit(null, "SIGKILL");
     await until("guardian cleanup", () => !alive(worker()!));
     for (let i = 0; i < 2; i++) {
-      launch("print", "resume");
+      // Intent: the first reopen shows the missing job in the TUI, the second must not add it again.
+      const tui = i === 0 && process.platform === "linux" && existsSync("/usr/bin/script");
+      launch(tui ? "tui" : "print", "resume");
+      if (tui) {
+        await wait("reopened with missing result", () => output.includes("REOPENED") && output.includes("shell, untracked"));
+        expect(output).toContain("Session reopened");
+        expect(output).toContain(id.slice(-6));
+        child.stdin.write("\x04");
+      }
       await exit();
       expect(output).toContain("REOPENED");
       expect(records()).toMatchObject({ id, results: [], reminders: [{ details: { endedJobIds: [id] },
-        content: expect.stringContaining("unexpected exit") }] });
+        content: expect.stringContaining(`${id} shell, untracked`) }] });
     }
   }, timeout);
 
@@ -356,9 +364,65 @@ describe.skipIf(process.platform === "win32")("Pi CLI managed jobs", () => {
     child.stdin.write("x");
     await cancelled("user", "jobs_panel");
     await wait("final command state", () => output.includes("cancelled"));
+    // The receipt can already be visible above the overlay. Wait for the covered footer to repaint
+    // before sending Ctrl+D, or Pi can read the two keys as one escape sequence.
+    const beforeClose = output.length;
     child.stdin.write("\x1b");
-    await wait("editor restored", () => output.includes("you stopped 1 job"));
+    await wait("editor restored", () => output.slice(beforeClose).includes("~/project") && output.includes("you stopped 1 job"));
     expect(records().assistants).toHaveLength(2);
+    child.stdin.write("\x04");
+    await exit();
+  }, timeout);
+
+  // Intent: the compaction repaint keeps the snapshot; reopening shows why the same job ended.
+  it.skipIf(process.platform !== "linux" || !existsSync("/usr/bin/script"))("TUI shows the compaction snapshot and shutdown receipt on reopen", async () => {
+    launch("tui", "tui-idle");
+    await ready("settled-2");
+    const { id } = records();
+    await tuiPrompt("/compact");
+    await wait("compaction and snapshot", () => output.includes("Compacted from") && output.includes("Jobs at compaction"));
+    expect(output).toContain("shell, running");
+    expect(records().reminders).toEqual([]);
+    output = "";
+    child.stdin.write("\x0f");
+    // Expanding the compaction summary can push the snapshot above the default 24-row viewport.
+    await wait("expanded output", () => output.includes("Tool output: expanded"));
+    child.stdin.write("\x1b[5~"); // PageUp
+    await wait("expanded snapshot", () => output.includes(`${id} shell, running`));
+    child.stdin.write("\x04");
+    await exit();
+    await cancelled("session_closed", "quit");
+    launch("tui", "resume");
+    await wait("replayed shutdown receipt", () => output.includes("REOPENED") && output.includes("stop requested on exit"));
+    expect(output).not.toContain("untracked");
+    expect(records().reminders).toEqual([]);
+    child.stdin.write("\x04");
+    await exit();
+  }, timeout);
+
+  // Intent: forking after the start shows a notice before input, then commits one reminder in the fork.
+  it.skipIf(process.platform !== "linux" || !existsSync("/usr/bin/script"))("TUI fork explains which jobs will not report", async () => {
+    launch("tui", "tui-idle");
+    await ready("settled-2");
+    const { id } = records();
+    await tuiPrompt("forkpoint");
+    await ready("settled-3");
+    await tuiPrompt("/fork");
+    await wait("fork picker", () => output.includes("Fork from Message"));
+    child.stdin.write("\r");
+    await wait("stop before fork", () => output.includes("Stop background jobs?"));
+    output = "";
+    child.stdin.write("\r");
+    await wait("fork notification", () => output.includes("Forked to new session") && output.includes("not inherited"));
+    expect(output).toContain(id.slice(-6));
+    expect(output).toContain("forked from another session");
+    await cancelled("session_closed", "fork");
+    expect(records().reminders).toEqual([]);
+    output = "";
+    child.stdin.write("\r"); // Submit the prefilled fork prompt.
+    await wait("committed reminder", () => output.includes("not inherited") && output.includes("to expand") && existsSync(file("fork-request")));
+    const request = readFileSync(file("fork-request"), "utf8");
+    expect(request.split(`${id} shell, not inherited`)).toHaveLength(2);
     child.stdin.write("\x04");
     await exit();
   }, timeout);

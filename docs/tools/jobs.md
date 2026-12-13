@@ -23,6 +23,12 @@ If cleanup is **unconfirmed**, the process may still be running. Check the PID, 
 
 **Inspect results.** `/jobs` lists active work and services. After a job ends, look in the transcript of the session that started it. The receipt previews the end of shell output or the beginning of a subagent report. Press `Ctrl+O` (the default expand key) to see the full receipt delivered to the Agent, without rereading a log or rerunning the job.
 
+**Compaction and recovery.** The TUI shows relevant jobs for each event:
+
+- **Jobs at compaction** lists direct jobs and visible detached services at that moment. Press `Ctrl+O` for the full snapshot; scroll up past a long summary if needed. Use `/jobs` for live status.
+- After a fork, **not inherited** means the new session will not receive a result for that start record. On reopen, resume, reload, or `/tree`, **untracked** means no result is expected on this branch, not that a process has exited. A notice appears above the editor until the reminder is recorded in the transcript. Expand it for log paths or subagent session IDs.
+- When you reopen a session after a normal quit, **stop requested on exit** identifies a shutdown request rather than a missing result. If you see **stop unconfirmed**, verify process state before restarting.
+
 **Interrupt a run.** Esc in the root TUI or RPC `abort` interrupts the active root run, including foreground commands and unfinished launches. It withdraws queued subagent steers not yet written to the child session. Already dispatched shell and subagent jobs keep running under their original owners and timeout rules. Established detached processes also continue, with no timeout or receipt.
 
 **After interruption**, queued and later receipts are recorded once without waking the root. The model sees those results with your next message, which also restores automatic wake-ups for future receipts. A plain message does **not** resume a paused Goal; `/goal resume` restores both the Goal and wake-ups. When the root is idle, neither Esc nor RPC `abort` changes jobs or wake-ups. After a normal run, receipts can still wake the root.

@@ -1,4 +1,4 @@
-import { getAgentDir, initTheme, type BeforeAgentStartEvent, type BuildSystemPromptOptions, type ExtensionUIDialogOptions } from "@earendil-works/pi-coding-agent";
+import { getAgentDir, initTheme, type BeforeAgentStartEvent, type BuildSystemPromptOptions, type EntryRenderer, type ExtensionUIDialogOptions } from "@earendil-works/pi-coding-agent";
 import { mkdtemp, mkdir, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -62,6 +62,7 @@ export function createToolRegistry(options: { hasUI?: boolean; cwd?: string; ui?
   const messages: any[] = [];
   const messageSends: Array<{ message: any; options: any }> = [];
   const messageRenderers = new Map<string, any>();
+  const entryRenderers = new Map<string, EntryRenderer>();
   const statuses = new Map<string, string | undefined>();
   const widgets = new Map<string, string[] | { render: (width: number) => string[]; dispose?: () => void }>();
   const flags = new Map<string, { type: "boolean" | "string"; default?: boolean | string }>();
@@ -344,6 +345,9 @@ export function createToolRegistry(options: { hasUI?: boolean; cwd?: string; ui?
         list.push(handler);
         events.set(name, list);
       },
+      registerEntryRenderer(customType: string, renderer: EntryRenderer) {
+        entryRenderers.set(customType, renderer);
+      },
       registerMessageRenderer(customType: string, renderer: any) {
         messageRenderers.set(customType, renderer);
       },
@@ -388,6 +392,9 @@ export function createToolRegistry(options: { hasUI?: boolean; cwd?: string; ui?
     },
     getMessageSends() {
       return [...messageSends];
+    },
+    getEntryRenderer(customType: string) {
+      return entryRenderers.get(customType);
     },
     getMessageRenderer(customType: string) {
       return messageRenderers.get(customType);

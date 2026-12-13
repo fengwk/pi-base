@@ -7,7 +7,7 @@ import piBaseExtension from "../index.js";
 import { startJob } from "../src/jobs/control.js";
 import { stopDetached as stopDetachedProcess } from "../src/jobs/shell-jobs.js";
 import { jobRegistry, type DetachedProcess, type ShellJob, type SubagentJob } from "../src/jobs/registry.js";
-import { JOB_REMINDER_MESSAGE, JOB_RESULT_MESSAGE, JOB_STEER_MESSAGE, systemReminder } from "../src/jobs/records.js";
+import { JOB_REMINDER_MESSAGE, JOB_RESULT_MESSAGE, JOB_SNAPSHOT_ENTRY, JOB_STEER_MESSAGE, systemReminder } from "../src/jobs/records.js";
 import { formatRunResult } from "../src/subagent/receipt.js";
 import { registerJobsCommand } from "../src/jobs/ui/command.js";
 import { JOBS_WIDGET_KEY, renderJobsWidget } from "../src/jobs/ui/widget.js";
@@ -425,6 +425,36 @@ it("keeps errors, partial results and detached services associated with the righ
   const full = receiptView(content, details, true);
   expect(full).toMatch(/could not be confirmed.*jb_agent1.*Partial result.*partial work.*Detached.*PID 123.*jb_test.*Error.*Check PID 17/s);
   expect(full).not.toMatch(/\x1b|\x07|<partial_result>|<detached>|<error>/);
+});
+
+it("renders the saved compaction state even after the live jobs disappear", async () => {
+  // Intent: replay uses the persisted snapshot rather than recomputing current job state or injecting a second message.
+  const registry = createToolRegistry();
+  piBaseExtension(registry.pi as never);
+  const child = agent({ id: "jb_original-agent1", summary: "Inspect <index> & verify" });
+  jobRegistry.add(child);
+  jobRegistry.add(shell({ ownerSessionId: child.sessionId }));
+  jobRegistry.setWaiting(child.sessionId, true);
+  jobRegistry.addDetached({ ...detached, cleanupError: "not confirmed" });
+  try {
+    await registry.emit("session_compact", { compactionEntry: { id: "compact" }, reason: "manual" });
+  } finally {
+    jobRegistry.setWaiting(child.sessionId, false);
+    jobRegistry.removeForRoot(rootId);
+    jobRegistry.removeDetached(detached.id);
+  }
+  const [entry] = registry.getEntries().filter(item => item.customType === JOB_SNAPSHOT_ENTRY);
+  const renderer = registry.getEntryRenderer(JOB_SNAPSHOT_ENTRY)!;
+  const render = (expanded: boolean) => renderer(entry, { expanded } as never, {} as Theme)!.render(120).join("\n");
+  const preview = render(false);
+  expect(preview).toContain("Jobs at compaction");
+  expect(preview).toContain("waiting for 1 job");
+  expect(preview).toContain("Inspect <index> & verify");
+  expect(preview).toContain("detached PID 123, stop unconfirmed");
+  expect(preview).toContain("ctrl+o to expand");
+  expect(render(true)).toContain(child.id);
+  expect(render(true)).not.toMatch(/<system_reminder>|to expand/);
+  expect(registry.getMessages()).toEqual([]);
 });
 
 it("registers receipt, reminder and steer summaries with expanded text", () => {

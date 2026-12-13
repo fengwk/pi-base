@@ -70,6 +70,13 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+/** Shared by model context projection and the TUI's custom entry renderer. */
+export function readJobSnapshot(data: unknown) {
+  if (isRecord(data) && typeof data.compactionEntryId === "string" && typeof data.text === "string") {
+    return { compactionEntryId: data.compactionEntryId, text: data.text };
+  }
+}
+
 /** The start record in a tool result's `details`, if any. */
 export function readJobStart(details: unknown): JobStartRecord | undefined {
   if (!isRecord(details) || !isRecord(details.job)) return undefined;

@@ -5,7 +5,11 @@ import { resolveToolPatternValue, styleMuted, styleOutput, styleToolTitle } from
 import { loadRuntimePiBaseSettings } from "../../runtime-settings.js";
 import { unescapeXml } from "../../xml.js";
 import { shortId } from "../ids.js";
-import { JOB_REMINDER_MESSAGE, JOB_RESULT_MESSAGE, JOB_STEER_MESSAGE, readJobResults, type JobResultSummary } from "../records.js";
+import {
+  JOB_REMINDER_MESSAGE, JOB_RESULT_MESSAGE, JOB_SNAPSHOT_ENTRY, JOB_STEER_MESSAGE, readJobResults, readJobSnapshot,
+  type JobResultDetails, type JobResultSummary,
+} from "../records.js";
+import { reminderText } from "./reminder.js";
 import { duration, expandHint, firstLine, plainText } from "./format.js";
 
 type CustomMessage = Extract<MessageEndEvent["message"], { role: "custom" }>;
@@ -25,25 +29,37 @@ const sections = {
   error: "Error", partial_result: "Partial result (incomplete)", detached: "Detached processes",
 };
 
-function heading(job: JobResultSummary, expanded: boolean, theme: Theme): string {
+function resultLabel(job: JobResultSummary, details: unknown): string {
+  const stop = details as Partial<JobResultDetails> | undefined;
+  if (stop?.reason === "session_closed") {
+    if (job.outcome === "failed") return "stop unconfirmed";
+    if (stop.cause === "quit") return "stop requested on exit";
+    if (stop.cause === "switch") return "stopped on session switch";
+    if (stop.cause === "reload") return "stopped on reload";
+    if (stop.cause === "fork") return "stopped on fork";
+  }
+  return resultLabels[job.outcome];
+}
+
+function heading(job: JobResultSummary, details: unknown, expanded: boolean, theme: Theme): string {
   const { id, outcome, durationMs, agentType, summary } = job;
   const icon = outcome === "completed" ? "✓" : outcome === "cancelled" ? "■" : "✗";
   const elapsed = durationMs === undefined ? "" : ` · ${duration(0, durationMs)}`;
   const ref = expanded ? id : `jb_${shortId(id)}`;
   const label = expanded ? firstLine(agentType ?? job.kind) : truncateToWidth(firstLine(agentType ?? summary), 64, "…");
-  const status = `${icon} ${firstLine(ref)} ${label} ${resultLabels[outcome]}`;
+  const status = `${icon} ${firstLine(ref)} ${label} ${resultLabel(job, details)}`;
   return styleToolTitle(theme, status) + styleMuted(theme, elapsed);
 }
 
 // Only format our receipt envelope. Decode field values *after* matching so quoted tags stay data.
 // Unrecognized text (including stop explanations, timeout advice and log paths) stays in place.
-function expandedReceipt(text: string, jobs: JobResultSummary[], theme: Theme): string {
+function expandedReceipt(text: string, jobs: JobResultSummary[], details: unknown, theme: Theme): string {
   const byId = new Map(jobs.map(job => [job.id, job]));
   const block = /<(shell|subagent)_result job_id="([^"]+)"(?: session_id="([^"]*)")? state="(\w+)"(?: exit_code="(-?\d+)")?>\n([\s\S]*?)\n<\/\1_result>/g;
   return text.replace(block, (raw, kind: string, id: string, session: string | undefined, state: string, code: string | undefined, body: string) => {
     const job = byId.get(id);
     if (job?.kind !== kind || job.outcome !== state) return raw;
-    const header = [heading(job, true, theme)];
+    const header = [heading(job, details, true, theme)];
     if (session) header.push(`${styleMuted(theme, "Session")} ${unescapeXml(session)}`);
     if (code) header.push(`${styleMuted(theme, "Exit code")} ${code}`);
     let steer = 0;
@@ -87,7 +103,7 @@ function summary(jobs: JobResultSummary[], details: unknown, theme: Theme): stri
     const risk = failed ? ` · ${count(failed)} may still be running` : "";
     return styleToolTitle(theme, `■ you stopped ${count(stopped)}${risk}`);
   }
-  return jobs.map(job => heading(job, false, theme)).join("\n");
+  return jobs.map(job => heading(job, details, false, theme)).join("\n");
 }
 
 export function createJobMessageComponent(
@@ -102,10 +118,10 @@ export function createJobMessageComponent(
     const prompt = text.replace(/^New input from the delegating agent for your current task:\n\n/, "");
     return render(expanded ? text : `↪ steer from parent: ${firstLine(prompt)}`);
   }
+  if (customType === JOB_REMINDER_MESSAGE) return render(reminderText(text, expanded, style.hint, style.theme));
   const body = text.replace(/^<system_reminder>\n|\n<\/system_reminder>$/g, "");
-  if (customType === JOB_REMINDER_MESSAGE) return render(expanded ? unescapeXml(body) : `ℹ ${firstLine(body)}`);
   const jobs = readJobResults(details);
-  if (expanded) return render(expandedReceipt(body, jobs, style.theme));
+  if (expanded) return render(expandedReceipt(body, jobs, details, style.theme));
   if (!jobs.length) return render(firstLine(body));
   const header = summary(jobs, details, style.theme);
   if (!/<(?:shell|subagent)_result job_id="/.test(body)) return render(header);
@@ -113,7 +129,12 @@ export function createJobMessageComponent(
   return render([header + styleMuted(style.theme, style.hint), snippet].filter(Boolean).join("\n"));
 }
 
-export function registerJobMessageRenderers(pi: Pick<ExtensionAPI, "registerMessageRenderer" | "on">): void {
+export function registerJobMessageRenderers(pi: Pick<ExtensionAPI, "registerMessageRenderer" | "registerEntryRenderer" | "on">): void {
+  // The projection in the model request is not a second transcript message.
+  pi.registerEntryRenderer(JOB_SNAPSHOT_ENTRY, ({ data }, options, theme) => {
+    const snapshot = readJobSnapshot(data);
+    if (snapshot) return new Text(reminderText(snapshot.text, options.expanded, expandHint(options), theme, true), 1, 0);
+  });
   let render: RenderConfig | undefined;
   pi.on("session_start", (_event, ctx) => { render = loadRuntimePiBaseSettings(ctx.cwd).settings.render; });
   for (const type of jobMessageTypes) {

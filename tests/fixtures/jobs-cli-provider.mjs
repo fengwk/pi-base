@@ -17,8 +17,11 @@ export default function fixture(pi) {
     streamSimple(model, context, options) {
       const stream = createAssistantMessageEventStream();
       const call = ++calls;
-      const start = call === 1 && scenario !== "resume";
       const request = JSON.stringify(context.messages);
+      // Forking reloads the fixture. The fork must not launch a second worker.
+      const fork = request.includes("forked from another session");
+      if (fork) writeFileSync("fork-request", request);
+      const start = call === 1 && scenario !== "resume" && !fork;
       writeFileSync(`request-${call}`, request);
       const task = scenario === "tui-task";
       const received = request.includes(task ? "CHILD_REPORT" : "WORKER_FINISHED");
