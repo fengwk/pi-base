@@ -57,19 +57,25 @@ function endedLine(id: string, outcome?: JobOutcome | "lost", cleanup?: JobResul
   }
 }
 
-function historyLine(id: string, records: ReturnType<typeof readBranchJobRecords>): string {
+function historyResult(id: string, records: ReturnType<typeof readBranchJobRecords>, queued: ReturnType<typeof pendingJobOutcomes>) {
   const record = records.starts.get(id);
-  if (record && records.ended.has(id)) {
-    const outcome = records.outcomes.get(id);
-    const cleanup = records.cleanup.get(id);
-    return endedLine(id, outcome, cleanup) + (cleanup ? " No further result is expected." : "");
-  }
-  if (record) {
+  if (!record) return { text: `- ${id}: not found among your running jobs.` };
+  const ended = records.ended.has(id);
+  if (!ended && !queued.has(id)) {
     const pid = record.pid === undefined ? "" : ` Last known PID: ${record.pid}.`;
     const log = record.outputPath ? ` Log: ${record.outputPath}.` : "";
-    return `- ${id}: untracked. Current state unknown.${pid}${log} No result will arrive here.`;
+    return { text: `- ${id}: untracked. Current state unknown.${pid}${log} No result will arrive here.` };
   }
-  return `- ${id}: not found among your running jobs.`;
+  // A committed end takes precedence over a receipt still being removed from the outbox.
+  const pending = queued.get(id);
+  const outcome = ended ? records.outcomes.get(id) : pending?.outcome;
+  const cleanup = ended ? records.cleanup.get(id) : pending?.cleanup;
+  if (cleanup) {
+    const delivery = ended ? " No further result is expected." : " A receipt is pending.";
+    return { text: endedLine(id, outcome, cleanup) + delivery, isError: cleanup === "unconfirmed" };
+  }
+  if (!ended && outcome === "cancelled") return { text: `- ${id}: already cancelled. A cancellation receipt is pending.` };
+  return { text: endedLine(id, outcome) };
 }
 
 function cancelledLine(id: string, job: Job, children: number): string {
@@ -150,13 +156,10 @@ async function cancelJobs(ids: string[], owner: string, ctx: ExtensionContext, n
         if (process.ownerSessionId === owner) outcomes[key] = "cancelled";
         lines.push(`- ${id}: cancelled. Shutdown confirmed. No separate result.`);
       }
-    } else if (records.starts.has(id) && !records.ended.has(id) && queued.has(id)) {
-      const summary = queued.get(id);
-      if (summary?.cleanup) lines.push(endedLine(id, summary.outcome, summary.cleanup) + " A receipt is pending.");
-      else if (summary?.outcome === "cancelled") lines.push(`- ${id}: already cancelled. A cancellation receipt is pending.`);
-      else lines.push(endedLine(id, summary?.outcome));
     } else {
-      lines.push(historyLine(id, records));
+      const history = historyResult(id, records, queued);
+      lines.push(history.text);
+      if (history.isError) isError = true;
     }
   }
 

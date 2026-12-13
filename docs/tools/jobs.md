@@ -17,7 +17,7 @@
 
 Read each outcome in request order, even if the tool reports an error. A stop initiated by this call sends **no separate receipt**. If completion, failure or timeout won first, its own result still arrives. Repeating a cancellation does not send another result. A lost or unknown ID is not proof that a process exited.
 
-If cleanup is **unconfirmed**, the process may still be running. A historical PID alone cannot establish process identity or status. A detached process with unconfirmed cleanup remains listed.
+If cleanup is **unconfirmed**, the process may still be running. `cancel` reports an error for any `stop unconfirmed` result, even when the receipt is queued or already recorded. A shutdown request on exit (`stop requested on exit`) is not itself a cleanup failure. A historical PID alone cannot establish process identity or status. A detached process with unconfirmed cleanup remains listed.
 
 ## User controls
 

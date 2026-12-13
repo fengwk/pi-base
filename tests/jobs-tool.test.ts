@@ -253,11 +253,15 @@ describe("jobs tool", () => {
     expect(list.content[0].text).toContain("jb_stopping PID 41235, stopping");
     expect(list.content[0].text).toMatch(/jb_risk .*could not confirm/);
     expect(list.content[0].text).not.toContain("invisible");
-    const result = await execute({ action: "cancel", ids: ["jb_lost", "jb_failed", "jb_invisible"] }, root, [
+    const branch = [
       ...["jb_lost", "jb_failed"].map(id => ({ type: "message", message: { role: "toolResult", toolName: "shell", details: { job: shell(root, root, id) } } })),
       { type: "custom_message", customType: JOB_REMINDER_MESSAGE, details: { endedJobIds: ["jb_lost"] } },
-      { type: "message", message: { role: "toolResult", toolName: "jobs", details: { endedJobIds: ["jb_failed", "jb_invisible"], outcomes: { jb_failed: "failed" } } } },
-    ]);
+      { type: "message", message: { role: "toolResult", toolName: "jobs", details: { endedJobIds: ["jb_failed", "jb_invisible"], outcomes: { jb_failed: "failed", jb_invisible: "failed" } } } },
+    ];
+    const result = await execute({ action: "cancel", ids: ["jb_lost", "jb_failed", "jb_invisible"] }, root, branch);
+    expect(result.isError).toBe(true);
+    // Intent: an end record without a visible start must not leak its outcome via the error flag.
+    expect((await execute({ action: "cancel", ids: ["jb_invisible"] }, root, branch)).isError).toBe(false);
     expect(result.content[0].text).toBe("- jb_lost: untracked. No result will arrive here.\n- jb_failed: stop unconfirmed. No further result is expected.\n- jb_invisible: not found among your running jobs.");
     expect(stopDetached).not.toHaveBeenCalled();
   });
@@ -276,6 +280,9 @@ describe("jobs tool", () => {
       } },
     ]);
     const result = await execute({ action: "cancel", ids }, root, branch);
+    expect(result.isError).toBe(true);
+    // Intent: deferred exit cleanup is not evidence of a failed stop.
+    expect((await execute({ action: "cancel", ids: ["jb_quit"] }, root, branch)).isError).toBe(false);
     expect(result.content[0].text).toBe([
       "- jb_quit: shutdown requested on exit; termination was not confirmed. No further result is expected.",
       "- jb_cancel: stop unconfirmed. No further result is expected.",

@@ -192,6 +192,28 @@ it("recognizes an ended job before its receipt reaches the next boundary", async
   expect(h.results()).toMatchObject([{ content: expect.stringContaining("TIMEOUT RECEIPT") }]);
 });
 
+it("reports an unconfirmed stop as an error both before and after receipt delivery", async () => {
+  // Intent: a racing or repeated cancel must neither hide the cleanup failure nor claim a second stop.
+  const ids: string[] = [];
+  const cancel = { toolCall: "jobs", args: { action: "cancel", ids } };
+  const h = await fixture([cancel, { text: "noted" }, cancel, { text: "done" }], registerJobsTool);
+  ids.push(h.id);
+  h.pi.on("tool_call", async event => {
+    if (event.toolName !== "jobs") return;
+    const job = jobRegistry.get(h.id);
+    if (!job) return;
+    finishJobAfter(h.id, "timed_out", async () => { throw Error("cleanup failed"); });
+    await job.ending!.done;
+  });
+  await h.session.prompt("cancel");
+  await h.session.prompt("cancel again");
+  const replies = h.session.messages.filter(m => m.role === "toolResult" && m.toolName === "jobs");
+  expect(replies).toMatchObject(["A receipt is pending.", "No further result is expected."].map(delivery => ({
+    content: [{ text: `- ${h.id}: stop unconfirmed. ${delivery}` }], isError: true, details: { endedJobIds: [] },
+  })));
+  expect(h.results()).toHaveLength(1);
+});
+
 it("retries a replaced draft and ignores a duplicate after commit", async () => {
   // Intent: a later handler can drop drafts; only actual branch records count as confirmation.
   const h = await fixture([{ text: "next" }, { text: "answer" }]);
