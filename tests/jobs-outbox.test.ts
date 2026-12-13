@@ -188,7 +188,7 @@ it("recognizes an ended job before its receipt reaches the next boundary", async
     });
   });
   await h.session.prompt("cancel");
-  expect(JSON.stringify(h.requests.at(-1)?.messages.slice(-2))).toContain("timed out before cancellation. Its result is delivered separately.");
+  expect(JSON.stringify(h.requests.at(-1)?.messages.slice(-2))).toContain("timed out before cancellation. Its result is pending delivery.");
   expect(h.results()).toMatchObject([{ content: expect.stringContaining("TIMEOUT RECEIPT") }]);
 });
 

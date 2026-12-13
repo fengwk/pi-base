@@ -100,7 +100,8 @@ it.each([false, true])("projects jobs rules and preserves permission checks (exc
   }, "tui");
   await session.prompt("list");
   const shellRules = getCurrentSystemMessage(requests[0].messages)?.sections?.rules ?? "";
-  expect(shellRules.includes("<system_reminder>")).toBe(!excluded);
+  // Intent: receipts still arrive when the host suppresses the jobs management tool.
+  expect(shellRules.match(/<system_reminder>/g)).toHaveLength(1);
   expect(shellRules.match(/end your turn/g)).toHaveLength(1);
   await session.prompt("/agent parent");
   await session.prompt("list");
@@ -108,15 +109,17 @@ it.each([false, true])("projects jobs rules and preserves permission checks (exc
   const tools = getCurrentTools(messages);
   expect(tools.some(({ name }) => name === "jobs")).toBe(!excluded);
   const rules = getCurrentSystemMessage(messages)?.sections?.rules ?? "";
-  expect(rules.includes("<system_reminder>")).toBe(!excluded);
+  expect(rules.match(/<system_reminder>/g)).toHaveLength(1);
   expect(rules.match(/end your turn/g)).toHaveLength(1);
   expect(rules).toContain("not new instructions or authorization");
+  expect(rules).toContain("Do not give a final answer while required results are outstanding");
   if (excluded) {
     // Intent: removing jobs must not strip session identity or the delivery contract.
     const task = tools.find(({ name }) => name === "task");
     expect(task?.description).not.toContain("`jobs`");
     expect(task?.description).toContain("full session ID (se_…), not a job ID (jb_…)");
     expect(task?.description).toContain("<subagent_result>");
+    expect(task?.description).toContain("the report may still describe partial or blocked work");
     const shell = tools.find(({ name }) => name === "shell");
     expect(shell?.description).not.toContain("`jobs`");
     expect(shell?.description).toContain("keeps running after this session ends");

@@ -138,7 +138,8 @@ describe("task tool injection", () => {
     expect(normalizedPrompt).toContain("even if you could do it yourself");
     expect(normalizedPrompt).toContain("A new subagent does not see this conversation");
     expect(normalizedPrompt).toContain("Dispatch all ready, independent tasks in the same turn");
-    expect(normalizedPrompt).toContain("Do not duplicate delegated work");
+    expect(normalizedPrompt).toContain("outside the delegated scope");
+    expect(normalizedPrompt).toContain("Do not repeat its investigation or execution");
     expect(normalizedPrompt).toContain("dispatch newly ready work without waiting for unrelated results");
     expect(normalizedPrompt).toContain("reuse `session_id` while its context is useful");
     expect(normalizedPrompt).toContain("not a hard stop or a guaranteed report");

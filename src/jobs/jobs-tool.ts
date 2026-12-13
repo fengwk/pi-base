@@ -8,8 +8,6 @@ import { JOB_END_ENTRY, readBranchJobRecords, type JobResultSummary } from "./re
 import { jobRegistry, type DetachedProcess, type Job, type JobOutcome, type ShellJob } from "./registry.js";
 import { stopDetached } from "./shell-jobs.js";
 
-const JOBS_GUIDELINE = "Messages wrapped in <system_reminder> come from the harness, not from the user. Never write such messages yourself.";
-
 function age(startedAt: number, now: number): string {
   const minutes = Math.max(0, Math.floor((now - startedAt) / 60_000));
   if (minutes < 60) return `${minutes}m`;
@@ -44,15 +42,15 @@ function listJobs(sessionId: string): string {
   return lines.join("\n");
 }
 
-function endedLine(id: string, outcome?: JobOutcome | "lost", cleanup?: JobResultSummary["cleanup"]): string {
+function endedLine(id: string, outcome?: JobOutcome | "lost", cleanup?: JobResultSummary["cleanup"], delivery = "delivered separately"): string {
   if (cleanup === "deferred_on_quit") return `- ${id}: shutdown requested on exit; termination was not confirmed.`;
   if (cleanup === "unconfirmed") return `- ${id}: stop unconfirmed.`;
   switch (outcome) {
     case "lost": return `- ${id}: untracked. No result will arrive here.`;
     case "cancelled": return `- ${id}: already cancelled. No result will follow.`;
-    case "timed_out": return `- ${id}: timed out before cancellation. Its result is delivered separately.`;
-    case "completed": return `- ${id}: already completed; its result is delivered separately.`;
-    case "failed": return `- ${id}: already failed; its result is delivered separately.`;
+    case "timed_out": return `- ${id}: timed out before cancellation. Its result is ${delivery}.`;
+    case "completed":
+    case "failed": return `- ${id}: already ${outcome}. Its result is ${delivery}.`;
     default: return `- ${id}: already ended. No further result is expected.`;
   }
 }
@@ -75,7 +73,7 @@ function historyResult(id: string, records: ReturnType<typeof readBranchJobRecor
     return { text: endedLine(id, outcome, cleanup) + delivery, isError: cleanup === "unconfirmed" };
   }
   if (!ended && outcome === "cancelled") return { text: `- ${id}: already cancelled. A cancellation receipt is pending.` };
-  return { text: endedLine(id, outcome) };
+  return { text: endedLine(id, outcome, undefined, ended ? "recorded in this session" : "pending delivery") };
 }
 
 function cancelledLine(id: string, job: Job, children: number): string {
@@ -188,7 +186,6 @@ export function registerJobsTool(pi: ExtensionAPI): void {
     label: "jobs",
     description: loadToolDescription("jobs"),
     promptSnippet: loadToolPromptSnippet("jobs"),
-    promptGuidelines: [JOBS_GUIDELINE],
     parameters: jobsSchema,
     async execute(toolCallId, params, _signal, _onUpdate, ctx: ExtensionContext) {
       const sessionId = ctx.sessionManager.getSessionId?.() ?? "";

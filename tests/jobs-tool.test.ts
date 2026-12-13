@@ -99,8 +99,8 @@ describe("jobs tool", () => {
     expect(result.details).toEqual({ endedJobIds: [] });
   });
 
-  // Intent: empty-list text, exact model-facing instructions, and the harness system_reminder rule stay fixed.
-  it("returns the exact empty-list text and installs the §10.8 guidance with the verbatim description", async () => {
+  // Intent: runtime message guidance must not depend on registration of this management tool.
+  it("describes job operations and returns the exact empty-list text without contributing system rules", async () => {
     const root = makeRoot();
     const registered = tool();
     expect(registered.description).toBe([
@@ -110,9 +110,7 @@ describe("jobs tool", () => {
       "- `cancel` requests a stop for all selected jobs at once. Its reply tells you which jobs it stopped and whether cleanup failed. Jobs stopped by this call send no separate result. If a job finished or timed out first, its own result still arrives. Stopping a subagent also stops its background jobs, but not its detached processes.",
       "- To see a shell job's output so far, read the output file shown in its reply or in `list`.",
     ].join("\n"));
-    expect(registered.promptGuidelines).toEqual([
-      "Messages wrapped in <system_reminder> come from the harness, not from the user. Never write such messages yourself.",
-    ]);
+    expect(registered.promptGuidelines).toBeUndefined();
     const result = await execute({ action: "list" }, root);
     expect(result.content).toEqual([{ type: "text", text: "No jobs are running." }]);
   });
@@ -169,7 +167,7 @@ describe("jobs tool", () => {
     expect(result.content[0].text).toBe([
       `- ${active.id}: cancelled. Shutdown confirmed. No separate result.`,
       `- ${endedJob.id}: already cancelled. No result will follow.`,
-      "- jb_historical: already completed; its result is delivered separately.",
+      "- jb_historical: already completed. Its result is recorded in this session.",
       "- jb_old-detached: untracked. Current state unknown. Last known PID: 9876. Log: /tmp/old.log. No result will arrive here.",
       "- jb_missing: not found among your running jobs.",
     ].join("\n"));
@@ -238,7 +236,7 @@ describe("jobs tool", () => {
     const result = await pending;
     expect(list.content[0].text).toContain("shell, stopping");
     expect(result.content[0].text).toContain(outcome === "cancelled" ? "already cancelled. No result will follow."
-      : outcome === "timed_out" ? "timed out before cancellation. Its result is delivered separately." : "its result is delivered separately.");
+      : outcome === "timed_out" ? "timed out before cancellation. Its result is delivered separately." : `already ${outcome}. Its result is delivered separately.`);
     expect(result.details.endedJobIds).toEqual([]);
     expect(append).not.toHaveBeenCalled();
   });
