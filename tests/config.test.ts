@@ -679,11 +679,12 @@ describe("pi-base config", () => {
     expect(resolver.supportsLsp(join(root, "src", "example.ts"))).toEqual({ supported: true, language: "typescript", available: false, reason: "not-installed" });
   });
 
-  it("shows a concrete settings snippet when an LSP server is missing", () => {
+  it("reports the unavailable LSP command and executable constraints without settings advice", () => {
     const resolver = new LspDiscoveryResolver({ servers: { typescript: { command: ["missing-ts-lsp", "--stdio"], extensions: [".ts"] } } });
-    expect(() => resolver.findServerForFile("/tmp/demo.ts")).toThrowError(/\.pi\/pi-base\.json/);
-    expect(() => resolver.findServerForFile("/tmp/demo.ts")).toThrowError(/"typescript": \{/);
-    expect(() => resolver.findServerForFile("/tmp/demo.ts")).toThrowError(/"\/absolute\/path\/to\/missing-ts-lsp"/);
+    expect(() => resolver.findServerForFile("/tmp/demo.ts")).toThrowError(new Error(
+      "LSP server 'typescript' is unavailable for /tmp/demo.ts. Command 'missing-ts-lsp' must be available on PATH "
+      + "or be an absolute executable path (~/..., $HOME/..., and ${HOME}/... are supported).",
+    ));
   });
 
   it("surfaces malformed project settings", async () => {

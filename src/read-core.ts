@@ -155,7 +155,7 @@ function formatReadCall(args: any, theme: any, cwd?: string): string {
 function formatLspStatus(lsp: LspSupportInfo): string {
   if (!lsp.supported) return "lsp: unsupported";
   if (lsp.available) return `lsp: supported (${lsp.language})`;
-  return `lsp: file type supported, but server not installed (${lsp.language})`;
+  return `lsp: file type supported, but server not installed or command unavailable (${lsp.language})`;
 }
 
 interface ReadNextPosition {

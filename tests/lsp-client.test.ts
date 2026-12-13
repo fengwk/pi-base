@@ -795,7 +795,7 @@ describe("LspClient internals", () => {
       const stopSpy = vi.spyOn(LspClient.prototype, "stop").mockResolvedValue(undefined);
       try {
         // resolverA rejects because the binary is not installed.
-        await expect(lspManager.getClient(filePath, resolverA)).rejects.toThrow(/is not installed/);
+        await expect(lspManager.getClient(filePath, resolverA)).rejects.toThrow(`LSP server 'ts' is unavailable for ${filePath}. Command 'definitely-missing-binary-a'`);
         // resolverB rejects because no servers are configured.
         await expect(lspManager.getClient(filePath, resolverB)).rejects.toThrow(/No LSP server configured/);
         // Neither call should have started a client.

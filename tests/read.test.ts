@@ -16,7 +16,7 @@ describe("read tool", () => {
     const resolver = new LspDiscoveryResolver({
       servers: {
         typescript: {
-          command: ["typescript-language-server", "--stdio"],
+          command: [join(root, "missing-ts-server"), "--stdio"],
           extensions: [".ts", ".tsx"],
         },
       },
@@ -39,7 +39,7 @@ describe("read tool", () => {
     expect(text).toContain("2|two");
     expect(text).toContain("3|three");
     expect(text).toContain("3|three\n\n[Showing lines 2-3 of 4. Next: offset=4.]");
-    expect(text).toContain("lsp: file type supported, but server not installed (typescript)");
+    expect(text).toContain("lsp: file type supported, but server not installed or command unavailable (typescript)");
     expect(text).not.toContain("kind: file");
     expect(text).not.toContain("encoding:");
   });
