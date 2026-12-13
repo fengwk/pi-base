@@ -35,8 +35,12 @@ const DEFAULT_PATH_FS: PermissionPathFs = {
 };
 
 interface TargetDescriptor {
-  /** Trusted canonical target spellings that may grant `allow` (and also match `ask`/`deny`). */
+  /** Trusted canonical target spellings for non-path targets (and canonical restrictive candidates for paths). */
   allowCandidates: string[];
+  /** Canonical path relative to the trusted root (set only when a resolved path target is inside root). */
+  allowRelativeCandidate?: string;
+  /** Canonical absolute path for a resolved path target. */
+  allowAbsoluteCandidate?: string;
   /** Additional legacy/untrusted aliases that may only match restrictive (`ask`/`deny`) rules. */
   restrictiveAliases?: string[];
   /** True when the real filesystem target could not be reliably determined. */
@@ -260,14 +264,18 @@ async function describeTarget(
     }
 
     const canonicalRelative = relativePathWithinRoot(canonicalRoot, resolvedTarget.canonicalPath, syntaxPlatform);
+    const allowRelativeCandidate = canonicalRelative ? normalizeSlashes(canonicalRelative) : undefined;
+    const allowAbsoluteCandidate = normalizeSlashes(resolvedTarget.canonicalPath);
     const allowCandidates = uniquePathStrings([
-      canonicalRelative,
-      resolvedTarget.canonicalPath,
+      allowRelativeCandidate,
+      allowAbsoluteCandidate,
     ]);
     const allowSet = new Set(allowCandidates);
     const restrictiveAliases = lexicalAliases.filter((alias) => !allowSet.has(alias));
     return {
       allowCandidates,
+      allowRelativeCandidate,
+      allowAbsoluteCandidate,
       restrictiveAliases,
       pathPlatform: platform,
     };
@@ -296,10 +304,35 @@ function normalizeCandidateValue(value: string, isPathTarget: boolean): string {
   return isPathTarget ? normalizeSlashes(value) : value.trim();
 }
 
+function isAbsolutePathPattern(normalizedPattern: string, platform: NodeJS.Platform): boolean {
+  return normalizedPattern.startsWith("/")
+    || (platform === "win32" && /^[A-Za-z]:\//.test(normalizedPattern));
+}
+
+function matchesPathAllowRule(
+  normalizedPattern: string,
+  matcher: RegExp,
+  platform: NodeJS.Platform,
+  allowRelativeCandidate: string | undefined,
+  allowAbsoluteCandidate: string | undefined,
+): boolean {
+  if (normalizedPattern === "*") return allowAbsoluteCandidate !== undefined;
+  const candidate = isAbsolutePathPattern(normalizedPattern, platform)
+    ? allowAbsoluteCandidate
+    : allowRelativeCandidate;
+  return candidate !== undefined && matcher.test(candidate);
+}
+
 function evaluateRules(target: TargetDescriptor, ...rulesets: Array<PermissionRuleEntry[] | undefined>): PermissionAction {
   const isPathTarget = target.pathPlatform !== undefined;
   const caseSensitive = target.pathPlatform !== "win32";
   const allowCandidates = target.allowCandidates.map((value) => normalizeCandidateValue(value, isPathTarget));
+  const allowRelativeCandidate = target.allowRelativeCandidate
+    ? normalizeCandidateValue(target.allowRelativeCandidate, true)
+    : undefined;
+  const allowAbsoluteCandidate = target.allowAbsoluteCandidate
+    ? normalizeCandidateValue(target.allowAbsoluteCandidate, true)
+    : undefined;
   const restrictiveCandidates = target.restrictiveAliases
     ? [...allowCandidates, ...target.restrictiveAliases.map((value) => normalizeCandidateValue(value, isPathTarget))]
     : allowCandidates;
@@ -308,9 +341,20 @@ function evaluateRules(target: TargetDescriptor, ...rulesets: Array<PermissionRu
   for (const ruleset of rulesets) {
     if (!ruleset) continue;
     for (const rule of ruleset) {
-      const matcher = wildcardToRegExp(normalizeRulePattern(rule.pattern, isPathTarget), caseSensitive);
+      const normalizedPattern = normalizeRulePattern(rule.pattern, isPathTarget);
+      const matcher = wildcardToRegExp(normalizedPattern, caseSensitive);
       if (rule.action === "allow") {
-        if (!target.indeterminate && allowCandidates.some((candidate) => matcher.test(candidate))) {
+        if (target.indeterminate) continue;
+        const matched = isPathTarget
+          ? matchesPathAllowRule(
+              normalizedPattern,
+              matcher,
+              target.pathPlatform!,
+              allowRelativeCandidate,
+              allowAbsoluteCandidate,
+            )
+          : allowCandidates.some((candidate) => matcher.test(candidate));
+        if (matched) {
           action = "allow";
         }
       } else if (restrictiveCandidates.some((candidate) => matcher.test(candidate))) {

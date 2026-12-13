@@ -2,7 +2,7 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { chmod, mkdir, readFile, readdir, realpath, symlink, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import piBaseExtension from "../index.js";
 import { registerBashRendererTool } from "../src/bash-renderer.js";
@@ -1908,6 +1908,325 @@ describe("permission guard", () => {
       { label: "legacy bare shell deny with args", toolName: "shell", input: { command: "rm -rf tmp" }, expected: "deny" },
       { label: "legacy env-prefixed shell deny", toolName: "shell", input: { command: "FOO=1 /bin/rm -rf tmp" }, expected: "deny" },
       { label: "legacy shell ask via path", toolName: "shell", input: { command: "/usr/bin/curl https://example.com" }, expected: "ask" },
+    ];
+
+    for (const row of matrix) {
+      expect(await evaluate(row.toolName, row.input), row.label).toBe(row.expected);
+    }
+  });
+
+  it("restricts relative wildcard allow rules to canonical paths inside the trusted root while preserving absolute, home, global *, and restrictive rules", async () => {
+    // Intent: leading-wildcard relative allow rules (*.md, */docs/*.md, docs/*.md) must match only
+    // canonical paths inside the trusted root, never outside absolute paths, outside workdirs,
+    // escaping symlinks, or top-level paths matched via absolute prefixes; explicit absolute rules,
+    // ~/.../$HOME/${HOME} rules, global '*', and restrictive deny/ask rules keep their contracts.
+    const root = await createTempWorkspace();
+    const outside = await createTempWorkspace();
+    const realRoot = await realpath(root);
+    const realOutside = await realpath(outside);
+    const outsideBase = basename(outside);
+
+    await mkdir(join(root, "docs"), { recursive: true });
+    await mkdir(join(root, "packages", "app", "docs"), { recursive: true });
+    await mkdir(join(outside, "docs"), { recursive: true });
+    await mkdir(join(outside, "secrets"), { recursive: true });
+    await writeFile(join(root, "README.md"), "root\n", "utf8");
+    await writeFile(join(root, "docs", "guide.md"), "guide\n", "utf8");
+    await writeFile(join(root, "packages", "app", "docs", "spec.md"), "spec\n", "utf8");
+    await writeFile(join(outside, "outside.md"), "outside\n", "utf8");
+    await writeFile(join(outside, "docs", "outside.md"), "outside docs\n", "utf8");
+    await writeFile(join(outside, "secret.env"), "SECRET=1\n", "utf8");
+    await writeFile(join(outside, "secrets", "key.txt"), "key\n", "utf8");
+    await symlink(join(outside, "outside.md"), join(root, "docs", "escape.md"));
+    await symlink(join(outside, "docs", "outside.md"), join(root, "packages", "app", "docs", "escape.md"));
+    await symlink(outside, join(root, "docs", "escape-dir"));
+    await symlink(join(outside, "missing.md"), join(root, "docs", "broken.md"));
+
+    type MatrixDecision = "allow" | "ask" | "deny";
+    const createEvaluator = (permission: Record<string, unknown>) => {
+      const registry = createToolRegistry({ hasUI: false });
+      registerPermissionGuard(registry.pi as any, {
+        loadSettings: () => ({
+          globalPath: "",
+          projectPath: join(root, ".pi", "pi-base.json"),
+          settings: { permission: permission as any },
+        }),
+        isYoloEnabled: () => false,
+      });
+      return async (toolName: string, input: Record<string, unknown>): Promise<MatrixDecision> => {
+        const result = await registry.emit("tool_call", {
+          type: "tool_call", toolName, toolCallId: `${toolName}:${JSON.stringify(input)}`, input,
+        }, { cwd: root, hasUI: false });
+        if (!result?.block) return "allow";
+        if (result.reason?.includes("denied for")) return "deny";
+        return "ask";
+      };
+    };
+
+    // 1. Relative "*.md" allow rule must only match canonical paths inside trusted root.
+    const evalStarMd = createEvaluator({
+      write: [
+        { pattern: "*", action: "ask" },
+        { pattern: "*.md", action: "allow" },
+      ],
+    });
+    const starMdMatrix: Array<{ label: string; input: Record<string, unknown>; expected: MatrixDecision }> = [
+      { label: "root README.md", input: { path: "README.md" }, expected: "allow" },
+      { label: "nested docs/guide.md", input: { path: "docs/guide.md" }, expected: "allow" },
+      { label: "inside root via absolute path", input: { path: join(realRoot, "docs", "guide.md") }, expected: "allow" },
+      { label: "inside root via workdir", input: { workdir: "docs", path: "guide.md" }, expected: "allow" },
+      { label: "new nested md inside root", input: { path: "newdir/note.md" }, expected: "allow" },
+      { label: "non-md inside root", input: { path: "docs/guide.txt" }, expected: "ask" },
+      { label: "outside absolute md", input: { path: join(realOutside, "outside.md") }, expected: "ask" },
+      { label: "outside parent traversal md", input: { path: `../${outsideBase}/outside.md` }, expected: "ask" },
+      { label: "outside workdir md", input: { workdir: outside, path: "outside.md" }, expected: "ask" },
+      { label: "escaping symlink md", input: { path: "docs/escape.md" }, expected: "ask" },
+      { label: "new md under escaping symlink dir", input: { path: "docs/escape-dir/new.md" }, expected: "ask" },
+    ];
+    for (const row of starMdMatrix) {
+      expect(await evalStarMd("write", row.input), `*.md: ${row.label}`).toBe(row.expected);
+    }
+
+    // 2. Relative "*/docs/*.md" must match only nested docs inside root, never top-level docs/ or outside paths.
+    const evalNestedDocs = createEvaluator({
+      write: [
+        { pattern: "*", action: "ask" },
+        { pattern: "*/docs/*.md", action: "allow" },
+      ],
+    });
+    expect(await evalNestedDocs("write", { path: "packages/app/docs/spec.md" })).toBe("allow");
+    expect(await evalNestedDocs("write", { path: "docs/guide.md" })).toBe("ask");
+    expect(await evalNestedDocs("write", { path: join(realOutside, "docs", "outside.md") })).toBe("ask");
+    expect(await evalNestedDocs("write", { workdir: outside, path: "docs/outside.md" })).toBe("ask");
+    expect(await evalNestedDocs("write", { path: "packages/app/docs/escape.md" })).toBe("ask");
+
+    // 3. Relative "docs/*.md" must match only root/docs/*.md.
+    const evalDocsMd = createEvaluator({
+      write: [
+        { pattern: "*", action: "ask" },
+        { pattern: "docs/*.md", action: "allow" },
+      ],
+    });
+    expect(await evalDocsMd("write", { path: "docs/guide.md" })).toBe("allow");
+    expect(await evalDocsMd("write", { path: "packages/app/docs/spec.md" })).toBe("ask");
+    expect(await evalDocsMd("write", { workdir: outside, path: "docs/outside.md" })).toBe("ask");
+    expect(await evalDocsMd("write", { path: join(realOutside, "docs", "outside.md") })).toBe("ask");
+    expect(await evalDocsMd("write", { path: "docs/escape.md" })).toBe("ask");
+
+    // 4. Explicit absolute, ~/..., $HOME/..., ${HOME}/..., "**" (relative-only), and global '*' allow rules.
+    const home = homedir();
+    const enoent = () => Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+    const homeRegistry = createToolRegistry({ hasUI: false });
+    registerPermissionGuard(homeRegistry.pi as any, {
+      loadSettings: () => ({
+        globalPath: "",
+        projectPath: join(root, ".pi", "pi-base.json"),
+        settings: {
+          permission: {
+            write: [
+              { pattern: "*", action: "ask" },
+              { pattern: "~/pi-base-home-allow/*.md", action: "allow" },
+              { pattern: "$HOME/pi-base-env-allow/*.md", action: "allow" },
+              { pattern: "${HOME}/pi-base-brace-allow/*.md", action: "allow" },
+            ],
+          },
+        },
+      }),
+      isYoloEnabled: () => false,
+      pathFs: {
+        realpath: async (p) => {
+          if (p === root || p === realRoot || p === home) return p;
+          throw enoent();
+        },
+        lstat: async (p) => {
+          if (p === root || p === realRoot || p === home) {
+            return { isSymbolicLink: () => false, isDirectory: () => true };
+          }
+          throw enoent();
+        },
+      },
+    });
+    const evalHome = async (input: Record<string, unknown>): Promise<MatrixDecision> => {
+      const result = await homeRegistry.emit("tool_call", {
+        type: "tool_call", toolName: "write", toolCallId: `home:${JSON.stringify(input)}`, input,
+      }, { cwd: root, hasUI: false });
+      if (!result?.block) return "allow";
+      if (result.reason?.includes("denied for")) return "deny";
+      return "ask";
+    };
+    expect(await evalHome({ path: "~/pi-base-home-allow/note.md" })).toBe("allow");
+    expect(await evalHome({ path: "$HOME/pi-base-env-allow/note.md" })).toBe("allow");
+    expect(await evalHome({ path: "${HOME}/pi-base-brace-allow/note.md" })).toBe("allow");
+    expect(await evalHome({ path: "pi-base-home-allow/note.md" })).toBe("ask");
+
+    const evalAbsoluteAndGlobal = createEvaluator({
+      "*": [{ pattern: "*", action: "ask" }],
+      read: [{ pattern: "*", action: "allow" }],
+      write: [
+        { pattern: "*", action: "ask" },
+        { pattern: `${realOutside}/docs/*.md`, action: "allow" },
+      ],
+      grep: [
+        { pattern: "*", action: "ask" },
+        { pattern: "**", action: "allow" },
+      ],
+    });
+    expect(await evalAbsoluteAndGlobal("write", { path: join(realOutside, "docs", "outside.md") })).toBe("allow");
+    expect(await evalAbsoluteAndGlobal("write", { path: "packages/app/docs/escape.md" })).toBe("allow");
+    expect(await evalAbsoluteAndGlobal("write", { path: join(realOutside, "outside.md") })).toBe("ask");
+    // Only exact global '*' matches outside root; '**' is treated as a relative pattern.
+    expect(await evalAbsoluteAndGlobal("grep", { path: "README.md" })).toBe("allow");
+    expect(await evalAbsoluteAndGlobal("grep", { path: join(realOutside, "outside.md") })).toBe("ask");
+    // Global '*' allow authorizes any resolved canonical target, while indeterminate targets still ask.
+    expect(await evalAbsoluteAndGlobal("read", { path: "README.md" })).toBe("allow");
+    expect(await evalAbsoluteAndGlobal("read", { path: join(realOutside, "outside.md") })).toBe("allow");
+    expect(await evalAbsoluteAndGlobal("read", { path: "docs/escape.md" })).toBe("allow");
+    expect(await evalAbsoluteAndGlobal("read", { path: "docs/broken.md" })).toBe("ask");
+
+    // 5. Restrictive deny/ask rules continue matching all canonical & alias candidates including outside targets.
+    const evalRestrictive = createEvaluator({
+      write: [
+        { pattern: "*", action: "allow" },
+        { pattern: "*.env", action: "deny" },
+        { pattern: "*/secrets/*.txt", action: "deny" },
+        { pattern: "*.bak", action: "ask" },
+      ],
+      edit: [
+        { pattern: "*", action: "deny" },
+        { pattern: "*.md", action: "allow" },
+      ],
+    });
+    expect(await evalRestrictive("write", { path: ".env" })).toBe("deny");
+    expect(await evalRestrictive("write", { path: join(realOutside, "secret.env") })).toBe("deny");
+    expect(await evalRestrictive("write", { workdir: outside, path: "secret.env" })).toBe("deny");
+    expect(await evalRestrictive("write", { path: join(realOutside, "secrets", "key.txt") })).toBe("deny");
+    expect(await evalRestrictive("write", { path: join(realOutside, "notes.bak") })).toBe("ask");
+    expect(await evalRestrictive("write", { path: join(realOutside, "outside.md") })).toBe("allow");
+    // Under "*": "deny" + "*.md": "allow", relative allow grants inside root only and never overrides deny outside root.
+    expect(await evalRestrictive("edit", { path: "README.md" })).toBe("allow");
+    expect(await evalRestrictive("edit", { path: join(realOutside, "outside.md") })).toBe("deny");
+    expect(await evalRestrictive("edit", { path: "docs/escape.md" })).toBe("deny");
+  });
+
+  it("enforces relative vs absolute allow separation for Windows drives, UNC shares, global *, and deny compatibility", async () => {
+    // Intent: on win32, relative wildcards (*.md, */docs/*.md) must not match other drives, sibling
+    // prefixes, or UNC shares; explicit drive ([A-Za-z]:/) and UNC (//server/share/...) rules match
+    // canonical absolute paths case-insensitively, global '*' matches any resolved path, and '*.env'
+    // deny remains effective across drives and UNC shares.
+    const virtualDirs = new Set([
+      "C:\\repo",
+      "C:\\repo\\docs",
+      "C:\\repo\\packages",
+      "C:\\repo\\packages\\app",
+      "C:\\repo\\packages\\app\\docs",
+      "C:\\repo2",
+      "C:\\repo2\\docs",
+      "D:\\outside",
+      "D:\\outside\\docs",
+      "D:\\allowed",
+      "D:\\allowed-bs",
+      "\\\\server\\share",
+      "\\\\server\\share\\docs",
+      "\\\\server\\allowed",
+      "\\\\server\\allowed-slash",
+    ]);
+    const virtualFiles = new Set([
+      "C:\\repo\\README.md",
+      "C:\\repo\\docs\\guide.md",
+      "C:\\repo\\packages\\app\\docs\\spec.md",
+      "C:\\repo\\config.env",
+      "C:\\repo2\\README.md",
+      "C:\\repo2\\docs\\guide.md",
+      "D:\\outside\\README.md",
+      "D:\\outside\\docs\\guide.md",
+      "D:\\outside\\secret.env",
+      "D:\\allowed\\ok.md",
+      "D:\\allowed\\secret.env",
+      "D:\\allowed-bs\\OK.MD",
+      "\\\\server\\share\\README.md",
+      "\\\\server\\share\\docs\\guide.md",
+      "\\\\server\\share\\prod.env",
+      "\\\\server\\allowed\\ok.md",
+      "\\\\server\\allowed-slash\\OK.MD",
+    ]);
+    const enoent = () => Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+    const registry = createToolRegistry({ hasUI: false });
+    registerPermissionGuard(registry.pi as any, {
+      loadSettings: () => ({
+        globalPath: "",
+        projectPath: "C:\\repo\\.pi\\pi-base.json",
+        settings: {
+          permission: {
+            "*": [{ pattern: "*", action: "ask" }],
+            read: [{ pattern: "*", action: "allow" }],
+            write: [
+              { pattern: "*", action: "ask" },
+              { pattern: "*.md", action: "allow" },
+              { pattern: "D:/allowed/*.md", action: "allow" },
+              { pattern: "D:\\allowed-bs\\*.md", action: "allow" },
+              { pattern: "\\\\server\\allowed\\*.md", action: "allow" },
+              { pattern: "//server/allowed-slash/*.md", action: "allow" },
+              { pattern: "*.env", action: "deny" },
+            ],
+            edit: [
+              { pattern: "*", action: "ask" },
+              { pattern: "*/docs/*.md", action: "allow" },
+            ],
+          },
+        },
+      }),
+      isYoloEnabled: () => false,
+      platform: "win32",
+      pathFs: {
+        realpath: async (p) => {
+          if (virtualDirs.has(p) || virtualFiles.has(p)) return p;
+          throw enoent();
+        },
+        lstat: async (p) => {
+          if (virtualDirs.has(p)) return { isSymbolicLink: () => false, isDirectory: () => true };
+          if (virtualFiles.has(p)) return { isSymbolicLink: () => false, isDirectory: () => false };
+          throw enoent();
+        },
+      },
+    });
+
+    type MatrixDecision = "allow" | "ask" | "deny";
+    const evaluate = async (toolName: string, input: Record<string, unknown>): Promise<MatrixDecision> => {
+      const result = await registry.emit("tool_call", {
+        type: "tool_call", toolName, toolCallId: `${toolName}:${JSON.stringify(input)}`, input,
+      }, { cwd: "C:\\repo", hasUI: false });
+      if (!result?.block) return "allow";
+      if (result.reason?.includes("denied for")) return "deny";
+      return "ask";
+    };
+
+    const matrix: Array<{ label: string; toolName: string; input: Record<string, unknown>; expected: MatrixDecision }> = [
+      // Inside C:\repo
+      { label: "inside root README.md", toolName: "write", input: { path: "README.md" }, expected: "allow" },
+      { label: "inside root nested md (case-insensitive)", toolName: "write", input: { path: "docs\\guide.md" }, expected: "allow" },
+      { label: "inside root nested */docs/*.md", toolName: "edit", input: { path: "packages\\app\\docs\\spec.md" }, expected: "allow" },
+      { label: "inside root top-level docs/ does not match */docs/*.md", toolName: "edit", input: { path: "docs\\guide.md" }, expected: "ask" },
+      // Outside C:\repo must NOT match relative wildcards (*.md or */docs/*.md)
+      { label: "cross-drive md blocked by *.md", toolName: "write", input: { path: "D:\\outside\\README.md" }, expected: "ask" },
+      { label: "cross-drive workdir md blocked by *.md", toolName: "write", input: { workdir: "D:\\outside", path: "README.md" }, expected: "ask" },
+      { label: "cross-drive docs md blocked by */docs/*.md", toolName: "edit", input: { path: "D:\\outside\\docs\\guide.md" }, expected: "ask" },
+      { label: "sibling prefix md blocked by *.md", toolName: "write", input: { path: "C:\\repo2\\README.md" }, expected: "ask" },
+      { label: "sibling prefix docs md blocked by */docs/*.md", toolName: "edit", input: { path: "C:\\repo2\\docs\\guide.md" }, expected: "ask" },
+      { label: "UNC md blocked by *.md", toolName: "write", input: { path: "\\\\server\\share\\README.md" }, expected: "ask" },
+      { label: "UNC docs md blocked by */docs/*.md", toolName: "edit", input: { path: "\\\\server\\share\\docs\\guide.md" }, expected: "ask" },
+      // Explicit Windows drive & UNC absolute allow rules
+      { label: "explicit drive forward-slash allow", toolName: "write", input: { path: "D:\\allowed\\ok.md" }, expected: "allow" },
+      { label: "explicit drive backslash allow (case-insensitive)", toolName: "write", input: { path: "D:\\allowed-bs\\OK.MD" }, expected: "allow" },
+      { label: "explicit UNC backslash allow", toolName: "write", input: { path: "\\\\server\\allowed\\ok.md" }, expected: "allow" },
+      { label: "explicit UNC forward-slash allow (case-insensitive)", toolName: "write", input: { path: "\\\\server\\allowed-slash\\OK.MD" }, expected: "allow" },
+      // Global '*' allow works across drives and UNC shares
+      { label: "global * allows cross-drive read", toolName: "read", input: { path: "D:\\outside\\README.md" }, expected: "allow" },
+      { label: "global * allows UNC read", toolName: "read", input: { path: "\\\\server\\share\\README.md" }, expected: "allow" },
+      // Restrictive '*.env' deny stays effective inside root, across drives, and on UNC shares
+      { label: "inside root .env denied", toolName: "write", input: { path: "config.env" }, expected: "deny" },
+      { label: "cross-drive .env denied", toolName: "write", input: { path: "D:\\outside\\secret.env" }, expected: "deny" },
+      { label: "cross-drive allowed dir .env still denied", toolName: "write", input: { path: "D:\\allowed\\secret.env" }, expected: "deny" },
+      { label: "UNC .env denied", toolName: "write", input: { path: "\\\\server\\share\\prod.env" }, expected: "deny" },
     ];
 
     for (const row of matrix) {

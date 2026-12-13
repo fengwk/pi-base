@@ -1,9 +1,25 @@
-import { beforeAll, describe, expect, it } from "vitest";
+import { beforeAll, describe, expect, it, vi } from "vitest";
 import { existsSync } from "node:fs";
-import { open, readFile, stat, writeFile } from "node:fs/promises";
+import { type FileHandle, open, readFile, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { registerWriteTool } from "../src/write.js";
 import { createTempWorkspace, createToolRegistry, getText, writeWorkspaceFile } from "./helpers.js";
+
+const openHooks = vi.hoisted(() => ({
+  onOpen: undefined as ((handle: FileHandle, path: string, flags: unknown) => void) | undefined,
+}));
+
+vi.mock("node:fs/promises", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:fs/promises")>();
+  return {
+    ...actual,
+    open: async (...args: Parameters<typeof actual.open>) => {
+      const handle = await Reflect.apply(actual.open, actual, args);
+      openHooks.onOpen?.(handle, String(args[0]), args[1]);
+      return handle;
+    },
+  };
+});
 
 function render(component: any): string {
   return component.render(200).join("\n");
@@ -263,6 +279,109 @@ describe("write behavior", () => {
     expect(result.isError).toBe(true);
     expect(getText(result)).toContain("declaration byte window");
     expect(existsSync(join(root, "conflict.html"))).toBe(false);
+  });
+
+  it("closes the prefix FileHandle when cancellation races open()", async () => {
+    // Intent: if AbortSignal aborts after fs.open succeeds and before readExistingPrefix resumes,
+    // the opened FileHandle must still be closed (fd === -1) with zero descriptor leak.
+    const root = await createTempWorkspace();
+    const target = await writeWorkspaceFile(root, "original.txt", "original\n");
+    const controller = new AbortController();
+    let capturedHandle: FileHandle | undefined;
+    const registry = createToolRegistry();
+    registerWriteTool(registry.pi as any);
+
+    openHooks.onOpen = (handle, openedPath, flags) => {
+      if (openedPath === target && flags === "r") {
+        capturedHandle = handle;
+        controller.abort();
+      }
+    };
+    try {
+      const result = await registry.getTool("write").execute(
+        "write-abort-race-open",
+        { path: "original.txt", content: "overwritten\n" },
+        controller.signal,
+        undefined,
+        { cwd: root },
+      );
+
+      expect(result.isError).toBe(true);
+      expect(getText(result)).toContain("Operation aborted");
+      expect(await readFile(target, "utf8")).toBe("original\n");
+      expect(capturedHandle).toBeDefined();
+      expect(capturedHandle!.fd).toBe(-1);
+    } finally {
+      openHooks.onOpen = undefined;
+      if (capturedHandle && capturedHandle.fd !== -1) {
+        await capturedHandle.close().catch(() => undefined);
+      }
+    }
+  });
+
+  it("closes the prefix FileHandle when aborted mid-read and skips open when already aborted", async () => {
+    // Intent: aborting during handle.read() must close the handle (fd === -1), and a pre-aborted
+    // signal must fail before opening any descriptor.
+    const root = await createTempWorkspace();
+    const target = await writeWorkspaceFile(root, "mid-read.txt", "original\n");
+    const registry = createToolRegistry();
+    registerWriteTool(registry.pi as any);
+
+    // 1. Pre-aborted signal must never call open().
+    const preAborted = new AbortController();
+    preAborted.abort();
+    let openCalls = 0;
+    openHooks.onOpen = (_handle, openedPath) => {
+      if (openedPath === target) openCalls++;
+    };
+    try {
+      const preResult = await registry.getTool("write").execute(
+        "write-pre-aborted",
+        { path: "mid-read.txt", content: "new\n" },
+        preAborted.signal,
+        undefined,
+        { cwd: root },
+      );
+      expect(preResult.isError).toBe(true);
+      expect(getText(preResult)).toContain("Operation aborted");
+      expect(openCalls).toBe(0);
+    } finally {
+      openHooks.onOpen = undefined;
+    }
+
+    // 2. Abort racing handle.read() must close the handle before returning error.
+    const midReadController = new AbortController();
+    let capturedHandle: FileHandle | undefined;
+    openHooks.onOpen = (handle, openedPath, flags) => {
+      if (openedPath === target && flags === "r") {
+        capturedHandle = handle;
+        const originalRead = handle.read.bind(handle);
+        handle.read = (async (...args: Parameters<FileHandle["read"]>) => {
+          const readResult = await originalRead(...args);
+          midReadController.abort();
+          return readResult;
+        }) as FileHandle["read"];
+      }
+    };
+    try {
+      const midResult = await registry.getTool("write").execute(
+        "write-abort-mid-read",
+        { path: "mid-read.txt", content: "new\n" },
+        midReadController.signal,
+        undefined,
+        { cwd: root },
+      );
+      expect(midResult.isError).toBe(true);
+      expect(getText(midResult)).toContain("Operation aborted");
+      expect(await readFile(target, "utf8")).toBe("original\n");
+      expect(capturedHandle).toBeDefined();
+      expect(capturedHandle!.fd).toBe(-1);
+    } finally {
+      openHooks.onOpen = undefined;
+      if (capturedHandle && capturedHandle.fd !== -1) {
+        await capturedHandle.close().catch(() => undefined);
+      }
+    }
   });
 
   describe("formatWriteCall collapsed preview", () => {
