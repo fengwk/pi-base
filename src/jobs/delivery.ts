@@ -298,6 +298,9 @@ function send(b: Binding, item: Receipt, triggerTurn: boolean): Promise<void> {
       if (b.interruptingCompact || b.sdk?.isCompacting) {
         b.wakePending = undefined;
         currentAttempt.item.wakeAttempts = 0;
+        if (!currentAttempt.item.input.endedJobIds.length && !b.outbox.includes(currentAttempt.item)) {
+          b.outbox.unshift(currentAttempt.item);
+        }
         schedule(b);
         return { action: "drop" };
       }

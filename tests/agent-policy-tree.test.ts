@@ -1777,3 +1777,34 @@ it.each(DERIVED_JOBS_MATRIX)(
     }
   },
 );
+
+it("preserves host tool narrowing on unbound headless default sessions when toolModels allows startup tools", async () => {
+  // Intent: self-audit finding — when bindExtensions() was not called (no session_start),
+  // startup tools must be baselined rather than treated as newly registered on the first prompt
+  // or model_select, so host setActiveToolsByName(['read'] / []) is never overridden.
+  for (const hostSelection of [["read"], []] as const) {
+    const h = await openMultiModelPolicySession({
+      bind: "none",
+      settings: { yolo: true, toolModels: { write: ["contract/m1"] } },
+      steps: [{ toolCall: "write", args: { path: "result.txt", content: "must-not-write" } }, { text: "done" }],
+    });
+    h.session.setActiveToolsByName([...hostSelection]);
+    await h.session.prompt("try write");
+    expect(h.errors).toEqual([]);
+    expect(h.requests[0]!.tools).toEqual([...hostSelection]);
+    expect(await h.disk()).toBeNull();
+  }
+
+  // Same boundary when setModel() runs before the first prompt on an unbound default session.
+  const hModelFirst = await openMultiModelPolicySession({
+    bind: "none",
+    settings: { yolo: true, toolModels: { write: ["contract/m2"] } },
+    steps: [{ toolCall: "write", args: { path: "result.txt", content: "must-not-write" } }, { text: "done" }],
+  });
+  hModelFirst.session.setActiveToolsByName(["read"]);
+  await hModelFirst.session.setModel(hModelFirst.runtime.getModel("contract", "m2")!);
+  await hModelFirst.session.prompt("try write on m2");
+  expect(hModelFirst.errors).toEqual([]);
+  expect(hModelFirst.requests[0]!.tools).toEqual(["read"]);
+  expect(await hModelFirst.disk()).toBeNull();
+});

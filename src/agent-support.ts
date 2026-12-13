@@ -143,7 +143,7 @@ export function registerAgentSupport(
   let attemptedLazyRestore = false;
   let warnedMissingJobs = false;
   let ownedSwitchHook: { sessionId: string; hook: SubagentAgentSwitchHook } | undefined;
-  let knownRegisteredTools = new Set<string>();
+  let knownRegisteredTools: Set<string> | undefined;
   // Tools hidden solely by pi-base's toolModels veto on the current model (never external removals).
   let modelHiddenTools = new Set<string>();
 
@@ -272,6 +272,15 @@ export function registerAgentSupport(
   const mergeModelHidden = (declared: readonly string[], modelBlocked: readonly string[]): void => {
     for (const name of declared) modelHiddenTools.delete(name);
     for (const name of modelBlocked) modelHiddenTools.add(name);
+  };
+
+  const consumeNewlyRegisteredTools = (): Set<string> => {
+    const availableNow = new Set(allRegisteredToolNames());
+    const newlyRegistered = knownRegisteredTools
+      ? new Set([...availableNow].filter((name) => !knownRegisteredTools!.has(name)))
+      : new Set<string>();
+    knownRegisteredTools = availableNow;
+    return newlyRegistered;
   };
 
   const newlyAdmittedTools = (
@@ -957,10 +966,8 @@ export function registerAgentSupport(
     if (switchingModelDepth !== 0) return;
     const activeAgent = resolveActiveAgent();
     if (!activeAgent) return;
-    const availableNow = new Set(allRegisteredToolNames());
-    const newlyRegistered = new Set([...availableNow].filter((name) => !knownRegisteredTools.has(name)));
+    const newlyRegistered = consumeNewlyRegisteredTools();
     const admit = new Set([...modelHiddenTools, ...newlyAdmittedTools(activeAgent, ctx, newlyRegistered)]);
-    knownRegisteredTools = availableNow;
     synchronizeTools(ctx, activeAgent, event.model, pi.getActiveTools(), {
       mode: "constrain",
       ...(admit.size > 0 ? { admit } : {}),
@@ -973,9 +980,7 @@ export function registerAgentSupport(
   const syncRunTurnTools = (ctx: ExtensionContext): void => {
     ensurePersistedRoleRestored(ctx);
     const activeAgent = resolveActiveAgent();
-    const availableNow = new Set(allRegisteredToolNames());
-    const newlyRegistered = new Set([...availableNow].filter((name) => !knownRegisteredTools.has(name)));
-    knownRegisteredTools = availableNow;
+    const newlyRegistered = consumeNewlyRegisteredTools();
     const admit = newlyAdmittedTools(activeAgent, ctx, newlyRegistered);
     synchronizeTools(ctx, activeAgent, ctx.model, pi.getActiveTools(), {
       mode: "constrain",
@@ -1010,10 +1015,9 @@ export function registerAgentSupport(
     promptOptions.sections.cwd = escapeXml(promptOptions.cwd.replace(/\\/g, "/"));
 
     const startSelectedTools = getStartSelectedTools(ctx);
-    const availableNow = new Set(allRegisteredToolNames());
-    const newlyRegistered = new Set([...availableNow].filter((name) => !knownRegisteredTools.has(name)));
     let effectiveTools: string[];
     if (activeAgent) {
+      const newlyRegistered = consumeNewlyRegisteredTools();
       const preHookEditedTools = startSelectedTools !== undefined
         ? !sameOrderedTools(promptOptions.selectedTools, startSelectedTools)
         : activeAgent.tools === undefined;
@@ -1045,7 +1049,6 @@ export function registerAgentSupport(
           ...(admit.size > 0 ? { admit } : {}),
         }, "merge");
       }
-      knownRegisteredTools = availableNow;
       setStartToolsClamp(ctx, (finalOptions, before) => {
         const currentAgent = resolveActiveAgent();
         if (!currentAgent) return;

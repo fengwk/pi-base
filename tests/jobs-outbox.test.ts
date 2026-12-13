@@ -1536,4 +1536,34 @@ it("commits receipts arriving during an aborted earlier Run alongside the suppre
     expect(h.results()).toHaveLength(1);
     expect(isJobWakePaused(h.owner)).toBe(false);
   }
+
+  // 5) Untracked deferred wake (endedJobIds: []) also survives manual compact interrupting an earlier Run.
+  {
+    let armed = false;
+    let queued = false;
+    const h = await fixture([{ text: "second" }, { block: true }, { text: "summary" }, { text: "untracked-after-compact" }], (pi) => {
+      pi.on("agent_settled", () => {
+        if (!armed || queued) return;
+        queued = true;
+        void h.session.sendCustomMessage(
+          { customType: "other-ext", content: "COMPACT-UNTRACKED-X", display: false },
+          { triggerTurn: true },
+        );
+        sendToSession(
+          h.owner,
+          { customType: JOB_RESULT_MESSAGE, text: "UNTRACKED-DEFERRED-COMPACT", endedJobIds: [] },
+          { wake: true },
+        );
+      });
+    });
+    armed = true;
+    const run = h.session.prompt("second");
+    await expect.poll(() => h.requests.length).toBe(4);
+    await h.session.compact();
+    await run;
+    await h.session.waitForIdle();
+    expect(h.requests).toHaveLength(6);
+    expect(JSON.stringify(h.requests[4])).not.toContain("UNTRACKED-DEFERRED-COMPACT");
+    expect(JSON.stringify(h.requests[5])).toContain("UNTRACKED-DEFERRED-COMPACT");
+  }
 });
