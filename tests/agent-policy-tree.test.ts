@@ -988,3 +988,233 @@ it("handles model switch reentrancy, three failure modes, requestedThinkingLevel
     else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
   }
 });
+
+it.each([
+  { selection: [] as string[], expected: [] as string[] },
+  { selection: ["read"], expected: ["read"] },
+  { selection: ["task"], expected: [] as string[] },
+])("does not expand real-session session_start selection $selection via unitFallback", async ({ selection, expected }) => {
+  // Intent: P0-4a — unitFallback only applies to unbound synthetic unit harnesses; real Pi sessions
+  // whose pre-extension selects [] or ['task'] without delegation must keep the narrowed set.
+  const root = await mkdtemp(join(tmpdir(), "pi-agent-p04a-"));
+  extraRoots.add(root);
+  const agentDir = join(root, "agent");
+  await mkdir(join(agentDir, "agents"), { recursive: true });
+  await writeFile(join(agentDir, "agents", "reader.md"), "---\nname: reader\ntools: [read]\n---\nREADER\n");
+
+  const preRestrict: ExtensionFactory = (api) => {
+    api.on("session_start", () => {
+      api.setActiveTools(selection);
+    });
+  };
+  const h = await openCustomSession({
+    root,
+    extensionFactories: [
+      { name: "pre-restrict", factory: preRestrict },
+      { name: "pi-base", factory: piBaseExtension },
+    ],
+    steps: [{ text: "first" }, { text: "after switch" }],
+  });
+
+  expect(h.session.getActiveToolNames()).toEqual(expected);
+  await h.session.prompt("first");
+  expect(getCurrentTools(h.requests[0].messages).map((t) => t.name)).toEqual(expected);
+
+  // Switching to an explicit agent and back to default must preserve the narrowed implicit origin.
+  await h.session.prompt("/agent reader");
+  expect(h.session.getActiveToolNames()).toEqual(["read"]);
+  await h.session.prompt("/agent default");
+  expect(h.session.getActiveToolNames()).toEqual(expected);
+  await h.session.prompt("second");
+  expect(getCurrentTools(h.requests[1].messages).map((t) => t.name)).toEqual(expected);
+  expect(h.errors).toEqual([]);
+});
+
+it("treats explicit agent.tools as an authorization ceiling for pre-extension edits and keeps post-extension narrowing across turns while admitting late MCP tools", async () => {
+  // Intent: P0-4b — explicit agent.tools caps pre-extension edits (narrowing honored, expansion blocked),
+  // post-extension narrowing survives multi-step turn_start without re-adding Run-start tools, and
+  // late-registered tools within the explicit allowlist are still admitted on subsequent turns.
+  const root = await mkdtemp(join(tmpdir(), "pi-agent-p04b-"));
+  extraRoots.add(root);
+  const cwd = join(root, "project");
+  const agentDir = join(root, "agent");
+  await mkdir(join(cwd, ".pi"), { recursive: true });
+  await mkdir(join(agentDir, "agents"), { recursive: true });
+  await writeFile(join(cwd, "note.txt"), "hello explicit\n");
+  await writeFile(join(cwd, ".pi", "pi-base.json"), JSON.stringify({
+    yolo: true,
+    toolModels: { managed_tool: ["contract/fake"] },
+  }));
+  await writeFile(join(agentDir, "agents", "child.md"), "---\nname: child\ntools: [read]\n---\nCHILD\n");
+  await writeFile(
+    join(agentDir, "agents", "wide.md"),
+    "---\nname: wide\ntools: [read, shell, write, late_allowed]\nsubagents: [child]\n---\nWIDE\n",
+  );
+  await writeFile(join(agentDir, "agents", "reader.md"), "---\nname: reader\ntools: [read]\n---\nREADER\n");
+
+  // Phase 1: Pre-extension narrows explicit wide to ["read"] (2-step) and attempts to expand reader to ["read", "write", "shell"].
+  let preSelection: string[] | undefined;
+  const preExt: ExtensionFactory = (api) => {
+    api.registerTool({
+      name: "managed_tool", label: "Managed", description: "Model-managed tool",
+      parameters: Type.Object({}),
+      execute: async () => ({ content: [{ type: "text", text: "managed ok" }], details: {} }),
+    });
+    api.on("before_agent_start", (event) => {
+      if (preSelection) event.systemPromptOptions.selectedTools = [...preSelection];
+    });
+  };
+  const preSession = await openCustomSession({
+    root,
+    extensionFactories: [
+      { name: "pre-ext", factory: preExt },
+      { name: "pi-base", factory: piBaseExtension },
+    ],
+    steps: [
+      { toolCall: "read", args: { path: "note.txt" } },
+      { text: "wide narrowed done" },
+      { text: "reader capped done" },
+    ],
+  });
+  await preSession.session.prompt("/agent wide");
+  preSelection = ["read"];
+  await preSession.session.prompt("wide narrowed");
+  expect(preSession.requests).toHaveLength(2);
+  for (const req of preSession.requests) {
+    expect(getCurrentTools(req.messages).map((t) => t.name)).toEqual(["read"]);
+    const sections = getCurrentSystemMessage(req.messages)?.sections;
+    expect(sections?.tools).toContain("Use the `read` tool");
+    expect(sections?.tools).not.toMatch(/`(?:shell|write)`/);
+    expect(sections?.rules ?? "").not.toContain("end your turn");
+    expect(sections?.subagents).toBeUndefined();
+  }
+
+  await preSession.session.prompt("/agent reader");
+  preSelection = ["read", "write", "shell"];
+  await preSession.session.prompt("reader attempt expand");
+  expect(getCurrentTools(preSession.requests[2].messages).map((t) => t.name)).toEqual(["read"]);
+  expect(preSession.errors).toEqual([]);
+
+  // Phase 2: Post-extension narrows explicit wide to ["read"] across a 2-step Run; late_allowed registers
+  // mid-Run (during step 1) and must be admitted on step 2 while Run-start shell/write/jobs/task/managed_tool stay out.
+  let postApi!: ExtensionAPI;
+  let registerLateOnToolEnd = false;
+  const postExt: ExtensionFactory = (api) => {
+    postApi = api;
+    api.registerTool({
+      name: "managed_tool", label: "Managed", description: "Model-managed tool",
+      parameters: Type.Object({}),
+      execute: async () => ({ content: [{ type: "text", text: "managed ok" }], details: {} }),
+    });
+    api.on("before_agent_start", (event) => {
+      event.systemPromptOptions.selectedTools = ["read"];
+    });
+    api.on("tool_execution_end", () => {
+      if (!registerLateOnToolEnd) return;
+      registerLateOnToolEnd = false;
+      postApi.registerTool({
+        name: "late_allowed", label: "Late Allowed", description: "Late MCP tool in allowlist",
+        parameters: Type.Object({}),
+        execute: async () => ({ content: [{ type: "text", text: "late ok" }], details: {} }),
+      });
+      postApi.registerTool({
+        name: "late_denied", label: "Late Denied", description: "Late MCP tool outside allowlist",
+        parameters: Type.Object({}),
+        execute: async () => ({ content: [{ type: "text", text: "denied" }], details: {} }),
+      });
+    });
+  };
+  const postSession = await openCustomSession({
+    root,
+    extensionFactories: [
+      { name: "pi-base", factory: piBaseExtension },
+      { name: "post-ext", factory: postExt },
+    ],
+    steps: [
+      { toolCall: "read", args: { path: "note.txt" } },
+      { text: "post narrow step 2" },
+      { toolCall: "read", args: { path: "note.txt" } },
+      { text: "late mcp step 2" },
+    ],
+  });
+  await postSession.session.prompt("/agent wide");
+  await postSession.session.prompt("post narrow run");
+  expect(postSession.requests).toHaveLength(2);
+  expect(postSession.requests.map((req) => getCurrentTools(req.messages).map((t) => t.name))).toEqual([
+    ["read"],
+    ["read"],
+  ]);
+
+  registerLateOnToolEnd = true;
+  await postSession.session.prompt("post narrow with late mcp");
+  expect(postSession.requests).toHaveLength(4);
+  expect(getCurrentTools(postSession.requests[2].messages).map((t) => t.name)).toEqual(["read"]);
+  expect(getCurrentTools(postSession.requests[3].messages).map((t) => t.name).sort()).toEqual(["late_allowed", "read"]);
+  expect(postSession.errors).toEqual([]);
+});
+
+it("restores verified implicit tools on reopen even when host leaves default tools active (Pi 1.2.0 compat) without breaking --tools/--exclude-tools", async () => {
+  // Intent: P0-4c — Pi 1.2.0 does not auto-restore tools from system messages on createAgentSession;
+  // pi-base must intersect verifiedImplicitTools with usable unless explicit --tools/tools override is active.
+  const root = await mkdtemp(join(tmpdir(), "pi-agent-p04c-"));
+  extraRoots.add(root);
+
+  const baseFactories = [{ name: "pi-base", factory: piBaseExtension }];
+  const first = await openCustomSession({ root, extensionFactories: baseFactories, steps: [{ text: "t1" }] });
+  first.session.setActiveToolsByName(["read", "edit"]);
+  await first.session.prompt("narrow implicit");
+  expect(getCurrentTools(first.requests[0].messages).map((t) => t.name).sort()).toEqual(["edit", "read"]);
+  const sessionFile = first.session.sessionFile!;
+  await first.session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
+  first.session.dispose();
+  extraSessions.delete(first.session);
+
+  // Simulate Pi 1.2.0 failing to restore transcript tools before pi-base's session_start runs.
+  const simulatePi120NonRestore: ExtensionFactory = (api) => {
+    api.on("session_start", () => {
+      api.setActiveTools(api.getAllTools().map((t) => t.name));
+    });
+  };
+  const pi120Reopen = await openCustomSession({
+    root,
+    sessionManager: SessionManager.open(sessionFile),
+    extensionFactories: [
+      { name: "sim-pi-1-2-0", factory: simulatePi120NonRestore },
+      { name: "pi-base", factory: piBaseExtension },
+    ],
+    steps: [{ text: "reopened" }],
+  });
+  expect(pi120Reopen.session.getActiveToolNames().sort()).toEqual(["edit", "read"]);
+  await pi120Reopen.session.prompt("after pi 1.2.0 reopen");
+  expect(getCurrentTools(pi120Reopen.requests[0].messages).map((t) => t.name).sort()).toEqual(["edit", "read"]);
+
+  // Simulated Pi 1.2.0 + --exclude-tools edit -> only ["read"].
+  const pi120Excluded = await openCustomSession({
+    root,
+    sessionManager: SessionManager.open(sessionFile),
+    excludeTools: ["edit"],
+    extensionFactories: [
+      { name: "sim-pi-1-2-0", factory: simulatePi120NonRestore },
+      { name: "pi-base", factory: piBaseExtension },
+    ],
+  });
+  expect(pi120Excluded.session.getActiveToolNames()).toEqual(["read"]);
+
+  // Pi 1.9.1+ explicit --tools read,grep override must NOT be intersected down to ["read"].
+  const explicitToolsReopen = await openCustomSession({
+    root,
+    sessionManager: SessionManager.open(sessionFile),
+    tools: ["read", "grep"],
+    extensionFactories: baseFactories,
+  });
+  expect(explicitToolsReopen.session.getActiveToolNames().sort()).toEqual(["grep", "read"]);
+
+  // Pi 1.9.1+ additive modifier --tools +grep must preserve grep alongside restored tools.
+  const additiveToolsReopen = await openCustomSession({
+    root,
+    sessionManager: SessionManager.open(sessionFile),
+    tools: ["+grep"],
+    extensionFactories: baseFactories,
+  });
+  expect(additiveToolsReopen.session.getActiveToolNames().sort()).toEqual(["edit", "grep", "read"]);
+});

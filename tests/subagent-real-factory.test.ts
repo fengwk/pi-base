@@ -575,4 +575,90 @@ describe("createRealSubagentFactory", () => {
       'subagent session "missing" not found',
     );
   });
+
+  it("rewinds uncommitted resume branches with branch()/resetLeaf(), corrects depth/root, and propagates rollback errors after dispose", async () => {
+    // Intent: P0-5 — uncommitted resume exits must rewind via branch(priorLeafId) or resetLeaf() when priorLeafId is null,
+    // append depth/root corrections when file entries drifted, and always propagate rollback write errors after session.dispose().
+    const { createRealSubagentFactory } = await import("../src/subagent/runner.js");
+
+    // Case 1: priorLeafId !== null, depth & root drifted on disk, rollback appends branch rewind + corrections.
+    let leafId: string | null = "e-prior";
+    const fileEntries: Array<Record<string, unknown>> = [
+      { id: "e-prior", type: "custom", customType: "pi-base-agent-state", data: { name: "worker" } },
+      { id: "e-depth", type: "custom", customType: DEPTH_ENTRY, data: { depth: 2 } },
+      { id: "e-root", type: "custom", customType: ROOT_SESSION_ENTRY, data: rootSessionEntryData("root-1") },
+    ];
+    const branchSpy = vi.fn((id: string) => { leafId = id; });
+    const resetLeafSpy = vi.fn(() => { leafId = null; });
+    const appendCustomEntry = vi.fn((customType: string, data: unknown) => {
+      const id = `e-${fileEntries.length + 1}`;
+      fileEntries.push({ id, type: "custom", customType, data, parentId: leafId });
+      leafId = id;
+      return id;
+    });
+    const manager1 = {
+      ...fakeManager("rewind-1"),
+      getLeafId: () => leafId,
+      getEntries: () => [...fileEntries],
+      getBranch: () => [...fileEntries],
+      branch: branchSpy,
+      resetLeaf: resetLeafSpy,
+      appendCustomEntry,
+    };
+    const session1 = fakeSession();
+    mocked.readdirSync.mockReturnValue(["agent_rewind-1.jsonl"]);
+    mocked.sessionManagerOpen.mockReturnValue(manager1);
+    mocked.createAgentSession.mockResolvedValue({ session: session1, extensionsResult: loadedExtensions() });
+
+    const child1 = await createRealSubagentFactory().resume({
+      ctx: fakeCtx("/work/repo", "root-2"), sessionId: "rewind-1", agentType: "reviewer", childDepth: 4,
+    });
+    // Simulate uncommitted entries written before withdrawal (role, depth, root advanced leafId).
+    appendCustomEntry("pi-base-agent-state", { name: "reviewer" });
+    appendCustomEntry(DEPTH_ENTRY, { depth: 4 });
+    appendCustomEntry(ROOT_SESSION_ENTRY, rootSessionEntryData("root-2"));
+    appendCustomEntry.mockClear();
+
+    await child1.dispose();
+    expect(branchSpy).toHaveBeenCalledExactlyOnceWith("e-prior");
+    expect(resetLeafSpy).not.toHaveBeenCalled();
+    expect(appendCustomEntry).toHaveBeenNthCalledWith(1, "pi-base-subagent-resume-rollback", {
+      reason: "uncommitted_resume",
+      fromLeafId: "e-6",
+    });
+    expect(appendCustomEntry).toHaveBeenNthCalledWith(2, "pi-base-agent-state", { name: "worker" });
+    expect(appendCustomEntry).toHaveBeenNthCalledWith(3, DEPTH_ENTRY, { depth: 2 });
+    expect(appendCustomEntry).toHaveBeenNthCalledWith(4, ROOT_SESSION_ENTRY, rootSessionEntryData("root-1"));
+    expect(session1.dispose).toHaveBeenCalledTimes(1);
+
+    // Case 2: priorLeafId === null uses resetLeaf(), and rollback write failure throws AFTER session.dispose().
+    let leaf2: string | null = null;
+    const entries2: Array<Record<string, unknown>> = [];
+    const resetLeaf2 = vi.fn(() => { leaf2 = null; });
+    const append2 = vi.fn(() => { throw new Error("disk full during rollback"); });
+    const manager2 = {
+      ...fakeManager("rewind-null"),
+      getLeafId: () => leaf2,
+      getEntries: () => [...entries2],
+      getBranch: () => [...entries2],
+      branch: vi.fn(),
+      resetLeaf: resetLeaf2,
+      appendCustomEntry: append2,
+    };
+    const session2 = fakeSession();
+    session2.extensionRunner.emit.mockRejectedValueOnce(new Error("shutdown hook failed"));
+    mocked.readdirSync.mockReturnValue(["agent_rewind-null.jsonl"]);
+    mocked.sessionManagerOpen.mockReturnValue(manager2);
+    mocked.createAgentSession.mockResolvedValue({ session: session2, extensionsResult: loadedExtensions() });
+
+    const child2 = await createRealSubagentFactory().resume({
+      ctx: fakeCtx("/work/repo", "root-2"), sessionId: "rewind-null", agentType: "reviewer", childDepth: 3,
+    });
+    entries2.push({ id: "e-uncommitted", type: "message", message: { role: "user", content: "abandoned" } });
+    leaf2 = "e-uncommitted";
+
+    await expect(child2.dispose()).rejects.toThrow(/shutdown hook failed; disk full during rollback/);
+    expect(resetLeaf2).toHaveBeenCalledTimes(1);
+    expect(session2.dispose).toHaveBeenCalledTimes(1);
+  });
 });

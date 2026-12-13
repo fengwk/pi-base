@@ -17,6 +17,7 @@ import type { SubagentSession, SubagentSessionFactory } from "./runner.js";
 import type { Append } from "./steer.js";
 
 export const PI_BASE_MODULE_INSTANCE_TOKEN = Object.freeze({});
+const RESUME_ROLLBACK_ENTRY = "pi-base-subagent-resume-rollback";
 const extensionPath = resolve(fileURLToPath(new URL("../../index.ts", import.meta.url)));
 
 /** Instance-local Pi seams. Both ordinary and restarted Runs commit against the canonical session. */
@@ -215,12 +216,12 @@ export function createRealSubagentFactory(options: RealSubagentFactoryOptions = 
     signal?.throwIfAborted();
     const priorBranch = resume ? sm.getBranch() : [];
     const priorEntries = resume ? (typeof sm.getEntries === "function" ? sm.getEntries() : priorBranch) : [];
+    const priorLeafId = resume
+      ? (typeof sm.getLeafId === "function" ? sm.getLeafId() : priorBranch.at(-1)?.id ?? null)
+      : null;
     const priorContext = resume ? sm.buildSessionContext() : undefined;
     const existing = Boolean(resume && priorContext && priorContext.messages.length > 0);
     const priorAgentType = resume ? readPersistedAgentType(priorBranch) : undefined;
-    const priorModel = priorContext?.model ?? undefined;
-    const priorHasThinking = priorBranch.some(entry => entry.type === "thinking_level_change");
-    const priorThinkingLevel = priorHasThinking ? priorContext?.thinkingLevel : undefined;
     const priorDepth = readLastCustomData<number>(priorEntries, DEPTH_ENTRY, data =>
       typeof data.depth === "number" && Number.isInteger(data.depth) ? data.depth : undefined);
     const priorRoot = readLastCustomData<string>(priorEntries, ROOT_SESSION_ENTRY, data =>
@@ -249,22 +250,27 @@ export function createRealSubagentFactory(options: RealSubagentFactoryOptions = 
 
     function restorePriorSelection() {
       if (!resume || startupCommitted) return;
-      const branch = rawGetBranch();
-      const entries = rawGetEntries ? rawGetEntries() : branch;
-      const currentContext = sm.buildSessionContext();
-      const currentAgent = readPersistedAgentType(branch);
-      if (priorAgentType && currentAgent !== priorAgentType) {
+      const currentLeafId = typeof sm.getLeafId === "function"
+        ? sm.getLeafId()
+        : (rawGetBranch().at(-1)?.id ?? null);
+      const entriesBefore = rawGetEntries ? rawGetEntries() : rawGetBranch();
+      const leafAdvanced = currentLeafId !== priorLeafId;
+      if (!leafAdvanced && entriesBefore.length === priorEntries.length) return;
+
+      if (leafAdvanced) {
+        // Append-only branch rewind: point the active leaf back to priorLeafId and append a
+        // rollback marker so reopening never replays uncommitted prompts or truncates .jsonl.
+        if (priorLeafId !== null) sm.branch(priorLeafId);
+        else sm.resetLeaf();
+        sm.appendCustomEntry(RESUME_ROLLBACK_ENTRY, {
+          reason: "uncommitted_resume",
+          ...(currentLeafId ? { fromLeafId: currentLeafId } : {}),
+        });
+      }
+
+      const entries = rawGetEntries ? rawGetEntries() : rawGetBranch();
+      if (priorAgentType && readPersistedAgentType(entries) !== priorAgentType) {
         sm.appendCustomEntry(AGENT_STATE_ENTRY, { name: priorAgentType });
-      }
-      const currentModel = currentContext.model ?? undefined;
-      if (priorModel && (!currentModel || currentModel.provider !== priorModel.provider || currentModel.modelId !== priorModel.modelId)) {
-        sm.appendModelChange(priorModel.provider, priorModel.modelId);
-      }
-      const currentHasThinking = branch.some(entry => entry.type === "thinking_level_change");
-      const currentThinking = currentHasThinking ? currentContext.thinkingLevel : undefined;
-      const targetThinking = priorThinkingLevel ?? (priorContext?.thinkingLevel || undefined);
-      if (currentHasThinking && targetThinking && currentThinking !== targetThinking) {
-        sm.appendThinkingLevelChange(targetThinking);
       }
       const currentDepth = readLastCustomData<number>(entries, DEPTH_ENTRY, data =>
         typeof data.depth === "number" && Number.isInteger(data.depth) ? data.depth : undefined);
@@ -279,12 +285,29 @@ export function createRealSubagentFactory(options: RealSubagentFactoryOptions = 
     }
 
     async function shutdown() {
-      try { if (binding) await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" }); }
-      finally {
+      let emitError: unknown;
+      let restoreError: unknown;
+      try {
+        if (binding) await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
+      } catch (error) {
+        emitError = error;
+      } finally {
         clearProvisional();
-        try { restorePriorSelection(); } catch { /* Best-effort append-only recovery; never truncate. */ }
+        try {
+          restorePriorSelection();
+        } catch (error) {
+          restoreError = error;
+        }
         session.dispose();
       }
+      if (emitError !== undefined && restoreError !== undefined) {
+        throw new AggregateError(
+          [emitError, restoreError],
+          `${emitError instanceof Error ? emitError.message : String(emitError)}; ${restoreError instanceof Error ? restoreError.message : String(restoreError)}`,
+        );
+      }
+      if (restoreError !== undefined) throw restoreError;
+      if (emitError !== undefined) throw emitError;
     }
     try {
       signal?.throwIfAborted();
@@ -366,7 +389,14 @@ export function createRealSubagentFactory(options: RealSubagentFactoryOptions = 
       }
       return adaptChild(session, ctx.cwd, type, shutdown, undefined, onCommit);
     } catch (error) {
-      await shutdown();
+      try {
+        await shutdown();
+      } catch (shutdownError) {
+        throw new AggregateError(
+          [error, shutdownError],
+          `${error instanceof Error ? error.message : String(error)}; Cleanup failed: ${shutdownError instanceof Error ? shutdownError.message : String(shutdownError)}`,
+        );
+      }
       throw error;
     }
   }

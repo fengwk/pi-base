@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import { getCurrentTools, type Api, type Model } from "@earendil-works/pi-ai";
-import { formatSkillsForPrompt, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { formatSkillsForPrompt, parseArgs, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import {
   DEFAULT_AGENT_NAME,
@@ -19,6 +19,7 @@ import {
   getDeclarableToolNames,
   inspectBranchToolHistory,
   isToolAllowedForModel,
+  matchesNamePattern,
   sameOrderedTools,
   sameTools,
   skillsRenderableInPrompt,
@@ -27,7 +28,7 @@ import {
   type ToolPolicyOptions,
 } from "./agent-tool-policy.js";
 import { reportRuntimeError, reportRuntimeWarning } from "./runtime-diagnostics.js";
-import { getStartSelectedTools, getStartToolGuidelines, setRequestPromptProjection } from "./pi-session.js";
+import { getDeliverySession, getSessionRunner, getStartSelectedTools, getStartToolGuidelines, setRequestPromptProjection } from "./pi-session.js";
 import { projectToolPromptSections, renderPromptGuidelines } from "./tool-prompt.js";
 import { PI_BASE_AGENT_STATUS_KEY } from "./yolo-footer.js";
 import { sanitizeSingleLineLabel, stripAnsi } from "./text-sanitize.js";
@@ -133,6 +134,13 @@ export function registerAgentSupport(
   let sessionStarted = false;
   let warnedMissingJobs = false;
   let ownedSwitchHook: { sessionId: string; hook: SubagentAgentSwitchHook } | undefined;
+  let knownRegisteredTools = new Set<string>();
+  let runRegisteredAtStart: ReadonlySet<string> | undefined;
+  let runExcludedTools: ReadonlySet<string> | undefined;
+  const clearRunToolState = (): void => {
+    runRegisteredAtStart = undefined;
+    runExcludedTools = undefined;
+  };
 
   const unregisterSwitchHook = (sessionId?: string): void => {
     if (!ownedSwitchHook) return;
@@ -577,6 +585,8 @@ export function registerAgentSupport(
 
     catalog = nextCatalog;
     activeAgentName = agent.name;
+    clearRunToolState();
+    knownRegisteredTools = new Set(allRegisteredToolNames());
     updateStatus(ctx, agent.name);
     if (applyOptions.persist) {
       try {
@@ -704,6 +714,8 @@ export function registerAgentSupport(
           `Rollback failed: ${failures.map((item) => item.label).join("; ")}`,
         );
       }
+      clearRunToolState();
+      knownRegisteredTools = new Set(allRegisteredToolNames());
       restored = true;
     };
     try {
@@ -741,6 +753,8 @@ export function registerAgentSupport(
       if (!sameTools(pi.getActiveTools(), expected)) throw new Error(`Could not apply tools for agent "${name}".`);
       catalog = nextCatalog;
       activeAgentName = name;
+      clearRunToolState();
+      knownRegisteredTools = new Set(allRegisteredToolNames());
       updateStatus(ctx, name);
       persistActiveAgent(name);
       persisted = true;
@@ -772,10 +786,13 @@ export function registerAgentSupport(
       catalog,
       AGENT_STATE_ENTRY,
     );
+    clearRunToolState();
     const active = pi.getActiveTools();
     const available = new Set(allRegisteredToolNames());
+    knownRegisteredTools = available;
     const usable = active.filter((name) => available.has(name));
-    const unitFallback = !branch.hasSystemMessage && options.defaultToolNames
+    const hasBoundSession = getSessionRunner(ctx) !== undefined;
+    const unitFallback = !hasBoundSession && !branch.hasSystemMessage && options.defaultToolNames
       && (!active.length || (usable.length === 1 && usable[0] === subagentControls?.taskToolName));
     const targetAgent = requested.persisted ? resolveAgent(requested.name) : undefined;
 
@@ -797,8 +814,20 @@ export function registerAgentSupport(
       implicitOrigin = hostSelection;
     } else if (targetAgent?.tools === undefined && branch.lastSystemVerifiedImplicit) {
       // Resumed implicit branch whose latest system declaration was also verified implicit.
+      // Intersect with usable unless explicit --tools/tools overrides are active (Pi 1.2.0 does not auto-restore).
       sessionHostOrigin = undefined;
-      implicitOrigin = usable;
+      if (branch.verifiedImplicitTools !== undefined) {
+        const override = getImplicitReopenOverride(ctx, available);
+        if (override.kind === "replace") {
+          implicitOrigin = usable;
+        } else {
+          const verified = new Set(branch.verifiedImplicitTools);
+          implicitOrigin = usable.filter((name) =>
+            verified.has(name) || (override.kind === "add" && override.patterns.some((pattern) => matchesNamePattern(pattern, name))));
+        }
+      } else {
+        implicitOrigin = usable;
+      }
     } else {
       // Resumed explicit/unverified branch: never use Pi's explicit-transcript restore as implicitOrigin.
       sessionHostOrigin = undefined;
@@ -837,6 +866,8 @@ export function registerAgentSupport(
   });
 
   pi.on("session_tree", (_, ctx) => {
+    clearRunToolState();
+    knownRegisteredTools = new Set(allRegisteredToolNames());
     catalog = readCatalog(ctx);
     activeAgentName = pickAgentFromEntries(ctx).name;
     updateStatus(ctx, activeAgentName);
@@ -870,11 +901,23 @@ export function registerAgentSupport(
   });
 
   // MCP's native startup waiter runs before this extension's before_agent_start. Re-read the
-  // registry there and each turn, including discoveries that finished after the startup timeout.
-  // Never force-reintroduce filtered toolModels or task tools on an implicit agent mid-Run.
-  pi.on("turn_start", (_event, ctx) => {
-    synchronizeTools(ctx, resolveActiveAgent(), ctx.model, pi.getActiveTools(), { includeManaged: false, injectTask: false });
-  });
+  // registry there and at turn boundaries (including turn_end before Pi prepares the next turn's
+  // tool diff), admitting late-registered tools within policy without re-adding Run-start exclusions.
+  const syncRunTurnTools = (ctx: ExtensionContext): void => {
+    const availableNow = new Set(allRegisteredToolNames());
+    if (runRegisteredAtStart && runExcludedTools === undefined) {
+      const activeNow = new Set(pi.getActiveTools());
+      runExcludedTools = new Set([...runRegisteredAtStart].filter((name) => !activeNow.has(name)));
+    }
+    knownRegisteredTools = availableNow;
+    synchronizeTools(ctx, resolveActiveAgent(), ctx.model, pi.getActiveTools(), {
+      includeManaged: false,
+      injectTask: false,
+      ...(runExcludedTools?.size ? { excludeFromExpansion: runExcludedTools } : {}),
+    });
+  };
+  pi.on("turn_start", (_event, ctx) => { syncRunTurnTools(ctx); });
+  pi.on("turn_end", (_event, ctx) => { syncRunTurnTools(ctx); });
 
   pi.on("tool_call", (event, ctx) => {
     // These policies run independently of permission checks, even in YOLO mode or nested calls.
@@ -898,17 +941,17 @@ export function registerAgentSupport(
       ?? (configuredPrompt?.trim() ? configuredPrompt : DEFAULT_SYSTEM_PROMPT);
     promptOptions.sections.cwd = escapeXml(promptOptions.cwd.replace(/\\/g, "/"));
 
+    const startSelectedTools = getStartSelectedTools(ctx);
+    const availableNow = new Set(allRegisteredToolNames());
+    const newlyRegistered = new Set([...availableNow].filter((name) => !knownRegisteredTools.has(name)));
     let effectiveTools: string[];
-    if (activeAgent?.tools !== undefined) {
-      effectiveTools = synchronizeTools(ctx, activeAgent);
-      promptOptions.selectedTools = [...effectiveTools];
-    } else if (activeAgent) {
-      const startSelectedTools = getStartSelectedTools(ctx);
+    if (activeAgent) {
       const preHookEditedTools = startSelectedTools !== undefined
         ? !sameOrderedTools(promptOptions.selectedTools, startSelectedTools)
-        : true;
+        : activeAgent.tools === undefined;
       if (preHookEditedTools) {
         const policy = toolPolicy(activeAgent, ctx, ctx.model, promptOptions.selectedTools, {
+          respectOrigin: true,
           includeManaged: false,
           injectTask: false,
         });
@@ -921,15 +964,25 @@ export function registerAgentSupport(
           && !sameTools(pi.getActiveTools(), effectiveTools)) {
           pi.setActiveTools(effectiveTools);
         }
+      } else if (activeAgent.tools !== undefined && startSelectedTools === undefined) {
+        effectiveTools = synchronizeTools(ctx, activeAgent);
+        promptOptions.selectedTools = [...effectiveTools];
       } else {
         // Match Pi's native cross-Run semantics: when earlier hooks did not edit selectedTools,
         // live active tools remain authoritative and promptOptions.selectedTools stays untouched
         // so later hooks calling setActiveTools() or editing selectedTools still work natively.
         effectiveTools = synchronizeTools(ctx, activeAgent, ctx.model, pi.getActiveTools(), {
+          respectOrigin: true,
           includeManaged: false,
           injectTask: false,
+          ...(activeAgent.tools !== undefined && newlyRegistered.size > 0
+            ? { admitFromCeiling: newlyRegistered }
+            : {}),
         });
       }
+      knownRegisteredTools = availableNow;
+      runRegisteredAtStart = availableNow;
+      runExcludedTools = undefined;
     } else {
       effectiveTools = pi.getActiveTools();
     }
@@ -1054,8 +1107,12 @@ export function registerAgentSupport(
       });
     });
   });
-  pi.on("agent_settled", (_event, ctx) => setRequestPromptProjection(ctx));
+  pi.on("agent_settled", (_event, ctx) => {
+    clearRunToolState();
+    setRequestPromptProjection(ctx);
+  });
   pi.on("session_shutdown", (_event, ctx) => {
+    clearRunToolState();
     unregisterSwitchHook(ctx.sessionManager.getSessionId());
     setRequestPromptProjection(ctx);
   });
@@ -1140,6 +1197,39 @@ function truncateDisplayWidth(value: string, maxColumns: number): string {
 function sameModel(left: Model<Api> | undefined, right: Model<Api> | undefined): boolean {
   if (left === right) return true;
   return !!left && !!right && left.provider === right.provider && left.id === right.id;
+}
+
+type ImplicitReopenOverride =
+  | { kind: "none" }
+  | { kind: "replace" }
+  | { kind: "add"; patterns: readonly string[] };
+
+function getImplicitReopenOverride(ctx: ExtensionContext, available: ReadonlySet<string>): ImplicitReopenOverride {
+  const session = getDeliverySession(ctx) as {
+    _usesDefaultTools?: boolean;
+    _allowedTools?: unknown;
+    _defaultToolModifiers?: readonly string[];
+  } | undefined;
+  if (session && "_usesDefaultTools" in session) {
+    if (!session._usesDefaultTools || session._allowedTools !== undefined) return { kind: "replace" };
+    const added = Array.isArray(session._defaultToolModifiers)
+      ? session._defaultToolModifiers.filter((entry) => entry.startsWith("+")).map((entry) => entry.slice(1))
+      : [];
+    return added.length > 0 ? { kind: "add", patterns: added } : { kind: "none" };
+  }
+  try {
+    const { tools } = parseArgs(process.argv.slice(2));
+    if (tools?.length) {
+      if (tools.some((entry) => !entry.startsWith("+") && !entry.startsWith("-") && (available.has(entry) || entry.includes("*")))) {
+        return { kind: "replace" };
+      }
+      const added = tools.filter((entry) => entry.startsWith("+")).map((entry) => entry.slice(1));
+      if (added.length > 0) return { kind: "add", patterns: added };
+    }
+  } catch {
+    // Ignore unparseable host argv in synthetic or embedded environments.
+  }
+  return { kind: "none" };
 }
 
 function hasLiveModelProperty(ctx: ExtensionContext): boolean {
