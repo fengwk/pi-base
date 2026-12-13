@@ -6,16 +6,22 @@
 
 [← Tool index](README.md) · [Shared architecture](../architecture.md)
 
-`jobs` follows the final availability of [`shell`](shell.md) or [`task`](task.md). `permission.jobs` still applies. There is no wait action: managed results arrive automatically. Use `read` on the log path to inspect output without polling.
+`jobs` follows the final availability of [`shell`](shell.md) or [`task`](task.md). `permission.jobs` still applies. There is no wait action. The runtime handles receipt delivery automatically. Use `read` on the log path to inspect output without polling.
 
 ## Actions
 
 - `jobs({ action: "list" })` shows this session's direct jobs (running, waiting for child jobs or stopping) and visible detached processes, including those started by its subagents. Shell rows include log paths.
 - `jobs({ action: "cancel", ids: ["jb_…"] })` requests stops together. Replace the placeholder with a full job ID. A full `se_…` also resolves to that subagent's current job. Duplicate targets count once. Stopping a subagent includes its managed descendants, not detached processes. Its session remains resumable after release.
 
+## New receipts and live jobs
+
+Receipts pending at the same delivery boundary can share one wake-up. Normal results are saved separately per job. The runtime neither waits on a timer to collect results nor waits for the whole group to finish.
+
+When the model receives new receipts and this session still owns active jobs, the request includes one live snapshot: up to eight short labels plus a count of any omitted jobs. It covers direct managed commands and subagent jobs, including waiting and stopping jobs, but not grandchildren or detached processes. The snapshot is not saved, does not rewrite receipts and causes no extra wake-up.
+
 ## Cancel output
 
-Read each outcome in request order, even if the tool reports an error. A stop initiated by this call sends **no separate receipt**. If completion, failure or timeout won first, its own result still arrives. Repeating a cancellation does not send another result. A lost or unknown ID is not proof that a process exited.
+Read each outcome in request order, even if the tool reports an error. A stop initiated by this call sends **no separate receipt**. If completion, failure or timeout won first, cancellation does not replace that outcome. For a past job, a **pending** receipt is queued, not guaranteed to arrive. A **recorded** outcome is already in the session history; no further receipt is expected. Repeating a cancellation does not resend results. A lost or unknown ID is not proof that a process exited.
 
 If cleanup is **unconfirmed**, the process may still be running. `cancel` reports an error for any `stop unconfirmed` result, even when the receipt is queued or already recorded. A shutdown request on exit (`stop requested on exit`) is not itself a cleanup failure. A historical PID alone cannot establish process identity or status. A detached process with unconfirmed cleanup remains listed.
 
