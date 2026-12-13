@@ -3,7 +3,7 @@ import { matchesKey, type Component, type TuiMouseEvent } from "@earendil-works/
 import type { SubagentViewportKeybindings } from "../../subagent/session-panel.js";
 import { sessionRef, shortId } from "../ids.js";
 import { jobRegistry, type Job } from "../registry.js";
-import { detachedState, duration, firstLine, frame, jobTree, plainText, type DetachedEntry } from "./format.js";
+import { detachedState, duration, firstLine, frame, jobTree, plainText, withJobSummary, type DetachedEntry } from "./format.js";
 import { viewportDelta } from "./overlay.js";
 
 export interface JobsStopActions {
@@ -23,13 +23,14 @@ interface PanelOptions extends JobsStopActions {
   close(): void;
 }
 
-function renderEntry(entry: Entry, depth: number, selected: boolean, now: number): string {
+function renderEntry(entry: Entry, depth: number, selected: boolean, now: number, width: number): string {
   const label = !entry.kind ? `$ ${firstLine(entry.command)} · PID ${entry.pid}`
     : entry.kind === "shell" ? `$ ${firstLine(entry.command)}`
     : `${entry.agentType} · ${sessionRef(shortId(entry.sessionId))}`;
   const state = entry.kind ? entry.state : detachedState(entry);
   const waiting = entry.kind === "subagent" && entry.state === "running" && jobRegistry.isWaiting(entry.sessionId);
-  return `${selected ? "▸ " : "  "}${"  ".repeat(depth)}${label} · ${waiting ? "waiting" : state} ${duration(entry.startedAt, now)}`;
+  const row = `${selected ? "▸ " : "  "}${"  ".repeat(depth)}${label} · ${waiting ? "waiting" : state} ${duration(entry.startedAt, now)}`;
+  return entry.kind === "subagent" ? withJobSummary(row, entry.summary, width) : row;
 }
 
 export function createJobsPanel(options: PanelOptions): Disposable {
@@ -82,7 +83,7 @@ export function createJobsPanel(options: PanelOptions): Disposable {
       const { all, jobs } = rows();
       selectedId = all[selected]?.entry.id;
       const now = Date.now();
-      const body = all.map(({ entry, depth }, index) => renderEntry(entry, depth, index === selected, now));
+      const body = all.map(({ entry, depth }, index) => renderEntry(entry, depth, index === selected, now, width - 3));
       if (all.length > jobs) body.splice(jobs, 0, "Detached");
       const height = Math.max(1, options.height() - 2);
       const cursor = selected + Number(all.length > jobs && selected >= jobs);
