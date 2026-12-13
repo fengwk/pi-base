@@ -32,12 +32,13 @@ npm run test:coverage
 index.ts                 Pi package entry point
 src/                     TypeScript implementation
   schemas/               TypeBox tool schemas
+  jobs/                  background job registry, control, delivery, reminders, tool, and UI
   lsp/                   LSP discovery/client/tools
   subagent/              task and child sessions
   internal/              necessary vendored helpers
 prompts/                 tool instructions injected into the model
 skills/                  skills shipped with the package
-scripts/                 notification scripts
+scripts/                 notification and migration scripts
 examples/                configuration and agent examples
 tests/                   Vitest tests
 docs/                    development and implementation docs

@@ -34,12 +34,13 @@ npm run test:coverage
 index.ts                 Pi package 入口
 src/                     TypeScript 实现
   schemas/               TypeBox 工具 schema
+  jobs/                  后台任务注册表、控制、送达、提醒、工具与 UI
   lsp/                   LSP discovery/client/tools
   subagent/              task 与子 session
   internal/              必要的 vendored helper
 prompts/                 注入模型的工具说明
 skills/                  随 package 提供的 skill
-scripts/                 通知脚本
+scripts/                 通知与迁移脚本
 examples/                配置和 Agent 示例
 tests/                   Vitest 测试
 docs/                    开发与实现文档

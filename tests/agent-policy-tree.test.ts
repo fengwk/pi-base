@@ -234,11 +234,43 @@ it.each([false, true])("projects jobs rules and preserves permission checks (exc
     expect(task?.description).toContain("the report may still describe partial or blocked work");
     const shell = tools.find(({ name }) => name === "shell");
     expect(shell?.description).not.toContain("`jobs`");
-    expect(shell?.description).toContain("keeps running after this session ends");
+    expect(shell?.description).toContain("keeps running after this session ends.");
+    // Intent: the no-jobs note belongs in shell's Usage section, not appended after Examples.
+    const note = "- Job listing and cancellation are unavailable in this session.";
+    expect(task?.description).toContain(note);
+    expect(shell?.description).toContain(note);
+    const usageIndex = shell!.description.indexOf("Usage:");
+    const noteIndex = shell!.description.indexOf(note);
+    const examplesIndex = shell!.description.indexOf("Examples:");
+    expect(usageIndex).toBeGreaterThanOrEqual(0);
+    expect(noteIndex).toBeGreaterThan(usageIndex);
+    expect(noteIndex).toBeLessThan(examplesIndex);
   } else {
     const denied = await session.extensionRunner.emitToolCall({ type: "tool_call", toolName: "jobs", toolCallId: "test", input: { action: "list" } });
     expect(denied).toMatchObject({ block: true, reason: expect.stringContaining("Permission denied for jobs") });
   }
+  await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
+});
+
+it("does not mutate third-party shell or task descriptions when jobs is excluded", async () => {
+  // Intent: the no-jobs provider projection only rewrites pi-base-owned shell/task text containing jobs references.
+  const customDescription = "Custom third-party shell tool.\n\nExamples:\n- run custom";
+  const { session, requests } = await setup([{ text: "ok" }], (api) => {
+    const register = api.registerTool.bind(api);
+    const spy = vi.spyOn(api, "registerTool").mockImplementation((tool) => {
+      if (tool.name === "jobs") return;
+      if (tool.name === "shell") {
+        register({ ...tool, description: customDescription });
+        return;
+      }
+      register(tool);
+    });
+    piBaseExtension(api);
+    spy.mockRestore();
+  }, "tui");
+  await session.prompt("check");
+  const shell = getCurrentTools(requests[0].messages).find(({ name }) => name === "shell");
+  expect(shell?.description).toBe(customDescription);
   await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
 });
 

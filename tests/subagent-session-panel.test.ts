@@ -4,6 +4,7 @@ import { Type } from "typebox";
 import { describe, expect, it, vi } from "vitest";
 import type { SubagentViewMessage, SubagentViewSource } from "../src/subagent/runner.js";
 import { SubagentSessionPanel, type SubagentViewportKeybindings } from "../src/subagent/session-panel.js";
+import { createLiveViewSource } from "../src/subagent/session-view.js";
 import { JOB_REMINDER_MESSAGE, JOB_RESULT_MESSAGE, JOB_STEER_MESSAGE } from "../src/jobs/records.js";
 import { draft, gate, setup } from "./support/offline-session.js";
 
@@ -617,5 +618,102 @@ describe("SubagentSessionPanel", () => {
     const output = harness.panel.render(120).join("\n");
     expect(output).toContain("initial");
     expect(output).not.toContain("new message 7");
+  });
+
+  it("repositions a last-row receipt only when expanding, not when collapsing", () => {
+    // Intent: collapsing an expanded receipt whose header happens to sit on the last visible row
+    // must keep the viewport anchored instead of jumping down.
+    const history = [
+      ...Array.from({ length: 8 }, (_, index) => ({ role: "user", content: `item-${index}`, timestamp: index })),
+      { role: "custom", customType: JOB_RESULT_MESSAGE, content: "bottom-receipt-body\nline-2\nline-3", display: true, details: undefined, timestamp: 20 },
+    ] as never;
+    // rows = 10 -> maxHeight = 8, viewportHeight = 6; the collapsed receipt header lands on the last visible row.
+    const harness = createHarness(history, {}, undefined, 10);
+    try {
+      const initial = harness.panel.render(120);
+      const bottomRow = initial.findIndex((line) => line.includes("▸ Job result"));
+      expect(bottomRow).toBe(6); // last visible viewport row (1..viewportHeight)
+      const clickAt = (y: number) => harness.panel.handleMouse({
+        type: "click", button: "left", x: 5, y, screenX: 5, screenY: y + 1,
+        width: 120, height: initial.length, shift: false, alt: false, ctrl: false,
+      });
+
+      // Expanding a last-row header repositions so the body becomes visible.
+      expect(clickAt(bottomRow)).toEqual({ handled: true });
+      const expanded = harness.panel.render(120);
+      expect(expanded.join("\n")).toContain("bottom-receipt-body");
+      expect(expanded.findIndex((line) => line.includes("▾ Job result"))).toBeLessThan(bottomRow);
+
+      // Scroll up until the expanded receipt header sits on the last visible row again, then collapse it.
+      while (harness.panel.render(120).findIndex((line) => line.includes("▾ Job result")) !== bottomRow) {
+        harness.panel.handleInput("up");
+      }
+      const beforeCollapse = harness.panel.render(120);
+      expect(beforeCollapse[bottomRow]).toContain("▾ Job result");
+      const firstVisibleBeforeCollapse = beforeCollapse[1];
+
+      expect(clickAt(bottomRow)).toEqual({ handled: true });
+      const afterCollapse = harness.panel.render(120);
+      expect(afterCollapse[bottomRow]).toContain("▸ Job result");
+      expect(afterCollapse[1]).toBe(firstVisibleBeforeCollapse);
+    } finally {
+      harness.panel.dispose();
+    }
+  });
+
+  it.each(["aborted", "error", "length"] as const)("clears unexecuted streaming draft tools on %s without removing parallel executions", (stopReason) => {
+    // Intent: aborted/error/length assistant ends never execute streamed toolCall drafts, so createLiveViewSource
+    // must purge only those unexecuted drafts and keep already-running parallel tools intact.
+    let listener: ((event: AgentSessionEvent) => void) | undefined;
+    const fakeSession = {
+      messages: [],
+      model: undefined,
+      thinkingLevel: undefined,
+      getToolDefinition: () => undefined,
+      subscribe(fn: (event: AgentSessionEvent) => void) {
+        listener = fn;
+        return () => { listener = undefined; };
+      },
+    };
+    const live = createLiveViewSource(fakeSession as never, "/tmp/work");
+    try {
+      // Simulate an already-running parallel tool call.
+      listener?.({ type: "tool_execution_start", toolCallId: "parallel-running", toolName: "shell", args: { command: "sleep 1" } });
+
+      const draftMessage = {
+        role: "assistant",
+        content: [
+          { type: "toolCall", id: "draft-kept-in-end", name: "write", arguments: { path: "a.ts" } },
+          { type: "toolCall", id: "draft-dropped-at-end", name: "edit", arguments: { path: "b.ts" } },
+        ],
+        stopReason: "stop",
+        timestamp: 1,
+        api: "test",
+        provider: "test",
+        model: "test",
+        usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+      };
+      listener?.({ type: "message_start", message: draftMessage } as never);
+      listener?.({ type: "message_update", message: draftMessage, assistantMessageEvent: { type: "toolcall_delta", contentIndex: 0, delta: "" } } as never);
+      expect(live.source.getActiveTools().map((t) => t.toolCallId)).toEqual([
+        "parallel-running",
+        "draft-kept-in-end",
+        "draft-dropped-at-end",
+      ]);
+
+      // End the assistant message with aborted/error/length (one draft still present, one omitted).
+      listener?.({
+        type: "message_end",
+        message: {
+          ...draftMessage,
+          content: [{ type: "toolCall", id: "draft-kept-in-end", name: "write", arguments: { path: "a.ts" } }],
+          stopReason,
+        },
+      } as never);
+
+      expect(live.source.getActiveTools().map((t) => t.toolCallId)).toEqual(["parallel-running"]);
+    } finally {
+      live.dispose();
+    }
   });
 });

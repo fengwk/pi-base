@@ -1,5 +1,6 @@
 // Intent: renderer registration and output behavior follow the public shell tool name.
 import { ToolExecutionComponent } from "@earendil-works/pi-coding-agent";
+import { Container } from "@earendil-works/pi-tui";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { registerBashRendererTool } from "../src/bash-renderer.js";
 import { createToolRegistry } from "./helpers.js";
@@ -428,5 +429,23 @@ describe("shell renderer behavior", () => {
     await registry.emit("session_shutdown", { reason: "quit" });
     await tool.execute("call-after-shutdown", { command: "pwd", workdir: "/tmp/pi-shell-cache-0" }, undefined, undefined, { cwd: process.cwd() });
     expect(createdToolCwds).toHaveLength(22);
+  });
+
+  it("allocates a fresh BashRenderText when lastComponent is not a Text instance", () => {
+    // Intent: reusing a non-Text component (such as a Container) must not throw on setText.
+    const registry = createToolRegistry();
+    registerBashRendererTool(registry.pi as any);
+    const tool = registry.getTool("shell");
+    const nonText = new Container();
+
+    const component = tool.renderResult(
+      { content: [{ type: "text", text: "safe shell output" }] },
+      { expanded: false, isPartial: false },
+      {} as any,
+      { lastComponent: nonText, args: { workdir: "." }, cwd: process.cwd(), state: {} },
+    );
+
+    expect(component).not.toBe(nonText);
+    expect(render(component)).toContain("safe shell output");
   });
 });

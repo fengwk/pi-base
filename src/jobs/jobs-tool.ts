@@ -28,7 +28,7 @@ function listJobs(sessionId: string): string {
     }
     const waiting = job.state === "running" && jobRegistry.isWaiting(job.sessionId);
     const waitingJobs = waiting ? jobRegistry.owned(job.sessionId).length : 0;
-    const state = waiting ? `waiting for ${waitingJobs} ${waitingJobs === 1 ? "job" : "jobs"}` : job.state;
+    const state = waiting ? (waitingJobs > 0 ? `waiting for ${waitingJobs} ${waitingJobs === 1 ? "job" : "jobs"}` : "waiting") : job.state;
     lines.push(`- ${job.id} subagent ${sessionRef(job.sessionId)} (${job.agentType}), ${state}, ${age(job.startedAt, now)}: "${job.summary}"`);
   }
   if (detached.length > 0) {

@@ -1,6 +1,6 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { isRootSession } from "../subagent/depth.js";
-import { escapeJobText } from "../xml.js";
+import { escapeJobXmlText, sanitizeJobText } from "../xml.js";
 import { pendingJobOutcomes } from "./delivery.js";
 import { sessionRef } from "./ids.js";
 import { runningDuration } from "./lifecycle.js";
@@ -38,9 +38,9 @@ function lostText(trigger: LostTrigger, jobs: JobStartRecord[]): string {
   const delivery = trigger === "fork"
     ? "Jobs started before the fork stay with that session and will not report here."
     : "Untracked jobs will not report here. Their current state is unknown.";
-  return systemReminder(escapeJobText([intro, delivery, "Jobs:", ...jobs.map((job) => job.kind === "shell"
+  return systemReminder(escapeJobXmlText([intro, delivery, "Jobs:", ...jobs.map((job) => job.kind === "shell"
     ? `- ${job.id} shell, ${state}: \`${job.summary}\`${job.outputPath ? `. Output so far: ${job.outputPath}` : ""}`
-    : `- ${job.id} ${subagentLabel(job.sessionId, job.agentType)}, ${state}: ${JSON.stringify(job.summary)}`,
+    : `- ${job.id} ${subagentLabel(job.sessionId, job.agentType)}, ${state}: ${JSON.stringify(sanitizeJobText(job.summary))}`,
   )].join("\n")));
 }
 
@@ -59,7 +59,7 @@ function activeJobsText(sessionId: string): string | undefined {
     lines.push(`- ${job.id} ${kind}, ${waiting ? "waiting" : job.state}: ${quotedLabel(job.summary)}`);
   }
   if (jobs.length > visible.length) lines.push(`Additional active jobs omitted: ${jobs.length - visible.length}.`);
-  return systemReminder(escapeJobText(lines.join("\n")));
+  return systemReminder(escapeJobXmlText(lines.join("\n")));
 }
 
 function snapshotText(sessionId: string): string | undefined {
@@ -73,12 +73,12 @@ function snapshotText(sessionId: string): string | undefined {
     for (const job of jobs) {
       const age = runningDuration(job.startedAt, now);
       if (job.kind === "shell") {
-        lines.push(`- ${job.id} shell, ${job.state} ${age}: ${JSON.stringify(job.command)}`);
+        lines.push(`- ${job.id} shell, ${job.state} ${age}: ${JSON.stringify(sanitizeJobText(job.command))}${job.outputPath ? `. Output: ${job.outputPath}` : ""}`);
       } else {
         const waiting = job.state === "running" && jobRegistry.isWaiting(job.sessionId);
         const count = waiting ? jobRegistry.owned(job.sessionId).length : 0;
         const activity = count ? `waiting for ${count} job${count === 1 ? "" : "s"},` : waiting ? "waiting" : job.state;
-        lines.push(`- ${job.id} ${subagentLabel(job.sessionId, job.agentType)}, ${activity} ${age}: ${JSON.stringify(job.summary)}`);
+        lines.push(`- ${job.id} ${subagentLabel(job.sessionId, job.agentType)}, ${activity} ${age}: ${JSON.stringify(sanitizeJobText(job.summary))}`);
       }
     }
   } else {
@@ -88,10 +88,10 @@ function snapshotText(sessionId: string): string | undefined {
     lines.push("Detached processes (no result):");
     for (const process of detached) {
       const state = process.stopping ? "stopping" : process.cleanupError ? "stop unconfirmed" : "running";
-      lines.push(`- ${process.id} detached PID ${process.pid}, ${state} ${runningDuration(process.startedAt, now)}: ${JSON.stringify(process.command)}`);
+      lines.push(`- ${process.id} detached PID ${process.pid}, ${state} ${runningDuration(process.startedAt, now)}: ${JSON.stringify(sanitizeJobText(process.command))}${process.outputPath ? `. Output: ${process.outputPath}` : ""}`);
     }
   }
-  return systemReminder(escapeJobText(lines.join("\n")));
+  return systemReminder(escapeJobXmlText(lines.join("\n")));
 }
 
 export function registerJobReminders(pi: ExtensionAPI): void {

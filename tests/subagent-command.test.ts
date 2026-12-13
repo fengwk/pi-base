@@ -771,4 +771,102 @@ describe("/subagent", () => {
       else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
     }
   });
+
+  it("shares one overlay owner between /jobs and /subagent, restores bindings on exit, and registers no plural command", async () => {
+    // Intent: /jobs and /subagent must not mount competing overlays or clobber fullscreen viewport bindings,
+    // and only singular /subagent + /jobs commands are registered.
+    const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
+    const agentDir = await createTempWorkspace();
+    const cwd = await createTempWorkspace();
+    process.env.PI_CODING_AGENT_DIR = agentDir;
+    try {
+      await createPersistedSession(cwd, "shared-owner-child");
+      const registeredNames: string[] = [];
+      const commands = new Map<string, Command>();
+      const shutdownListeners: Array<() => void> = [];
+      const sharedPi = {
+        registerCommand(name: string, value: unknown) {
+          registeredNames.push(name);
+          commands.set(name, value as Command);
+        },
+        on(event: string, listener: () => void) {
+          if (event === "session_shutdown") shutdownListeners.push(listener);
+        },
+      };
+      const openJobs = registerJobsCommand(sharedPi as never, { stopJobs: vi.fn(), stopDetached: vi.fn() });
+      registerSubagentCommand(sharedPi as never, openJobs);
+
+      expect(registeredNames).toEqual(["jobs", "subagent"]);
+      expect(commands.has("subagents")).toBe(false);
+      expect(shutdownListeners).toHaveLength(1);
+
+      const keybindings = new KeybindingsManager(TUI_KEYBINDINGS, {
+        "tui.altScreen.pageUp": ["pageUp"],
+        "tui.altScreen.lineDown": ["ctrl+down"],
+      });
+      const notifications: string[] = [];
+      let closeActive = (): void => undefined;
+      const custom = vi.fn(async (factory: OverlayFactory) => {
+        await new Promise<void>((resolve) => {
+          const component = renderOverlay(factory, {
+            keybindings,
+            done: () => {
+              component.dispose?.();
+              resolve();
+            },
+          });
+          closeActive = () => {
+            component.dispose?.();
+            resolve();
+          };
+        });
+      });
+      const ctx = createContext(cwd, custom, notifications);
+
+      // 1. Opening /jobs blocks a concurrent /subagent <id> and preserves single fullscreen capture.
+      const jobsRun = commands.get("jobs")!.handler("", ctx);
+      await vi.waitFor(() => expect(custom).toHaveBeenCalledTimes(1));
+      expect(keybindings.getKeys("tui.altScreen.lineDown")).toEqual([]);
+
+      await commands.get("subagent")!.handler("shared-owner-child", ctx);
+      expect(custom).toHaveBeenCalledTimes(1);
+
+      closeActive();
+      await jobsRun;
+      expect(keybindings.getKeys("tui.altScreen.lineDown")).toEqual(["ctrl+down"]);
+
+      // 2. Opening /subagent <id> blocks a concurrent /jobs and shutdown closes + restores bindings.
+      const subagentRun = commands.get("subagent")!.handler("shared-owner-child", ctx);
+      await vi.waitFor(() => expect(custom).toHaveBeenCalledTimes(2));
+      expect(keybindings.getKeys("tui.altScreen.lineDown")).toEqual([]);
+
+      await commands.get("jobs")!.handler("", ctx);
+      expect(custom).toHaveBeenCalledTimes(2);
+
+      shutdownListeners[0]!();
+      await subagentRun;
+      expect(keybindings.getKeys("tui.altScreen.lineDown")).toEqual(["ctrl+down"]);
+
+      // 3. Shutdown arriving before ctx.ui.custom invokes its factory closes cleanly without capturing bindings.
+      const deferredCustom = vi.fn(async (factory: OverlayFactory) => {
+        shutdownListeners[0]!();
+        await new Promise<void>((resolve) => {
+          const component = renderOverlay(factory, {
+            keybindings,
+            done: () => {
+              component.dispose?.();
+              resolve();
+            },
+          });
+          expect(component.render(80)).toEqual([]);
+          component.invalidate();
+        });
+      });
+      await commands.get("jobs")!.handler("", createContext(cwd, deferredCustom, notifications));
+      expect(keybindings.getKeys("tui.altScreen.lineDown")).toEqual(["ctrl+down"]);
+    } finally {
+      if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+      else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
+    }
+  });
 });

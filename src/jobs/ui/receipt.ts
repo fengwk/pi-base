@@ -58,8 +58,9 @@ export class JobReceipt extends Container {
     this.refresh();
   }
 
-  toggle(): void {
+  toggle(): boolean {
     this.setExpanded(!this.expanded);
+    return this.expanded;
   }
 
   setExpanded(expanded: boolean): void {

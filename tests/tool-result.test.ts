@@ -31,6 +31,32 @@ describe("inferToolResultIsError", () => {
     expect(inferToolResultIsError("shell", textResult("all good"))).toBe(false);
   });
 
+  it("recognizes negative exit codes and timeout termination footers without misclassifying normal output", () => {
+    // Intent: shell/bash fallback inference must cover negative non-zero exit codes and the foreground
+    // timeout termination note, while ignoring normal output that happens to mention error strings.
+    expect(inferToolResultIsError("shell", textResult("Error: crashed\n\nCommand exited with code -1"))).toBe(true);
+    expect(inferToolResultIsError("bash", textResult("Error: killed\n\nCommand exited with code -1073741510"))).toBe(true);
+    expect(inferToolResultIsError(
+      "shell",
+      textResult("Error: Command timed out after 0.1 seconds\n\nTermination was requested. Exit of the entire process tree was not verified."),
+    )).toBe(true);
+    expect(inferToolResultIsError(
+      "shell",
+      textResult("Error: partial output\nline 2\n\nCommand timed out after 5 seconds\n\nTermination was requested. Exit of the entire process tree was not verified."),
+    )).toBe(true);
+    expect(inferToolResultIsError("shell", textResult("Error: header\n\nCommand exited with code 0"))).toBe(false);
+    expect(inferToolResultIsError("shell", textResult("normal output\nError: logged\n\nCommand exited with code -1"))).toBe(false);
+    expect(inferToolResultIsError(
+      "shell",
+      textResult("normal output\n\nCommand timed out after 5 seconds\n\nTermination was requested. Exit of the entire process tree was not verified."),
+    )).toBe(false);
+    expect(inferToolResultIsError(
+      "shell",
+      textResult("Error: note\n\nTermination was requested. Exit of the entire process tree was not verified."),
+    )).toBe(false);
+    expect(inferToolResultIsError("shell", textResult("Error: note\n\nCommand exited with code -1\nstill printing"))).toBe(false);
+  });
+
   it("uses prefix heuristics for edit and simple Error: detection for read-like tools", () => {
     // Intent: edit surfaces several structured failure prefixes, while read/write/
     // grep/lsp tools consistently prefix hard failures with Error:.

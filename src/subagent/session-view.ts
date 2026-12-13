@@ -122,6 +122,7 @@ export function getPersistedSubagentView(cwd: string, query: string): PersistedS
 export function createLiveViewSource(session: AgentSession, cwd: string) {
   let streaming: SubagentAssistantMessage | undefined;
   const active = new Map<string, SubagentActiveTool>();
+  const streamingDraftIds = new Set<string>();
   // Parallel completions can precede their source-ordered toolResult messages.
   const completed = new Map<string, SubagentCompletedTool>();
   const listeners = new Set<() => void>();
@@ -130,21 +131,40 @@ export function createLiveViewSource(session: AgentSession, cwd: string) {
       if (event.type === "message_end" && event.message.role === "toolResult") completed.delete(event.message.toolCallId);
       if (event.message.role !== "assistant") return;
       streaming = event.type === "message_end" ? undefined : event.message;
-      if (event.type === "message_start") return;
+      if (event.type === "message_start") {
+        streamingDraftIds.clear();
+        return;
+      }
+      if (event.type === "message_end"
+        && (event.message.stopReason === "error" || event.message.stopReason === "aborted" || event.message.stopReason === "length")) {
+        const draftIds = new Set(streamingDraftIds);
+        for (const part of event.message.content) {
+          if (part.type === "toolCall") draftIds.add(part.id);
+        }
+        for (const id of draftIds) {
+          if (active.get(id)?.executionStarted === false) active.delete(id);
+        }
+        streamingDraftIds.clear();
+        return;
+      }
+      if (event.type === "message_end") streamingDraftIds.clear();
       for (const part of event.message.content) {
         if (part.type !== "toolCall") continue;
         const old = active.get(part.id);
         if (!old && event.type === "message_end") continue;
+        if (!old) streamingDraftIds.add(part.id);
         active.set(part.id, { executionStarted: false, ...old, toolCallId: part.id, toolName: part.name,
           args: part.arguments, argsComplete: event.type === "message_end" || !!old?.argsComplete });
       }
     } else if (event.type === "tool_execution_start" || event.type === "tool_execution_update") {
       const { toolCallId, toolName, args } = event;
+      streamingDraftIds.delete(toolCallId);
       completed.delete(toolCallId);
       active.set(toolCallId, { argsComplete: true, ...active.get(toolCallId), toolCallId, toolName, args, executionStarted: true,
         ...(event.type === "tool_execution_update" ? { partialResult: event.partialResult } : {}) });
     } else if (event.type === "tool_execution_end") {
       const { toolCallId, result, isError } = event;
+      streamingDraftIds.delete(toolCallId);
       active.delete(toolCallId);
       completed.set(toolCallId, { toolCallId, result, isError });
     }

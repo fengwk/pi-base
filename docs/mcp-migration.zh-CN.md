@@ -22,7 +22,7 @@
 | **工具暴露** | 所有工具直接向模型声明 | 迁移显式设置 `direct`；原生 Pi 未配置时默认为 `codemode` |
 | **Agent Allowlist** | 在 `tools: [...]` 中声明旧别名 | pi-base Markdown Agent guard 按官方名称检查普通工具执行；空列表仍允许按条件注入 `task`。这不是通用 SDK 保证 |
 | **进程模型** | 跨 root 与 subagent session 共享进程级 `McpHub`，基于 Lease 计数管理生命周期 | 按 Session 独立连接（`per-session connections`），在 `session_start` 建立、Session 销毁时释放 |
-| **SDK 子 Session** | 自动继承父 session 共享的 Hub 资源 | `pi-base` Subagent 仅加载 MCP（`createMcpExtension()`），使用独立 direct 连接；通用 Pi SDK 则显式传入所需扩展 |
+| **SDK 子 Session** | 自动继承父 session 共享的 Hub 资源 | `pi-base` Subagent 将 `createMcpExtension()`、`createCodemodeExtension()` 和 `createToolSearchExtension()` 作为内置可替换 factory（`mcp`、`codemode`、`tool-search`）提供给原生 resource loader，遵循 `settings.json` 的扩展启禁与 `defaultTools`，按 Session 独立连接；通用 Pi SDK 则显式传入所需扩展 |
 | **传输协议** | `stdio`、`streamable-http`、`sse`、`websocket` | `stdio` 与 `streamable-http`。旧版 `sse` 与 WebSocket（`websocket`/`ws`）**明确拒绝** |
 | **超时时间** | 毫秒（`startupTimeoutMs`、`callTimeoutMs`） | 请求超时单位为秒（`Math.ceil(ms / 1000)`）；无等价启动超时参数 |
 | **管理命令** | `/mcp-status` 命令，底部显示 server 连接数 | `/mcp` 交互式 TUI 命令，`pi mcp` CLI 命令族（`add`、`remove`、`list`、`login`、`logout`） |
@@ -61,7 +61,7 @@ node scripts/migrate-mcp.mjs --config <pi-base.json> [--tool-map <input.json>] [
 6. **协议校验与拒绝**：远程服务若指定了 `sse` 或 `websocket`，直接报错拒绝；仅支持迁移 `streamable-http` 服务。
 7. **密钥处理与核对提醒**：脚本按字面量原样复制配置，不执行自动的环境变量猜测或探测。由于旧版 pi-base 与原生 Pi MCP 的 `$VAR` / `${VAR}` 语法和展开时机可能存在差异，原生环境变量展开不保证与旧逻辑完全兼容，连接前必须人工核对环境变量和请求头配置。
 8. **原配置安全移除**：在 `--apply` 模式下，仅当全部迁移计划执行成功后，才会从源 `pi-base.json` 中移除 `mcp` 块。
-9. **冲突与回滚策略**：保留原生配置中的其他字段和 server；同名 server 内容不同、映射碰撞或引用歧义均在规划阶段报错，不写入任何文件。普通写入失败会恢复已提交文件并清理暂存文件，保留私有备份。应用时请停止活跃 Pi session：此操作不是跨文件的崩溃原子事务；若被中断，应先检查并恢复备份再重试。
+9. **冲突与回滚策略**：保留原生配置中的其他字段和 server；同名 server 内容不同、映射碰撞或引用歧义均在规划阶段报错，不写入任何文件。普通写入失败会按逆序逐文件尝试回滚已提交文件（跳过被外部再次修改的目标）、清理暂存文件，并保留私有备份。应用时请停止活跃 Pi session：此操作不是跨文件的崩溃原子事务；若被中断，应先检查并恢复备份再重试。
 10. **显式覆盖范围**：仅更新传入的引用路径和映射项。执行 `--apply` 前必须核对映射完整性，遗漏别名不会被自动推测。若 `toolModels` 或 `contextCompression.tools` 中也引用了旧名称，需手动更新。脚本不发现或迁移 history、session、auth、model 文件，传入已知受保护文件名及 history/session 目录中的引用会被拒绝。
 
 ## 手动迁移示例
@@ -189,9 +189,9 @@ tools:
 ---
 ```
 
-若另行选择 `codemode` 暴露，pi-base Markdown Agent guard 要求同时授权
-封装工具和 MCP 名称，见 [Agent 策略](agents.zh-CN.md#tool-allowlist)；
-迁移脚本不会应用该可选配置。
+若另行启用 `codemode` 或 `tool_search`，pi-base Markdown Agent guard 要求同时授权
+封装工具和允许其调用的 MCP 名称，见 [Agent 策略](agents.zh-CN.md#tool-allowlist)与
+[原生 MCP 工具文档](tools/mcp.zh-CN.md#原生发现配置)；迁移脚本不会应用该可选配置。
 
 ## 迁移后核对验证
 

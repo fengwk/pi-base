@@ -9,7 +9,6 @@ import { createOverlayHost, type CommandHost } from "./overlay.js";
 
 export function registerJobsCommand(pi: CommandHost, actions: JobsStopActions) {
   const show = createOverlayHost(pi);
-  let open = false;
   const command = {
     description: "View and manage background jobs",
     async handler(_args: string, ctx: ExtensionCommandContext): Promise<void> {
@@ -17,51 +16,45 @@ export function registerJobsCommand(pi: CommandHost, actions: JobsStopActions) {
         ctx.ui.notify("/jobs requires the root interactive UI.", "warning");
         return;
       }
-      if (open) return;
-      open = true;
-      try {
-        await show(ctx, ({ tui, theme, keybindings, close, setHidden, viewportKeybindings }) => {
-          const requestRender = () => tui.requestRender();
-          const height = () => tui.terminal.rows - 2;
-          return createJobsPanel({
-            ...actions, viewportKeybindings,
-            rootId: readRootSessionId(ctx) || ctx.sessionManager.getSessionId(),
-            ui: {
-              notify: (message, type) => ctx.ui.notify(message, type),
-              async confirm(title, message, opts) {
-                // Confirmation is an editor dialog; hide the focused overlay so the dialog receives input.
-                setHidden(true);
-                try {
-                  return await ctx.ui.confirm(title, message, opts);
-                } finally {
-                  if (!opts?.signal?.aborted) setHidden(false);
-                }
-              },
-            },
-            requestRender,
-            height,
-            close,
-            open(entry, stop) {
-              if (entry.kind !== "subagent") {
-                return createCommandPanel(entry, requestRender, stop, close, height, viewportKeybindings);
+      await show(ctx, ({ tui, theme, keybindings, close, setHidden, viewportKeybindings }) => {
+        const requestRender = () => tui.requestRender();
+        const height = () => tui.terminal.rows - 2;
+        return createJobsPanel({
+          ...actions, viewportKeybindings,
+          rootId: readRootSessionId(ctx) || ctx.sessionManager.getSessionId(),
+          ui: {
+            notify: (message, type) => ctx.ui.notify(message, type),
+            async confirm(title, message, opts) {
+              // Confirmation is an editor dialog; hide the focused overlay so the dialog receives input.
+              setHidden(true);
+              try {
+                return await ctx.ui.confirm(title, message, opts);
+              } finally {
+                if (!opts?.signal?.aborted) setHidden(false);
               }
-              const { sessionId } = entry;
-              const live = getLiveSubagentView(sessionId);
-              const persisted = live ? undefined : getPersistedSubagentView(ctx.cwd, sessionId);
-              const source = live ?? (persisted && persisted !== "ambiguous" && persisted.sessionId === sessionId ? persisted.source : undefined);
-              if (!source) {
-                ctx.ui.notify(`Subagent "${sessionId}" is no longer available.`, "info");
-                return;
-              }
-              return new SubagentSessionPanel({
-                tui, theme, keybindings, done: close, sessionId, source, jobRegistry, viewportKeybindings,
-              });
             },
-          });
+          },
+          requestRender,
+          height,
+          close,
+          open(entry, stop) {
+            if (entry.kind !== "subagent") {
+              return createCommandPanel(entry, requestRender, stop, close, height, viewportKeybindings);
+            }
+            const { sessionId } = entry;
+            const live = getLiveSubagentView(sessionId);
+            const persisted = live ? undefined : getPersistedSubagentView(ctx.cwd, sessionId);
+            const source = live ?? (persisted && persisted !== "ambiguous" && persisted.sessionId === sessionId ? persisted.source : undefined);
+            if (!source) {
+              ctx.ui.notify(`Subagent "${sessionId}" is no longer available.`, "info");
+              return;
+            }
+            return new SubagentSessionPanel({
+              tui, theme, keybindings, done: close, sessionId, source, jobRegistry, viewportKeybindings,
+            });
+          },
         });
-      } finally {
-        open = false;
-      }
+      });
     },
   };
   pi.registerCommand("jobs", command);

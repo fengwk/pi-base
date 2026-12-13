@@ -53,27 +53,49 @@ export function viewportDelta(data: string, height: number, bindings?: SubagentV
   return undefined;
 }
 
-export function createOverlayHost(pi: CommandHost) {
+type OverlayHost = (ctx: ExtensionCommandContext, create: (scope: Scope) => Panel) => Promise<void>;
+const overlayHosts = new WeakMap<CommandHost, OverlayHost>();
+
+export function createOverlayHost(pi: CommandHost): OverlayHost {
+  const existing = overlayHosts.get(pi);
+  if (existing) return existing;
+
+  let active = false;
+  let shutdownDuringOpen = false;
   let closeActive: (() => void) | undefined;
-  pi.on?.("session_shutdown", () => closeActive?.());
-  return async (ctx: ExtensionCommandContext, create: (scope: Scope) => Panel): Promise<void> => {
+  pi.on?.("session_shutdown", () => {
+    if (closeActive) closeActive();
+    else if (active) shutdownDuringOpen = true;
+  });
+
+  const host: OverlayHost = async (ctx: ExtensionCommandContext, create: (scope: Scope) => Panel): Promise<void> => {
+    if (active) return;
+    active = true;
+    shutdownDuringOpen = false;
     let handle: OverlayHandle | undefined;
     let panel: Panel | undefined;
     let viewport: ReturnType<typeof captureViewport> | undefined;
+    let close: (() => void) | undefined;
     let disposed = false;
     const dispose = () => {
       if (disposed) return;
       disposed = true;
-      closeActive = undefined;
+      active = false;
+      shutdownDuringOpen = false;
+      if (closeActive === close) closeActive = undefined;
       try { panel?.dispose(); } finally { viewport?.restore(); }
     };
     try {
       await ctx.ui.custom<void>((tui, theme, keybindings, done) => {
-        const close = () => {
+        close = () => {
           if (disposed) return;
           try { done(undefined); } finally { dispose(); }
         };
         closeActive = close;
+        if (shutdownDuringOpen) {
+          const timer = setTimeout(close, 0);
+          return { render: () => [], invalidate() {}, dispose: () => { clearTimeout(timer); dispose(); } };
+        }
         if (tui.mode === "fullscreen") viewport = captureViewport(keybindings);
         const current = create({
           tui, theme, keybindings, close, viewportKeybindings: viewport?.bindings,
@@ -94,4 +116,6 @@ export function createOverlayHost(pi: CommandHost) {
       });
     } finally { dispose(); }
   };
+  overlayHosts.set(pi, host);
+  return host;
 }

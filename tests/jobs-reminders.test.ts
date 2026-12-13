@@ -130,8 +130,13 @@ describe("background job reminders with a real offline Pi session", () => {
     expect(messages.filter(m => m.includes(header))).toHaveLength(1);
     expect(messages.slice(-4)).toEqual(["first result", "second result", header, "new input"].map(s => expect.stringContaining(s)));
     const note = messages.at(-2)!;
-    expect(note).toContain("jb_agent subagent &quot;&lt;role&gt; &amp;&quot;, waiting: &quot;a &lt;/system_reminder&gt;&quot;");
-    expect(note).toContain(`jb_0 shell, stopping: &quot;${"🌍".repeat(79)}…&quot;`);
+    const noteMessage = h.requests[0].messages.at(-2)!;
+    const noteText = typeof noteMessage.content === "string"
+      ? noteMessage.content
+      : noteMessage.content.map((block) => "text" in block ? block.text : "").join("\n");
+    expect(noteText).not.toContain("&quot;");
+    expect(noteText).toContain('jb_agent subagent "&lt;role&gt; &amp;", waiting: "a &lt;/system_reminder&gt;"');
+    expect(noteText).toContain(`jb_0 shell, stopping: "${"🌍".repeat(79)}…"`);
     expect(note).toContain("jb_6 shell, running");
     expect(note).toContain("Additional active jobs omitted: 2");
     expect(note).not.toMatch(/jb_(7|8|other|grandchild|done|detached)|private command|u001b/);
@@ -188,7 +193,8 @@ describe("background job reminders with a real offline Pi session", () => {
     expect(reminder[0]).toContain("npm run e2e");
     expect(reminder[0]).toContain("/tmp/jobs/lost-shell.log");
     expect(reminder[0]).toContain(`se_child-lost-agent (explorer)`);
-    expect(reminder[0]).toContain("Trace auth flow");
+    expect(reminder[0]).toContain('"Trace auth flow"');
+    expect(reminder[0]).not.toContain("&quot;");
     expect(reminder[0]).not.toContain("npm run dev");
     expect(reminder[0]).not.toContain("still running");
     expect(reminder[0]).not.toContain("already finished");
@@ -305,7 +311,8 @@ describe("background job reminders with a real offline Pi session", () => {
     expect(snapshotData?.text).toContain("The conversation was just compacted.");
     expect(snapshotData?.text).toContain("These jobs were active at compaction.\nJobs:");
     expect(snapshotData?.text).not.toMatch(/Tip:|poll|rerun/);
-    expect(snapshotData?.text).toContain("npm run e2e");
+    expect(snapshotData?.text).toContain('"npm run e2e". Output: /tmp/jobs/compact-job.log');
+    expect(snapshotData?.text).not.toContain("&quot;");
 
     await h.session.prompt("first request after compaction");
     await h.session.prompt("next request before another compaction");
@@ -370,6 +377,8 @@ describe("background job reminders with a real offline Pi session", () => {
     expect(text).not.toMatch(/Tip:|use jobs/);
     expect(text).toContain("Detached processes (no result):");
     expect(text).toContain("PID 41235");
+    expect(text).toContain('"npm run dev". Output: /tmp/jobs/detached-only.log');
+    expect(text).not.toContain("&quot;");
     expect(text).not.toContain("Jobs:");
   });
 });

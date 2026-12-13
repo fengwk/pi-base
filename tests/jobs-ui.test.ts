@@ -14,6 +14,8 @@ import { JOBS_WIDGET_KEY, renderJobsWidget } from "../src/jobs/ui/widget.js";
 import { getLiveSubagentView, getPersistedSubagentView, type SubagentViewSource } from "../src/subagent/runner.js";
 import { createTempWorkspace, createToolRegistry } from "./helpers.js";
 
+const readLogTailSpy = vi.hoisted(() => vi.fn());
+
 vi.mock("../src/subagent/runner.js", async (importOriginal) => ({
   ...await importOriginal<typeof import("../src/subagent/runner.js")>(),
   getLiveSubagentView: vi.fn(),
@@ -23,6 +25,16 @@ vi.mock("../src/jobs/shell-jobs.js", async (importOriginal) => ({
   ...await importOriginal<typeof import("../src/jobs/shell-jobs.js")>(),
   stopDetached: vi.fn(async () => {}),
 }));
+vi.mock("../src/jobs/ui/tail.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../src/jobs/ui/tail.js")>();
+  return {
+    ...actual,
+    readLogTail: (...args: Parameters<typeof actual.readLogTail>) => {
+      readLogTailSpy(...args);
+      return actual.readLogTail(...args);
+    },
+  };
+});
 initTheme("dark", false);
 const rootId = "test-session";
 const base = { ownerSessionId: rootId, rootSessionId: rootId, startedAt: 0, summary: "test", state: "running" } as const;
@@ -55,16 +67,49 @@ it("formats the mixed job tree and detached summary", () => {
 });
 
 it("hides an empty widget and caps visible rows and width", () => {
-  // Intent: maintain the existing content cap plus overflow marker without losing the detached row.
+  // Intent: maintain the existing content cap plus overflow marker without showing a redundant 0-jobs header for detached-only state.
   const render = (jobs: ShellJob[], processes: DetachedProcess[], width: number) => renderJobsWidget(jobs, processes, () => false, () => "wide界".repeat(20), 0, width);
   expect(render([], [], 50)).toEqual([]);
-  expect(render([], [detached], 90)).toEqual(["⟳ 0 jobs running", "⧉ 1 detached process · /jobs to manage"]);
+  expect(render([], [detached], 90)).toEqual(["⧉ 1 detached process · /jobs to manage"]);
   const lines = render(Array.from({ length: 15 }, (_, i) => shell({ id: String(i) })), [detached], 50);
   expect(lines).toHaveLength(11);
   expect(lines.at(-2)).toBe("... (widget truncated)");
   expect(lines.at(-1)).toContain("/jobs to manage");
   expect(lines[1]).toContain("…");
   expect(lines.every((line) => visibleWidth(line) <= 50)).toBe(true);
+});
+
+it("shows waiting without a zero count and prioritizes status, identity and activity over summary on narrow screens", () => {
+  // Intent: a waiting subagent with no registered children must render "waiting", and narrow widths
+  // must preserve live status/identity/activity before allocating remaining columns to summaries or long commands.
+  const waitingEmpty = agent({ id: "jb_wait0", sessionId: "wait0", agentType: "reviewer", summary: "Investigate bug" });
+  const runningBusy = agent({
+    id: "jb_busy", sessionId: "busy", agentType: "explorer",
+    summary: "Very long task summary that would otherwise hide activity",
+    lastActivity: "reading src/index.ts",
+  });
+  const longShellStopping = shell({
+    id: "jb_stop", state: "stopping",
+    command: "npm run test:integration -- --reporter=verbose --maxWorkers=4",
+  });
+  const longShellActive = shell({
+    id: "jb_act", state: "running",
+    command: "npm run test:integration -- --reporter=verbose --maxWorkers=4",
+  });
+
+  const wide = renderJobsWidget([waitingEmpty], [], (id) => id === "wait0", () => undefined, 5_000, 100);
+  expect(wide[1]).toBe("└─ reviewer · waiting · 5s · Investigate bug");
+  expect(wide[1]).not.toContain("waiting for 0 jobs");
+
+  const narrowAgent = renderJobsWidget([runningBusy], [], () => false, () => undefined, 5_000, 62);
+  expect(narrowAgent[1]).toContain("explorer · 5s · turns 2 · tools 3");
+  expect(narrowAgent[1]).toContain("reading src/index.ts");
+  expect(visibleWidth(narrowAgent[1]!)).toBeLessThanOrEqual(62);
+
+  const narrowShells = renderJobsWidget([longShellStopping, longShellActive], [], () => false, (j) => j.id === "jb_act" ? "PASS 12/12" : undefined, 65_000, 50);
+  expect(narrowShells[1]).toContain("stopping · 1m05s");
+  expect(narrowShells[2]).toContain("1m05s · PASS 12/12");
+  expect(narrowShells.every((line) => visibleWidth(line) <= 50)).toBe(true);
 });
 
 it("shows how to manage a surviving job while automatic wake is paused", async () => {
@@ -88,23 +133,42 @@ it("shows how to manage a surviving job while automatic wake is paused", async (
   }
 });
 
-it("wires the root widget, polls only for visible shells and cleans up on shutdown", async () => {
-  // Intent: throttle changes, isolate roots, refresh logs without an event, and leave no timer behind.
+it("wires the root widget, refreshes visible elapsed durations on demand, avoids log polling for pure counts, and cleans up on shutdown", async () => {
+  // Intent: throttle changes, isolate roots, refresh visible elapsed times on demand without polling
+  // logs for detached-only counts or subagents, and leave no timer behind after jobs end or shutdown.
   const cwd = await createTempWorkspace();
   const outputPath = join(cwd, "log");
   await writeFile(outputPath, "first\n");
   const registry = createToolRegistry();
   piBaseExtension(registry.pi as never);
   await registry.emit("session_start", { reason: "startup" }, { cwd });
-  vi.useFakeTimers();
+  vi.useFakeTimers({ now: 10_000 });
   jobRegistry.add(shell({ id: "foreign-job", rootSessionId: "foreign" }));
   vi.advanceTimersByTime(50);
   expect(registry.getWidget(JOBS_WIDGET_KEY)).toBeUndefined();
-  jobRegistry.add(agent());
+
+  // Detached-only is a pure count with no elapsed duration or log tail -> zero timers, zero log reads.
+  readLogTailSpy.mockClear();
+  jobRegistry.addDetached(detached);
+  vi.advanceTimersByTime(50);
+  expect(registry.getWidget(JOBS_WIDGET_KEY)).toEqual(["⧉ 1 detached process · /jobs to manage"]);
+  expect(vi.getTimerCount()).toBe(0);
+  expect(readLogTailSpy).not.toHaveBeenCalled();
+  jobRegistry.removeDetached(detached.id);
+  vi.advanceTimersByTime(50);
+  expect(registry.getWidget(JOBS_WIDGET_KEY)).toBeUndefined();
+
+  // Subagent displays elapsed seconds: refreshes on demand at the 1s boundary without polling logs.
+  jobRegistry.add(agent({ startedAt: Date.now() }));
   vi.advanceTimersByTime(50);
   expect(registry.getWidget(JOBS_WIDGET_KEY)?.[0]).toBe("⟳ 1 job running");
-  expect(vi.getTimerCount()).toBe(0);
-  jobRegistry.add(shell({ outputPath }));
+  expect(registry.getWidget(JOBS_WIDGET_KEY)?.[1]).toContain("explorer · 0s");
+  vi.advanceTimersByTime(950);
+  expect(registry.getWidget(JOBS_WIDGET_KEY)?.[1]).toContain("explorer · 1s");
+  expect(readLogTailSpy).not.toHaveBeenCalled();
+
+  // Running shell polls its log every 1s; stopping shell stops polling its log while keeping duration updates.
+  jobRegistry.add(shell({ outputPath, startedAt: Date.now() }));
   vi.advanceTimersByTime(49);
   expect(registry.getWidget(JOBS_WIDGET_KEY)?.[0]).toBe("⟳ 1 job running");
   vi.advanceTimersByTime(1);
@@ -112,10 +176,27 @@ it("wires the root widget, polls only for visible shells and cleans up on shutdo
   await writeFile(outputPath, "previous\nnew line\n");
   vi.advanceTimersByTime(1000);
   expect(registry.getWidget(JOBS_WIDGET_KEY)?.join("\n")).toContain("· new line");
+  jobRegistry.markStopping("jb_123456");
+  vi.advanceTimersByTime(50);
+  readLogTailSpy.mockClear();
+  vi.advanceTimersByTime(2000);
+  expect(readLogTailSpy).not.toHaveBeenCalled();
   jobRegistry.markEnded("jb_123456", "completed");
   vi.advanceTimersByTime(50);
+  jobRegistry.markEnded("jb_agent1", "completed");
+  vi.advanceTimersByTime(50);
   expect(vi.getTimerCount()).toBe(0);
-  jobRegistry.updateSubagent("jb_agent1", { turns: 4 });
+  expect(registry.getWidget(JOBS_WIDGET_KEY)).toBeUndefined();
+
+  // A job running >= 1h updates at minute granularity rather than waking every second.
+  jobRegistry.add(agent({ id: "jb_old", sessionId: "old-child", startedAt: Date.now() - 3_600_000 }));
+  vi.advanceTimersByTime(50);
+  expect(registry.getWidget(JOBS_WIDGET_KEY)?.[1]).toContain("1h");
+  vi.advanceTimersByTime(59_000);
+  expect(registry.getWidget(JOBS_WIDGET_KEY)?.[1]).not.toContain("1h1m");
+  vi.advanceTimersByTime(1_000);
+  expect(registry.getWidget(JOBS_WIDGET_KEY)?.[1]).toContain("1h1m");
+
   await registry.emit("session_shutdown", { reason: "quit" }, { cwd });
   expect(vi.getTimerCount()).toBe(0);
   expect(registry.getWidget(JOBS_WIDGET_KEY)).toBeUndefined();
@@ -172,9 +253,15 @@ it("distinguishes same-role jobs without displacing live status on resize", () =
         expect(lines.join("").replaceAll("\x1b[0m", "")).not.toMatch(/[\x00-\x1f\x7f-\x9f]|ignored|\ufffd/);
         if (width >= 40) expect(lines[2]).toContain("stopping");
         if (width >= 56) {
-          expect(lines[1]).toContain("检查 API");
           expect(lines[2]).toMatch(/Docs é中🔧.*…/);
         }
+      }
+      if (width >= 56) {
+        expect(panel[1]).toContain("检查 API");
+        expect(widget[1]).toContain("reading files");
+      }
+      if (width >= 100) {
+        expect(widget[1]).toContain("检查 API");
       }
       if (width >= 40) {
         expect(widget[1]).toContain("explorer · 5s · turns 2 · tools 3");
@@ -507,6 +594,46 @@ it("renders the saved compaction state even after the live jobs disappear", asyn
   expect(render(true)).toContain(child.id);
   expect(render(true)).not.toMatch(/<system_reminder>|to expand/);
   expect(registry.getMessages()).toEqual([]);
+});
+
+it("decodes historical &quot; snapshots and nested same-name XML tags exactly once in TUI receipts", () => {
+  // Intent: legacy &quot; samples, new unescaped-quote reminders, and nested same-name tags must each decode one layer cleanly.
+  const registry = createToolRegistry();
+  piBaseExtension(registry.pi as never);
+  const job = agent({ id: "jb_nested-1", summary: 'Check "quotes"' });
+  const nestedReport = [
+    "<result>inner</result>",
+    "</subagent_result>",
+    "</system_reminder>",
+    'literal &quot; and "quotes"',
+    "Log: /fake/a&b.log",
+  ].join("\n");
+  const block = formatRunResult({ sessionId: job.sessionId, state: "completed", report: nestedReport }, 'Task "with" <task>tags</task>', job);
+  const expandedReceiptText = receiptView(block, { jobs: [{ ...job, outcome: "completed" }] }, true);
+  expect(expandedReceiptText).toContain('Task "with" <task>tags</task>');
+  expect(expandedReceiptText).toContain("<result>inner</result>");
+  expect(expandedReceiptText).toContain("</subagent_result>");
+  expect(expandedReceiptText).toContain("</system_reminder>");
+  expect(expandedReceiptText).toContain('literal &quot; and "quotes"');
+  expect(expandedReceiptText).toContain("Log: /fake/a&b.log");
+
+  const legacyReminder = systemReminder(
+    'Session reopened with missing job results.\nJobs:\n- jb_old subagent se_child (explorer), untracked: &quot;legacy &amp; &lt;tag&gt;&quot;',
+  );
+  const reminderRenderer = registry.getMessageRenderer(JOB_REMINDER_MESSAGE);
+  const legacyRendered = reminderRenderer(
+    { content: [{ type: "text", text: legacyReminder }] }, { expanded: true }, {},
+  ).render(120).join("\n");
+  expect(legacyRendered).toContain('"legacy & <tag>"');
+  expect(legacyRendered).not.toContain("&quot;");
+
+  const modernReminder = systemReminder(
+    'Session reopened with missing job results.\nJobs:\n- jb_new subagent se_child (explorer), untracked: "modern &amp;quot; &lt;/system_reminder&gt;"',
+  );
+  const modernRendered = reminderRenderer(
+    { content: [{ type: "text", text: modernReminder }] }, { expanded: true }, {},
+  ).render(120).join("\n");
+  expect(modernRendered).toContain('"modern &quot; </system_reminder>"');
 });
 
 it("registers receipt, reminder and steer summaries with expanded text", () => {

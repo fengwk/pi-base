@@ -1076,15 +1076,19 @@ export function registerAgentSupport(
       // Host exclusions can remove jobs without removing the tools whose descriptions reference it.
       // Project only the provider copy: Pi retains the original definitions for history and reload.
       if (runtimeOwned.has("jobs") && !getCurrentTools(messages).some(({ name }) => name === "jobs")) {
+        const note = "- Job listing and cancellation are unavailable in this session.";
         messages = messages.map((message) => {
           if (message.role !== "system" || !message.toolsAdded) return message;
           return { ...message, toolsAdded: message.toolsAdded.map((tool) => {
             if (tool.name !== "shell" && tool.name !== "task") return tool;
             const description = tool.description
               .replace(/; cancel it with `jobs`[^\n]*/g, ".")
-              .replace(/, and job IDs with `jobs`/g, "")
               .replace(/^- .*`jobs`.*$/gm, "").trim();
-            return { ...tool, description: `${description}\n- Job listing and cancellation are unavailable in this session.` };
+            if (description === tool.description.trim()) return tool;
+            const next = /\bUsage:\r?\n[\s\S]*\r?\n\r?\nExamples:\r?\n/.test(description)
+              ? description.replace(/\r?\n\r?\nExamples:\r?\n/, `\n${note}\n\nExamples:\n`)
+              : `${description}\n${note}`;
+            return { ...tool, description: next };
           }) };
         });
       }

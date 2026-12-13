@@ -427,9 +427,9 @@ export class SubagentSessionPanel implements Component {
     const transcriptY = this.lastRenderedScrollTop + event.y - 1;
     const receipt = this.lastReceiptHeaders.get(transcriptY);
     if (!receipt) return undefined;
-    receipt.toggle();
-    // Leave space for details even when the clicked title was the very last visible row.
-    this.scrollTop = event.y === this.lastViewportHeight ? transcriptY : this.lastRenderedScrollTop;
+    const expanded = receipt.toggle();
+    // Leave space for details only when expanding a title on the very last visible row.
+    this.scrollTop = expanded && event.y === this.lastViewportHeight ? transcriptY : this.lastRenderedScrollTop;
     this.followTail = false;
     this.lastReceiptHeaders.clear();
     this.tui.requestRender();
