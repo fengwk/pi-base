@@ -1,6 +1,6 @@
 // Intent: the shared workdir contract includes the model-facing shell tool.
 import { describe, expect, it } from "vitest";
-import { readFile } from "node:fs/promises";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import piBaseExtension, { registerFindTool } from "../index.js";
 import { registerGrepTool } from "../src/grep.js";
@@ -198,5 +198,45 @@ describe("workdir defaults", () => {
     expect(findResult.isError).not.toBe(true);
     expect(seenFindCwd).toBe(join(root, "repo"));
     expect(seenFindParams).toEqual({ pattern: "*.ts", path: join(root, "repo", "src") });
+  });
+
+  it("locates files via workdir without shifting the trusted permission authorization root", async () => {
+    // Intent: workdir controls file localization for path tools, while relative allow rules remain
+    // anchored to the trusted project root (or session cwd).
+    const root = await createTempWorkspace();
+    const outside = await createTempWorkspace();
+    await writeWorkspaceFile(root, "repo/src/allowed.ts", "inside\n");
+    await writeWorkspaceFile(outside, "src/outside.ts", "outside\n");
+    await mkdir(join(root, ".pi"), { recursive: true });
+    await writeFile(join(root, ".pi", "pi-base.json"), JSON.stringify({
+      permission: {
+        read: { "*": "ask", "repo/src/*.ts": "allow" },
+        write: { "*": "ask", "src/*.ts": "allow" },
+      },
+    }), "utf8");
+
+    const prompts: string[] = [];
+    const registry = createToolRegistry({ hasUI: true });
+    registry.setUI({
+      select: async (title) => {
+        prompts.push(title);
+        return "No";
+      },
+    });
+    piBaseExtension(registry.pi as any);
+    await registry.emit("session_start", { reason: "startup" }, { cwd: root });
+
+    // Inside trusted root: workdir "repo" + path "src/allowed.ts" -> canonical "repo/src/allowed.ts" -> allowed.
+    const allowedRead = await registry.getTool("read").execute("1", { workdir: "repo", path: "src/allowed.ts" }, undefined, undefined, { cwd: root });
+    expect(allowedRead.isError).not.toBe(true);
+    expect(getText(allowedRead)).toContain("inside");
+    expect(prompts).toHaveLength(0);
+
+    // Outside trusted root: workdir outside + path "src/outside.ts" must NOT match "src/*.ts" allow.
+    const blockedWrite = await registry.getTool("write").execute("2", { workdir: outside, path: "src/outside.ts", content: "blocked\n" }, undefined, undefined, { cwd: root });
+    expect(blockedWrite.isError).toBe(true);
+    expect(getText(blockedWrite)).toContain("Permission denied by user");
+    expect(prompts).toHaveLength(1);
+    expect(await readFile(join(outside, "src/outside.ts"), "utf8")).toBe("outside\n");
   });
 });

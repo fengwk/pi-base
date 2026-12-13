@@ -1,6 +1,6 @@
 // Intent: permission rules and command authorization attach to the shell tool, not the host executable.
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { mkdir, readFile, readdir, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readFile, readdir, realpath, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import piBaseExtension from "../index.js";
@@ -1144,5 +1144,524 @@ describe("permission guard", () => {
     expect(prompts[0]).toContain("...");
     expect(prompts[0]).not.toContain("\n");
     expect(prompts[0]!.length).toBeLessThanOrEqual(80);
+  });
+
+  it("does not allow an outside workdir or traversal alias to satisfy a relative allow rule", async () => {
+    // Intent: workdir locates the file but must not shift the trusted authorization root,
+    // and raw traversal spellings like src/../secret.txt must not satisfy src/* allow rules.
+    const root = await createTempWorkspace();
+    const outside = await createTempWorkspace();
+    await writeProjectSettings(root, {
+      permission: {
+        write: {
+          "*": "ask",
+          "src/*.ts": "allow",
+        },
+      },
+    });
+
+    const prompts: string[] = [];
+    const registry = createToolRegistry({ hasUI: true });
+    registry.setUI({
+      select: async (title) => {
+        prompts.push(title);
+        return "No";
+      },
+    });
+    piBaseExtension(registry.pi as any);
+    await registry.emit("session_start", { reason: "startup" }, { cwd: root });
+
+    const outsideWorkdir = await registry.getTool("write").execute(
+      "outside-workdir",
+      { workdir: outside, path: "src/evil.ts", content: "nope\n" },
+      undefined,
+      undefined,
+      { cwd: root },
+    );
+    expect(outsideWorkdir.isError).toBe(true);
+    expect(getText(outsideWorkdir)).toContain("Permission denied by user");
+
+    const nestedWorkdir = await registry.getTool("write").execute(
+      "nested-workdir",
+      { workdir: "sub", path: "src/nested.ts", content: "nope\n" },
+      undefined,
+      undefined,
+      { cwd: root },
+    );
+    expect(nestedWorkdir.isError).toBe(true);
+    expect(getText(nestedWorkdir)).toContain("Permission denied by user");
+
+    const traversal = await registry.getTool("write").execute(
+      "traversal",
+      { path: "src/../secret.ts", content: "nope\n" },
+      undefined,
+      undefined,
+      { cwd: root },
+    );
+    expect(traversal.isError).toBe(true);
+    expect(getText(traversal)).toContain("Permission denied by user");
+    expect(prompts).toHaveLength(3);
+  });
+
+  it("checks canonical realpath targets for symlinks and asks on broken symlinks or loops", async () => {
+    // Intent: symlinks inside an allowlisted directory cannot redirect writes outside the trusted
+    // root or bypass deny rules on the real target, and indeterminate symlinks must ask or deny.
+    const root = await createTempWorkspace();
+    const outside = await createTempWorkspace();
+    const realOutside = await realpath(outside);
+    await mkdir(join(root, "src"), { recursive: true });
+    await mkdir(join(root, "docs"), { recursive: true });
+    await writeFile(join(outside, "target.ts"), "outside\n", "utf8");
+    await writeFile(join(root, "docs", "secret.md"), "secret\n", "utf8");
+    await symlink(join(outside, "target.ts"), join(root, "src", "escape.ts"));
+    await symlink(outside, join(root, "src", "escape-dir"));
+    await symlink(join(root, "docs", "secret.md"), join(root, "src", "internal.ts"));
+    await symlink(join(outside, "missing.ts"), join(root, "src", "dangling.ts"));
+    await symlink(join(outside, "missing-dir"), join(root, "src", "dangling-dir"));
+    await symlink(join(root, "src", "loop-b.ts"), join(root, "src", "loop-a.ts"));
+    await symlink(join(root, "src", "loop-a.ts"), join(root, "src", "loop-b.ts"));
+
+    await writeProjectSettings(root, {
+      permission: {
+        write: {
+          "*": "ask",
+          "docs/*.md": "deny",
+          "src/*.ts": "allow",
+          [`${realOutside}/explicit.ts`]: "allow",
+        },
+      },
+    });
+
+    const prompts: string[] = [];
+    const registry = createToolRegistry({ hasUI: true });
+    registry.setUI({
+      select: async (title) => {
+        prompts.push(title);
+        return "No";
+      },
+    });
+    piBaseExtension(registry.pi as any);
+    await registry.emit("session_start", { reason: "startup" }, { cwd: root });
+
+    // Symlink to existing outside file must ask, not inherit src/*.ts allow.
+    const escapedFile = await registry.emit("tool_call", {
+      type: "tool_call", toolName: "write", toolCallId: "1", input: { path: "src/escape.ts", content: "x" },
+    }, { cwd: root });
+    expect(escapedFile?.block).toBe(true);
+
+    // New file under symlinked directory pointing outside root must ask.
+    const escapedNewFile = await registry.emit("tool_call", {
+      type: "tool_call", toolName: "write", toolCallId: "2", input: { path: "src/escape-dir/new.ts", content: "x" },
+    }, { cwd: root });
+    expect(escapedNewFile?.block).toBe(true);
+
+    // Symlink to docs/secret.md must stay denied even though src/*.ts allow comes later.
+    const internalDenied = await registry.emit("tool_call", {
+      type: "tool_call", toolName: "write", toolCallId: "3", input: { path: "src/internal.ts", content: "x" },
+    }, { cwd: root });
+    expect(internalDenied).toMatchObject({ block: true, reason: expect.stringContaining("denied for write by policy") });
+
+    // Dangling leaf symlink, dangling ancestor symlink, and symlink loop must ask (never allow).
+    for (const [id, path] of [
+      ["4", "src/dangling.ts"],
+      ["5", "src/dangling-dir/new.ts"],
+      ["6", "src/loop-a.ts"],
+    ] as const) {
+      const decision = await registry.emit("tool_call", {
+        type: "tool_call", toolName: "write", toolCallId: id, input: { path, content: "x" },
+      }, { cwd: root });
+      expect(decision?.block, path).toBe(true);
+      expect(decision?.reason, path).toContain("Permission denied by user");
+    }
+    expect(prompts).toHaveLength(5);
+
+    // Explicit absolute allow rule for outside target succeeds without prompting.
+    const explicitOutside = await registry.emit("tool_call", {
+      type: "tool_call", toolName: "write", toolCallId: "7", input: { path: join(outside, "explicit.ts"), content: "ok" },
+    }, { cwd: root });
+    expect(explicitOutside).toBeUndefined();
+    expect(prompts).toHaveLength(5);
+  });
+
+  it("keeps legacy restrictive aliases working without letting untrusted aliases grant allow or extra ask", async () => {
+    // Intent: old deny/ask rules written against raw or workdir-relative aliases must not silently
+    // downgrade to allow, while unmatched resolvable paths keep the existing default allow.
+    const root = await createTempWorkspace();
+    const outside = await createTempWorkspace();
+    await mkdir(join(root, "src"), { recursive: true });
+    await mkdir(join(root, "docs"), { recursive: true });
+    await writeFile(join(root, "docs", "readme.md"), "ok\n", "utf8");
+    await symlink(join(root, "docs", "readme.md"), join(root, "src", "legacy-link.ts"));
+
+    await writeProjectSettings(root, {
+      permission: {
+        write: {
+          "secret.ts": "deny",
+          "confirm.ts": "ask",
+          "src/legacy-link.ts": "deny",
+          "src/*.ts": "allow",
+        },
+      },
+    });
+
+    const prompts: string[] = [];
+    const registry = createToolRegistry({ hasUI: true });
+    registry.setUI({
+      select: async (title) => {
+        prompts.push(title);
+        return "No";
+      },
+    });
+    piBaseExtension(registry.pi as any);
+    await registry.emit("session_start", { reason: "startup" }, { cwd: root });
+
+    // Untrusted alias matching src/*.ts allow with no catch-all ask keeps default allow (no extra ask).
+    const outsideDefaultAllow = await registry.emit("tool_call", {
+      type: "tool_call", toolName: "write", toolCallId: "1", input: { workdir: outside, path: "src/unmatched.ts", content: "x" },
+    }, { cwd: root });
+    expect(outsideDefaultAllow).toBeUndefined();
+    expect(prompts).toHaveLength(0);
+
+    // Legacy workdir-relative deny and ask rules still match.
+    const legacyDeny = await registry.emit("tool_call", {
+      type: "tool_call", toolName: "write", toolCallId: "2", input: { workdir: "sub", path: "secret.ts", content: "x" },
+    }, { cwd: root });
+    expect(legacyDeny).toMatchObject({ block: true, reason: expect.stringContaining("denied for write by policy") });
+
+    const legacyAsk = await registry.emit("tool_call", {
+      type: "tool_call", toolName: "write", toolCallId: "3", input: { workdir: "sub", path: "confirm.ts", content: "x" },
+    }, { cwd: root });
+    expect(legacyAsk).toMatchObject({ block: true, reason: expect.stringContaining("Permission denied by user") });
+    expect(prompts).toHaveLength(1);
+
+    // Legacy symlink path deny still blocks even though canonical path is docs/readme.md (and src/*.ts allow comes later).
+    const legacyLinkDeny = await registry.emit("tool_call", {
+      type: "tool_call", toolName: "write", toolCallId: "4", input: { path: "src/legacy-link.ts", content: "x" },
+    }, { cwd: root });
+    expect(legacyLinkDeny).toMatchObject({ block: true, reason: expect.stringContaining("denied for write by policy") });
+  });
+
+  it("produces identical decisions across input spellings for the same real target and allows nested new files inside root", async () => {
+    // Intent: spelling variants (@, ./, .., backslashes, workdir, absolute path, file:// URL)
+    // must collapse to the same canonical target and yield identical allow/deny decisions.
+    const root = await createTempWorkspace();
+    const realRoot = await realpath(root);
+    await mkdir(join(root, "src", "sub"), { recursive: true });
+    await writeFile(join(root, "src", "app.ts"), "export const ok = true;\n", "utf8");
+    await writeProjectSettings(root, {
+      permission: {
+        read: { "*": "ask", "src/*.ts": "allow" },
+        write: { "*": "ask", "src/*.ts": "allow" },
+        lsp_goto_definition: { "*": "ask", "src/*.ts": "allow" },
+      },
+    });
+
+    const registry = createToolRegistry({ hasUI: false });
+    piBaseExtension(registry.pi as any);
+    await registry.emit("session_start", { reason: "startup" }, { cwd: root });
+
+    const spellings: Array<{ toolName: string; input: Record<string, unknown> }> = [
+      { toolName: "read", input: { path: "src/app.ts" } },
+      { toolName: "read", input: { path: "@src/app.ts" } },
+      { toolName: "read", input: { path: "./src/./app.ts" } },
+      { toolName: "read", input: { path: "src\\app.ts" } },
+      { toolName: "read", input: { path: "src/sub/../app.ts" } },
+      { toolName: "read", input: { workdir: "src", path: "app.ts" } },
+      { toolName: "read", input: { workdir: "/tmp", path: join(realRoot, "src", "app.ts") } },
+      { toolName: "read", input: { path: join(realRoot, "src", "app.ts") } },
+      { toolName: "lsp_goto_definition", input: { path: pathToFileURL(join(realRoot, "src", "app.ts")).href, line: 1 } },
+      // Deeply nested new file whose intermediate directories do not exist yet.
+      { toolName: "write", input: { path: "src/deep/nested/new-file.ts", content: "new\n" } },
+    ];
+
+    for (const [idx, entry] of spellings.entries()) {
+      const decision = await registry.emit("tool_call", {
+        type: "tool_call", toolName: entry.toolName, toolCallId: `spell-${idx}`, input: entry.input,
+      }, { cwd: root, hasUI: false });
+      expect(decision, JSON.stringify(entry)).toBeUndefined();
+    }
+  });
+
+  it("anchors relative authorization to the loaded project root when configured, or session cwd otherwise", async () => {
+    // Intent: trusted root comes from project pi-base.json when present; otherwise from session cwd.
+    const root = await createTempWorkspace();
+    const pkgDir = join(root, "packages", "app");
+    await mkdir(join(pkgDir, "src"), { recursive: true });
+    await writeFile(join(pkgDir, "src", "index.ts"), "export {};\n", "utf8");
+    await writeProjectSettings(root, {
+      permission: {
+        write: {
+          "*": "ask",
+          "packages/app/src/*.ts": "allow",
+        },
+      },
+    });
+
+    const registry = createToolRegistry({ hasUI: false });
+    piBaseExtension(registry.pi as any);
+    await registry.emit("session_start", { reason: "startup" }, { cwd: pkgDir });
+
+    expect(await registry.emit("tool_call", {
+      type: "tool_call", toolName: "write", toolCallId: "1", input: { path: "src/index.ts", content: "x" },
+    }, { cwd: pkgDir, hasUI: false })).toBeUndefined();
+
+    // Escaping above project root must ask (blocked headless).
+    expect(await registry.emit("tool_call", {
+      type: "tool_call", toolName: "write", toolCallId: "2", input: { path: "../../../outside.ts", content: "x" },
+    }, { cwd: pkgDir, hasUI: false })).toMatchObject({
+      block: true,
+      reason: expect.stringContaining("no interactive UI is available"),
+    });
+
+    // Without project config, global rules anchor to session cwd, never to caller workdir.
+    const noProjectRoot = await createTempWorkspace();
+    const otherRoot = await createTempWorkspace();
+    await writeFile(process.env.PI_BASE_GLOBAL_SETTINGS_PATH!, JSON.stringify({
+      permission: { write: { "*": "ask", "src/*.ts": "allow" } },
+    }), "utf8");
+    const globalRegistry = createToolRegistry({ hasUI: false });
+    piBaseExtension(globalRegistry.pi as any);
+    await globalRegistry.emit("session_start", { reason: "startup" }, { cwd: noProjectRoot });
+
+    expect(await globalRegistry.emit("tool_call", {
+      type: "tool_call", toolName: "write", toolCallId: "3", input: { path: "src/ok.ts", content: "x" },
+    }, { cwd: noProjectRoot, hasUI: false })).toBeUndefined();
+    expect(await globalRegistry.emit("tool_call", {
+      type: "tool_call", toolName: "write", toolCallId: "4", input: { workdir: otherRoot, path: "src/evil.ts", content: "x" },
+    }, { cwd: noProjectRoot, hasUI: false })).toMatchObject({
+      block: true,
+      reason: expect.stringContaining("no interactive UI is available"),
+    });
+  });
+
+  it("handles inaccessible directories, non-directory parents, malformed file URLs, and unrestricted tools", async () => {
+    // Intent: EACCES, ENOTDIR, unresolvable roots, and malformed LSP file:// URLs preserve explicit
+    // deny and otherwise ask (blocking headless), while tools without restrictive rules skip realpath.
+    const root = await createTempWorkspace();
+    await mkdir(join(root, "src"), { recursive: true });
+    await writeFile(join(root, "src", "file.ts"), "not a dir\n", "utf8");
+    const lockedDir = join(root, "src", "locked");
+    await mkdir(lockedDir, { recursive: true });
+
+    await writeProjectSettings(root, {
+      permission: {
+        "*": "allow",
+        write: { "*": "ask", "src/*": "allow" },
+        lsp_goto_definition: { "*": "ask", "src/*": "allow", "file://blocked-host/*": "deny" },
+      },
+    });
+
+    const registry = createToolRegistry({ hasUI: false });
+    piBaseExtension(registry.pi as any);
+    await registry.emit("session_start", { reason: "startup" }, { cwd: root });
+
+    // ENOTDIR: regular file used as parent directory -> indeterminate -> ask -> blocked headless.
+    const notDir = await registry.emit("tool_call", {
+      type: "tool_call", toolName: "write", toolCallId: "enotdir", input: { path: "src/file.ts/child.ts", content: "x" },
+    }, { cwd: root, hasUI: false });
+    expect(notDir).toMatchObject({ block: true, reason: expect.stringContaining("no interactive UI is available") });
+
+    // Malformed LSP file:// URL: explicit deny wins, otherwise ask (blocked headless).
+    const malformedAsk = await registry.emit("tool_call", {
+      type: "tool_call", toolName: "lsp_goto_definition", toolCallId: "url-ask", input: { path: "file://other-host/src/a.ts", line: 1 },
+    }, { cwd: root, hasUI: false });
+    expect(malformedAsk).toMatchObject({ block: true, reason: expect.stringContaining("no interactive UI is available") });
+
+    const malformedDeny = await registry.emit("tool_call", {
+      type: "tool_call", toolName: "lsp_goto_definition", toolCallId: "url-deny", input: { path: "file://blocked-host/src/a.ts", line: 1 },
+    }, { cwd: root, hasUI: false });
+    expect(malformedDeny).toMatchObject({ block: true, reason: expect.stringContaining("denied for lsp_goto_definition by policy") });
+
+    // Tool without any restrictive rules (read inherits only "*": "allow") does not prompt on broken symlink.
+    await symlink(join(root, "missing-target"), join(root, "src", "broken-read.ts"));
+    const unrestrictedRead = await registry.emit("tool_call", {
+      type: "tool_call", toolName: "read", toolCallId: "unrestricted", input: { path: "src/broken-read.ts" },
+    }, { cwd: root, hasUI: false });
+    expect(unrestrictedRead).toBeUndefined();
+
+    // Real EACCES on non-root POSIX + deterministic injected EACCES / unresolvable root.
+    await chmod(lockedDir, 0o000);
+    try {
+      if (process.getuid?.() !== 0) {
+        const lockedDecision = await registry.emit("tool_call", {
+          type: "tool_call", toolName: "write", toolCallId: "eacces-real", input: { path: "src/locked/file.ts", content: "x" },
+        }, { cwd: root, hasUI: false });
+        expect(lockedDecision).toMatchObject({ block: true, reason: expect.stringContaining("no interactive UI is available") });
+      }
+    } finally {
+      await chmod(lockedDir, 0o700);
+    }
+
+    const eaccesErr = Object.assign(new Error("permission denied"), { code: "EACCES" });
+    const injectedRegistry = createToolRegistry({ hasUI: false });
+    registerPermissionGuard(injectedRegistry.pi as any, {
+      loadSettings: () => ({
+        globalPath: "",
+        projectPath: join(root, ".pi", "pi-base.json"),
+        settings: {
+          permission: {
+            write: [
+              { pattern: "*", action: "deny" },
+              { pattern: "src/*", action: "allow" },
+            ],
+          },
+        },
+      }),
+      isYoloEnabled: () => false,
+      pathFs: {
+        realpath: async (p) => {
+          if (p.includes("locked")) throw eaccesErr;
+          return p;
+        },
+        lstat: async () => {
+          throw eaccesErr;
+        },
+      },
+    });
+    // Under "*": "deny" + "src/*": "allow", EACCES must preserve deny rather than auto-allowing.
+    const eaccesDenied = await injectedRegistry.emit("tool_call", {
+      type: "tool_call", toolName: "write", toolCallId: "eacces-deny", input: { path: "src/locked/a.ts", content: "x" },
+    }, { cwd: root, hasUI: false });
+    expect(eaccesDenied).toMatchObject({ block: true, reason: expect.stringContaining("denied for write by policy") });
+  });
+
+  it("enforces Windows cross-drive, UNC, sibling prefix, and file URL root containment", async () => {
+    // Intent: on Windows, different drives, UNC shares, and sibling prefixes must never satisfy
+    // relative allow rules; explicit absolute rules remain supported.
+    const virtualDirs = new Set([
+      "C:\\repo",
+      "C:\\repo\\src",
+      "C:\\repo2",
+      "D:\\repo",
+      "D:\\repo\\src",
+      "\\\\server\\share",
+      "\\\\server\\share\\src",
+    ]);
+    const virtualFiles = new Set([
+      "C:\\repo\\src\\app.ts",
+      "D:\\repo\\src\\app.ts",
+      "\\\\server\\share\\src\\app.ts",
+      "C:\\repo2\\src\\app.ts",
+    ]);
+    const enoent = () => Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+    const winRegistry = createToolRegistry({ hasUI: false });
+    registerPermissionGuard(winRegistry.pi as any, {
+      loadSettings: () => ({
+        globalPath: "",
+        projectPath: "C:\\repo\\.pi\\pi-base.json",
+        settings: {
+          permission: {
+            write: [
+              { pattern: "*", action: "ask" },
+              { pattern: "src/*.ts", action: "allow" },
+              { pattern: "D:/repo/explicit/*.ts", action: "allow" },
+            ],
+            lsp_goto_definition: [
+              { pattern: "*", action: "ask" },
+              { pattern: "src/*.ts", action: "allow" },
+            ],
+          },
+        },
+      }),
+      isYoloEnabled: () => false,
+      platform: "win32",
+      pathFs: {
+        realpath: async (p) => {
+          if (virtualDirs.has(p) || virtualFiles.has(p)) return p;
+          throw enoent();
+        },
+        lstat: async (p) => {
+          if (virtualDirs.has(p)) return { isSymbolicLink: () => false, isDirectory: () => true };
+          if (virtualFiles.has(p)) return { isSymbolicLink: () => false, isDirectory: () => false };
+          throw enoent();
+        },
+      },
+    });
+
+    const check = (toolName: string, input: Record<string, unknown>) => winRegistry.emit("tool_call", {
+      type: "tool_call", toolName, toolCallId: JSON.stringify(input), input,
+    }, { cwd: "C:\\repo", hasUI: false });
+
+    // Inside C:\repo -> allowed (case-insensitive on win32).
+    expect(await check("write", { path: "SRC\\app.ts" })).toBeUndefined();
+    expect(await check("lsp_goto_definition", { path: "file:///C:/repo/src/app.ts", line: 1 })).toBeUndefined();
+
+    // Cross-drive, UNC, sibling prefix, and outside workdir -> must ask (blocked headless).
+    expect(await check("write", { path: "D:\\repo\\src\\app.ts" })).toMatchObject({ block: true });
+    expect(await check("write", { workdir: "D:\\repo", path: "src\\app.ts" })).toMatchObject({ block: true });
+    expect(await check("write", { path: "\\\\server\\share\\src\\app.ts" })).toMatchObject({ block: true });
+    expect(await check("write", { path: "C:\\repo2\\src\\app.ts" })).toMatchObject({ block: true });
+    expect(await check("lsp_goto_definition", { path: "file:///D:/repo/src/app.ts", line: 1 })).toMatchObject({ block: true });
+    expect(await check("lsp_goto_definition", { path: "file://server/share/src/app.ts", line: 1 })).toMatchObject({ block: true });
+
+    // Explicit absolute cross-drive allow rule succeeds for new file under D:\repo.
+    expect(await check("write", { path: "D:\\repo\\explicit\\ok.ts" })).toBeUndefined();
+
+    // Non-existent drive root (Z:\) cannot be resolved -> indeterminate -> asks (blocked headless).
+    expect(await check("write", { path: "Z:\\missing\\file.ts" })).toMatchObject({
+      block: true,
+      reason: expect.stringContaining("no interactive UI is available"),
+    });
+  });
+
+  it("falls back to session cwd when projectPath is empty and treats unresolvable roots or non-dir ancestors conservatively", async () => {
+    // Intent: empty projectPath anchors to session cwd, and realpath/lstat failures on trusted root
+    // or non-directory ancestors never grant allow.
+    const root = await createTempWorkspace();
+    const fallbackRegistry = createToolRegistry({ hasUI: false });
+    registerPermissionGuard(fallbackRegistry.pi as any, {
+      loadSettings: () => ({
+        globalPath: "",
+        projectPath: "",
+        settings: {
+          permission: {
+            write: [
+              { pattern: "*", action: "ask" },
+              { pattern: "src/*.ts", action: "allow" },
+            ],
+          },
+        },
+      }),
+      isYoloEnabled: () => false,
+    });
+    expect(await fallbackRegistry.emit("tool_call", {
+      type: "tool_call", toolName: "write", toolCallId: "empty-project-path", input: { path: "src/ok.ts", content: "x" },
+    }, { cwd: root, hasUI: false })).toBeUndefined();
+
+    // Unresolvable trusted root -> indeterminate -> asks (blocked headless).
+    expect(await fallbackRegistry.emit("tool_call", {
+      type: "tool_call", toolName: "write", toolCallId: "missing-root", input: { path: "src/ok.ts", content: "x" },
+    }, { cwd: join(root, "does-not-exist-root"), hasUI: false })).toMatchObject({
+      block: true,
+      reason: expect.stringContaining("no interactive UI is available"),
+    });
+
+    // Virtual non-directory ancestor returned after ENOENT walk-up -> indeterminate -> asks.
+    const enoent = () => Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+    const nonDirRegistry = createToolRegistry({ hasUI: false });
+    registerPermissionGuard(nonDirRegistry.pi as any, {
+      loadSettings: () => ({
+        globalPath: "",
+        projectPath: "",
+        settings: { permission: { write: [{ pattern: "*", action: "ask" }, { pattern: "src/*", action: "allow" }] } },
+      }),
+      isYoloEnabled: () => false,
+      pathFs: {
+        realpath: async (p) => {
+          if (p === root || p === join(root, "src")) return p;
+          throw enoent();
+        },
+        lstat: async (p) => {
+          if (p === join(root, "src")) return { isSymbolicLink: () => false, isDirectory: () => false };
+          throw enoent();
+        },
+      },
+    });
+    expect(await nonDirRegistry.emit("tool_call", {
+      type: "tool_call", toolName: "write", toolCallId: "non-dir-ancestor", input: { path: "src/new.ts", content: "x" },
+    }, { cwd: root, hasUI: false })).toMatchObject({
+      block: true,
+      reason: expect.stringContaining("no interactive UI is available"),
+    });
   });
 });

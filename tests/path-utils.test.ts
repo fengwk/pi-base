@@ -1,7 +1,17 @@
 import { describe, expect, it } from "vitest";
 import { homedir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
-import { expandHomePath, isHomeShortcutPath, normalizeSlashes, resolveToCwd, resolveToolWorkdir, stripAtPrefix } from "../src/path-utils.js";
+import {
+  expandHomePath,
+  isHomeShortcutPath,
+  normalizeSlashes,
+  relativePathWithinRoot,
+  resolveLspToolPath,
+  resolveToCwd,
+  resolveToolPath,
+  resolveToolWorkdir,
+  stripAtPrefix,
+} from "../src/path-utils.js";
 
 const home = homedir();
 
@@ -54,5 +64,44 @@ describe("path utilities", () => {
     expect(absolute.rawWorkdir).toBe(home);
     expect(isAbsolute(absolute.cwd)).toBe(true);
     expect(absolute.cwd).toBe(home);
+  });
+
+  it("checks real path containment across POSIX, Windows drives, UNC shares, and sibling prefixes", () => {
+    // Intent: root containment must rely on parsed platform relations rather than string prefixes.
+    expect(relativePathWithinRoot("/repo", "/repo", "linux")).toBe(".");
+    expect(relativePathWithinRoot("/repo", "/repo/src/app.ts", "linux")).toBe("src/app.ts");
+    expect(relativePathWithinRoot("/repo", "/repo/..dotfile.ts", "linux")).toBe("..dotfile.ts");
+    expect(relativePathWithinRoot("/repo", "/repo2/src/app.ts", "linux")).toBeUndefined();
+    expect(relativePathWithinRoot("/repo", "/etc/passwd", "linux")).toBeUndefined();
+
+    expect(relativePathWithinRoot("C:\\repo", "C:\\repo", "win32")).toBe(".");
+    expect(relativePathWithinRoot("C:\\repo", "C:\\REPO\\src\\app.ts", "win32")).toBe("src/app.ts");
+    expect(relativePathWithinRoot("C:\\repo", "C:\\repo2\\src\\app.ts", "win32")).toBeUndefined();
+    expect(relativePathWithinRoot("C:\\repo", "D:\\repo\\src\\app.ts", "win32")).toBeUndefined();
+    expect(relativePathWithinRoot("C:\\repo", "\\\\server\\share\\src\\app.ts", "win32")).toBeUndefined();
+    expect(relativePathWithinRoot("\\\\server\\share", "\\\\server\\share\\src\\app.ts", "win32")).toBe("src/app.ts");
+    expect(relativePathWithinRoot("\\\\server\\share1", "\\\\server\\share2\\src\\app.ts", "win32")).toBeUndefined();
+    expect(relativePathWithinRoot("\\\\server1\\share", "\\\\server2\\share\\src\\app.ts", "win32")).toBeUndefined();
+    expect(relativePathWithinRoot("C:\\repo", "\\\\?\\C:\\repo\\src\\app.ts", "win32")).toBeUndefined();
+  });
+
+  it("resolves LSP file URLs and Windows paths using platform-aware semantics", () => {
+    // Intent: permission and LSP share one file:// and Windows path resolver across platforms.
+    expect(resolveLspToolPath("file:///repo/src/private%20file.ts", "/unused", "linux")).toEqual({
+      rawPath: "file:///repo/src/private%20file.ts",
+      absolutePath: "/repo/src/private file.ts",
+    });
+    expect(resolveLspToolPath("file:///C:/repo/src/private%20file.ts", "C:\\unused", "win32")).toEqual({
+      rawPath: "file:///C:/repo/src/private%20file.ts",
+      absolutePath: "C:\\repo\\src\\private file.ts",
+    });
+    expect(resolveLspToolPath("file://server/share/src/app.ts", "C:\\unused", "win32")).toEqual({
+      rawPath: "file://server/share/src/app.ts",
+      absolutePath: "\\\\server\\share\\src\\app.ts",
+    });
+    expect(resolveToolPath("D:\\other\\file.ts", "C:\\repo", "win32")).toEqual({
+      rawPath: "D:\\other\\file.ts",
+      absolutePath: "D:\\other\\file.ts",
+    });
   });
 });

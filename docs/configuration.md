@@ -157,16 +157,17 @@ Supports `allow`, `ask`, and `deny`.
 }
 ```
 
-Rules can be strings or `pattern -> action` objects. Rules override in order; the last match wins.
+Rules can be strings or `pattern -> action` objects. Global rules (`*`) run before tool-specific rules, and within each scope the last matching rule wins. When a target can be resolved and no rule matches, the default action remains `allow`; writing only `allow` rules does not create a deny-by-default allowlist unless preceded by `"*": "ask"` or `"*": "deny"`.
 
-Path tools consider all of:
+Path tools reuse the tool's real path resolution (`@`, `~`/`$HOME`/`${HOME}`, spaces, platform separators, and LSP `file://` URLs). `workdir` affects file localization only and never shifts the trusted authorization root, which is the directory of the loaded project `.pi/pi-base.json` (or the session `cwd` when no project config exists):
 
-- The raw path.
-- The path relative to the workdir.
-- The path relative to the project root.
-- The absolute path.
+- **`allow` rules** match only the canonical real target: the `realpath`-resolved absolute path (or nearest existing ancestor directory plus remaining segments for new paths) and, only when that canonical target is strictly contained inside the trusted root, its normalized path relative to the trusted root. Different drives, UNC shares, parent traversal (`..`), outside `workdir` aliases, and symlink escapes cannot satisfy relative `allow` rules; authorize targets outside the trusted root with explicit absolute rules.
+- **Restrictive (`deny` / `ask`) rules** match both the canonical target and legacy input/workdir/lexical aliases (including raw LSP `file://` URLs) so existing restrictions are never silently weakened. Untrusted aliases neither grant `allow` nor trigger an extra `ask` when no restrictive rule matches.
+- **Unresolvable targets** (broken symlinks, symlink loops, inaccessible directories, non-directory parents, malformed `workdir`, or malformed `file://` URLs) preserve explicit `deny` rules and otherwise fall back to `ask` (blocked without interactive UI or subagent relay) whenever restrictive rules apply.
 
-Spaces at either end of a path are significant. Wildcards also match line breaks in file names. For LSP tools, a `file://` path is checked as both the original URL and the decoded local path.
+Spaces at either end of a path are significant. Wildcards also match line breaks in file names.
+
+> **Path migration notes:** Relative `allow` rules (such as `"src/*.ts": "allow"`) no longer match calls targeting another directory via `workdir`, traversal spellings like `src/../secret.ts`, or symlinks pointing outside the trusted root. Anchor relative `allow` rules to the trusted root (for example `"repo/src/*.ts": "allow"`) or use explicit absolute rules for targets outside the root. Existing `deny` and `ask` rules remain compatible.
 
 The `shell` tool uses static command analysis; commands that cannot be conservatively analyzed and are not explicitly denied fall back to `ask`.
 
