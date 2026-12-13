@@ -65,9 +65,12 @@ The following fields are not included in the ready-to-copy [`pi-base.json`](pi-b
 | Field | When to add |
 |------|----------|
 | `lsp` | The corresponding LSP server is installed, and the executable path, file extensions, and root markers are confirmed |
+| `toolModels` | Specific registered tools should only be enabled on matching `provider/model` patterns (or disabled with `[]`) |
 | `notify` | The environment is a Linux desktop or WSL, and permission or run-completion notifications are needed |
 | `contextCompression` | A long session with dense tool calls has created clear context pressure, and replacing old tool output with placeholder text is acceptable |
 | `compactionModel` / `compactionThinkingLevel` | A provider and model are configured for context compaction |
+| `systemPrompt` | Need to control `systemPrompt.includeModel` (whether Pi's generated `<model>` identity section is sent in model requests) |
+| `globalAgentsFile` | Global `pi-base.json` only: override the default `~/.agents/AGENTS.md` global context file path, or set `null` to disable it |
 | `yolo` | Explicitly need to skip the Permission guard; this configuration disables operation confirmation |
 
 > **Note**: MCP is configured separately in `~/.pi/agent/mcp.json` or `.pi/mcp.json` using Pi 1.0 native MCP, rather than in `pi-base.json`. See [Native MCP](#native-mcp) below.
@@ -217,7 +220,7 @@ Optional configuration:
 }
 ```
 
-When you only need to clean up stale file context, set just `anchorHygiene: true`; add `tools` when you need to compress tool output by age. See the [Context compression Configuration Reference](../docs/configuration.md#contextcompression) for provider filtering and field semantics.
+When you only need to clean up stale file context, set just `anchorHygiene: true`; add `tools` when you need to compress tool output by age. See the [Context compression Configuration Reference](../docs/configuration.md#contextcompression) for `enabledProviders`, `disabledProviders`, and field semantics.
 
 ### Compaction model
 

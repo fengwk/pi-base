@@ -280,6 +280,49 @@ describe("tool renderers", () => {
     });
   });
 
+  it("maps file_path aliases in edit renderResult the same way as renderCall", async () => {
+    // Intent: historical or aliased edit calls using file_path/filePath must share the mapped path
+    // between renderCall and renderResult (including completedKey deduplication) rather than <unknown-path>.
+    await withTempGlobalPiBaseConfig({}, async (root) => {
+      const registry = createToolRegistry();
+      piBaseExtension(registry.pi as any);
+      const editTool = registry.getTool("edit");
+      const state: Record<string, unknown> = {};
+      const invalidations: number[] = [];
+      const invalidate = () => invalidations.push(1);
+      const aliasedArgs = { file_path: "src/aliased.ts", edits: [{ old_string: "a", new_string: "b" }] };
+      const result = {
+        content: [{ type: "text", text: "Edited src/aliased.ts successfully.\nReplacements: 1\n\ndiff:\n-1|a\n+1|b" }],
+        details: { diff: "-1|a\n+1|b", replacements: 1, path: join(root, "src/aliased.ts") },
+      };
+      const rendered = render(editTool.renderResult(
+        result,
+        { expanded: false, isPartial: false },
+        {} as any,
+        { lastComponent: undefined, state, args: aliasedArgs, cwd: root, invalidate },
+      ));
+      await Promise.resolve();
+      expect(rendered).toContain("Edited src/aliased.ts successfully.");
+      expect(rendered).not.toContain("<unknown-path>");
+      expect(invalidations).toHaveLength(1);
+
+      // Re-rendering with canonical `path` hits the same completedKey and does not re-invalidate.
+      editTool.renderResult(
+        result,
+        { expanded: false, isPartial: false },
+        {} as any,
+        { lastComponent: undefined, state, args: { path: "src/aliased.ts" }, cwd: root, invalidate },
+      );
+      await Promise.resolve();
+      expect(invalidations).toHaveLength(1);
+
+      const callRendered = render(editTool.renderCall(aliasedArgs, {} as any, { state, cwd: root }));
+      expect(callRendered).toContain("src/aliased.ts");
+      expect(callRendered).toContain("-1|a");
+      expect(callRendered).toContain("+1|b");
+    });
+  });
+
   // Intent: write/edit renderCall should show full input for human review when expanded or already short enough.
   it("renderCall shows full edit input and write content", async () => {
     await withTempGlobalPiBaseConfig({}, async () => {

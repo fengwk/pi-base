@@ -22,7 +22,7 @@ In Pi 0.99.1, native MCP is integrated directly into the core runtime. `pi-base`
 | **Tool exposure** | All tools declared directly to model | Migration sets explicit `direct`; native Pi otherwise defaults to `codemode` |
 | **Agent allowlists** | Listed custom aliases in `tools: [...]` | pi-base Markdown Agent guard checks ordinary-tool execution using official names; an empty list still permits conditional runtime injection of `task`. This is not a generic SDK guarantee |
 | **Process model** | Process-wide `McpHub` shared across root and subagents via lease counters | Independent per-session connections created on `session_start` and disposed with session |
-| **SDK child sessions** | Inherited shared parent Hub | `pi-base` Subagents load MCP only (`createMcpExtension()`) using direct MCP per session; generic Pi SDK loads extra extensions explicitly |
+| **SDK child sessions** | Inherited shared parent Hub | `pi-base` Subagents provide built-in replaceable `mcp`, `codemode`, and `tool-search` factories (`createMcpExtension()`, `createCodemodeExtension()`, `createToolSearchExtension()`) to the native resource loader, honoring `settings.json` extension enable/disable and `defaultTools`, with independent per-session connections; generic Pi SDK loads extra extensions explicitly |
 | **Transports** | `stdio`, `streamable-http`, `sse`, `websocket` | `stdio` and `streamable-http`. Legacy `sse` and WebSocket (`websocket`/`ws`) are **rejected** |
 | **Timeouts** | Milliseconds (`startupTimeoutMs`, `callTimeoutMs`) | Request timeout in seconds (`Math.ceil(ms / 1000)`); no equivalent startup timeout setting |
 | **Management** | `/mcp-status` command, footer server count | `/mcp` interactive TUI, `pi mcp` CLI suite (`add`, `remove`, `list`, `login`, `logout`) |
@@ -61,7 +61,7 @@ All input files must be regular UTF-8 files. The script rejects symbolic links a
 6. **Transport rejection**: Remote servers specifying `sse` or `websocket` are rejected with an error; only `streamable-http` can be migrated.
 7. **Secret handling and review warning**: Migration copies literal values verbatim without automatic secret guessing or discovery. Because `$VAR` vs `${VAR}` syntax or semantics may differ between old pi-base and native Pi MCP, native environment expansion is not guaranteed to be 1:1 compatible; manual review of environment variables and headers is required before connecting.
 8. **Configuration removal**: Removal of the `mcp` block from `pi-base.json` occurs **only** after the entire migration plan has successfully executed under `--apply`.
-9. **Conflict and rollback policy**: Existing unrelated native fields and servers are preserved. A differing same-name server, mapping collision, or reference ambiguity aborts planning before any writes. Ordinary write failures restore committed files and remove staging files, retaining private backups. Stop active Pi sessions while applying: this is not a crash-atomic multi-file transaction; after interruption, inspect and restore backups before retrying.
+9. **Conflict and rollback policy**: Existing unrelated native fields and servers are preserved. A differing same-name server, mapping collision, or reference ambiguity aborts planning before any writes. Ordinary write failures attempt per-file reverse rollback for committed files (skipping targets modified externally), remove temporary staging files, and retain private backups. Stop active Pi sessions while applying: this is not a crash-atomic multi-file transaction; after interruption, inspect and restore backups before retrying.
 10. **Explicit coverage**: Only supplied reference paths and map entries are updated. Check map completeness before `--apply`; omitted aliases are not guessed. If present, update `toolModels` and `contextCompression.tools` manually. History, session, auth, and model files are not discovered or migrated; known protected filenames and history/session directories are rejected as references.
 
 ## Manual Migration Example
@@ -189,9 +189,9 @@ tools:
 ---
 ```
 
-For separately chosen `codemode` exposure, the pi-base Markdown Agent guard
-requires both the wrapper and authorized MCP names. See [Agent policy](agents.md#tool-allowlist);
-this optional setup is not applied by the migration script.
+For separately enabled `codemode` or `tool_search`, the pi-base Markdown Agent guard
+requires authorizing both the wrapper and the MCP tools it may invoke. See [Agent policy](agents.md#tool-allowlist)
+and [Native MCP tools](tools/mcp.md#native-discovery-settings); this optional setup is not applied by the migration script.
 
 ## Post-Migration Verification
 

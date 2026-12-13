@@ -522,9 +522,10 @@ export function registerEditTool(
         queueMicrotask(() => context?.invalidate?.());
       }
       if (!context?.isError) {
+        const mappedArgs = mapFilePathToPath(context?.args);
         const diff = typeof result?.details?.diff === "string" ? result.details.diff : undefined;
         const replacements = typeof result?.details?.replacements === "number" ? result.details.replacements : undefined;
-        const completedKey = JSON.stringify([context?.args?.path ?? "", replacements ?? -1, diff ?? ""]);
+        const completedKey = JSON.stringify([mappedArgs?.path ?? "", replacements ?? -1, diff ?? ""]);
         if (state.completedKey !== completedKey) {
           state.completedKey = completedKey;
           state.completedDiff = diff;
@@ -533,7 +534,7 @@ export function registerEditTool(
         if (diff !== undefined && replacements !== undefined) {
           // The call renderer already displays the diff. Summarize a UI-only copy,
           // leaving the tool result content (including the diff) for the agent.
-          const path = String(context?.args?.path ?? "<unknown-path>");
+          const path = String(mappedArgs?.path ?? "<unknown-path>");
           const text = `Edited ${path} successfully.\nReplacements: ${replacements}`;
           result = { ...result, content: [{ type: "text" as const, text }] };
         }

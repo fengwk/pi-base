@@ -358,7 +358,7 @@ function colorizeResultBody(text: string, theme: any, isError: boolean): string 
 }
 
 export function renderRawResult(result: any, options: { expanded?: boolean; collapsedLines?: number; maxCollapsedChars?: number; isPartial?: boolean } | undefined, theme: any, context: { lastComponent?: unknown; isError?: boolean }) {
-  const text = (context.lastComponent as Text | undefined) ?? new Text("", 0, 0);
+  const text = context?.lastComponent instanceof Text ? context.lastComponent : new Text("", 0, 0);
   const parts = Array.isArray(result?.content)
     ? result.content.map((item: any) => {
         if (item?.type === "text") return String(item.text ?? "");

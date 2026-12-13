@@ -99,6 +99,19 @@ describe("jobs tool", () => {
     expect(result.details).toEqual({ endedJobIds: [] });
   });
 
+  // Intent: a waiting subagent with no currently registered child jobs must display "waiting", not "waiting for 0 jobs".
+  it("formats a waiting subagent with zero registered descendants as waiting", async () => {
+    const root = makeRoot();
+    const child = `${root}-waiting-empty`;
+    const agent = subagent(root, root, "jb_waiting_empty", child);
+    startJob(agent, { stop: async () => "stopped" });
+    jobRegistry.setWaiting(child, true);
+
+    const result = await execute({ action: "list" }, root);
+    expect(result.content[0].text).toContain(`- jb_waiting_empty subagent ${sessionRef(child)} (explorer), waiting, 6m: "Trace the auth flow"`);
+    expect(result.content[0].text).not.toContain("waiting for 0 jobs");
+  });
+
   // Intent: runtime message guidance must not depend on registration of this management tool.
   it("describes job operations and returns the exact empty-list text without contributing system rules", async () => {
     const root = makeRoot();

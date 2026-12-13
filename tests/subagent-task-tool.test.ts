@@ -382,6 +382,34 @@ describe("task tool", () => {
     expect(expanded).not.toContain("ctrl+o to expand");
   });
 
+  it("reuses expandHint for collapsed task report bodies with remapped or unbound keys", () => {
+    // Intent: task report folding must reflect the host's configured app.tools.expand keybinding and omit the hint when unbound.
+    const tool = registerAndCapture(baseDeps({
+      getCollapsedResultLines: () => 5,
+    }));
+    const report = Array.from({ length: 12 }, (_, i) => `line ${i + 1}`).join("\n");
+    const result = {
+      content: [{ type: "text", text: "" }],
+      details: { result: { sessionId: "s", state: "completed", report } },
+    };
+
+    const remapped = render(
+      tool.renderResult(result, { isPartial: false, expanded: false }, {}, {
+        lastComponent: undefined, cwd: "/tmp/work", keyText: (id: string) => id === "app.tools.expand" ? "alt+o" : "",
+      }),
+    );
+    expect(remapped).toContain("alt+o to expand");
+    expect(remapped).not.toContain("ctrl+o to expand");
+
+    const unbound = render(
+      tool.renderResult(result, { isPartial: false, expanded: false }, {}, {
+        lastComponent: undefined, cwd: "/tmp/work", keyText: () => "",
+      }),
+    );
+    expect(unbound).toContain("8 more lines");
+    expect(unbound).not.toContain("to expand");
+  });
+
   it("keeps task errors visible when successful result previews are disabled", () => {
     // Intent: task failures need a bounded diagnostic body even when zero suppresses successful reports.
     const tool = registerAndCapture(baseDeps({

@@ -65,9 +65,12 @@ Agent 示例使用以下模型：
 | 字段 | 添加条件 |
 |------|----------|
 | `lsp` | 已安装对应 LSP server，并确认可执行文件路径、文件后缀和项目根标记 |
+| `toolModels` | 需要将特定已注册工具限制在匹配的 `provider/model` 模式上可用（或用 `[]` 禁用） |
 | `notify` | 运行环境是 Linux desktop 或 WSL，并需要权限或运行结束通知 |
 | `contextCompression` | 长时间、工具调用密集的 session 已产生明确的上下文压力，并且可以接受旧工具输出被占位文本替换 |
 | `compactionModel` / `compactionThinkingLevel` | 已配置用于 context compaction 的 provider 和 model |
+| `systemPrompt` | 需要控制 `systemPrompt.includeModel`（是否向模型请求发送 Pi 生成的 `<model>` 身份段） |
+| `globalAgentsFile` | 仅全局 `pi-base.json`：覆盖默认的 `~/.agents/AGENTS.md` 全局上下文文件路径，或设为 `null` 禁用 |
 | `yolo` | 明确需要跳过 Permission guard；该配置会关闭操作确认 |
 
 > **注意**：MCP 改在 `~/.pi/agent/mcp.json` 或 `.pi/mcp.json` 中使用 Pi 1.0 原生 MCP 进行配置，不再写入 `pi-base.json`。详见下文[原生 MCP](#原生-mcp)。
@@ -217,7 +220,7 @@ Context compression 默认关闭，不写入 [`pi-base.json`](pi-base.json)。�
 }
 ```
 
-只需要清理失效文件上下文时，可以仅设置 `anchorHygiene: true`；需要按年龄压缩工具输出时再添加 `tools`。Provider 过滤和字段语义见 [Context compression 配置参考](../docs/configuration.zh-CN.md#contextcompression)。
+只需要清理失效文件上下文时，可以仅设置 `anchorHygiene: true`；需要按年龄压缩工具输出时再添加 `tools`。`enabledProviders`、`disabledProviders` 与字段语义见 [Context compression 配置参考](../docs/configuration.zh-CN.md#contextcompression)。
 
 ### Compaction model
 

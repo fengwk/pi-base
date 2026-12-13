@@ -1,5 +1,5 @@
 // Intent: render defaults and per-tool lookups use shell while preserving generic fallbacks.
-import { visibleWidth } from "@earendil-works/pi-tui";
+import { Container, visibleWidth } from "@earendil-works/pi-tui";
 import { describe, expect, it } from "vitest";
 import { renderRawResult, renderStreamingCallText, resolveCollapsedResultLines, resolveToolPatternValue, shortenHomePath } from "../src/render.js";
 
@@ -252,5 +252,19 @@ describe("render helpers", () => {
 
     expect(rendered).toContain("<missing-pattern>");
     expect(rendered).not.toContain("streaming args");
+  });
+
+  it("checks instanceof Text before reusing lastComponent in renderRawResult", () => {
+    // Intent: switching from a non-Text component (e.g. Container or streaming window) to renderRawResult
+    // must allocate a fresh Text instance instead of throwing when calling setText.
+    const previous = new Container();
+    const component = renderRawResult(
+      { content: [{ type: "text", text: "safe result" }] },
+      { expanded: true },
+      theme,
+      { lastComponent: previous },
+    );
+    expect(component).not.toBe(previous);
+    expect(render(component)).toContain("safe result");
   });
 });

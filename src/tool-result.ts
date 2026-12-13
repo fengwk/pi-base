@@ -7,11 +7,14 @@ function combineTextContent(result: Pick<AgentToolResult<any>, "content">): stri
     : "";
 }
 
+const BASH_EXIT_ERROR_RE = /\n\nCommand exited with code -?[1-9]\d*\s*$/i;
+const BASH_TIMEOUT_ERROR_RE = /(?:^Error:\s*|\n\n)Command timed out(?: after [^\n]+)?(?:\n\nTermination was requested\. Exit of the entire process tree was not verified\.)?\s*$/i;
+
 function inferBashError(text: string): boolean {
   if (!text.startsWith("Error:")) return false;
   if (!text.includes("\n")) return true;
-  if (/\n\nCommand exited with code \d+\s*$/i.test(text)) return true;
-  if (/\n\nCommand timed out(?: after .*?)?\s*$/i.test(text)) return true;
+  if (BASH_EXIT_ERROR_RE.test(text)) return true;
+  if (BASH_TIMEOUT_ERROR_RE.test(text)) return true;
   return false;
 }
 
