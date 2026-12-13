@@ -2,7 +2,8 @@ import { describe, expect, it } from "vitest";
 import { isJobId, newJobId, parseSessionRef, sessionRef, shortId } from "../src/jobs/ids.js";
 import type { SessionEntry } from "@earendil-works/pi-coding-agent";
 import { readBranchJobRecords, readEndedJobIds, readJobResults, readJobStart, systemReminder } from "../src/jobs/records.js";
-import { JobRegistry, type DetachedProcess, type ShellJob, type SubagentJob } from "../src/jobs/registry.js";
+import { JobRegistry, hasUnfinishedJobs, jobRegistry, type DetachedProcess, type ShellJob, type SubagentJob } from "../src/jobs/registry.js";
+import * as jobControl from "../src/jobs/control.js";
 
 let clock = 1_000;
 
@@ -218,5 +219,43 @@ describe("job session records", () => {
     const { starts, ended } = readBranchJobRecords(branch);
     expect([...starts.keys()]).toEqual(["jb_a", "jb_b"]);
     expect([...ended]).toEqual(["jb_a", "jb_c", "jb_d"]);
+  });
+
+  it("tracks unfinished work in JobRegistry as direct managed jobs or openings, excluding detached services", () => {
+    // Intent: hasUnfinishedJobs lives on registry without a forwarding re-export in control.ts,
+    // and only counts direct managed jobs or pending openings (never detached services or grandchildren).
+    expect("hasUnfinishedJobs" in jobControl).toBe(false);
+
+    const registry = new JobRegistry();
+    expect(registry.hasUnfinished("root")).toBe(false);
+
+    registry.addDetached(detached("root", "root"));
+    expect(registry.hasUnfinished("root")).toBe(false);
+
+    const reservation = registry.reserve("root", "root");
+    expect(registry.hasUnfinished("root")).toBe(true);
+    reservation.release();
+    expect(registry.hasUnfinished("root")).toBe(false);
+
+    const child = subagentJob("root", "child", "root");
+    const grandchild = shellJob("child", "root");
+    registry.add(child);
+    registry.add(grandchild);
+    expect(registry.hasUnfinished("root")).toBe(true);
+    expect(registry.hasUnfinished("child")).toBe(true);
+    registry.markEnded(child.id, "completed");
+    expect(registry.hasUnfinished("root")).toBe(false);
+    expect(registry.hasUnfinished("child")).toBe(true);
+    registry.markEnded(grandchild.id, "completed");
+    expect(registry.hasUnfinished("child")).toBe(false);
+
+    const ownedJob = shellJob("singleton-owner", "singleton-owner");
+    jobRegistry.add(ownedJob);
+    try {
+      expect(hasUnfinishedJobs("singleton-owner")).toBe(true);
+    } finally {
+      jobRegistry.markEnded(ownedJob.id, "completed");
+    }
+    expect(hasUnfinishedJobs("singleton-owner")).toBe(false);
   });
 });

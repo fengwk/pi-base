@@ -11,9 +11,8 @@ import {
   type AgentSettlementOutcome,
 } from "../pi-session.js";
 import { isRootSession } from "../subagent/depth.js";
-import { hasUnfinishedJobs } from "./control.js";
 import { readBranchJobRecords, type JobResultDetails, type JobResultSummary } from "./records.js";
-import { jobRegistry } from "./registry.js";
+import { hasUnfinishedJobs, jobRegistry } from "./registry.js";
 
 type SessionInput = { customType: string; text: string; endedJobIds: string[] }
   & Partial<Omit<JobResultDetails, "endedJobIds">>;
@@ -52,17 +51,28 @@ interface Binding {
   offRunAbort?: () => void;
   interruptingCompact?: Promise<unknown>;
   phase?: "running" | "settling";
+  stopOnSignal?: () => Promise<unknown>;
 }
 
 const sessions = new Map<string, Binding>();
 const holders = new Set<Binding>();
 let signalStop: Promise<unknown> | undefined;
-let stopOnSignal: (() => Promise<unknown>) | undefined;
 
 function handleSignal(): void {
   if (signalStop) return;
   for (const binding of sessions.values()) binding.closing = true;
-  signalStop = stopOnSignal?.().catch((error: unknown) => {
+  const stops = new Set<() => Promise<unknown>>();
+  for (const binding of holders) {
+    if (binding.stopOnSignal) stops.add(binding.stopOnSignal);
+  }
+  const runs = [...stops].map((stop) => {
+    try {
+      return Promise.resolve(stop());
+    } catch (error) {
+      return Promise.reject(error);
+    }
+  });
+  signalStop = Promise.all(runs).catch((error: unknown) => {
     console.error("Could not stop background jobs on shutdown:", error);
   }).finally(() => {
     signalStop = undefined;
@@ -419,8 +429,7 @@ async function beforeSettle(b: Binding, event: AgentBeforeSettleEvent, signal?: 
   }
 }
 
-export function registerJobDelivery(pi: ExtensionAPI, stop: () => Promise<unknown>): void {
-  stopOnSignal = stop;
+export function registerJobDelivery(pi: ExtensionAPI, stop?: () => Promise<unknown>): void {
   function current(ctx: ExtensionContext) {
     const b = sessions.get(ctx.sessionManager.getSessionId());
     return b?.pi === pi ? b : undefined;
@@ -432,6 +441,7 @@ export function registerJobDelivery(pi: ExtensionAPI, stop: () => Promise<unknow
     b.ctx = ctx;
     b.sdk = getDeliverySession(ctx);
     b.settlement = observeAgentSettled(ctx);
+    b.stopOnSignal = isRootSession(ctx) ? stop : undefined;
     const offCompact = isRootSession(ctx) ? onCompactionInterrupt(ctx, operation => {
       b.interruptingCompact = operation;
       const done = () => {

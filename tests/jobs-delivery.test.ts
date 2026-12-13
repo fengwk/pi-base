@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import { Type } from "typebox";
 import { join } from "node:path";
 import { AgentSessionRuntime, createAgentSessionFromServices, createAgentSessionServices, runPrintMode, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { setPendingInput, continueWithJobResults, detachSession, hasPendingJobWake, isJobWakePaused, sendToSession, wakeSession } from "../src/jobs/delivery.js";
+import { setPendingInput, continueWithJobResults, detachSession, hasPendingJobWake, isJobWakePaused, registerJobDelivery, sendToSession, wakeSession } from "../src/jobs/delivery.js";
 import { finishJob, startJob, stopJobs, type JobControl } from "../src/jobs/control.js";
 import { newJobId } from "../src/jobs/ids.js";
 import { registerJobSupport } from "../src/jobs/index.js";
@@ -728,5 +728,45 @@ describe("background job delivery with a real Pi session", () => {
     } finally {
       spy.mockRestore();
     }
+  });
+
+  it("keeps a holding root session's signal stop handler when a subagent registers job delivery", async () => {
+    // Intent: child sessions registering job delivery must not replace the root session's SIGTERM stop handler.
+    const rootStop = vi.fn(async () => {
+      await stopJobs([tool.job.id], "session_closed", "quit");
+    });
+    const childStop = vi.fn(async () => undefined);
+    let tool!: ReturnType<typeof jobTool>;
+    const root = await setup(jobSteps, (pi) => {
+      registerJobDelivery(pi, rootStop);
+      pi.on("session_start", (_event, ctx) => {
+        const id = ctx.sessionManager.getSessionId();
+        cleanups.unshift(() => {
+          detachSession(id);
+          jobRegistry.removeForRoot(id);
+        });
+      });
+      tool = jobTool(pi);
+    }, "json");
+
+    // Register a child session after root, mimicking subagent startup with its own ExtensionAPI binding.
+    await setup([{ text: "child" }], (pi) => {
+      pi.on("session_start", (_event, ctx) => {
+        pi.appendEntry(DEPTH_ENTRY, { depth: 2 });
+        const id = ctx.sessionManager.getSessionId();
+        cleanups.unshift(() => {
+          detachSession(id);
+          jobRegistry.removeForRoot(id);
+        });
+      });
+      registerJobDelivery(pi, childStop);
+    }, "print");
+
+    const run = root.session.prompt("go");
+    await expect.poll(() => jobRegistry.isWaiting(sessionId(root))).toBe(true);
+    expect(process.emit("SIGTERM")).toBe(true);
+    await run;
+    expect(rootStop).toHaveBeenCalledTimes(1);
+    expect(childStop).not.toHaveBeenCalled();
   });
 });
