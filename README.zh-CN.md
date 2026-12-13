@@ -31,7 +31,7 @@
 | `get_goal` | 读取 Goal 状态 |
 | `update_goal` | 将 Goal 标记为完成或阻塞 |
 
-所有模型默认使用 `edit` 和 `write` 作为文件修改工具。显式配置的 Agent tools 会按声明生效；删除或移动文件请使用 `shell` 工具。
+所有模型默认使用 `edit` 和 `write` 修改文件，使用 `shell` 删除或移动文件。Agent 的 `tools` 列表不是最终权限边界：[工具策略](docs/agents.zh-CN.md)中的 `toolModels` 规则也可以授予列表外的普通工具。
 
 长命令可通过 `shell` 的 `background: true` 在后台运行，也可直接调用 `task` 在后台委派。发起任务的 session 可以继续工作，并自动收到任务结果。使用 `detach: true` 的命令不发送完成回执。
 
@@ -41,7 +41,7 @@
 
 从 `bash` 版本升级？请在安装新版时同步[迁移配置和 Agent 白名单](docs/shell-migration.zh-CN.md)，不要在旧版运行时提前改名。
 
-需要已安装 [Pi](https://github.com/earendil-works/pi) `>=1.2.0`（受支持的基线）。开发依赖和兼容性测试以 Pi `1.9.1` 为目标。
+需要已安装 [Pi](https://github.com/earendil-works/pi) `^1.2.0`（从 1.2.0 起的 1.x 版本）。开发依赖和兼容性测试以 Pi `1.9.1` 为目标。
 
 ```bash
 pi install git:github.com/fengwk/pi-base

@@ -31,7 +31,7 @@ More and more people inject large numbers of rules and tools into agents, believ
 | `get_goal` | Read Goal status |
 | `update_goal` | Mark a Goal as complete or blocked |
 
-All models use `edit` and `write` as the default file modification tools. Explicitly configured Agent tools are used as declared; use the `shell` tool to delete or move files.
+All models default to `edit` and `write` for file changes. Use `shell` to delete or move files. An Agent's `tools` list is not a hard limit: matching `toolModels` rules can also grant ordinary tools outside the list. See the [Agent tool policy](docs/agents.md).
 
 Run long commands as background jobs with `shell` (`background: true`), or delegate with a direct `task` call. The session can keep working and receives job results automatically. Detached commands (`detach: true`) do not send completion results.
 
@@ -41,7 +41,7 @@ See the [tool documentation](docs/tools/README.md) for parameters and usage boun
 
 Upgrading from `bash`? [Migrate configuration and Agent allowlists](docs/shell-migration.md) with the installation, not while the old version is running.
 
-Requires [Pi](https://github.com/earendil-works/pi) `>=1.2.0` to be installed (the supported baseline). Development dependencies and compatibility tests target Pi `1.9.1`.
+Requires [Pi](https://github.com/earendil-works/pi) `^1.2.0` (1.x, starting with 1.2.0). Development dependencies and compatibility tests target Pi `1.9.1`.
 
 ```bash
 pi install git:github.com/fengwk/pi-base
