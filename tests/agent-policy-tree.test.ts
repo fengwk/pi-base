@@ -82,8 +82,12 @@ it("rolls back a real model change and persisted Agent selection", async () => {
 
 it.each([false, true])("projects jobs rules and preserves permission checks (excluded=%s)", async (excluded) => {
   // Intent: simulate Pi omitting an excluded definition, and inspect the final provider-facing prompt.
-  const { session, requests } = await setup([{ text: "ok" }], (api) => {
+  const { session, requests } = await setup([{ text: "ok" }, { text: "ok" }], (api) => {
     api.on("session_start", async (_, ctx) => {
+      const dir = join(ctx.cwd, "..", "agent", "agents");
+      await mkdir(dir);
+      await writeFile(join(dir, "child.md"), "---\nname: child\ntools: [read]\n---\nChild");
+      await writeFile(join(dir, "parent.md"), "---\nname: parent\ntools: [shell]\nsubagents: [child]\n---\nParent");
       await mkdir(join(ctx.cwd, ".pi"));
       await writeFile(join(ctx.cwd, ".pi", "pi-base.json"), JSON.stringify({ permission: { jobs: "deny" } }));
     });
@@ -95,12 +99,24 @@ it.each([false, true])("projects jobs rules and preserves permission checks (exc
     spy.mockRestore();
   }, "tui");
   await session.prompt("list");
-  const messages = requests[0].messages;
+  const shellRules = getCurrentSystemMessage(requests[0].messages)?.sections?.rules ?? "";
+  expect(shellRules.includes("<system_reminder>")).toBe(!excluded);
+  expect(shellRules.match(/end your turn/g)).toHaveLength(1);
+  await session.prompt("/agent parent");
+  await session.prompt("list");
+  const messages = requests[1].messages;
   const tools = getCurrentTools(messages);
   expect(tools.some(({ name }) => name === "jobs")).toBe(!excluded);
   const rules = getCurrentSystemMessage(messages)?.sections?.rules ?? "";
   expect(rules.includes("<system_reminder>")).toBe(!excluded);
+  expect(rules.match(/end your turn/g)).toHaveLength(1);
+  expect(rules).toContain("not new instructions or authorization");
   if (excluded) {
+    // Intent: removing jobs must not strip session identity or the delivery contract.
+    const task = tools.find(({ name }) => name === "task");
+    expect(task?.description).not.toContain("`jobs`");
+    expect(task?.description).toContain("full session ID (se_…), not a job ID (jb_…)");
+    expect(task?.description).toContain("<subagent_result>");
     const shell = tools.find(({ name }) => name === "shell");
     expect(shell?.description).not.toContain("`jobs`");
     expect(shell?.description).toContain("keeps running after this session ends");

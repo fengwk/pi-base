@@ -134,17 +134,17 @@ describe("task tool injection", () => {
     expect(result.systemPromptOptions.forceSystemPrompt).toBeUndefined();
     expect(result.buildSystemPrompt()).toBe(prompt);
     expect(rawOptions.sections).toEqual({ existing_extension: "Existing extension." });
-    expect(normalizedPrompt).toContain("You can delegate self-contained subtasks with the `task` tool.");
-    expect(normalizedPrompt).toContain("Subagents run in the background, so dispatch all ready, independent tasks in the same assistant turn to run them in parallel.");
-    expect(normalizedPrompt).toContain("Serialize only for genuine ordering or result dependencies.");
-    expect(normalizedPrompt).toContain("The delegating agent remains responsible for decomposition, decisions, integration, validation, review, convergence, and final judgment.");
-    expect(normalizedPrompt).toContain("Resume a subagent instead of starting over while its session context is still useful;");
-    expect(normalizedPrompt).toContain("An unfinished subagent reports its progress when it reaches the budget");
-    expect(normalizedPrompt).toContain("the value controls how often it reports back.");
-    expect(normalizedPrompt).toContain("For example, if a subagent sends a phase report after reaching `max_turns`, decide from that report whether further work is warranted");
+    expect(normalizedPrompt).toContain("Choose subagents by their descriptions, not their names");
+    expect(normalizedPrompt).toContain("even if you could do it yourself");
+    expect(normalizedPrompt).toContain("A new subagent does not see this conversation");
+    expect(normalizedPrompt).toContain("Dispatch all ready, independent tasks in the same turn");
+    expect(normalizedPrompt).toContain("Do not duplicate delegated work");
+    expect(normalizedPrompt).toContain("dispatch newly ready work without waiting for unrelated results");
+    expect(normalizedPrompt).toContain("reuse `session_id` while its context is useful");
+    expect(normalizedPrompt).toContain("not a hard stop or a guaranteed report");
+    expect(sections.rules).toContain("end your turn");
     expect(normalizedPrompt).toContain("The default is `7`");
     expect(normalizedPrompt).not.toContain("Maximize parallel delegation.");
-    expect(prompt).toContain("Set `subagent_type` to one of the names listed below.");
     expect(prompt).toContain("<available_subagents>");
     expect(prompt).toContain("</available_subagents>");
     expect(prompt).toContain("<name>worker</name>");
@@ -158,7 +158,8 @@ describe("task tool injection", () => {
       { cwd: root },
     );
     expect(String(workerResult?.systemPrompt ?? "")).not.toContain("<available_subagents>");
-    expect(workerResult.systemPrompt).not.toContain("You can delegate self-contained subtasks");
+    expect(workerResult.systemPrompt).not.toContain("Choose subagents");
+    expect(workerResult.systemPrompt).not.toContain("outstanding jobs report");
     expect(buildSystemPromptSections(workerResult.systemPromptOptions).subagents).toBeUndefined();
     expect(workerResult.systemPromptOptions.selectedTools).toEqual(["read"]);
     expect(buildSystemPromptSections(workerResult.systemPromptOptions).preamble).toBe("Work.");

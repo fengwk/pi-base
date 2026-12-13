@@ -213,7 +213,7 @@ export function createRealSubagentFactory(options: RealSubagentFactoryOptions = 
         const definition = extension.tools.get(TASK_TOOL_NAME)?.definition as unknown as Record<PropertyKey, unknown> | undefined;
         return resolve(extension.resolvedPath) === extensionPath && definition?.[PI_BASE_MODULE_INSTANCE_MARKER] === PI_BASE_MODULE_INSTANCE_TOKEN;
       })) throw Error(`Cannot start the subagent because its resource loader did not reuse this pi-base module instance (${extensionPath}). ` +
-        "Register the same load path as a persistent Pi extension (normally by installing it as a Pi package); source-only `pi -e` loading is not inherited by child sessions. If that path is already configured, reload or restart the parent session so both sessions share one module instance.");
+        "Child sessions do not inherit source-only `pi -e` loading.");
       const existing = resume && sm.buildSessionContext().messages.length > 0;
       sm.appendCustomEntry(AGENT_STATE_ENTRY, { name: type });
       sm.appendCustomEntry(DEPTH_ENTRY, { depth });

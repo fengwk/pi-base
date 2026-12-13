@@ -323,7 +323,7 @@ describe("createRealSubagentFactory", () => {
       ctx: fakeCtx(),
       agentType: "worker",
       childDepth: 2,
-    })).rejects.toThrow(/same load path as a persistent Pi extension/);
+    })).rejects.toThrow(/did not reuse this pi-base module instance/);
 
     expect(manager.appendCustomEntry).not.toHaveBeenCalled();
     expect(session.bindExtensions).not.toHaveBeenCalled();
@@ -345,7 +345,7 @@ describe("createRealSubagentFactory", () => {
 
     const factory = createRealSubagentFactory();
     await expect(factory.spawn({ ctx: fakeCtx(), agentType: "worker", childDepth: 2 })).rejects.toThrow(
-      /Register the same load path as a persistent Pi extension.*source-only `pi -e`/,
+      /did not reuse this pi-base module instance.*source-only `pi -e`/,
     );
     expect(manager.appendCustomEntry).not.toHaveBeenCalled();
     expect(session.bindExtensions).not.toHaveBeenCalled();
@@ -368,7 +368,7 @@ describe("createRealSubagentFactory", () => {
       sessionId: "guarded-resume",
       agentType: "reviewer",
       childDepth: 4,
-    })).rejects.toThrow(/Register the same load path as a persistent Pi extension/);
+    })).rejects.toThrow(/did not reuse this pi-base module instance/);
 
     expect(manager.appendCustomEntry).not.toHaveBeenCalled();
     expect(manager.appendModelChange).not.toHaveBeenCalled();

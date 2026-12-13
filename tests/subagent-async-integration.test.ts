@@ -106,7 +106,7 @@ describe("offline real-session async subagent integration", () => {
     expect(child.requests).toHaveLength(2);
     const request = JSON.stringify(child.requests[1]);
     expect(request.split("UNIQUE-INPUT")).toHaveLength(count + 1);
-    expect(request.includes("delegated task turn limit")).toBe(!count);
+    expect(request.includes("delegated task turn budget")).toBe(!count);
     if (count) expect(request.indexOf("noop ok")).toBeLessThan(request.indexOf("UNIQUE-INPUT"));
     if (mode === "switch") {
       expect(request.indexOf("NEW-ROLE")).toBeGreaterThan(0);
@@ -150,9 +150,9 @@ describe("offline real-session async subagent integration", () => {
     release.open();
     const result = await run;
     expect((await Promise.all(pending)).every(reply => reply.delivered)).toBe(true);
-    expect(child.requests.map(r => JSON.stringify(r).includes("delegated task turn limit"))).toEqual([false, false, false, true]);
+    expect(child.requests.map(r => JSON.stringify(r).includes("delegated task turn budget"))).toEqual([false, false, false, true]);
     expect(result.block!.split("<steer>")).toHaveLength(3);
-    expect(result.block).not.toContain("turn limit");
+    expect(result.block).not.toContain("turn budget");
   });
 
   it.each(["stop", "refresh error"])("retains a committed steer on immediate %s", async mode => {

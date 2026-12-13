@@ -107,7 +107,7 @@ describe("task tool", () => {
     const result = await tool.execute("1", { subagent_type: "worker", prompt: "go" }, undefined, undefined, ctx());
     expect(result.isError).toBeFalsy();
     expect(text(result)).toContain("Dispatched to new subagent se_spawned as job jb_");
-    expect(text(result)).toContain("Its report arrives in a <subagent_result> message");
+    expect(text(result)).toContain("worker is working in the background.\nThe report will arrive automatically in <subagent_result>.");
     // Intent: historical actions come from the result, not the current registry.
     expect(result).toMatchObject({ details: { taskAction: { action: "dispatch", sessionId: "spawned", agentType: "worker" } } });
     const history = render(tool.renderResult(result, {}, {}, {}));
@@ -115,7 +115,7 @@ describe("task tool", () => {
     expect(history).not.toContain("completed");
     // Intent: expansion reveals the exact acknowledgment, not a reconstructed status or final report.
     expect(history).toContain("ctrl+o to expand");
-    expect(history).not.toContain("Its report arrives");
+    expect(history).not.toContain("The report will arrive");
     const expanded = render(tool.renderResult(result, { expanded: true }, {}, {}));
     expect(expanded).toContain("Reply to agent");
     expect(expanded.replace(/\s+/g, " ")).toContain(text(result).replace(/\s+/g, " "));
@@ -200,7 +200,7 @@ describe("task tool", () => {
     );
 
     expect(result.isError).toBeFalsy();
-    expect(text(result)).toContain("Resumed the subagent as new job");
+    expect(text(result)).toContain("Resumed session se_saved as new job jb_");
     // Intent: the resume reply names the new job but the UI must also identify the reused session.
     const expanded = render(tool.renderResult(result, { expanded: true }, {}, {}));
     expect(expanded).toContain("se_saved");
@@ -218,13 +218,12 @@ describe("task tool", () => {
   });
 
   it("describes one call per independent delegation without repeating the system prompt", () => {
-    // Intent: the tool description owns the one-call-per-subtask rule, while same-turn
-    // batching lives in prompts/task-system.md (deduplicated in d02e8d3); the description
-    // must not grow the removed duplicate back.
+    // Intent: the tool explains delivery, not scheduling policy.
     const tool = registerAndCapture(baseDeps());
-    expect(tool.description).toContain("such as `X + Y + Z`");
-    expect(tool.description).toContain("into separate `task` calls");
-    expect(tool.description).not.toContain("All calls must be emitted in the same assistant turn");
+    expect(tool.description).toContain("Delegate one task");
+    expect(tool.description).toContain("return the result synchronously");
+    expect(tool.description).toContain("A stopping job cannot accept steers");
+    expect(tool.description).not.toMatch(/same turn|poll|sleep/);
   });
 
   it("uses task max_turns to override the configured budget", async () => {
@@ -523,7 +522,7 @@ describe("task tool", () => {
 
     const result = await steer;
     expect(result.isError).toBeFalsy();
-    expect(text(result)).toContain("has received this prompt");
+    expect(text(result)).toBe(`Steered job ${job.id}. Input delivered to session se_steer-child, now as other.\nThe original task and delivered steers share one report.`);
     expect(switched).toHaveBeenCalledExactlyOnceWith("other");
     expect(received).toEqual([expect.stringContaining("new direction")]);
     expect(result).toMatchObject({ details: { taskAction: { action: "steer", previousType: "worker", agentType: "other", jobId: job.id } } });
@@ -562,7 +561,7 @@ describe("task tool", () => {
     const result = await steer;
     expect(result.isError).toBe(true);
     releaseInitial();
-    expect(text(result)).toBe("Your turn was interrupted before the steer was delivered.");
+    expect(text(result)).toBe("Not delivered: the steer was interrupted.");
     expect(job.state).toBe("running");
     expect(queue.delivered).toEqual([]);
   });
@@ -591,7 +590,7 @@ describe("task tool", () => {
     releaseInitial();
     const result = await steer;
     expect(result.isError).toBe(true);
-    expect(text(result)).toContain("failed before receiving this prompt");
+    expect(text(result)).toBe("Not delivered: the subagent failed before receiving this prompt.");
     expect(queue.delivered).toEqual([]);
   });
 
@@ -644,7 +643,7 @@ describe("task tool", () => {
     const result = await tool.execute("1", { subagent_type: "worker", prompt: "go" }, undefined, undefined, ctx());
     expect(result.isError).toBe(true);
     expect(text(result)).toBe(
-      "Task was not started: direct subagent concurrency limit reached (2/2 running or starting). Retry after one of them reports back.",
+      "Task was not started: direct subagent concurrency limit reached (2/2 slots in use).",
     );
   });
 
@@ -708,7 +707,7 @@ describe("task tool", () => {
     const result = await tool.execute("1", { subagent_type: "worker", prompt: "go" }, undefined, undefined, ctx("nested-parent", 2, "root-session"));
     expect(result.isError).toBe(true);
     expect(text(result)).toBe(
-      "Task was not started: total subagent concurrency limit reached (1/1 running or starting across this delegation tree). Retry after other delegated work reports back.",
+      "Task was not started: total subagent concurrency limit reached (1/1 slots in use across this delegation tree).",
     );
   });
 
@@ -749,7 +748,7 @@ describe("task tool", () => {
     expect(r2.isError).not.toBe(true);
     expect(r3.isError).toBe(true);
     expect(text(r3)).toBe(
-      "Task was not started: total subagent concurrency limit reached (2/2 running or starting across this delegation tree). Retry after other delegated work reports back.",
+      "Task was not started: total subagent concurrency limit reached (2/2 slots in use across this delegation tree).",
     );
   });
 

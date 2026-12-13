@@ -71,8 +71,8 @@ export function getLiveSubagentView(sessionId: string) { return views.get(sessio
 const describe = (error: unknown) => error instanceof Error ? error.message : String(error);
 function cancelled(sessionId = ""): RunResult {
   return { sessionId, state: "cancelled", error: sessionId
-    ? `Cancelled by user. Session preserved as \`${sessionRef(sessionId)}\`; resume later with \`session_id: "${sessionRef(sessionId)}"\`.`
-    : "Cancelled by user before subagent session started." };
+    ? `Task cancelled for session ${sessionRef(sessionId)}.`
+    : "Task cancelled before the subagent started." };
 }
 
 export function waitForOpen<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {

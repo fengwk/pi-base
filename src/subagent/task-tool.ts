@@ -50,12 +50,12 @@ export interface SubagentTaskToolDeps {
 const TASK_PROMPT_SNIPPET = loadToolPromptSnippet(TASK_TOOL_NAME);
 const TASK_DEFAULT_COLLAPSED_RESULT_LINES = 10;
 const refusal = {
-  interrupted: "Your turn was interrupted before the steer was delivered.",
-  failed: "Not delivered: the subagent failed before receiving this prompt, and its <subagent_result> reports the error. Resume it with task if you still need it.",
-  cancelled: "Not delivered: the subagent's job was cancelled before it received this prompt. Resume it with task if you still need it.",
-  stopped: "Not delivered: the user stopped the subagent before it received this prompt. Resume it with task if you still need it.",
+  interrupted: "Not delivered: the steer was interrupted.",
+  failed: "Not delivered: the subagent failed before receiving this prompt.",
+  cancelled: "Not delivered: the subagent's job was cancelled before it received this prompt.",
+  stopped: "Not delivered: the user stopped the subagent before it received this prompt.",
 };
-const NOT_DISPATCHED = "Your turn was interrupted before the subagent started; nothing was dispatched.";
+const NOT_DISPATCHED = "Task was not started: dispatch was interrupted.";
 
 interface TaskToolDetails {
   result?: RunResult;
@@ -117,7 +117,7 @@ function actionLabel(action: TaskAction, expanded: boolean): string {
   const label = action.action === "dispatch" ? `⟳ dispatched ${action.agentType}`
     : action.action === "resume" ? `⟳ resumed ${action.agentType}`
     : `↪ steered ${action.previousType ? `${action.previousType} → ` : ""}${action.agentType}`;
-  // The reply names the job in every case, but names the session only on dispatch.
+  // Older resume and steer replies omit the session ID.
   if (expanded) return plainText(action.action === "dispatch" ? label : `${label} · ${sessionRef(action.sessionId)}`);
   return plainText(`${label} · se_${shortId(action.sessionId)} · jb_${shortId(action.jobId)}`);
 }
@@ -351,18 +351,18 @@ export function registerSubagentTaskTool(pi: Pick<ExtensionAPI, "registerTool">,
             continue;
           }
           if (existing.ownerSessionId !== parentSessionId) return reply(`Not delivered: subagent ${sessionRef(sessionId)} is working on a job started by another agent; only that agent can steer it.`, true);
-          if (existing.state === "stopping") return reply(`Task was not started: subagent ${sessionRef(sessionId)} is stopping. Resume it only after it has stopped.`, true);
-          if (nested) return errorResult(`subagent session "${sessionId}" is currently running; cannot resume until it finishes.`);
+          if (existing.state === "stopping") return reply(`Not delivered: subagent ${sessionRef(sessionId)} is stopping.`, true);
+          if (nested) return errorResult(`Not delivered: subagent session ${sessionRef(sessionId)} is currently running and nested calls cannot steer it.`);
           const authorize = (source: string) => validateAgent(source, agentType);
           try { authorize(existing.agentType); }
           catch (error) { return reply(`Not delivered: ${(error as Error).message}`, true); }
           const queue = getSteerQueue(existing.id);
-          if (!queue) return reply(refusal.cancelled, true);
+          if (!queue) return reply(`Not delivered: job ${existing.id} has no active steer queue.`, true);
           const steer = await queue.enqueue(prompt, agentType || undefined, maxTurns, signal, authorize);
           if (!steer.delivered) return reply(steer.error ? `Not delivered: ${steer.error}` : refusal[steer.reason], true);
           const { action } = steer;
-          return reply(`Steered job ${action.jobId}: the running subagent has received this prompt and continues its current work with it${action.previousType ? `, now as ${action.agentType}` : ""}.\n` +
-            "It still reports once, in a <subagent_result> that lists its original task and every steer. Do not wait for it or poll it.", false, { taskAction: action });
+          return reply(`Steered job ${action.jobId}. Input delivered to session ${sessionRef(action.sessionId)}${action.previousType ? `, now as ${action.agentType}` : ""}.\n` +
+            "The original task and delivered steers share one report.", false, { taskAction: action });
         }
         validateAgent(agentType);
       } catch (error) {
@@ -374,10 +374,10 @@ export function registerSubagentTaskTool(pi: Pick<ExtensionAPI, "registerTool">,
       const maxTotal = deps.getMaxTotalConcurrency(ctx.cwd);
       const { direct: directActive, total: totalActive } = jobRegistry.counts(parentSessionId, rootSessionId);
       if (directActive >= max) {
-        return reply(`Task was not started: direct subagent concurrency limit reached (${directActive}/${max} running or starting). Retry after one of them reports back.`, true);
+        return reply(`Task was not started: direct subagent concurrency limit reached (${directActive}/${max} slots in use).`, true);
       }
       if (maxTotal !== undefined && totalActive >= maxTotal) {
-        return reply(`Task was not started: total subagent concurrency limit reached (${totalActive}/${maxTotal} running or starting across this delegation tree). Retry after other delegated work reports back.`, true);
+        return reply(`Task was not started: total subagent concurrency limit reached (${totalActive}/${maxTotal} slots in use across this delegation tree).`, true);
       }
       let onStarted!: (job: SubagentJob) => void;
       const started = new Promise<SubagentJob>((resolve) => { onStarted = resolve; });
@@ -403,16 +403,16 @@ export function registerSubagentTaskTool(pi: Pick<ExtensionAPI, "registerTool">,
       if (ready.tag === "started") {
         const { id, kind, summary, sessionId: childId, agentType: type } = ready.job;
         const text = sessionId
-          ? `Resumed the subagent as new job ${id}; it continues in its existing session, with its earlier context.\nIts report arrives in a new <subagent_result> message once it has finished. Do not wait for it or poll it.`
-          : `Dispatched to new subagent ${sessionRef(childId)} as job ${id}; it is now working in the background.\nIts report arrives in a <subagent_result> message once it has finished all its work, even if you end your turn first. Do not wait for it, poll it, or do its work yourself; continue with independent work, or end your turn if none remains.`;
-        return reply(text, false, {
+          ? `Resumed session ${sessionRef(childId)} as new job ${id} with its earlier context. Role: ${type}.`
+          : `Dispatched to new subagent ${sessionRef(childId)} as job ${id}; ${type} is working in the background.`;
+        return reply(`${text}\nThe report will arrive automatically in <subagent_result>.`, false, {
           job: { id, kind, summary, sessionId: childId, agentType: type },
           taskAction: { action: sessionId ? "resume" : "dispatch", jobId: id, sessionId: childId, agentType: type },
         });
       }
       const { result } = ready;
       if (nested) return reply(result.block ?? formatRunResult(result, prompt), result.state !== "completed", { result });
-      return result.state === "cancelled" ? reply(NOT_DISPATCHED, true) : errorResult(result.error ?? "Subagent did not start.");
+      return result.state === "cancelled" ? reply(NOT_DISPATCHED, true) : errorResult(`Task was not started: ${result.error ?? "unknown error"}`);
     },
   });
   Object.defineProperty(tool, PI_BASE_MODULE_INSTANCE_MARKER, { value: PI_BASE_MODULE_INSTANCE_TOKEN });

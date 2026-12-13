@@ -98,7 +98,7 @@ describe("tool prompt loading", () => {
       "Instructions for a new subagent, or the new prompt for the subagent given by session_id.",
     );
     expect(descriptionOf(taskSchema.properties.max_turns)).toBe(
-      "Turn budget for this work; omit to use the configured default. When it is reached, the subagent wraps up and reports its progress. A steer restarts the count.",
+      "Soft turn budget for requesting a phase report; omit to use the configured default. A delivered steer restarts the count.",
     );
     expect(descriptionOf(taskSchema.properties.session_id)).toBe(
       "Session ID (se_…) of an existing subagent, from the reply that dispatched it or from its <subagent_result>.",

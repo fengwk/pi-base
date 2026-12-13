@@ -273,7 +273,7 @@ describe("runSubagent", () => {
     );
 
     expect(result.partialReport?.length).toBeLessThanOrEqual(4_000);
-    expect(result.partialReport).toContain("... [truncated; see child session for full output]");
+    expect(result.partialReport).toContain("... [partial report truncated at 4000 characters]");
     expect(result.partialReport).not.toContain("should be omitted");
   });
 
@@ -344,7 +344,7 @@ describe("runSubagent", () => {
       factory,
     );
     expect(result.state).toBe("cancelled");
-    expect(result.error).toContain("Cancelled by user");
+    expect(result.error).toBe(`Task cancelled for session se_${result.sessionId}.`);
     expect(child.abort).toHaveBeenCalledTimes(1);
   });
 
@@ -367,7 +367,7 @@ describe("runSubagent", () => {
       factory,
     );
     expect(result.state).toBe("cancelled");
-    expect(result.error).toContain("Cancelled by user");
+    expect(result.error).toBe(`Task cancelled for session se_${result.sessionId}.`);
     expect(result.error).toContain("child-cx-resolved");
     expect(child.abort).toHaveBeenCalledTimes(1);
   });
@@ -502,11 +502,11 @@ describe("runSubagent", () => {
     expect(fresh).toEqual({
       sessionId: "",
       state: "cancelled",
-      error: "Cancelled by user before subagent session started.",
+      error: "Task cancelled before the subagent started.",
     });
     expect(resumed.state).toBe("cancelled");
     expect(resumed.sessionId).toBe("saved-session");
-    expect(resumed.error).toContain("resume later");
+    expect(resumed.error).toBe("Task cancelled for session se_saved-session.");
     expect(spawn).not.toHaveBeenCalled();
     expect(resume).not.toHaveBeenCalled();
     expect(jobRegistry.forRoot("parent")).toEqual([]);
@@ -550,7 +550,7 @@ describe("runSubagent", () => {
     expect(eventual).toEqual({
       sessionId: "",
       state: "cancelled",
-      error: "Cancelled by user before subagent session started.",
+      error: "Task cancelled before the subagent started.",
     });
     expect(prompt).not.toHaveBeenCalled();
   });
@@ -779,7 +779,7 @@ describe("runSubagent", () => {
     }
   });
 
-  it("steers the child at the turn limit without hard-aborting it", async () => {
+  it("steers the child at the turn budget without hard-aborting it", async () => {
     // Intent: steering is consumed before the next model turn, unlike follow-up messages which wait
     // until the child would otherwise stop. Queue it once, and keep a steer transport failure from
     // replacing an otherwise successful child report.
@@ -834,12 +834,12 @@ describe("runSubagent", () => {
       factory,
     );
     expect(steer).toHaveBeenCalledTimes(1);
-    expect(steer).toHaveBeenCalledWith(expect.stringContaining("delegated task turn limit"));
+    expect(steer).toHaveBeenCalledWith(expect.stringContaining("delegated task turn budget"));
     expect(steer).toHaveBeenCalledWith(expect.stringContaining("phase report"));
     expect(child.abort).toHaveBeenCalledTimes(0);
     expect(result).toMatchObject({ sessionId: "child-turn-limit", state: "completed", report: "final answer" });
-    expect(progress.join("\n")).toContain("turn limit reached (1/1)");
-    expect(progress.join("\n")).not.toContain("turn limit reached (2/1)");
+    expect(progress.join("\n")).toContain("turn budget reached (1/1)");
+    expect(progress.join("\n")).not.toContain("turn budget reached (2/1)");
   });
 
   it("does not steer a final-only assistant turn that exactly reaches maxTurns", async () => {
@@ -930,11 +930,11 @@ describe("runSubagent", () => {
     );
 
     expect(steer).toHaveBeenCalledTimes(2);
-    expect(steer).toHaveBeenNthCalledWith(1, expect.stringContaining("delegated task turn limit"));
+    expect(steer).toHaveBeenNthCalledWith(1, expect.stringContaining("delegated task turn budget"));
     expect(steer).toHaveBeenNthCalledWith(2, expect.stringContaining("updated phase report"));
-    expect(progress).toContain("turn limit reached (2/2); asking subagent for a phase report");
-    expect(progress).toContain("turn limit still exceeded (7/2); asking subagent for an updated phase report");
-    expect(progress.join("\n")).not.toContain("turn limit still exceeded (3/2)");
+    expect(progress).toContain("turn budget reached (2/2); asking subagent for a phase report");
+    expect(progress).toContain("turn budget still exceeded (7/2); asking subagent for an updated phase report");
+    expect(progress.join("\n")).not.toContain("turn budget still exceeded (3/2)");
     expect(result).toMatchObject({ sessionId: "child-repeat-reminder", state: "completed", report: "final answer" });
   });
 
@@ -1124,11 +1124,11 @@ describe("formatRunResult", () => {
     });
     expect(xml).toContain("<error>\nprovider failed\n</error>");
     expect(xml).toContain("<partial_result>\nuseful prefix");
-    expect(xml).toContain("... [truncated; see child session for full output]");
+    expect(xml).toContain("... [partial report truncated at 4000 characters]");
     expect(xml).not.toContain("should be omitted");
     const partialBody = xml.match(/<partial_result>\n([\s\S]*?)\n<\/partial_result>/)?.[1] ?? "";
     expect(partialBody.length).toBeLessThanOrEqual(4_000);
-    expect(partialBody.endsWith("... [truncated; see child session for full output]")).toBe(true);
+    expect(partialBody.endsWith("... [partial report truncated at 4000 characters]")).toBe(true);
   });
 
   it("escapes task attributes and closing-tag payloads in reports and errors", () => {

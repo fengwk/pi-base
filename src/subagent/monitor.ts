@@ -3,7 +3,7 @@ import { jobRegistry, type SubagentJob } from "../jobs/registry.js";
 import type { RunSubagentArgs, SubagentProgressUpdate, SubagentSession } from "./runner.js";
 
 const finishPrompt = readFileSync(new URL("../../prompts/subagent-max-turns.md", import.meta.url), "utf8").trim();
-const truncation = "... [truncated; see child session for full output]";
+const truncation = "... [partial report truncated at 4000 characters]";
 export function bounded(text: string): string {
   text = text.trim();
   return text.length <= 4000 ? text : text.slice(0, 4000 - truncation.length).trimEnd() + truncation;
@@ -109,9 +109,9 @@ export function monitor(handle: SubagentSession, args: RunSubagentArgs, job: Sub
       if (!due || !limit) return;
       due = false;
       const count = turns - base, past = count - limit;
-      const text = past ? `turn limit still exceeded (${count}/${limit}); asking subagent for an updated phase report`
-        : `turn limit reached (${count}/${limit}); asking subagent for a phase report`;
-      return { text, content: finishPrompt + (past ? `\n\nThis is a repeated reminder. You are ${past} successful assistant turns past the limit (${count}/${limit}). Return an updated phase report now.` : "") };
+      const text = past ? `turn budget still exceeded (${count}/${limit}); asking subagent for an updated phase report`
+        : `turn budget reached (${count}/${limit}); asking subagent for a phase report`;
+      return { text, content: finishPrompt + (past ? `\n\nThis is a repeated reminder. You are ${past} successful assistant turns past the budget (${count}/${limit}). Return an updated phase report now.` : "") };
     },
     progress,
     dispose() { clearTimeout(timer); off(); unsubscribe?.(); },
