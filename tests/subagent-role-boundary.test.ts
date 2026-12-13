@@ -1,14 +1,23 @@
-import { mkdir, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { createAssistantMessageEventStream, getCurrentTools, type AssistantMessage, type TranscriptContext } from "@earendil-works/pi-ai";
-import { initTheme, SessionManager, type ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { expect, it } from "vitest";
+import { DefaultResourceLoader, initTheme, ModelRuntime, SessionManager, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { expect, it, vi } from "vitest";
 import piBaseExtension from "../src/index-impl.js";
-import { adaptChild } from "../src/subagent/adapter.js";
+import { AGENT_STATE_ENTRY } from "../src/agent-support.js";
+import { jobRegistry, type SubagentJob } from "../src/jobs/registry.js";
+import { startJob } from "../src/jobs/control.js";
+import { adaptChild, createRealSubagentFactory } from "../src/subagent/adapter.js";
+import { readDepth, readRootSessionId } from "../src/subagent/depth.js";
+import { setSubagentPermissionHost, clearSubagentPermissionHost } from "../src/subagent/permission-host.js";
 import { runSubagent } from "../src/subagent/runner.js";
-import { readPersistedAgentType } from "../src/subagent/session-view.js";
+import { findSubagentSessionPath, readPersistedAgentType } from "../src/subagent/session-view.js";
 import { getSteerQueue } from "../src/subagent/steer.js";
 import { cleanups, gate, setup } from "./support/offline-session.js";
+
+const CURRENT_ENTRY = fileURLToPath(new URL("../index.ts", import.meta.url));
 
 initTheme("dark", false);
 
@@ -85,7 +94,11 @@ it.each(["switch", "missing", "withdraw", "withdraw after tool"])("applies the r
     expect(JSON.stringify(history)).not.toContain("INPUT-1");
     expect(session.model?.id).toBe("fake");
     expect(readPersistedAgentType(history)).not.toBe("other");
-    if (mode === "missing") expect(result.state).toBe("error");
+    // Intent: confirmed rollback rejects only that steer and lets the original role finish cleanly with no empty request.
+    if (mode === "missing") {
+      expect(result).toMatchObject({ state: "completed", report: "previous" });
+      expect(await reply).toMatchObject({ delivered: false, reason: "failed", error: expect.stringContaining('could not switch to "other"') });
+    }
     return;
   }
   expect(await implicit).toMatchObject({ delivered: true, action: { agentType: "other" } });
@@ -99,4 +112,383 @@ it.each(["switch", "missing", "withdraw", "withdraw after tool"])("applies the r
   expect(text.indexOf("ROLE-PATCH")).toBeLessThan(text.indexOf("INPUT-1"));
   expect(text.indexOf("INPUT-1")).toBeLessThan(text.indexOf("INPUT-2"));
   expect(readPersistedAgentType(history)).toBe("other");
+});
+
+it("keeps original role permissions, budget, follow-up queue, and descendants alive after confirmed switch rollback", async () => {
+  // Intent: E2 confirmed switch rollback rejects only the failing steer, leaving permissions, follow-up steers,
+  // active descendants, and unread tool/budget handling intact under the original role.
+  const releaseFirst = gate();
+  cleanups.push(releaseFirst.open);
+  const { session, pi, requests } = await setup([
+    { toolCall: "read", args: { path: "note.txt" } },
+    { text: "after followup and budget" },
+  ], api => {
+    api.on("session_start", async (_, ctx) => {
+      await writeFile(join(ctx.cwd, "note.txt"), "hello", "utf8");
+      const dir = join(ctx.cwd, "..", "agent", "agents");
+      await mkdir(dir, { recursive: true });
+      await writeFile(join(dir, "reader.md"), "---\nname: reader\ntools: [read]\n---\nREADER-ROLE");
+      await writeFile(join(dir, "broken.md"), "---\nname: broken\nmodel: missing-provider/absent\ntools: [shell]\n---\nBROKEN-ROLE");
+    });
+    api.on("turn_end", async event => { if (!event.turnIndex) await releaseFirst.wait; });
+    piBaseExtension(api);
+  }, "print", { persistedSession: true });
+  cleanups.push(async () => { await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" }); });
+  const sm = session.sessionManager;
+  sm.appendCustomEntry(AGENT_STATE_ENTRY, { name: "reader" });
+  await session.extensionRunner.emit({ type: "session_start", reason: "startup" });
+
+  const parent = { sessionManager: { getSessionId: () => "parent-rb", getEntries: () => [] } } as unknown as ExtensionContext;
+  const started = gate();
+  let job!: SubagentJob;
+  const run = runSubagent(parent, {
+    agentType: "reader", childDepth: 2, prompt: "read file", maxTurns: 1,
+    onStarted(j) { job = j; started.open(); },
+  }, {
+    spawn: async () => adaptChild(session, sm.getCwd(), "reader", async () => undefined),
+    resume: async () => { throw Error("unexpected resume"); },
+  });
+  await started.wait;
+
+  // Register an active descendant job owned by the child to prove confirmed rollback does not stop descendants.
+  const childStop = vi.fn(async () => "descendant-stopped");
+  const descendant = {
+    id: "jb_descendant_alive", kind: "shell" as const, ownerSessionId: job.sessionId, rootSessionId: "parent-rb",
+    startedAt: Date.now(), summary: "desc", state: "running" as const, command: "sleep 1", workdir: sm.getCwd(),
+    pid: 12345, outputPath: "/tmp/desc.log", deadlineAt: Date.now() + 60_000,
+  };
+  startJob(descendant, { stop: childStop });
+  cleanups.push(() => { jobRegistry.markEnded(descendant.id, "completed"); });
+
+  const queue = getSteerQueue(job.id)!;
+  const authorizeFollowup = vi.fn((source: string) => {
+    expect(source).toBe("reader");
+  });
+  // First steer fails switch cleanly (missing model); second steer stays on original role and commits.
+  const badSteer = queue.enqueue("BAD-SWITCH", "broken", 99);
+  const goodSteer = queue.enqueue("GOOD-FOLLOWUP", undefined, 5, undefined, authorizeFollowup);
+  releaseFirst.open();
+
+  expect(await badSteer).toMatchObject({ delivered: false, reason: "failed", error: expect.stringContaining('could not switch to "broken"') });
+  expect(await goodSteer).toMatchObject({ delivered: true, action: { agentType: "reader" } });
+  // Descendant was NOT stopped by the failed switch; finish it now so the child can complete cleanly.
+  expect(childStop).not.toHaveBeenCalled();
+  expect(jobRegistry.get(descendant.id)?.state).toBe("running");
+  jobRegistry.markEnded(descendant.id, "completed");
+
+  const result = await run;
+  expect(result).toMatchObject({ state: "completed", report: "after followup and budget" });
+  expect(authorizeFollowup).toHaveBeenCalled();
+  expect(requests).toHaveLength(2);
+  // Original role tools & permission boundaries remain restricted to [read] (never expanded to [shell]).
+  expect(getCurrentTools(requests[1].messages).map(t => t.name)).toEqual(["read"]);
+  expect(pi.getActiveTools()).toEqual(["read"]);
+  const shellBlocked = await session.extensionRunner.emitToolCall({
+    type: "tool_call", toolCallId: "check-shell", toolName: "shell", input: { command: "echo hi" },
+  });
+  expect(shellBlocked).toMatchObject({ block: true });
+  expect(JSON.stringify(requests[1])).toContain("GOOD-FOLLOWUP");
+  expect(JSON.stringify(requests[1])).not.toContain("BAD-SWITCH");
+  const history = SessionManager.open(sm.getSessionFile()!).getBranch();
+  expect(readPersistedAgentType(history)).toBe("reader");
+  jobRegistry.removeForRoot("parent-rb");
+});
+
+it("preserves original turn budget reminder on unread tool results when a switch steer fails with confirmed rollback", async () => {
+  // Intent: E2 confirmed rollback of a switch steer carrying maxTurns=99 must not reset the original role's due budget reminder.
+  const releaseFirst = gate();
+  cleanups.push(releaseFirst.open);
+  const { session, requests } = await setup([
+    { toolCall: "noop" },
+    { text: "wrapped up after reminder" },
+  ], api => {
+    api.on("session_start", async (_, ctx) => {
+      const dir = join(ctx.cwd, "..", "agent", "agents");
+      await mkdir(dir, { recursive: true });
+      await writeFile(join(dir, "broken.md"), "---\nname: broken\nmodel: missing-provider/absent\ntools: [read]\n---\nBROKEN");
+    });
+    api.on("turn_end", async event => { if (!event.turnIndex) await releaseFirst.wait; });
+    piBaseExtension(api);
+  }, "print", { persistedSession: true });
+  cleanups.push(async () => { await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" }); });
+
+  const sm = session.sessionManager;
+  const parent = { sessionManager: { getSessionId: () => "parent-rb-budget", getEntries: () => [] } } as unknown as ExtensionContext;
+  const started = gate();
+  let job!: SubagentJob;
+  const run = runSubagent(parent, {
+    agentType: "default", childDepth: 2, prompt: "do tool", maxTurns: 1,
+    onStarted(j) { job = j; started.open(); },
+  }, {
+    spawn: async () => adaptChild(session, sm.getCwd(), "default", async () => undefined),
+    resume: async () => { throw Error("unexpected resume"); },
+  });
+  await started.wait;
+
+  const badSteer = getSteerQueue(job.id)!.enqueue("RESET-ATTEMPT", "broken", 99);
+  releaseFirst.open();
+  expect(await badSteer).toMatchObject({ delivered: false, reason: "failed" });
+  const result = await run;
+  expect(result).toMatchObject({ state: "completed", report: "wrapped up after reminder" });
+  expect(requests).toHaveLength(2);
+  expect(JSON.stringify(requests[1])).toContain("noop ok");
+  expect(JSON.stringify(requests[1])).toContain("delegated task turn budget");
+  expect(JSON.stringify(requests[1])).not.toContain("RESET-ATTEMPT");
+  jobRegistry.removeForRoot("parent-rb-budget");
+});
+
+it("stops the job and reports error when switch rollback cannot be confirmed", async () => {
+  // Intent: E2 unconfirmed rollback (model changed then rollback restore fails) must terminate the job instead of continuing with tainted state.
+  const release = gate();
+  cleanups.push(release.open);
+  const { session } = await setup([{ text: "initial", wait: release.wait }], api => {
+    api.registerProvider("unconfirmed-test", {
+      api: "openai-completions", apiKey: "local-test-only", baseUrl: "http://invalid.local",
+      models: [{ id: "other", name: "Other", reasoning: true, input: ["text"], contextWindow: 100000,
+        maxTokens: 1000, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } }],
+      streamSimple() { throw new Error("unexpected provider call"); },
+    });
+    api.on("session_start", async (_, ctx) => {
+      const dir = join(ctx.cwd, "..", "agent", "agents");
+      await mkdir(dir, { recursive: true });
+      await writeFile(join(dir, "other.md"), "---\nname: other\nmodel: unconfirmed-test/other\nthinkingLevel: high\ntools: [read]\n---\nOTHER");
+    });
+    piBaseExtension(api);
+  }, "print", { persistedSession: true });
+  cleanups.push(async () => { await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" }); });
+
+  const origSetModel = session.setModel.bind(session);
+  let setModelCalls = 0;
+  vi.spyOn(session, "setModel").mockImplementation(async (model) => {
+    setModelCalls++;
+    if (setModelCalls === 1) {
+      await origSetModel(model);
+      throw new Error("switch exploded after mutating model");
+    }
+    throw new Error("rollback model restore failed");
+  });
+
+  const sm = session.sessionManager;
+  const parent = { sessionManager: { getSessionId: () => "parent-unconfirmed", getEntries: () => [] } } as unknown as ExtensionContext;
+  const started = gate();
+  let job!: SubagentJob;
+  const run = runSubagent(parent, {
+    agentType: "default", childDepth: 2, prompt: "work", maxTurns: 5,
+    onStarted(j) { job = j; started.open(); },
+  }, {
+    spawn: async () => adaptChild(session, sm.getCwd(), "default", async () => undefined),
+    resume: async () => { throw Error("unexpected resume"); },
+  });
+  await started.wait;
+
+  const childStop = vi.fn(async () => "descendant-stopped");
+  const descendant = {
+    id: "jb_descendant_stopped_on_unconfirmed", kind: "shell" as const, ownerSessionId: job.sessionId,
+    rootSessionId: "parent-unconfirmed", startedAt: Date.now(), summary: "desc", state: "running" as const,
+    command: "sleep 1", workdir: sm.getCwd(), pid: 12346, outputPath: "/tmp/desc2.log", deadlineAt: Date.now() + 60_000,
+  };
+  startJob(descendant, { stop: childStop });
+  cleanups.push(() => { jobRegistry.markEnded(descendant.id, "cancelled"); });
+
+  const reply = getSteerQueue(job.id)!.enqueue("BAD-UNCONFIRMED", "other", 5);
+  release.open();
+
+  const steerRes = await reply;
+  expect(steerRes).toMatchObject({ delivered: false, reason: "failed" });
+  const result = await run;
+  expect(result.state).toBe("error");
+  expect(result.error).toContain("switch exploded after mutating model");
+  expect(result.error).toContain("Rollback failed");
+  expect(childStop).toHaveBeenCalledTimes(1);
+  jobRegistry.removeForRoot("parent-unconfirmed");
+});
+
+it("keeps persisted resume history clean across failed/withdrawn resumes and commits on first real request", async () => {
+  // Intent: E2 resume must provide provisional depth/root/role during bindExtensions without polluting .jsonl;
+  // failed or withdrawn resumes must leave reopened SessionManager on the old effective selection without truncating the file.
+  const root = await mkdtemp(join(tmpdir(), "pi-resume-metadata-"));
+  cleanups.push(() => rm(root, { recursive: true, force: true }));
+  const cwd = join(root, "project");
+  const agentDir = join(root, "agent");
+  await mkdir(cwd, { recursive: true });
+  await mkdir(join(agentDir, "agents"), { recursive: true });
+  await writeFile(join(agentDir, "settings.json"), JSON.stringify({
+    extensions: [], retry: { enabled: false }, compaction: { enabled: false },
+  }));
+  await writeFile(join(agentDir, "agents", "worker.md"), "---\nname: worker\nmodel: resume-test/m1\nthinkingLevel: low\ntools: [read]\n---\nWORKER");
+  await writeFile(join(agentDir, "agents", "reviewer.md"), "---\nname: reviewer\nmodel: resume-test/m2\nthinkingLevel: high\ntools: [read, grep]\n---\nREVIEWER");
+  vi.stubEnv("PI_CODING_AGENT_DIR", agentDir);
+  cleanups.push(() => { vi.unstubAllEnvs(); });
+
+  const runtime = await ModelRuntime.create({
+    authPath: join(agentDir, "auth.json"), modelsPath: null, modelsStorePath: join(agentDir, "models-store.json"),
+    refreshOnCreate: true, allowModelNetwork: false,
+  });
+  const requests: TranscriptContext[] = [];
+  runtime.registerProvider("resume-test", {
+    api: "openai-completions", apiKey: "local-test-only", baseUrl: "http://invalid.local",
+    models: [
+      { id: "m1", name: "M1", reasoning: true, input: ["text"], contextWindow: 100000, maxTokens: 1000, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } },
+      { id: "m2", name: "M2", reasoning: true, input: ["text"], contextWindow: 100000, maxTokens: 1000, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } },
+    ],
+    streamSimple(model, context) {
+      requests.push(structuredClone(context));
+      const response: AssistantMessage = {
+        role: "assistant", api: model.api, provider: model.provider, model: model.id,
+        usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+        stopReason: "stop", content: [{ type: "text", text: `reply-${model.id}` }], timestamp: Date.now(),
+      };
+      const stream = createAssistantMessageEventStream();
+      stream.push({ type: "start", partial: response });
+      stream.push({ type: "done", reason: "stop", message: response });
+      return stream;
+    },
+  });
+
+  // Wire piBaseExtension into DefaultResourceLoader so createRealSubagentFactory runs the real production extension instance.
+  let onSessionStartProbe: ((ctx: ExtensionContext) => void) | undefined;
+  let interceptInput = false;
+  const origReload = DefaultResourceLoader.prototype.reload;
+  const origGetExtensions = DefaultResourceLoader.prototype.getExtensions;
+  const extraLoader = new WeakMap<DefaultResourceLoader, DefaultResourceLoader>();
+  const reloadSpy = vi.spyOn(DefaultResourceLoader.prototype, "reload").mockImplementation(async function (this: DefaultResourceLoader) {
+    if (extraLoader.has(this)) return origReload.call(this);
+    const inner = new DefaultResourceLoader({
+      cwd, agentDir, noContextFiles: true, noSkills: true, noPromptTemplates: true,
+      extensionFactories: [{
+        name: "pi-base",
+        factory: (api: ExtensionAPI) => {
+          piBaseExtension(api);
+          api.on("session_start", (_ev, ctx) => { onSessionStartProbe?.(ctx); });
+          api.on("input", () => (interceptInput ? { action: "handled" as const } : undefined));
+        },
+      }],
+    });
+    extraLoader.set(inner, inner);
+    extraLoader.set(this, inner);
+    await origReload.call(inner);
+  });
+  const getExtSpy = vi.spyOn(DefaultResourceLoader.prototype, "getExtensions").mockImplementation(function (this: DefaultResourceLoader) {
+    const inner = extraLoader.get(this);
+    const res = origGetExtensions.call(inner ?? this);
+    for (const ext of res.extensions) {
+      if (ext.tools.has("task")) ext.resolvedPath = CURRENT_ENTRY;
+    }
+    return res;
+  });
+  cleanups.push(() => { reloadSpy.mockRestore(); getExtSpy.mockRestore(); });
+
+  const runtimeConfigs: Record<string, { model: { provider: string; modelId: string }; thinkingLevel: "low" | "high" }> = {
+    worker: { model: { provider: "resume-test", modelId: "m1" }, thinkingLevel: "low" },
+    reviewer: { model: { provider: "resume-test", modelId: "m2" }, thinkingLevel: "high" },
+  };
+  const factory = createRealSubagentFactory({
+    getContextFilePolicy: () => ({ agentDir, noContextFiles: true }),
+    resolveAgentRuntimeConfig: name => runtimeConfigs[name],
+  });
+  const makeParentCtx = (sessionId: string): ExtensionContext => ({
+    cwd,
+    isProjectTrusted: () => false,
+    model: runtime.getModel("resume-test", "m1"),
+    modelRegistry: {
+      runtime,
+      find: (p: string, id: string) => runtime.getModel(p, id),
+      hasConfiguredAuth: () => true,
+    },
+    sessionManager: { getSessionId: () => sessionId, getEntries: () => [] },
+  } as unknown as ExtensionContext);
+
+  // 1) Spawn initial session as worker (depth 2, root-1, m1, low).
+  const initial = await runSubagent(makeParentCtx("root-1"), {
+    agentType: "worker", prompt: "seed work", childDepth: 2,
+  }, factory);
+  expect(initial).toMatchObject({ state: "completed", report: "reply-m1" });
+  const filePath = findSubagentSessionPath(cwd, initial.sessionId)!;
+  expect(filePath).toBeTruthy();
+  const baselineText = await readFile(filePath, "utf8");
+
+  // 2) Resume as reviewer (depth 4, root-2, m2, high), but abort before prompt enters.
+  // Verify provisional depth/root/permission-host/role are active during session_start, while .jsonl is untouched!
+  const hostCalls: string[] = [];
+  const host = async () => { hostCalls.push("root-2"); return true; };
+  setSubagentPermissionHost("root-2", host);
+  cleanups.push(() => clearSubagentPermissionHost("root-2", host));
+
+  let seenDepth: number | undefined;
+  let seenRoot: string | undefined;
+  let diskAgentDuringBind: string | undefined;
+  onSessionStartProbe = ctx => {
+    seenDepth = readDepth(ctx);
+    seenRoot = readRootSessionId(ctx);
+    diskAgentDuringBind = readPersistedAgentType(SessionManager.open(filePath).getBranch());
+  };
+  interceptInput = true;
+  const handledResume = await runSubagent(makeParentCtx("root-2"), {
+    sessionId: initial.sessionId, agentType: "reviewer", prompt: "never enters", childDepth: 4,
+  }, factory);
+  expect(handledResume.state).toBe("error");
+  expect(seenDepth).toBe(4);
+  expect(seenRoot).toBe("root-2");
+  expect(diskAgentDuringBind).toBe("worker");
+
+  // Verify with a fresh SessionManager.open AND exact file content (zero premature writes, zero truncation).
+  const afterHandledText = await readFile(filePath, "utf8");
+  expect(afterHandledText).toBe(baselineText);
+  const reopenedAfterHandled = SessionManager.open(filePath);
+  expect(readPersistedAgentType(reopenedAfterHandled.getBranch())).toBe("worker");
+  expect(readDepth({ sessionManager: reopenedAfterHandled })).toBe(2);
+  expect(readRootSessionId({ sessionManager: reopenedAfterHandled })).toBe("root-1");
+  expect(reopenedAfterHandled.buildSessionContext().model).toEqual({ provider: "resume-test", modelId: "m1" });
+  expect(reopenedAfterHandled.buildSessionContext().thinkingLevel).toBe("low");
+
+  // 3) Resume withdrawn right at agent.prompt (after Pi's _recordSelection may have written thinking_level_change: "high").
+  // Must NOT truncate file and reopened SessionManager must restore old effective selection (worker, m1, low, depth 2, root-1).
+  interceptInput = false;
+  onSessionStartProbe = undefined;
+  const childWithdrawn = await factory.resume({
+    ctx: makeParentCtx("root-2"), sessionId: initial.sessionId, agentType: "reviewer", childDepth: 4,
+  });
+  await expect(childWithdrawn.prompt("withdrawn prompt", () => {}, () => false)).resolves.toBeUndefined();
+  await childWithdrawn.dispose();
+  const afterWithdrawnText = await readFile(filePath, "utf8");
+  expect(afterWithdrawnText.startsWith(baselineText)).toBe(true);
+  // Pi's _recordSelection appended thinking_level_change="high" before agent.prompt threw withdrawn,
+  // and shutdown restored thinking_level_change="low" append-only without truncating the file.
+  expect(afterWithdrawnText.length).toBeGreaterThan(baselineText.length);
+  const reopenedAfterWithdrawn = SessionManager.open(filePath);
+  expect(readPersistedAgentType(reopenedAfterWithdrawn.getBranch())).toBe("worker");
+  expect(readDepth({ sessionManager: reopenedAfterWithdrawn })).toBe(2);
+  expect(readRootSessionId({ sessionManager: reopenedAfterWithdrawn })).toBe("root-1");
+  expect(reopenedAfterWithdrawn.buildSessionContext().model).toEqual({ provider: "resume-test", modelId: "m1" });
+  expect(reopenedAfterWithdrawn.buildSessionContext().thinkingLevel).toBe("low");
+
+  // 3b) Resume withdrawn at prepareRequest (after Pi already emitted system + user messages for reviewer):
+  // file is never truncated, system message is attributed to reviewer, and shutdown appends worker to restore effective role.
+  let checks = 0;
+  const childWithdrawnAtPrepare = await factory.resume({
+    ctx: makeParentCtx("root-2"), sessionId: initial.sessionId, agentType: "reviewer", childDepth: 4,
+  });
+  // First canEnter() at agent.prompt returns true (allowing system/user persistence); second at prepareRequest returns false (withdrawn).
+  await expect(childWithdrawnAtPrepare.prompt("withdrawn at prepare", () => {}, () => ++checks === 1)).resolves.toBeUndefined();
+  await childWithdrawnAtPrepare.dispose();
+  const afterPrepareWithdrawText = await readFile(filePath, "utf8");
+  expect(afterPrepareWithdrawText.startsWith(afterWithdrawnText)).toBe(true);
+  const reopenedAfterPrepareWithdraw = SessionManager.open(filePath);
+  expect(readPersistedAgentType(reopenedAfterPrepareWithdraw.getBranch())).toBe("worker");
+  expect(readDepth({ sessionManager: reopenedAfterPrepareWithdraw })).toBe(2);
+  expect(readRootSessionId({ sessionManager: reopenedAfterPrepareWithdraw })).toBe("root-1");
+  expect(reopenedAfterPrepareWithdraw.buildSessionContext().model).toEqual({ provider: "resume-test", modelId: "m1" });
+  expect(reopenedAfterPrepareWithdraw.buildSessionContext().thinkingLevel).toBe("low");
+
+  // 4) Committed resume writes new role, depth, root, model, thinkingLevel on first real request.
+  const committed = await runSubagent(makeParentCtx("root-2"), {
+    sessionId: initial.sessionId, agentType: "reviewer", prompt: "real review", childDepth: 4,
+  }, factory);
+  expect(committed).toMatchObject({ state: "completed", report: "reply-m2" });
+  const reopenedAfterCommit = SessionManager.open(filePath);
+  expect(readPersistedAgentType(reopenedAfterCommit.getBranch())).toBe("reviewer");
+  expect(readDepth({ sessionManager: reopenedAfterCommit })).toBe(4);
+  expect(readRootSessionId({ sessionManager: reopenedAfterCommit })).toBe("root-2");
+  expect(reopenedAfterCommit.buildSessionContext().model).toEqual({ provider: "resume-test", modelId: "m2" });
+  expect(reopenedAfterCommit.buildSessionContext().thinkingLevel).toBe("high");
 });

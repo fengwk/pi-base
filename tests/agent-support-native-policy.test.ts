@@ -189,15 +189,17 @@ describe("native agent tool policy", () => {
     if (failure === "thinking") vi.spyOn(registry.pi, "setThinkingLevel").mockImplementationOnce(() => {});
     if (failure === "tools") vi.spyOn(registry.pi, "setActiveTools").mockImplementationOnce(() => {});
     if (failure === "persist") vi.spyOn(registry.pi, "appendEntry").mockImplementationOnce(() => { throw new Error("disk full"); });
-    const change = beginSubagentSwitch("test-session", "other");
+    const change = await beginSubagentSwitch("test-session", "other");
     if (failure === "withdraw") {
-      const rollback = await change;
+      expect(change.ok).toBe(true);
       expect(registry.getCurrentModel()).toEqual(model);
       expect(registry.pi.getThinkingLevel()).toBe("high");
       expect(registry.getActiveTools()).toEqual(["shell"]);
       expect(handle.getActiveAgentName()).toBe("other");
-      await rollback();
-    } else await expect(change).rejects.toThrow();
+      if (change.ok) await change.rollback();
+    } else {
+      expect(change).toMatchObject({ ok: false, rollback: "confirmed" });
+    }
     await registry.emit("turn_start", {});
     expect(registry.getCurrentModel()).toEqual({ provider: "openai", id: "gpt-5" });
     expect(registry.pi.getThinkingLevel()).toBe("low");

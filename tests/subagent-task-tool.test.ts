@@ -1055,4 +1055,82 @@ describe("task tool", () => {
     expect(result.isError).toBe(true);
     expect(text(result)).toContain("currently running");
   });
+
+  it("handles runner initialization failure cleanly on background dispatch without leaking slots or rejections", async () => {
+    // Intent: E1 init failures inside execute (e.g. setStep throwing) must return a clean tool error and release slots.
+    const dispose = vi.fn();
+    const factory: SubagentSessionFactory = {
+      spawn: async () => ({
+        sessionId: "init-boom",
+        prompt: vi.fn(async () => undefined),
+        setStep: () => { throw new Error("setStep failed in task"); },
+        collect: () => ({ report: undefined, toolCount: 0 }),
+        abort: vi.fn(),
+        dispose,
+      }),
+      resume: async () => { throw new Error("unused"); },
+    };
+    const tool = registerAndCapture(baseDeps({ factory }));
+    const res = await tool.execute("dispatch-1", { subagent_type: "worker", prompt: "go" }, undefined, undefined, ctx());
+    expect(res.isError).toBe(true);
+    expect(text(res)).toContain("Task was not started: setStep failed in task");
+    expect(dispose).toHaveBeenCalledTimes(1);
+    expect(jobRegistry.counts("parent", "parent")).toEqual({ direct: 0, total: 0 });
+  });
+
+  it("attributes nested synchronous timeout as timed_out on confirmed cleanup and failed on unconfirmed cleanup", async () => {
+    // Intent: E2 nested task calls report timed_out when cleanup confirms, failed with both errors when unconfirmed, and emit no job receipt.
+    vi.useFakeTimers();
+    const sendMessage = vi.fn();
+    attachSession("parent", { sendMessage } as unknown as ExtensionAPI, "tui");
+    try {
+      let reject1!: (error: Error) => void;
+      const toolOk = registerAndCapture(baseDeps({
+        getIdleTimeoutMs: () => 30,
+        factory: {
+          spawn: async () => ({
+            sessionId: "nested-tool-timeout-ok",
+            prompt: () => new Promise<void>((_resolve, reject) => { reject1 = reject; }),
+            collect: () => ({ report: undefined, toolCount: 0 }),
+            abort: vi.fn(() => reject1(new Error("aborted"))),
+            dispose: vi.fn(),
+          }),
+          resume: async () => { throw new Error("unused"); },
+        },
+      }));
+      const p1 = toolOk.execute("outer/1", { subagent_type: "worker", prompt: "work" }, undefined, undefined, ctx());
+      await vi.advanceTimersByTimeAsync(40);
+      const r1 = await p1;
+      expect(r1.isError).toBe(true);
+      expect(text(r1)).toContain('state="timed_out"');
+      expect(text(r1)).toContain("idle timeout after 30ms");
+      expect(sendMessage).not.toHaveBeenCalled();
+
+      let reject2!: (error: Error) => void;
+      const toolBad = registerAndCapture(baseDeps({
+        getIdleTimeoutMs: () => 30,
+        factory: {
+          spawn: async () => ({
+            sessionId: "nested-tool-timeout-bad",
+            prompt: () => new Promise<void>((_resolve, reject) => { reject2 = reject; }),
+            collect: () => ({ report: undefined, toolCount: 0 }),
+            abort: vi.fn(async () => { reject2(new Error("aborted")); throw new Error("abort failed"); }),
+            dispose: vi.fn(),
+          }),
+          resume: async () => { throw new Error("unused"); },
+        },
+      }));
+      const p2 = toolBad.execute("outer/2", { subagent_type: "worker", prompt: "work" }, undefined, undefined, ctx());
+      await vi.advanceTimersByTimeAsync(40);
+      const r2 = await p2;
+      expect(r2.isError).toBe(true);
+      expect(text(r2)).toContain('state="failed"');
+      expect(text(r2)).toContain("idle timeout after 30ms");
+      expect(text(r2)).toContain("abort failed");
+      expect(sendMessage).not.toHaveBeenCalled();
+    } finally {
+      detachSession("parent");
+      vi.useRealTimers();
+    }
+  });
 });

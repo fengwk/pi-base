@@ -6,7 +6,8 @@ import type { RunResult } from "./runner.js";
 
 export function formatRunResult(result: RunResult, prompt = "", job?: SubagentJob, steers: readonly string[] = []): string {
   // The watchdog claims timeout before aborting Pi, which itself only reports an error.
-  const timedOut = (job?.outcome ?? job?.ending?.intent.kind) === "timed_out";
+  const timedOut = result.cleanup !== "unconfirmed"
+    && (result.timedOut === true || (job?.outcome ?? job?.ending?.intent.kind) === "timed_out");
   const state = timedOut ? "timed_out" : result.state === "error" ? "failed" : result.state;
   const block = (tag: string, text: string) => `<${tag}>\n${escape(text)}\n</${tag}>`;
   const id = result.sessionId ? sessionRef(result.sessionId) : "";

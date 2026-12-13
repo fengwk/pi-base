@@ -4,7 +4,7 @@ import { fileURLToPath } from "node:url";
 import {
   createAgentSession, createCodemodeExtension, createMcpExtension, createToolSearchExtension,
   DefaultResourceLoader, getAgentDir, SessionManager, SettingsManager,
-  type AgentSession, type CreateAgentSessionOptions, type ExtensionContext,
+  type AgentSession, type CreateAgentSessionOptions, type ExtensionContext, type SessionEntry,
 } from "@earendil-works/pi-coding-agent";
 import { AGENT_STATE_ENTRY, beginSubagentSwitch, type AgentRuntimeConfig } from "../agent-support.js";
 import type { ContextFilePolicy } from "../pi-session.js";
@@ -21,7 +21,8 @@ const extensionPath = resolve(fileURLToPath(new URL("../../index.ts", import.met
 
 /** Instance-local Pi seams. Both ordinary and restarted Runs commit against the canonical session. */
 export function adaptChild(session: AgentSession, cwd: string, agentType: string,
-  shutdown: () => Promise<void>, switchAgent?: SubagentSession["switchAgent"]): SubagentSession {
+  shutdown: () => Promise<void>, switchAgent?: SubagentSession["switchAgent"],
+  onCommit?: () => void): SubagentSession {
   const { agent, sessionManager: manager } = session;
   const sessionId = manager.getSessionId();
   const view = createLiveViewSource(session, cwd);
@@ -138,6 +139,7 @@ export function adaptChild(session: AgentSession, cwd: string, agentType: string
       await run(canEnter, () => {
         if (!manager.getBranch().some(entry => !previous.has(entry.id) && entry.type === "message" && entry.message.role === "user")) throw Error("No new user entry was persisted.");
         onEntered();
+        onCommit?.();
         return true;
       }, text);
     },
@@ -169,6 +171,21 @@ export interface RealSubagentFactoryOptions {
   resolveModelMaxRetries?: (cwd: string) => number | undefined;
 }
 
+function readLastCustomData<T>(
+  entries: readonly SessionEntry[],
+  customType: string,
+  extract: (data: Record<string, unknown>) => T | undefined,
+): T | undefined {
+  for (let i = entries.length - 1; i >= 0; i--) {
+    const entry = entries[i];
+    if (entry.type === "custom" && entry.customType === customType && record(entry.data)) {
+      const value = extract(entry.data);
+      if (value !== undefined) return value;
+    }
+  }
+  return undefined;
+}
+
 export function createRealSubagentFactory(options: RealSubagentFactoryOptions = {}): SubagentSessionFactory {
   async function build(ctx: ExtensionContext, sm: SessionManager, type: string, depth: number, resume: boolean, signal?: AbortSignal) {
     signal?.throwIfAborted();
@@ -196,15 +213,78 @@ export function createRealSubagentFactory(options: RealSubagentFactoryOptions = 
     });
     await resourceLoader.reload();
     signal?.throwIfAborted();
+    const priorBranch = resume ? sm.getBranch() : [];
+    const priorEntries = resume ? (typeof sm.getEntries === "function" ? sm.getEntries() : priorBranch) : [];
+    const priorContext = resume ? sm.buildSessionContext() : undefined;
+    const existing = Boolean(resume && priorContext && priorContext.messages.length > 0);
+    const priorAgentType = resume ? readPersistedAgentType(priorBranch) : undefined;
+    const priorModel = priorContext?.model ?? undefined;
+    const priorHasThinking = priorBranch.some(entry => entry.type === "thinking_level_change");
+    const priorThinkingLevel = priorHasThinking ? priorContext?.thinkingLevel : undefined;
+    const priorDepth = readLastCustomData<number>(priorEntries, DEPTH_ENTRY, data =>
+      typeof data.depth === "number" && Number.isInteger(data.depth) ? data.depth : undefined);
+    const priorRoot = readLastCustomData<string>(priorEntries, ROOT_SESSION_ENTRY, data =>
+      typeof data.rootSessionId === "string" && data.rootSessionId.trim() ? data.rootSessionId.trim() : undefined);
     const modelRuntime = (ctx.modelRegistry as unknown as { runtime?: CreateAgentSessionOptions["modelRuntime"] })?.runtime;
     const { session, extensionsResult } = await createAgentSession({
       cwd: ctx.cwd, agentDir, resourceLoader, sessionManager: sm, model, thinkingLevel: config?.thinkingLevel,
       ...(modelRuntime ? { modelRuntime } : {}), settingsManager,
     });
     let binding = false;
+    let provisionalActive = false;
+    let startupCommitted = false;
+    let provisionalAgentPersisted = false;
+    let offSystemTag: (() => void) | undefined;
+    const rawGetEntries = typeof sm.getEntries === "function" ? sm.getEntries.bind(sm) : undefined;
+    const rawGetBranch = sm.getBranch.bind(sm);
+
+    function clearProvisional() {
+      offSystemTag?.();
+      offSystemTag = undefined;
+      if (!provisionalActive) return;
+      provisionalActive = false;
+      if (rawGetEntries) sm.getEntries = rawGetEntries;
+      sm.getBranch = rawGetBranch;
+    }
+
+    function restorePriorSelection() {
+      if (!resume || startupCommitted) return;
+      const branch = rawGetBranch();
+      const entries = rawGetEntries ? rawGetEntries() : branch;
+      const currentContext = sm.buildSessionContext();
+      const currentAgent = readPersistedAgentType(branch);
+      if (priorAgentType && currentAgent !== priorAgentType) {
+        sm.appendCustomEntry(AGENT_STATE_ENTRY, { name: priorAgentType });
+      }
+      const currentModel = currentContext.model ?? undefined;
+      if (priorModel && (!currentModel || currentModel.provider !== priorModel.provider || currentModel.modelId !== priorModel.modelId)) {
+        sm.appendModelChange(priorModel.provider, priorModel.modelId);
+      }
+      const currentHasThinking = branch.some(entry => entry.type === "thinking_level_change");
+      const currentThinking = currentHasThinking ? currentContext.thinkingLevel : undefined;
+      const targetThinking = priorThinkingLevel ?? (priorContext?.thinkingLevel || undefined);
+      if (currentHasThinking && targetThinking && currentThinking !== targetThinking) {
+        sm.appendThinkingLevelChange(targetThinking);
+      }
+      const currentDepth = readLastCustomData<number>(entries, DEPTH_ENTRY, data =>
+        typeof data.depth === "number" && Number.isInteger(data.depth) ? data.depth : undefined);
+      if (priorDepth !== undefined && currentDepth !== priorDepth) {
+        sm.appendCustomEntry(DEPTH_ENTRY, { depth: priorDepth });
+      }
+      const currentRoot = readLastCustomData<string>(entries, ROOT_SESSION_ENTRY, data =>
+        typeof data.rootSessionId === "string" && data.rootSessionId.trim() ? data.rootSessionId.trim() : undefined);
+      if (priorRoot && currentRoot !== priorRoot) {
+        sm.appendCustomEntry(ROOT_SESSION_ENTRY, rootSessionEntryData(priorRoot));
+      }
+    }
+
     async function shutdown() {
       try { if (binding) await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" }); }
-      finally { session.dispose(); }
+      finally {
+        clearProvisional();
+        try { restorePriorSelection(); } catch { /* Best-effort append-only recovery; never truncate. */ }
+        session.dispose();
+      }
     }
     try {
       signal?.throwIfAborted();
@@ -214,16 +294,77 @@ export function createRealSubagentFactory(options: RealSubagentFactoryOptions = 
         return resolve(extension.resolvedPath) === extensionPath && definition?.[PI_BASE_MODULE_INSTANCE_MARKER] === PI_BASE_MODULE_INSTANCE_TOKEN;
       })) throw Error(`Cannot start the subagent because its resource loader did not reuse this pi-base module instance (${extensionPath}). ` +
         "Child sessions do not inherit source-only `pi -e` loading.");
-      const existing = resume && sm.buildSessionContext().messages.length > 0;
-      sm.appendCustomEntry(AGENT_STATE_ENTRY, { name: type });
-      sm.appendCustomEntry(DEPTH_ENTRY, { depth });
-      if (existing && config?.model) sm.appendModelChange(config.model.provider, config.model.modelId);
-      if (existing && config?.thinkingLevel) sm.appendThinkingLevelChange(config.thinkingLevel);
       const root = readRootSessionId(ctx);
-      if (root) sm.appendCustomEntry(ROOT_SESSION_ENTRY, rootSessionEntryData(root));
+      let onCommit: (() => void) | undefined;
+      if (!resume) {
+        sm.appendCustomEntry(AGENT_STATE_ENTRY, { name: type });
+        sm.appendCustomEntry(DEPTH_ENTRY, { depth });
+        if (root) sm.appendCustomEntry(ROOT_SESSION_ENTRY, rootSessionEntryData(root));
+      } else {
+        const timestamp = new Date().toISOString();
+        const makeProvisionalEntries = (parentId: string | null) => {
+          const entries: SessionEntry[] = [];
+          let prev = parentId;
+          const push = (customType: string, data: unknown) => {
+            const id = `pi-base-provisional-${customType}`;
+            entries.push({ type: "custom", customType, data, id, parentId: prev, timestamp } as SessionEntry);
+            prev = id;
+          };
+          push(AGENT_STATE_ENTRY, { name: type });
+          push(DEPTH_ENTRY, { depth });
+          if (root) push(ROOT_SESSION_ENTRY, rootSessionEntryData(root));
+          return entries;
+        };
+        provisionalActive = true;
+        if (rawGetEntries) {
+          sm.getEntries = () => {
+            const base = rawGetEntries();
+            return provisionalActive ? [...base, ...makeProvisionalEntries(sm.getLeafId?.() ?? base.at(-1)?.id ?? null)] : base;
+          };
+        }
+        sm.getBranch = (fromId?: string) => {
+          const base = rawGetBranch(fromId);
+          if (!provisionalActive || (fromId !== undefined && fromId !== sm.getLeafId?.())) return base;
+          return [...base, ...makeProvisionalEntries(base.at(-1)?.id ?? null)];
+        };
+        onCommit = () => {
+          if (startupCommitted) return;
+          clearProvisional();
+          if (!provisionalAgentPersisted) {
+            sm.appendCustomEntry(AGENT_STATE_ENTRY, { name: type });
+            provisionalAgentPersisted = true;
+          }
+          sm.appendCustomEntry(DEPTH_ENTRY, { depth });
+          if (existing && config?.model) {
+            const current = sm.buildSessionContext().model;
+            if (!current || current.provider !== config.model.provider || current.modelId !== config.model.modelId) {
+              sm.appendModelChange(config.model.provider, config.model.modelId);
+            }
+          }
+          if (existing && config?.thinkingLevel) {
+            const branch = rawGetBranch();
+            const lastThinking = [...branch].reverse().find(entry => entry.type === "thinking_level_change");
+            if (!lastThinking || lastThinking.thinkingLevel !== config.thinkingLevel) {
+              sm.appendThinkingLevelChange(config.thinkingLevel);
+            }
+          }
+          if (root) sm.appendCustomEntry(ROOT_SESSION_ENTRY, rootSessionEntryData(root));
+          startupCommitted = true;
+        };
+      }
       binding = true;
       await session.bindExtensions({});
-      return adaptChild(session, ctx.cwd, type, shutdown);
+      if (resume) {
+        offSystemTag = session.subscribe(event => {
+          if (startupCommitted || provisionalAgentPersisted) return;
+          if (event.type !== "message_end" || event.message.role !== "system") return;
+          if (type !== priorAgentType) {
+            sm.appendCustomEntry(AGENT_STATE_ENTRY, { name: type });
+            provisionalAgentPersisted = true;
+          }
+        });
+      }
+      return adaptChild(session, ctx.cwd, type, shutdown, undefined, onCommit);
     } catch (error) {
       await shutdown();
       throw error;

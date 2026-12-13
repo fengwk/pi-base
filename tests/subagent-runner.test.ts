@@ -867,66 +867,55 @@ describe("runSubagent", () => {
   });
 
   it("steers the child at the turn budget without hard-aborting it", async () => {
-    // Intent: steering is consumed before the next model turn, unlike follow-up messages which wait
-    // until the child would otherwise stop. Queue it once, and keep a steer transport failure from
-    // replacing an otherwise successful child report.
-    const progress: string[] = [];
-    let listener: ((event: unknown) => void) | undefined;
-    const steer = vi.fn((_text: string) => {
-      throw new Error("steer transport unavailable");
-    });
-    const child: SubagentSession = {
-      sessionId: "child-turn-limit",
-      prompt: async () => {
-        listener?.({
-          type: "message_end",
-          message: { role: "assistant", content: [{ type: "toolCall" }] },
-        });
-        listener?.({
-          type: "message_end",
-          message: { role: "assistant", content: [{ type: "toolCall" }] },
-        });
-        listener?.({
-          type: "message_end",
-          message: { role: "assistant", content: [{ type: "text", text: "final answer" }] },
-        });
-      },
-      collect: () => ({ report: "final answer", toolCount: 2 }),
-      subscribe(next) {
-        listener = next;
-        return () => undefined;
-      },
-      setStep(decide) {
-        const next = listener!;
-        listener = event => {
-          next(event);
-          decide((_type, text) => { steer(text); return "id"; });
-        };
-      },
-      abort: vi.fn(),
-      dispose: vi.fn(),
-    };
-    const factory: SubagentSessionFactory = { spawn: async () => child, resume: async () => child };
-    const result = await runSubagent(
-      fakeCtx(),
-      {
-        agentType: "worker",
-        prompt: "go",
-        childDepth: 2,
-        maxTurns: 1,
-        onProgress(update) {
-          progress.push(update.text);
+    // Intent: once a reminder appends at budget, schedule the next reminder five turns later instead of spamming turn 2;
+    // when reminder append always throws, keep the transport failure advisory without false progress or aborting the report.
+    const runCase = async (failTransport: boolean) => {
+      const progress: string[] = [];
+      let listener: ((event: unknown) => void) | undefined;
+      const steer = vi.fn((_text: string) => {
+        if (failTransport) throw new Error("steer transport unavailable");
+      });
+      const child: SubagentSession = {
+        sessionId: failTransport ? "child-turn-limit-fail" : "child-turn-limit",
+        prompt: async () => {
+          listener?.({ type: "message_end", message: { role: "assistant", content: [{ type: "toolCall" }] } });
+          listener?.({ type: "message_end", message: { role: "assistant", content: [{ type: "toolCall" }] } });
+          listener?.({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "final answer" }] } });
         },
-      },
-      factory,
-    );
-    expect(steer).toHaveBeenCalledTimes(1);
-    expect(steer).toHaveBeenCalledWith(expect.stringContaining("delegated task turn budget"));
-    expect(steer).toHaveBeenCalledWith(expect.stringContaining("phase report"));
-    expect(child.abort).toHaveBeenCalledTimes(0);
-    expect(result).toMatchObject({ sessionId: "child-turn-limit", state: "completed", report: "final answer" });
-    expect(progress.join("\n")).toContain("turn budget reached (1/1)");
-    expect(progress.join("\n")).not.toContain("turn budget reached (2/1)");
+        collect: () => ({ report: "final answer", toolCount: 2 }),
+        subscribe(next) { listener = next; return () => undefined; },
+        setStep(decide) {
+          const next = listener!;
+          listener = event => {
+            next(event);
+            decide((_type, text) => { steer(text); return "id"; });
+          };
+        },
+        abort: vi.fn(),
+        dispose: vi.fn(),
+      };
+      const result = await runSubagent(
+        fakeCtx(),
+        { agentType: "worker", prompt: "go", childDepth: 2, maxTurns: 1, onProgress(update) { progress.push(update.text); } },
+        { spawn: async () => child, resume: async () => child },
+      );
+      return { result, steer, child, progress };
+    };
+
+    const ok = await runCase(false);
+    expect(ok.steer).toHaveBeenCalledTimes(1);
+    expect(ok.steer).toHaveBeenCalledWith(expect.stringContaining("delegated task turn budget"));
+    expect(ok.steer).toHaveBeenCalledWith(expect.stringContaining("phase report"));
+    expect(ok.child.abort).toHaveBeenCalledTimes(0);
+    expect(ok.result).toMatchObject({ sessionId: "child-turn-limit", state: "completed", report: "final answer" });
+    expect(ok.progress.join("\n")).toContain("turn budget reached (1/1)");
+    expect(ok.progress.join("\n")).not.toContain("turn budget reached (2/1)");
+
+    const failed = await runCase(true);
+    expect(failed.steer).toHaveBeenCalledTimes(2);
+    expect(failed.child.abort).toHaveBeenCalledTimes(0);
+    expect(failed.result).toMatchObject({ sessionId: "child-turn-limit-fail", state: "completed", report: "final answer" });
+    expect(failed.progress.join("\n")).not.toContain("turn budget");
   });
 
   it("does not steer a final-only assistant turn that exactly reaches maxTurns", async () => {
@@ -1088,6 +1077,538 @@ describe("runSubagent", () => {
 
     expect(steer).toHaveBeenCalledTimes(1);
     expect(result).toMatchObject({ sessionId: "child-error-turns", state: "completed", report: "recovered" });
+  });
+
+  it("cleans up reservation, view, listeners, timers, and handle when setStep fails during init", async () => {
+    // Intent: E1 init failures inside execute must release every installed resource and allow immediate resume.
+    vi.useFakeTimers();
+    const unsubscribe = vi.fn();
+    const dispose = vi.fn();
+    const abort = vi.fn();
+    const view = {
+      cwd: "/tmp/work",
+      getMessages: () => [],
+      getStreamingMessage: () => undefined,
+      getActiveTools: () => [],
+      getCompletedTools: () => [],
+      getToolDefinition: () => undefined,
+      subscribe: () => () => undefined,
+    };
+    const broken: SubagentSession = {
+      sessionId: "child-init-setstep",
+      prompt: vi.fn(async () => undefined),
+      setStep: () => { throw new Error("setStep exploded"); },
+      subscribe: () => unsubscribe,
+      collect: () => ({ report: undefined, toolCount: 0 }),
+      view,
+      abort,
+      dispose,
+    };
+    const resumed = handle("child-init-setstep", { entered: true, report: "resumed ok" });
+    try {
+      const first = await runSubagent(
+        fakeCtx(),
+        { agentType: "worker", prompt: "go", sessionId: "child-init-setstep", childDepth: 2, idleTimeoutMs: 25, onStarted: vi.fn() },
+        { spawn: async () => broken, resume: async () => broken },
+      );
+      expect(first).toMatchObject({ sessionId: "child-init-setstep", state: "error", error: expect.stringContaining("setStep exploded") });
+      expect(dispose).toHaveBeenCalledTimes(1);
+      expect(unsubscribe).toHaveBeenCalledTimes(1);
+      expect(getLiveSubagentView("child-init-setstep")).toBeUndefined();
+      expect(jobRegistry.counts("parent", "parent")).toEqual({ direct: 0, total: 0 });
+      expect(jobRegistry.busy("child-init-setstep")).toBeUndefined();
+
+      await vi.advanceTimersByTimeAsync(100);
+      expect(abort).not.toHaveBeenCalled();
+
+      const second = await runSubagent(
+        fakeCtx(),
+        { agentType: "worker", prompt: "retry", sessionId: "child-init-setstep", childDepth: 2, onStarted: vi.fn() },
+        { spawn: async () => resumed, resume: async () => resumed },
+      );
+      expect(second).toMatchObject({ sessionId: "child-init-setstep", state: "completed", report: "resumed ok" });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("cleans up when monitor subscription fails, when startJob rejects, and when onStarted throws after handoff", async () => {
+    // Intent: E1 must clean up every pre-handoff failure and delegate post-handoff failures to the registered job.
+    const disposeSubFail = vi.fn();
+    const subFail: SubagentSession = {
+      sessionId: "child-sub-fail",
+      prompt: vi.fn(async () => undefined),
+      subscribe: () => { throw new Error("subscribe failed"); },
+      collect: () => ({ report: undefined, toolCount: 0 }),
+      abort: vi.fn(),
+      dispose: disposeSubFail,
+    };
+    const subRes = await runSubagent(
+      fakeCtx(),
+      { agentType: "worker", prompt: "go", sessionId: "child-sub-fail", childDepth: 2, onStarted: vi.fn() },
+      { spawn: async () => subFail, resume: async () => subFail },
+    );
+    expect(subRes).toMatchObject({ state: "error", error: expect.stringContaining("subscribe failed") });
+    expect(disposeSubFail).toHaveBeenCalledTimes(1);
+    expect(jobRegistry.counts("parent", "parent")).toEqual({ direct: 0, total: 0 });
+    expect(jobRegistry.busy("child-sub-fail")).toBeUndefined();
+
+    // Post-handoff onStarted throw: job already owns disposal -> dispose exactly once and job ends failed.
+    const disposeOnStarted = vi.fn();
+    let startedJob: SubagentJob | undefined;
+    const onStartedFail: SubagentSession = {
+      sessionId: "child-onstarted-fail",
+      prompt: async (_text, onEntered) => { onEntered(); },
+      collect: () => ({ report: undefined, toolCount: 0 }),
+      abort: vi.fn(),
+      dispose: disposeOnStarted,
+    };
+    const handoffRes = await runSubagent(
+      fakeCtx(),
+      {
+        agentType: "worker",
+        prompt: "go",
+        childDepth: 2,
+        onStarted: (job) => {
+          startedJob = job;
+          throw new Error("onStarted boom");
+        },
+      },
+      { spawn: async () => onStartedFail, resume: async () => onStartedFail },
+    );
+    expect(handoffRes).toMatchObject({ state: "error", error: expect.stringContaining("onStarted boom") });
+    expect(startedJob).toMatchObject({ state: "ended", outcome: "failed" });
+    expect(disposeOnStarted).toHaveBeenCalledTimes(1);
+    expect(jobRegistry.counts("parent", "parent")).toEqual({ direct: 0, total: 0 });
+
+    // Pre-handoff startJob failure (e.g., reservation aborted before startJob): SteerQueue closed, handle disposed once, reservation released.
+    const disposeStartFail = vi.fn();
+    let seenJobId: string | undefined;
+    const origAdd = jobRegistry.add.bind(jobRegistry);
+    const addSpy = vi.spyOn(jobRegistry, "add").mockImplementationOnce((job) => {
+      seenJobId = job.id;
+      throw new Error("startJob rejected");
+    });
+    try {
+      const startFailChild: SubagentSession = {
+        sessionId: "child-startjob-fail",
+        prompt: async (_text, onEntered) => { onEntered(); },
+        collect: () => ({ report: undefined, toolCount: 0 }),
+        abort: vi.fn(),
+        dispose: disposeStartFail,
+      };
+      const startFailRes = await runSubagent(
+        fakeCtx(),
+        { agentType: "worker", prompt: "go", sessionId: "child-startjob-fail", childDepth: 2, onStarted: vi.fn() },
+        { spawn: async () => startFailChild, resume: async () => startFailChild },
+      );
+      expect(startFailRes).toMatchObject({ state: "error", error: expect.stringContaining("startJob rejected") });
+      expect(seenJobId).toBeDefined();
+      expect(getSteerQueue(seenJobId!)).toBeUndefined();
+      expect(disposeStartFail).toHaveBeenCalledTimes(1);
+      expect(jobRegistry.counts("parent", "parent")).toEqual({ direct: 0, total: 0 });
+      expect(jobRegistry.busy("child-startjob-fail")).toBeUndefined();
+    } finally {
+      addSpy.mockRestore();
+      void origAdd;
+    }
+
+    // Pre-execute bind failure when handle already resolved: disposes handle once, releases reservation, allows immediate resume.
+    const disposeBindFail = vi.fn();
+    const wrongIdChild = handle("wrong-session-id", { report: "nope" });
+    wrongIdChild.dispose = disposeBindFail;
+    const bindFailRes = await runSubagent(
+      fakeCtx(),
+      { agentType: "worker", prompt: "go", sessionId: "expected-session-id", childDepth: 2 },
+      { spawn: async () => wrongIdChild, resume: async () => wrongIdChild },
+    );
+    expect(bindFailRes).toMatchObject({ state: "error", error: expect.stringContaining("ID changed") });
+    expect(disposeBindFail).toHaveBeenCalledTimes(1);
+    expect(jobRegistry.counts("parent", "parent")).toEqual({ direct: 0, total: 0 });
+    expect(jobRegistry.busy("expected-session-id")).toBeUndefined();
+    const resumedAfterBindFail = await runSubagent(
+      fakeCtx(),
+      { agentType: "worker", prompt: "retry", sessionId: "expected-session-id", childDepth: 2 },
+      { spawn: async () => handle("expected-session-id", { report: "ok" }), resume: async () => handle("expected-session-id", { report: "ok" }) },
+    );
+    expect(resumedAfterBindFail).toMatchObject({ state: "completed", report: "ok" });
+
+    // Pre-execute bind failure when dispose() also rejects: returns unconfirmed error without rejecting.
+    const badDisposeChild = handle("wrong-id-2", { report: "nope" });
+    badDisposeChild.dispose = vi.fn(async () => { throw new Error("pre-execute dispose boom"); });
+    const badDisposeRes = await runSubagent(
+      fakeCtx(),
+      { agentType: "worker", prompt: "go", sessionId: "expected-session-2", childDepth: 2 },
+      { spawn: async () => badDisposeChild, resume: async () => badDisposeChild },
+    );
+    expect(badDisposeRes).toMatchObject({
+      state: "error",
+      cleanup: "unconfirmed",
+      error: expect.stringMatching(/ID changed.*Stop unconfirmed\. pre-execute dispose boom/s),
+    });
+  });
+
+  it("handles missing switchAgent cleanly and stops job on unexpected switchAgent throw", async () => {
+    // Intent: missing switchAgent rejects only that steer without mutating role; an unexpected throw from switchAgent is unconfirmed and stops the job.
+    let release1!: () => void;
+    let job1!: SubagentJob;
+    const noSwitchChild: SubagentSession = {
+      sessionId: "child-no-switch",
+      prompt: async (_text, enter) => { enter(); await new Promise<void>(r => { release1 = r; }); },
+      collect: () => ({ report: "kept original", toolCount: 0 }),
+      abort: vi.fn(),
+      dispose: vi.fn(),
+    };
+    const run1 = runSubagent(
+      fakeCtx(),
+      { agentType: "worker", prompt: "go", childDepth: 2, onStarted: j => { job1 = j; } },
+      { spawn: async () => noSwitchChild, resume: async () => noSwitchChild },
+    );
+    await vi.waitFor(() => expect(job1).toBeDefined());
+    const steer1 = getSteerQueue(job1.id)!.enqueue("switch me", "other", 5);
+    release1();
+    expect(await steer1).toMatchObject({ delivered: false, reason: "failed", error: expect.stringContaining("Agent switching unavailable") });
+    expect(await run1).toMatchObject({ state: "completed", report: "kept original" });
+
+    let release2!: () => void;
+    let job2!: SubagentJob;
+    const throwingSwitchChild: SubagentSession = {
+      sessionId: "child-throw-switch",
+      prompt: async (_text, enter) => { enter(); await new Promise<void>(r => { release2 = r; }); },
+      switchAgent: async () => { throw new Error("unexpected switch throw"); },
+      collect: () => ({ report: "should fail", toolCount: 0 }),
+      abort: vi.fn(),
+      dispose: vi.fn(),
+    };
+    const run2 = runSubagent(
+      fakeCtx(),
+      { agentType: "worker", prompt: "go", childDepth: 2, onStarted: j => { job2 = j; } },
+      { spawn: async () => throwingSwitchChild, resume: async () => throwingSwitchChild },
+    );
+    await vi.waitFor(() => expect(job2).toBeDefined());
+    const steer2 = getSteerQueue(job2.id)!.enqueue("switch me", "other", 5);
+    release2();
+    expect(await steer2).toMatchObject({ delivered: false, reason: "failed", error: expect.stringContaining("unexpected switch throw") });
+    expect(await run2).toMatchObject({ state: "error", error: expect.stringContaining("unexpected switch throw") });
+  });
+
+  it("waits in runner waitForWork until unfinished descendants finish before completing", async () => {
+    // Intent: when prompt returns while a child still owns an unfinished descendant, runner enters waiting state and finishes once the descendant ends.
+    let job!: SubagentJob;
+    const child: SubagentSession = {
+      sessionId: "child-wait-for-work",
+      prompt: async (_text, enter) => {
+        enter();
+        const leaf: ShellJob = {
+          id: "jb_wait_leaf", kind: "shell", ownerSessionId: "child-wait-for-work", rootSessionId: "parent",
+          startedAt: Date.now(), summary: "leaf", state: "running", command: "sleep 1", workdir: "/tmp",
+          pid: 111, outputPath: "/tmp/l.log", deadlineAt: Date.now() + 60_000,
+        };
+        startJob(leaf, { stop: async () => "stopped" });
+      },
+      collect: () => ({ report: "done after wait", toolCount: 0 }),
+      abort: vi.fn(),
+      dispose: vi.fn(),
+    };
+    const run = runSubagent(
+      fakeCtx(),
+      { agentType: "worker", prompt: "go", childDepth: 2, onStarted: j => { job = j; } },
+      { spawn: async () => child, resume: async () => child },
+    );
+    await vi.waitFor(() => expect(jobRegistry.isWaiting("child-wait-for-work")).toBe(true));
+    jobRegistry.markEnded("jb_wait_leaf", "completed");
+    expect(await run).toMatchObject({ state: "completed", report: "done after wait" });
+    expect(job.outcome).toBe("completed");
+    expect(jobRegistry.isWaiting("child-wait-for-work")).toBe(false);
+  });
+
+  it("sanitizes and truncates the fallback prompt first line via shortJobLabel", async () => {
+    // Intent: runner.ts:152 fallback summary must apply shortJobLabel when title is empty/absent.
+    let startedJob: SubagentJob | undefined;
+    const prompt = `\x1b[31m${"🔧".repeat(85)}\x1b[0m\x07\nSecond line`;
+    const child = handle("child-fallback-label", { entered: true, report: "ok" });
+    await runSubagent(
+      fakeCtx(),
+      { agentType: "worker", prompt, childDepth: 2, onStarted: (job) => { startedJob = job; } },
+      { spawn: async () => child, resume: async () => child },
+    );
+    expect(startedJob?.summary).toBe("🔧".repeat(79) + "…");
+  });
+
+  it("preserves nested synchronous timeout, cleanup errors, and partial reports without emitting a job receipt", async () => {
+    // Intent: E2 nested synchronous calls write timed_out on confirmed timeout, failed when cleanup is unconfirmed, and keep trigger + cleanup error + partial report.
+    vi.useFakeTimers();
+    const sendMessage = vi.fn();
+    attachSession("parent", { sendMessage } as unknown as ExtensionAPI, "tui");
+    try {
+      // 1) Confirmed nested timeout -> state="timed_out" + partial report, no job receipt.
+      let listener1: ((event: unknown) => void) | undefined;
+      let reject1!: (error: Error) => void;
+      const child1: SubagentSession = {
+        sessionId: "nested-timeout-ok",
+        prompt: async () => {
+          listener1?.({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "partial progress" }] } });
+          await new Promise<void>((_resolve, reject) => { reject1 = reject; });
+        },
+        subscribe: next => { listener1 = next; return () => undefined; },
+        collect: () => ({ report: undefined, toolCount: 0 }),
+        abort: vi.fn(() => reject1(new Error("aborted"))),
+        dispose: vi.fn(),
+      };
+      const p1 = runSubagent(fakeCtx(), { agentType: "worker", prompt: "nested task", childDepth: 2, idleTimeoutMs: 40 },
+        { spawn: async () => child1, resume: async () => child1 });
+      await vi.advanceTimersByTimeAsync(50);
+      const r1 = await p1;
+      expect(r1.state).toBe("error");
+      expect(r1.block).toContain('state="timed_out"');
+      expect(r1.block).toContain("idle timeout after 40ms");
+      expect(r1.block).toContain("<partial_result>\npartial progress\n</partial_result>");
+      expect(sendMessage).not.toHaveBeenCalled();
+
+      // 2) Unconfirmed nested timeout (abort rejects) -> state="failed", retains timeout + cleanup error + partial report.
+      let listener2: ((event: unknown) => void) | undefined;
+      let reject2!: (error: Error) => void;
+      const child2: SubagentSession = {
+        sessionId: "nested-timeout-bad-abort",
+        prompt: async () => {
+          listener2?.({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "partial before bad abort" }] } });
+          await new Promise<void>((_resolve, reject) => { reject2 = reject; });
+        },
+        subscribe: next => { listener2 = next; return () => undefined; },
+        collect: () => ({ report: undefined, toolCount: 0 }),
+        abort: vi.fn(async () => { reject2(new Error("aborted")); throw new Error("abort transport failed"); }),
+        dispose: vi.fn(),
+      };
+      const p2 = runSubagent(fakeCtx(), { agentType: "worker", prompt: "nested task", childDepth: 2, idleTimeoutMs: 40 },
+        { spawn: async () => child2, resume: async () => child2 });
+      await vi.advanceTimersByTimeAsync(50);
+      const r2 = await p2;
+      expect(r2.state).toBe("error");
+      expect(r2.block).toContain('state="failed"');
+      expect(r2.block).not.toContain('state="timed_out"');
+      expect(r2.block).toContain("idle timeout after 40ms");
+      expect(r2.block).toContain("abort transport failed");
+      expect(r2.block).toContain("<partial_result>\npartial before bad abort\n</partial_result>");
+      expect(sendMessage).not.toHaveBeenCalled();
+
+      // 3) Unconfirmed nested cancellation (abort rejects) -> state="failed", retains cancel trigger + cleanup error + partial report.
+      const controller = new AbortController();
+      let listener3: ((event: unknown) => void) | undefined;
+      let reject3!: (error: Error) => void;
+      const child3: SubagentSession = {
+        sessionId: "nested-cancel-bad-abort",
+        prompt: async () => {
+          listener3?.({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "partial before cancel" }] } });
+          await new Promise<void>((_resolve, reject) => { reject3 = reject; });
+        },
+        subscribe: next => { listener3 = next; return () => undefined; },
+        collect: () => ({ report: undefined, toolCount: 0 }),
+        abort: vi.fn(async () => { reject3(new Error("cancelled")); throw new Error("cancel abort failed"); }),
+        dispose: vi.fn(),
+      };
+      const p3 = runSubagent(fakeCtx(), { agentType: "worker", prompt: "nested task", childDepth: 2, signal: controller.signal },
+        { spawn: async () => child3, resume: async () => child3 });
+      await vi.advanceTimersByTimeAsync(0);
+      controller.abort();
+      const r3 = await p3;
+      expect(r3.state).toBe("error");
+      expect(r3.block).toContain('state="failed"');
+      expect(r3.block).toContain("Task cancelled for session se_nested-cancel-bad-abort.");
+      expect(r3.block).toContain("cancel abort failed");
+      expect(r3.block).toContain("<partial_result>\npartial before cancel\n</partial_result>");
+      expect(sendMessage).not.toHaveBeenCalled();
+
+      // 4) Unconfirmed nested timeout via dispose() failure + execution error with child stopOwnedJobs failure.
+      let reject4!: (error: Error) => void;
+      const child4: SubagentSession = {
+        sessionId: "nested-timeout-bad-dispose",
+        prompt: () => new Promise<void>((_resolve, reject) => { reject4 = reject; }),
+        collect: () => ({ report: undefined, toolCount: 0 }),
+        abort: vi.fn(() => reject4(new Error("aborted"))),
+        dispose: vi.fn(async () => { throw new Error("dispose exploded"); }),
+      };
+      const p4 = runSubagent(fakeCtx(), { agentType: "worker", prompt: "nested task", childDepth: 2, idleTimeoutMs: 40 },
+        { spawn: async () => child4, resume: async () => child4 });
+      await vi.advanceTimersByTimeAsync(50);
+      const r4 = await p4;
+      expect(r4.state).toBe("error");
+      expect(r4.block).toContain('state="failed"');
+      expect(r4.block).toContain("idle timeout after 40ms");
+      expect(r4.block).toContain("Stop unconfirmed. dispose exploded");
+      expect(sendMessage).not.toHaveBeenCalled();
+
+      // 5) Nested execution failure + descendant stopOwnedJobs cleanup failure retains both errors.
+      const child5: SubagentSession = {
+        sessionId: "nested-exec-and-child-cleanup-fail",
+        prompt: async () => {
+          const leaf: ShellJob = {
+            id: "jb_nested_leaf_fail", kind: "shell", ownerSessionId: "nested-exec-and-child-cleanup-fail",
+            rootSessionId: "parent", startedAt: Date.now(), summary: "leaf", state: "running",
+            command: "sleep 10", workdir: "/tmp", pid: 9999, outputPath: "/tmp/leaf.log", deadlineAt: Date.now() + 60_000,
+          };
+          startJob(leaf, { stop: async () => { throw new Error("leaf kill failed"); } });
+          throw new Error("primary execution boom");
+        },
+        collect: () => ({ report: undefined, toolCount: 0 }),
+        abort: vi.fn(),
+        dispose: vi.fn(),
+      };
+      const r5 = await runSubagent(fakeCtx(), { agentType: "worker", prompt: "nested task", childDepth: 2 },
+        { spawn: async () => child5, resume: async () => child5 });
+      expect(r5.state).toBe("error");
+      expect(r5.block).toContain('state="failed"');
+      expect(r5.block).toContain("primary execution boom");
+      expect(r5.block).toContain("leaf kill failed");
+      expect(sendMessage).not.toHaveBeenCalled();
+
+      // 6) Nested timeout + descendant stopOwnedJobs failure inside cancelLocal retains both timeout and child stop error.
+      let reject6!: (error: Error) => void;
+      const child6: SubagentSession = {
+        sessionId: "nested-timeout-child-stop-fail",
+        prompt: async () => {
+          const leaf: ShellJob = {
+            id: "jb_nested_timeout_leaf_fail", kind: "shell", ownerSessionId: "nested-timeout-child-stop-fail",
+            rootSessionId: "parent", startedAt: Date.now(), summary: "leaf", state: "running",
+            command: "sleep 10", workdir: "/tmp", pid: 9998, outputPath: "/tmp/leaf6.log", deadlineAt: Date.now() + 60_000,
+          };
+          startJob(leaf, { stop: async () => { throw new Error("nested child stop failed"); } });
+          await new Promise<void>((_resolve, reject) => { reject6 = reject; });
+        },
+        collect: () => ({ report: undefined, toolCount: 0 }),
+        abort: vi.fn(() => reject6(new Error("aborted"))),
+        dispose: vi.fn(),
+      };
+      const p6 = runSubagent(fakeCtx(), { agentType: "worker", prompt: "nested task", childDepth: 2, idleTimeoutMs: 40 },
+        { spawn: async () => child6, resume: async () => child6 });
+      await vi.advanceTimersByTimeAsync(50);
+      const r6 = await p6;
+      expect(r6.state).toBe("error");
+      expect(r6.block).toContain('state="failed"');
+      expect(r6.block).toContain("idle timeout after 40ms");
+      expect(r6.block).toContain("nested child stop failed");
+      expect(sendMessage).not.toHaveBeenCalled();
+    } finally {
+      detachSession("parent");
+      vi.useRealTimers();
+    }
+  });
+
+  it("implements nextReminderAt soft budget: plain text does not consume due reminder, first vs repeated uses actual append success", async () => {
+    // Intent: E3 budget=1, turn 1 plain text does not consume due reminder; turn 2 tool gets FIRST reminder (not repeated) and schedules next at turn 7 (2+5); plain text at turn 7 defers repeated reminder to turn 8 and schedules next at turn 13.
+    let listener: ((event: unknown) => void) | undefined;
+    const reminders: Array<{ turn: number; text: string; action: unknown }> = [];
+    const progress: string[] = [];
+    let currentTurn = 0;
+    const child: SubagentSession = {
+      sessionId: "child-next-reminder-at",
+      prompt: async () => {
+        // Turn 1: plain text at budget=1 -> must not remind or consume nextReminderAt
+        currentTurn = 1;
+        listener?.({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "waiting text" }] } });
+        // Turn 2: tool call -> FIRST reminder (2/1), nextReminderAt becomes 2+5=7
+        currentTurn = 2;
+        listener?.({ type: "message_end", message: { role: "assistant", content: [{ type: "toolCall" }] } });
+        // Turns 3..6: tool calls -> no reminders
+        for (let t = 3; t <= 6; t++) {
+          currentTurn = t;
+          listener?.({ type: "message_end", message: { role: "assistant", content: [{ type: "toolCall" }] } });
+        }
+        // Turn 7: plain text at nextReminderAt=7 -> must not remind or consume nextReminderAt
+        currentTurn = 7;
+        listener?.({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "interim text" }] } });
+        // Turn 8: tool call -> REPEATED reminder (8/1), nextReminderAt becomes 8+5=13
+        currentTurn = 8;
+        listener?.({ type: "message_end", message: { role: "assistant", content: [{ type: "toolCall" }] } });
+        // Turns 9..12: tool calls -> no reminders (proves no catch-up at 12)
+        for (let t = 9; t <= 12; t++) {
+          currentTurn = t;
+          listener?.({ type: "message_end", message: { role: "assistant", content: [{ type: "toolCall" }] } });
+        }
+        // Turn 13: tool call -> REPEATED reminder (13/1)
+        currentTurn = 13;
+        listener?.({ type: "message_end", message: { role: "assistant", content: [{ type: "toolCall" }] } });
+        // Turn 14: final text
+        currentTurn = 14;
+        listener?.({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "done" }] } });
+      },
+      collect: () => ({ report: "done", toolCount: 11 }),
+      subscribe(next) { listener = next; return () => undefined; },
+      setStep(decide) {
+        const next = listener!;
+        listener = event => {
+          next(event);
+          let appended = "";
+          const action = decide((_type, content) => { appended = content; return "id"; });
+          if (appended) reminders.push({ turn: currentTurn, text: appended, action });
+          else if (action === "continue") reminders.push({ turn: currentTurn, text: "<unexpected continue>", action });
+        };
+      },
+      abort: vi.fn(),
+      dispose: vi.fn(),
+    };
+    const result = await runSubagent(
+      fakeCtx(),
+      { agentType: "worker", prompt: "go", childDepth: 2, maxTurns: 1, onProgress: u => { if (u.kind === "status") progress.push(u.text); } },
+      { spawn: async () => child, resume: async () => child },
+    );
+    expect(result).toMatchObject({ state: "completed", report: "done" });
+    expect(reminders.map(r => r.turn)).toEqual([2, 8, 13]);
+    expect(reminders[0].text).not.toContain("repeated reminder");
+    expect(reminders[1].text).toContain("repeated reminder");
+    expect(reminders[1].text).toContain("7 successful assistant turns past the budget (8/1)");
+    expect(reminders[2].text).toContain("repeated reminder");
+    expect(reminders[2].text).toContain("12 successful assistant turns past the budget (13/1)");
+    expect(progress).toContain("turn budget reached (2/1); asking subagent for a phase report");
+    expect(progress).toContain("turn budget still exceeded (8/1); asking subagent for an updated phase report");
+    expect(progress).toContain("turn budget still exceeded (13/1); asking subagent for an updated phase report");
+  });
+
+  it("emits no false progress and retries as first reminder when reminder append fails", async () => {
+    // Intent: E3 failed reminder append must not report progress, return continue, or mark the first reminder as sent.
+    let listener: ((event: unknown) => void) | undefined;
+    const progress: string[] = [];
+    const attempts: Array<{ turn: number; text: string; action: unknown }> = [];
+    let currentTurn = 0;
+    const child: SubagentSession = {
+      sessionId: "child-reminder-append-fail",
+      prompt: async () => {
+        for (let t = 1; t <= 3; t++) {
+          currentTurn = t;
+          listener?.({ type: "message_end", message: { role: "assistant", content: [{ type: "toolCall" }] } });
+        }
+        currentTurn = 4;
+        listener?.({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "done" }] } });
+      },
+      collect: () => ({ report: "done", toolCount: 3 }),
+      subscribe(next) { listener = next; return () => undefined; },
+      setStep(decide) {
+        const next = listener!;
+        listener = event => {
+          next(event);
+          let seenText = "";
+          const action = decide((_type, content) => {
+            seenText = content;
+            if (currentTurn === 1) throw new Error("disk full");
+            if (currentTurn === 2) return "";
+            return "id-3";
+          });
+          if (seenText) attempts.push({ turn: currentTurn, text: seenText, action });
+        };
+      },
+      abort: vi.fn(),
+      dispose: vi.fn(),
+    };
+    const result = await runSubagent(
+      fakeCtx(),
+      { agentType: "worker", prompt: "go", childDepth: 2, maxTurns: 1, onProgress: u => { if (u.kind === "status") progress.push(u.text); } },
+      { spawn: async () => child, resume: async () => child },
+    );
+    expect(result).toMatchObject({ state: "completed", report: "done" });
+    expect(attempts.map(a => [a.turn, a.action])).toEqual([[1, undefined], [2, undefined], [3, "continue"]]);
+    expect(attempts[2].text).not.toContain("repeated reminder");
+    expect(progress.filter(line => line.includes("turn budget"))).toEqual([
+      "turn budget reached (3/1); asking subagent for a phase report",
+    ]);
   });
 });
 
