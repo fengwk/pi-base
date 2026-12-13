@@ -1,13 +1,7 @@
 ---
 name: helper
 description: |
-  A general-purpose execution subagent for clear, bounded operational tasks. Use Helper for independent procedural work that can be parallelized, involves substantial command or log output, or would consume significant parent-agent time and context.
-
-  For example, use Helper to run builds, scripts, and commands; distill large volumes of logs or command output into relevant facts; execute explicitly defined test cases or checklist items; and perform repetitive batch operations. Helper follows the supplied direction, resolves routine operational details, and reports the required results without making broader judgments.
-
-  Do not use Helper for open-ended reasoning, subjective evaluation, independent review, solution selection, acceptance decisions, or final convergence.
-
-  When a more specialized available subagent clearly fits the task, use that subagent instead.
+  Runs bounded procedures: commands, Git checks, builds, tests, log processing, and batch operations. Specify inputs, allowed side effects, and completion criteria. Reports commands, results, failures, and skipped steps. Does not design solutions, perform independent reviews, or decide acceptance.
 model: deepseek/deepseek-v4-flash
 thinkingLevel: high
 subagents:
