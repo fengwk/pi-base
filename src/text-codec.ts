@@ -15,6 +15,13 @@ export interface DecodedTextFile {
   bom: TextBomKind;
 }
 
+export interface TextFileMetadata {
+  encoding: TextEncoding;
+  bom: TextBomKind;
+  /** Encoding explicitly chosen by a declaration inside the file prefix (when BOM-less). */
+  declared?: TextEncoding;
+}
+
 /** The bytes are binary: a NUL byte, or a NUL character after a UTF-16/32 BOM. */
 export class BinaryFileError extends Error {
   constructor() {
@@ -61,8 +68,12 @@ const UTF32BE: TextEncoding = { name: "UTF-32BE", codec: "utf-32be" };
 const ISO_8859_1: TextEncoding = { name: "ISO-8859-1", codec: "latin1" };
 
 const LEADING_BOM_CHAR = "\uFEFF";
+/** Whole-file decode safety limit shared by read, edit, and decoded grep branches. */
+export const MAX_TEXT_FILE_BYTES = 64 * 1024 * 1024;
 /** Git's binary rule: a NUL byte in this prefix marks the content as binary. */
 export const BINARY_PROBE_BYTES = 8000;
+/** Enough bytes to cover a 4-byte BOM plus the 8000-byte binary and 4096-byte declaration probes. */
+export const TEXT_FILE_PROBE_BYTES = BINARY_PROBE_BYTES + 4;
 /** HTML meta and JSP page directives are only honored inside this prefix. */
 const SHORT_DECLARATION_BYTES = 1024;
 /** Line-based declarations are only honored inside this prefix. */
@@ -147,6 +158,10 @@ function startsWithBytes(buffer: Buffer, bytes: readonly number[]): boolean {
 
 function detectBom(buffer: Buffer): BomSpec | null {
   return BOM_SPECS.find((spec) => startsWithBytes(buffer, spec.bytes)) ?? null;
+}
+
+export function detectBomKind(buffer: Buffer): TextBomKind {
+  return detectBom(buffer)?.bom ?? "none";
 }
 
 function bomBytes(bom: TextBomKind): Buffer {
@@ -315,20 +330,30 @@ function cookieDeclaration(probe: string, source: "python" | "ruby"): DeclaredLa
     : undefined;
 }
 
-function detectDeclaredLabel(probe: string, filePath: string): DeclaredLabel | undefined {
-  // A leading U+FEFF in new content is a byte order mark request, not content.
-  const text = probe.startsWith(LEADING_BOM_CHAR) ? probe.slice(1) : probe;
+function detectDeclaredLabel(
+  probe: string,
+  filePath: string,
+  options: { stripLeadingBom?: boolean; shortProbe?: string } = {},
+): DeclaredLabel | undefined {
+  const stripLeadingBom = options.stripLeadingBom === true;
+  const text = stripLeadingBom && probe.startsWith(LEADING_BOM_CHAR) ? probe.slice(1) : probe;
   const xml = /^<\?xml\s[^?]*\bencoding\s*=\s*(["'])([A-Za-z][A-Za-z0-9._-]*)\1[^?]*\?>/.exec(text);
   if (xml) return { label: xml[2]!, where: "in the XML declaration", source: "xml" };
   const css = /^@charset "([A-Za-z][A-Za-z0-9._-]*)";/.exec(text);
   if (css) return { label: css[1]!, where: "in the @charset rule", source: "css" };
   const extension = fileExtension(filePath);
   if (extension === "html" || extension === "htm") {
-    const label = detectHtmlLabel(text.slice(0, SHORT_DECLARATION_BYTES));
+    const shortText = options.shortProbe !== undefined
+      ? (stripLeadingBom && options.shortProbe.startsWith(LEADING_BOM_CHAR) ? options.shortProbe.slice(1) : options.shortProbe)
+      : text.slice(0, SHORT_DECLARATION_BYTES);
+    const label = detectHtmlLabel(shortText);
     return label ? { label, where: "in the HTML head", source: "html" } : undefined;
   }
   if (extension === "jsp" || extension === "jspf" || extension === "tag") {
-    const label = detectJspLabel(text.slice(0, SHORT_DECLARATION_BYTES));
+    const shortText = options.shortProbe !== undefined
+      ? (stripLeadingBom && options.shortProbe.startsWith(LEADING_BOM_CHAR) ? options.shortProbe.slice(1) : options.shortProbe)
+      : text.slice(0, SHORT_DECLARATION_BYTES);
+    const label = detectJspLabel(shortText);
     return label ? { label, where: "in the JSP page directive", source: "jsp" } : undefined;
   }
   if (extension === "py" || extension === "pyw" || extension === "pyi") return cookieDeclaration(text, "python");
@@ -339,6 +364,102 @@ function detectDeclaredLabel(probe: string, filePath: string): DeclaredLabel | u
 /** Byte-preserving Latin-1 view: declarations are ASCII, so no earlier byte is reinterpreted. */
 function declarationProbe(buffer: Buffer): string {
   return buffer.subarray(0, LONG_DECLARATION_BYTES).toString("latin1");
+}
+
+function detectDeclaredInEncodedBytes(buffer: Buffer, filePath: string): DeclaredLabel | undefined {
+  return detectDeclaredLabel(declarationProbe(buffer), filePath, { stripLeadingBom: false });
+}
+
+function slicePrefixByWideBytes(text: string, encoding: TextEncoding, maxBytes: number): string {
+  if (encoding.name.startsWith("UTF-16")) {
+    const maxUnits = Math.floor(maxBytes / 2);
+    if (text.length <= maxUnits) return text;
+    if (maxUnits > 0) {
+      const last = text.charCodeAt(maxUnits - 1);
+      const next = text.charCodeAt(maxUnits);
+      if (last >= 0xd800 && last <= 0xdbff && next >= 0xdc00 && next <= 0xdfff) {
+        return text.slice(0, maxUnits - 1);
+      }
+    }
+    return text.slice(0, maxUnits);
+  }
+  const maxCodePoints = Math.floor(maxBytes / 4);
+  let offset = 0;
+  let count = 0;
+  while (offset < text.length && count < maxCodePoints) {
+    const codePoint = text.codePointAt(offset)!;
+    offset += codePoint >= 0x10000 ? 2 : 1;
+    count += 1;
+  }
+  return text.slice(0, offset);
+}
+
+function detectDeclaredInWideText(bodyText: string, filePath: string, encoding: TextEncoding): DeclaredLabel | undefined {
+  const longText = slicePrefixByWideBytes(bodyText, encoding, LONG_DECLARATION_BYTES);
+  const shortText = slicePrefixByWideBytes(bodyText, encoding, SHORT_DECLARATION_BYTES);
+  return detectDeclaredLabel(longText, filePath, { stripLeadingBom: false, shortProbe: shortText });
+}
+
+/**
+ * Encodes the representable leading prefix of `text` up to `maxBytes` in `encoding`
+ * so declaration window checks measure actual encoded bytes instead of UTF-16 code units.
+ */
+function encodeRepresentablePrefix(text: string, encoding: TextEncoding, maxBytes: number): Buffer {
+  const chunks: Buffer[] = [];
+  let total = 0;
+  for (let offset = 0; offset < text.length && total < maxBytes; ) {
+    const codePoint = text.codePointAt(offset)!;
+    const ch = String.fromCodePoint(codePoint);
+    offset += ch.length;
+    if (encoding.name === "US-ASCII") {
+      if (codePoint > 0x7f) break;
+      chunks.push(Buffer.from([codePoint]));
+      total += 1;
+      continue;
+    }
+    const encoded = iconv.encode(ch, encoding.codec, { addBOM: false });
+    if (decodeWithReplacement(encoded, encoding) !== ch) break;
+    chunks.push(encoded);
+    total += encoded.length;
+  }
+  const combined = Buffer.concat(chunks);
+  return combined.length > maxBytes ? combined.subarray(0, maxBytes) : combined;
+}
+
+function detectDeclaredLabelInByteWindow(
+  bodyText: string,
+  filePath: string,
+  bom: TextBomKind,
+  resolveCandidate: (declared: DeclaredLabel) => TextEncoding | undefined,
+): DeclaredLabel | undefined {
+  if (bom !== "none") {
+    const bomEncoding = encodingForBom(bom);
+    if (bomEncoding && isWideEncoding(bomEncoding)) {
+      return detectDeclaredInWideText(bodyText, filePath, bomEncoding);
+    }
+    return detectDeclaredInEncodedBytes(Buffer.from(bodyText.slice(0, LONG_DECLARATION_BYTES), "utf8"), filePath);
+  }
+  const utf8Declared = detectDeclaredInEncodedBytes(Buffer.from(bodyText.slice(0, LONG_DECLARATION_BYTES), "utf8"), filePath);
+  if (utf8Declared) return utf8Declared;
+
+  // Non-UTF-8 encodings (e.g. GBK, windows-1252) can encode CJK/Latin prefixes in fewer bytes
+  // than UTF-8, so verify whether a candidate inside the UTF-16 upper bound fits in its own byte window.
+  const candidate = detectDeclaredLabel(bodyText.slice(0, LONG_DECLARATION_BYTES), filePath, { stripLeadingBom: false });
+  if (!candidate) return undefined;
+  let candidateEncoding: TextEncoding | undefined;
+  try {
+    candidateEncoding = resolveCandidate(candidate);
+  } catch {
+    return undefined;
+  }
+  if (!candidateEncoding || candidateEncoding.name === "UTF-8") return undefined;
+  if (isWideEncoding(candidateEncoding)) {
+    return detectDeclaredInWideText(bodyText, filePath, candidateEncoding);
+  }
+  return detectDeclaredInEncodedBytes(
+    encodeRepresentablePrefix(bodyText, candidateEncoding, LONG_DECLARATION_BYTES),
+    filePath,
+  );
 }
 
 const UTF16_DECODERS: Readonly<Record<string, TextDecoder>> = {
@@ -385,45 +506,93 @@ function decodeBinaryProbe(body: Buffer, bom: BomSpec): string {
 }
 
 /**
- * Decodes text with the deterministic codec: BOM, then a standard declaration,
- * then replacement-decoded UTF-8. It never guesses. `filePath` selects the
- * file-extension declaration forms (HTML, JSP, Python, Ruby).
+ * Probes only a bounded file prefix (`TEXT_FILE_PROBE_BYTES`) to determine BOM,
+ * binary status, and any declared encoding with the exact same rules as `decodeTextFile`.
  */
-export function decodeTextFile(buffer: Buffer, filePath = ""): DecodedTextFile {
+export function inspectTextFilePrefix(buffer: Buffer, filePath = ""): TextFileMetadata {
   const bom = detectBom(buffer);
   if (bom) {
     const body = buffer.subarray(bom.bytes.length);
     // A BOM-marked UTF-16/32 file always contains NUL bytes, so judge its characters.
     if (decodeBinaryProbe(body, bom).includes("\u0000")) throw new BinaryFileError();
-    return { text: decodeWithReplacement(body, bom.encoding), encoding: bom.encoding, bom: bom.bom };
+    return { encoding: bom.encoding, bom: bom.bom };
   }
   if (hasNulByte(buffer)) throw new BinaryFileError();
-  const declared = detectDeclaredLabel(declarationProbe(buffer), filePath);
+  const declared = detectDeclaredInEncodedBytes(buffer, filePath);
   if (declared) {
     const encoding = resolveDeclaredLabel(declared, "none");
-    return { text: decodeWithReplacement(buffer, encoding), encoding, bom: "none" };
+    return { encoding, bom: "none", declared: encoding };
+  }
+  return { encoding: UTF8, bom: "none" };
+}
+
+/**
+ * Decodes text with the deterministic codec: BOM, then a standard declaration,
+ * then replacement-decoded UTF-8. It never guesses. `filePath` selects the
+ * file-extension declaration forms (HTML, JSP, Python, Ruby).
+ */
+export function decodeTextFile(buffer: Buffer, filePath = ""): DecodedTextFile {
+  const metadata = inspectTextFilePrefix(buffer, filePath);
+  if (metadata.bom !== "none") {
+    const body = buffer.subarray(bomBytes(metadata.bom).length);
+    return { text: decodeWithReplacement(body, metadata.encoding), encoding: metadata.encoding, bom: metadata.bom };
+  }
+  if (metadata.declared) {
+    return { text: decodeWithReplacement(buffer, metadata.encoding), encoding: metadata.encoding, bom: "none" };
   }
   return { text: buffer.toString("utf8"), encoding: UTF8, bom: "none" };
 }
 
 /**
- * Resolves the encoding that a declaration in `text` selects. `bom` is the
- * byte order mark the file carries (or will carry), so generic UTF-16/32
- * labels resolve against it and a BOM-less declaration is a conflict.
+ * Resolves the encoding that a declaration in `text` selects using encoded byte
+ * windows. `bom` is the byte order mark the file carries (or will carry), so
+ * generic UTF-16/32 labels resolve against it and a BOM-less declaration conflicts.
+ * A leading U+FEFF is treated as a whole-file BOM request here.
  */
 export function resolveDeclaredEncoding(text: string, filePath: string, bom: TextBomKind): TextEncoding | undefined {
-  const declared = detectDeclaredLabel(text.slice(0, LONG_DECLARATION_BYTES), filePath);
+  const bodyText = text.startsWith(LEADING_BOM_CHAR) ? text.slice(1) : text;
+  const declared = detectDeclaredLabelInByteWindow(bodyText, filePath, bom, (candidate) => resolveDeclaredLabel(candidate, bom));
+  return declared ? resolveDeclaredLabel(declared, bom) : undefined;
+}
+
+/**
+ * Resolves the effective declared encoding from the actual encoded output bytes
+ * (without treating a leading U+FEFF in the body as a BOM request).
+ */
+export function resolveDeclaredEncodingForBytes(
+  bytes: Buffer,
+  bodyText: string,
+  filePath: string,
+  bom: TextBomKind,
+): TextEncoding | undefined {
+  if (bom === "none") {
+    const declared = detectDeclaredInEncodedBytes(bytes, filePath);
+    return declared ? resolveDeclaredLabel(declared, "none") : undefined;
+  }
+  if (bom === "utf-8") {
+    const bodyBytes = bytes.subarray(bomBytes(bom).length);
+    const declared = detectDeclaredInEncodedBytes(bodyBytes, filePath);
+    return declared ? resolveDeclaredLabel(declared, bom) : undefined;
+  }
+  const bomEncoding = encodingForBom(bom);
+  const declared = bomEncoding ? detectDeclaredInWideText(bodyText, filePath, bomEncoding) : undefined;
   return declared ? resolveDeclaredLabel(declared, bom) : undefined;
 }
 
 /**
  * Resolves how a whole-file rewrite encodes its content: the declaration inside
- * the new text decides, and a leading U+FEFF asks for that encoding's byte order
- * mark. Text without a declaration is written as UTF-8.
+ * the new text decides (measured in encoded bytes), and a leading U+FEFF asks
+ * for that encoding's byte order mark. Text without a declaration is written as UTF-8.
  */
 export function resolveContentEncoding(text: string, filePath: string): { encoding: TextEncoding; bom: TextBomKind } {
-  const declared = detectDeclaredLabel(text.slice(0, LONG_DECLARATION_BYTES), filePath);
   const requestsBom = text.startsWith(LEADING_BOM_CHAR);
+  const bodyText = requestsBom ? text.slice(1) : text;
+  const declared = detectDeclaredLabelInByteWindow(
+    bodyText,
+    filePath,
+    "none",
+    (candidate) => resolveContentLabel(candidate, requestsBom),
+  );
   const encoding = declared ? resolveContentLabel(declared, requestsBom) : UTF8;
   if (!requestsBom) return { encoding, bom: "none" };
   const bom = bomKindForEncoding(encoding);
@@ -437,12 +606,19 @@ export function resolveContentEncoding(text: string, filePath: string): { encodi
 
 /**
  * A generic UTF-16/32 label names the byte order mark family and uses the LE
- * member; an explicit byte-order label is only usable when U+FEFF requests it.
+ * member; both generic and explicit wide labels require U+FEFF to supply the BOM.
  */
 function resolveContentLabel(declared: DeclaredLabel, requestsBom: boolean): TextEncoding {
   const label = declared.label.trim();
-  if (/^utf[-_]?16$/i.test(label)) return UTF16LE;
-  if (/^utf[-_]?32$/i.test(label)) return UTF32LE;
+  const genericWidth = /^utf[-_]?(16|32)$/i.exec(label)?.[1];
+  if (genericWidth) {
+    if (!requestsBom) {
+      throw new EncodingDeclarationConflictError(
+        `Declared text encoding UTF-${genericWidth} ${declared.where}, but the content has no byte order mark. This encoding label requires a leading U+FEFF.`,
+      );
+    }
+    return genericWidth === "16" ? UTF16LE : UTF32LE;
+  }
   if (/^utf[-_]?(16|32)(le|be)$/i.test(label)) {
     if (!requestsBom) {
       throw new EncodingDeclarationConflictError(
@@ -464,7 +640,9 @@ export function encodingForBom(bom: TextBomKind): TextEncoding | undefined {
 
 /** Git's binary rule on a file prefix; a BOM opens a text file judged by its decoded characters. */
 export function looksLikeBinary(buffer: Buffer): boolean {
-  return detectBom(buffer) === null && hasNulByte(buffer);
+  const bom = detectBom(buffer);
+  if (bom) return decodeBinaryProbe(buffer.subarray(bom.bytes.length), bom).includes("\u0000");
+  return hasNulByte(buffer);
 }
 
 /** The user-facing reason a tool could not use a text file, with the path it affects. */
@@ -533,10 +711,15 @@ export function decodedBytesRoundTrip(buffer: Buffer, file: DecodedTextFile): bo
   }
 }
 
-export function encodeTextFile(text: string, encoding: TextEncoding, bom: TextBomKind): Buffer {
-  // A leading U+FEFF asks for a byte order mark; it is never part of the content.
-  const body = text.startsWith(LEADING_BOM_CHAR) ? text.slice(1) : text;
-  const bytes = encodeExact(body, encoding);
+/** Encodes decoded body text verbatim with `bom`, never stripping a leading U+FEFF. */
+export function encodeTextBody(text: string, encoding: TextEncoding, bom: TextBomKind): Buffer {
+  const bytes = encodeExact(text, encoding);
   const marker = bomBytes(bom);
   return marker.length === 0 ? bytes : Buffer.concat([marker, bytes]);
+}
+
+/** Encodes whole-file write content where a leading U+FEFF is a BOM request, not body content. */
+export function encodeTextFile(text: string, encoding: TextEncoding, bom: TextBomKind): Buffer {
+  const body = text.startsWith(LEADING_BOM_CHAR) ? text.slice(1) : text;
+  return encodeTextBody(body, encoding, bom);
 }

@@ -33,7 +33,18 @@ import {
 import { throwIfAborted, throwIfAbortedAfter } from "./runtime.js";
 import { editSchema } from "./schemas/edit.js";
 import { mapFilePathToPath } from "./tool-arg-aliases.js";
-import { type DecodedTextFile, decodedBytesRoundTrip, decodeTextFile, encodingForBom, encodeTextFile, formatTextFileError, resolveDeclaredEncoding } from "./text-codec.js";
+import {
+  type DecodedTextFile,
+  MAX_TEXT_FILE_BYTES,
+  type TextBomKind,
+  decodedBytesRoundTrip,
+  decodeTextFile,
+  detectBomKind,
+  encodeTextBody,
+  encodingForBom,
+  formatTextFileError,
+  resolveDeclaredEncodingForBytes,
+} from "./text-codec.js";
 import { withPiBaseErrorMarker } from "./tool-error-marker.js";
 import { loadToolDescription, loadToolPromptSnippet } from "./tool-prompt.js";
 
@@ -50,6 +61,10 @@ interface EditReplacement {
   old_string: string;
   new_string: string;
   replace_all?: boolean;
+}
+
+function formatBomKind(bom: TextBomKind): string {
+  return encodingForBom(bom)?.name ?? "none";
 }
 
 function readEditReplacements(params: any): EditReplacement[] {
@@ -554,6 +569,9 @@ export function registerEditTool(
           throwIfAborted(signal);
           const currentStat = await throwIfAbortedAfter(stat(absolutePath), signal);
           if (!currentStat.isFile()) throw new Error(`${rawPath} is not a regular file. edit supports text files only.`);
+          if (currentStat.size > MAX_TEXT_FILE_BYTES) {
+            throw new Error(`${rawPath} is larger than the 64 MiB edit safety limit.`);
+          }
           const rawBytes = await throwIfAbortedAfter(readFile(absolutePath), signal);
           let decodedFile: DecodedTextFile;
           try {
@@ -611,11 +629,18 @@ export function registerEditTool(
           if (serializedOutput === decodedFile.text) {
             return { kind: "error", text: "No changes to apply: edit would not change the file." };
           }
-          const outputBytes = encodeTextFile(serializedOutput, decodedFile.encoding, decodedFile.bom);
+          const outputBytes = encodeTextBody(serializedOutput, decodedFile.encoding, decodedFile.bom);
+          const outputBom = detectBomKind(outputBytes);
+          if (outputBom !== decodedFile.bom) {
+            return {
+              kind: "error",
+              text: `Cannot edit ${rawPath}: the byte order mark would change from ${formatBomKind(decodedFile.bom)} to ${formatBomKind(outputBom)}.`,
+            };
+          }
           // Edits may move text around but must not silently convert the file.
           let resultEncoding: string;
           try {
-            resultEncoding = resolveDeclaredEncoding(serializedOutput, absolutePath, decodedFile.bom)?.name
+            resultEncoding = resolveDeclaredEncodingForBytes(outputBytes, serializedOutput, absolutePath, decodedFile.bom)?.name
               ?? encodingForBom(decodedFile.bom)?.name ?? "UTF-8";
           } catch (error) {
             return { kind: "error", text: `Error: ${rawPath}: ${(error as Error).message}` };

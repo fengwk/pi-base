@@ -7,8 +7,10 @@ import {
   UnsupportedEncodingLabelError,
   type TextEncoding,
   decodeTextFile,
+  encodeTextBody,
   encodeTextFile,
   formatTextFileError,
+  looksLikeBinary,
   resolveContentEncoding,
   resolveDeclaredEncoding,
 } from "../src/text-codec.js";
@@ -285,5 +287,68 @@ describe("text codec", () => {
     const unsupported = new UnsupportedEncodingLabelError("x-unknown", "on line 1 of the Python source");
     expect(formatTextFileError(unsupported, "src/data.py", "read"))
       .toContain('src/data.py: Unsupported declared text encoding "x-unknown"');
+  });
+
+  it("measures HTML and JSP declaration windows in encoded bytes rather than UTF-16 code units", () => {
+    // Intent: F1 — 400 CJK characters fit in 400 UTF-16 units but exceed 1024 UTF-8 bytes;
+    // string resolution must match decodeTextFile's 1024-byte prescan window.
+    const utf8Html = `<!doctype html><html><head><title>${"中".repeat(400)}</title><meta charset="windows-1252"></head><body>ok</body></html>\n`;
+    expect(decodeTextFile(Buffer.from(utf8Html, "utf8"), "sample.html").encoding.name).toBe("UTF-8");
+    expect(resolveDeclaredEncoding(utf8Html, "sample.html", "none")).toBeUndefined();
+    expect(resolveContentEncoding(utf8Html, "sample.html")).toMatchObject({ encoding: { name: "UTF-8" }, bom: "none" });
+
+    const utf8Jsp = `<%@ page language="java" %><%-- ${"中".repeat(400)} --%><%@ page pageEncoding="windows-1252" %>\n`;
+    expect(decodeTextFile(Buffer.from(utf8Jsp, "utf8"), "sample.jsp").encoding.name).toBe("UTF-8");
+    expect(resolveDeclaredEncoding(utf8Jsp, "sample.jsp", "none")).toBeUndefined();
+    expect(resolveContentEncoding(utf8Jsp, "sample.jsp")).toMatchObject({ encoding: { name: "UTF-8" }, bom: "none" });
+
+    // In GBK, 400 CJK characters are 800 bytes so <meta charset="gbk"> stays within 1024 bytes.
+    const gbkWithinWindow = `<!doctype html><html><head><title>${"中".repeat(400)}</title><meta charset="gbk"></head><body>中文</body></html>\n`;
+    expect(decodeTextFile(encoded(gbkWithinWindow, "gbk"), "sample.html").encoding.name).toBe("GBK");
+    expect(resolveContentEncoding(gbkWithinWindow, "sample.html")).toMatchObject({ encoding: { name: "GBK" }, bom: "none" });
+
+    // In GBK, 520 CJK characters are 1040 bytes so <meta charset="gbk"> falls past 1024 bytes.
+    const gbkPastWindow = `<!doctype html><html><head><title>${"中".repeat(520)}</title><meta charset="gbk"></head><body>中文</body></html>\n`;
+    expect(decodeTextFile(encoded(gbkPastWindow, "gbk"), "sample.html").encoding.name).toBe("UTF-8");
+    expect(resolveContentEncoding(gbkPastWindow, "sample.html")).toMatchObject({ encoding: { name: "UTF-8" }, bom: "none" });
+  });
+
+  it("refuses BOM-less generic UTF-16 and UTF-32 declarations directly in resolveContentEncoding", () => {
+    // Intent: F1 — generic UTF-16/UTF-32 without a leading U+FEFF must throw in
+    // resolveContentEncoding itself instead of returning a BOM-less wide encoding.
+    expect(() => resolveContentEncoding('<?xml version="1.0" encoding="UTF-16"?>\n<a/>\n', "a.xml"))
+      .toThrow(EncodingDeclarationConflictError);
+    expect(() => resolveContentEncoding('<?xml version="1.0" encoding="UTF-32"?>\n<a/>\n', "a.xml"))
+      .toThrow(EncodingDeclarationConflictError);
+  });
+
+  it("handles wide BOM byte windows, unknown late labels, literal body U+FEFF, and BOM binary probes", () => {
+    // Intent: F1 — cover wide-BOM 1024-byte slicing (including surrogate pair boundary),
+    // late unsupported/ASCII labels outside the byte window, encodeTextBody preserving leading U+FEFF,
+    // and looksLikeBinary checking decoded characters for BOM-marked prefixes.
+    const lateUnknownHtml = `<!doctype html><html><head><title>${"中".repeat(400)}</title><meta charset="x-unknown"></head>`;
+    expect(resolveDeclaredEncoding(lateUnknownHtml, "a.html", "none")).toBeUndefined();
+    const lateAsciiHtml = `<!doctype html><html><head><title>${"中".repeat(400)}</title><meta charset="us-ascii"></head>`;
+    expect(resolveDeclaredEncoding(lateAsciiHtml, "a.html", "none")).toBeUndefined();
+
+    // UTF-16 BOM with 520 BMP chars (> 1024 UTF-16 bytes) before <meta charset="utf-8"> is past the window.
+    const utf16LateMeta = `<html><head><title>${"a".repeat(495)}🚀${"b".repeat(30)}</title><meta charset="utf-8"></head>`;
+    expect(resolveDeclaredEncoding(utf16LateMeta, "a.html", "utf-16le")).toBeUndefined();
+
+    // Leading U+FEFF with 400 CJK chars (= 800 UTF-16 bytes <= 1024) before <meta charset="UTF-16"> resolves UTF-16LE.
+    const wideContent = `\uFEFF<html><head><title>${"中".repeat(400)}</title><meta charset="UTF-16"></head>`;
+    expect(resolveContentEncoding(wideContent, "a.html")).toMatchObject({ encoding: { name: "UTF-16LE" }, bom: "utf-16le" });
+
+    // encodeTextBody keeps leading U+FEFF intact instead of treating it as a BOM request.
+    const utf8 = decodeTextFile(Buffer.from("ok", "utf8"), "a.txt").encoding;
+    expect(encodeTextBody("\uFEFFhi", utf8, "utf-8")).toEqual(
+      Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from("\uFEFFhi", "utf8")]),
+    );
+
+    // looksLikeBinary judges decoded characters for BOM-marked prefixes.
+    const utf16Binary = Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from("a\u0000b", "utf16le")]);
+    expect(looksLikeBinary(utf16Binary)).toBe(true);
+    const utf16Text = Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from("ab", "utf16le")]);
+    expect(looksLikeBinary(utf16Text)).toBe(false);
   });
 });
