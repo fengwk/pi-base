@@ -29,7 +29,7 @@ async function followReadNotices(root: string, path: string, initialText: string
   let text = initialText;
   for (let guard = 0; guard < 200; guard += 1) {
     for (const match of text.matchAll(/^ *\d+\|(.*)$/gm)) collected.push(match[1]!);
-    const notice = text.match(/Re-run read with offset=(\d+)(?:, column_offset=(\d+))? to continue/);
+    const notice = text.match(/Next: offset=(\d+)(?:, column_offset=(\d+))?\.\]$/);
     if (!notice) return collected.join("\n");
     const params: Record<string, unknown> = { path, offset: Number(notice[1]!) };
     if (notice[2]) params.column_offset = Number(notice[2]);
@@ -59,7 +59,7 @@ describe("read window contract", () => {
       "2|beta",
       "3|gamma",
     ]);
-    expect(text).not.toContain("Re-run read");
+    expect(text).not.toContain("Next: offset=");
 
     const fromStart = await executeRead(root, { path: "src/columns.txt", offset: 1 });
     expect(fromStart.isError).not.toBe(true);
@@ -76,7 +76,7 @@ describe("read window contract", () => {
     expect(firstText.split("\n")).toContain(`1|${"x".repeat(2000)}`);
     expect(firstText).not.toContain("tail");
     expect(firstText).toContain(
-      "[Line 1 was cut at column 2001; lines after 1 were not shown. Re-run read with offset=1, column_offset=2001 to continue this line.]",
+      "[Line 1 was cut at column 2001; lines after 1 were not shown. Next: offset=1, column_offset=2001.]",
     );
     expect(first.details).toMatchObject({ upstreamTextTruncated: true, next: { line: 1, column: 2001 } });
 
@@ -91,7 +91,7 @@ describe("read window contract", () => {
     const thirdText = getText(third);
     expect(thirdText).toContain(`1|${"x".repeat(1000)}`);
     expect(thirdText).toContain("2|tail");
-    expect(thirdText).not.toContain("Re-run read");
+    expect(thirdText).not.toContain("Next: offset=");
     expect(third.details?.upstreamTextTruncated).toBeUndefined();
     expect(third.details?.next).toBeUndefined();
 
@@ -204,7 +204,7 @@ describe("read window contract", () => {
     );
     expect(result.isError).toBe(true);
     expect(getText(result)).toContain("Read metadata exceeds the output budget");
-    expect(getText(result)).not.toContain("Re-run read");
+    expect(getText(result)).not.toContain("Next: offset=");
     expect(result.details?.next).toBeUndefined();
   });
 
@@ -216,7 +216,7 @@ describe("read window contract", () => {
     expect(pastEnd.isError).not.toBe(true);
     expect(pastEndText).toContain("ends_with_newline: yes");
     expect(pastEndText).not.toMatch(/^ *\d+\|/m);
-    expect(pastEndText).not.toContain("Re-run read");
+    expect(pastEndText).not.toContain("Next: offset=");
   });
 
   it("keeps wide byte windows inside the shared output budget and resumes without holes", async () => {
@@ -232,7 +232,7 @@ describe("read window contract", () => {
     expect(firstText.split("\n").length).toBeLessThanOrEqual(TOOL_OUTPUT_MAX_LINES);
     expect(first.details?.upstreamTextTruncated).toBeUndefined();
 
-    const notice = firstText.match(/\[Showing lines (\d+)-(\d+) of (\d+)\. Re-run read with offset=(\d+) to continue\.\]/);
+    const notice = firstText.match(/\[Showing lines (\d+)-(\d+) of (\d+)\. Next: offset=(\d+)\.\]/);
     expect(notice).not.toBeNull();
     const shownThrough = Number(notice![2]!);
     expect(shownThrough).toBeGreaterThan(0);
@@ -254,7 +254,7 @@ describe("read window contract", () => {
     const first = await executeRead(root, { path: "src/many.txt", limit: 2000 });
     const firstText = getText(first);
     expect(firstText.split("\n").length).toBeLessThanOrEqual(TOOL_OUTPUT_MAX_LINES);
-    const notice = firstText.match(/\[Showing lines 1-(\d+) of 3000\. Re-run read with offset=(\d+) to continue\.\]/);
+    const notice = firstText.match(/\[Showing lines 1-(\d+) of 3000\. Next: offset=(\d+)\.\]/);
     expect(notice).not.toBeNull();
     const shownThrough = Number(notice![1]!);
     expect(shownThrough).toBeLessThanOrEqual(TOOL_OUTPUT_MAX_LINES - 6);

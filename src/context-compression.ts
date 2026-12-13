@@ -44,9 +44,9 @@ export const DEFAULT_CONTEXT_COMPRESSION_TOOL_OPTIONS: ToolCompressionOptions = 
   retainedAssistantTurns: 4,
 };
 
-const GENERIC_TOOL_OUTPUT_PLACEHOLDER = "[context compression: older tool output omitted. Re-run the tool if you need those details.]";
-const WRITE_EDIT_OUTPUT_PLACEHOLDER = "[context compression: older tool output omitted. If you need those details, re-check the current state or retrieve the relevant context again.]";
-const BASH_OUTPUT_PLACEHOLDER = "[context compression: older tool output omitted. If you need those details, re-check the current state, or re-run the command only if it is safe to do so.]";
+const GENERIC_TOOL_OUTPUT_PLACEHOLDER = "[context compression: older tool output omitted.]";
+const WRITE_EDIT_OUTPUT_PLACEHOLDER = "[context compression: older file mutation output omitted.]";
+const BASH_OUTPUT_PLACEHOLDER = "[context compression: older shell output omitted.]";
 const CONTEXT_COMPRESSION_PLACEHOLDERS = new Set([GENERIC_TOOL_OUTPUT_PLACEHOLDER, WRITE_EDIT_OUTPUT_PLACEHOLDER, BASH_OUTPUT_PLACEHOLDER]);
 export function isContextCompressionPlaceholderText(text: string): boolean {
   return CONTEXT_COMPRESSION_PLACEHOLDERS.has(text);

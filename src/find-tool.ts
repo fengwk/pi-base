@@ -53,7 +53,7 @@ export function createFindToolDefinition(cwd: string): any {
             const isWindows = process.platform === "win32";
             const glob = (isWindows && !path.isAbsolute(pattern) ? pattern.replaceAll("\\", "/") : pattern)
               .replace(/^(?:\.\/)+/, "");
-            if (!glob) throw new Error("find pattern must contain a glob after './'. Specify the search directory in path.");
+            if (!glob) throw new Error("find pattern must contain a glob after './'. path identifies the search directory.");
             const isPathGlob = glob.includes("/");
             const isRelativePathGlob = isPathGlob && !path.isAbsolute(glob);
             const ignoreCase = glob === glob.toLowerCase();
@@ -77,7 +77,7 @@ export function createFindToolDefinition(cwd: string): any {
               // .gitignore outside Git repositories. Find a capable binary instead.
               fdPath = await ensureFdNoRequireGit(fdPath, signal);
               if (!fdPath) {
-                settle(() => reject(new Error("fd with --no-require-git support (fd 8.7.0 or newer) is required to respect .gitignore outside Git repositories; install a newer fd or enable downloading")));
+                settle(() => reject(new Error("fd with --no-require-git support (fd 8.7.0 or newer) is required to respect .gitignore outside Git repositories.")));
                 return;
               }
             }
@@ -175,7 +175,7 @@ export function createFindToolDefinition(cwd: string): any {
               const details: Record<string, unknown> = {};
               const notices: string[] = [];
               if (resultLimitReached) {
-                notices.push(`${effectiveLimit} results limit reached. Use limit=${effectiveLimit * 2} for more, or refine pattern`);
+                notices.push(`${effectiveLimit} results limit reached; additional results omitted`);
                 details.resultLimitReached = effectiveLimit;
               }
               if (notices.length > 0) resultOutput += `\n\n[${notices.join(". ")}]`;

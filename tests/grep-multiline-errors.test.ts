@@ -21,8 +21,7 @@ describe("grep multiline error paths", () => {
   });
 
   it("explains ripgrep regex failures for standard and multiline searches", async () => {
-    // Intent: an invalid regex is actionable only when the error also identifies
-    // the default regex semantics and the exact-text alternative.
+    // Intent: preserve ripgrep diagnostics and identify the parse mode without suggesting another query.
     const root = await createTempWorkspace();
     await writeWorkspaceFile(root, "src/example.txt", "alpha\nbeta\n");
     const registry = createToolRegistry();
@@ -39,7 +38,7 @@ describe("grep multiline error paths", () => {
 
       expect(result.isError).toBe(true);
       expect(getText(result)).toContain("regex parse error");
-      expect(getText(result)).toContain("Use literal=true for exact text, or escape regex metacharacters.");
+      expect(getText(result)).toMatch(/The pattern was parsed as a regular expression, but its syntax is invalid\.$/);
     }
   });
 });

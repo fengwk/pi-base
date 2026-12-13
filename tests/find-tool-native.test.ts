@@ -280,7 +280,7 @@ describe("createFindToolDefinition native fd path", () => {
   it("does not expand a bare './' pattern into an unfiltered search", async () => {
     // A bare directory marker is not a file glob; fd treats an empty pattern as match-all.
     await expect(createFindToolDefinition(process.cwd()).execute("find-dot-only", { path: ".", pattern: "./" }))
-      .rejects.toThrow("Specify the search directory in path");
+      .rejects.toThrow("find pattern must contain a glob after './'. path identifies the search directory.");
   });
 
   it("never passes 0 to fd and floors positive decimal limits", async () => {
@@ -331,7 +331,7 @@ describe("createFindToolDefinition native fd path", () => {
     const overflow = await tool.execute("find-overflow", { path: ".", pattern: "*", limit: 2 });
     const overflowBody = getText(overflow).split("\n\n[")[0];
     expect(overflowBody.split("\n").filter(Boolean)).toHaveLength(2);
-    expect(getText(overflow)).toContain("2 results limit reached");
+    expect(getText(overflow)).toContain("[2 results limit reached; additional results omitted]");
     expect((overflow as any).details.resultLimitReached).toBe(2);
   });
 
@@ -357,7 +357,7 @@ describe("createFindToolDefinition native fd path", () => {
     const overflow = await tool.execute("find-real-overflow", { path: ".", pattern: "*.ts", limit: 2 });
     const overflowBody = getText(overflow).split("\n\n[")[0];
     expect(overflowBody.split("\n").filter(Boolean)).toHaveLength(2);
-    expect(getText(overflow)).toContain("2 results limit reached");
+    expect(getText(overflow)).toContain("[2 results limit reached; additional results omitted]");
     expect((overflow as any).details.resultLimitReached).toBe(2);
 
     // 0 and negative limits clamp to 1 (fd's 0 would otherwise mean unlimited).

@@ -239,16 +239,16 @@ function buildPrompt(
   return truncatePermissionLine(`Permission request: ${toolName}${mode}${detail}${getPromptWorkdirSuffix(input, cwd)}`);
 }
 
-function buildSettingsHint(loaded: LoadedPiBaseSettings): string {
-  return `Update ${loaded.projectPath} or ${loaded.globalPath} under \`permission\`, then run /reload for the change to take effect.`;
+function formatSettingsPaths(loaded: LoadedPiBaseSettings): string {
+  return `Permission settings paths: ${loaded.projectPath}, ${loaded.globalPath}.`;
 }
 
 function buildDeniedReason(toolName: string, loaded: LoadedPiBaseSettings): string {
-  return `Permission denied for ${toolName}. ${buildSettingsHint(loaded)}`;
+  return `Permission denied for ${toolName} by policy. ${formatSettingsPaths(loaded)}`;
 }
 
 function buildAskWithoutUiReason(toolName: string, loaded: LoadedPiBaseSettings): string {
-  return `Permission approval is required for ${toolName}, but no interactive UI is available. ${buildSettingsHint(loaded)}`;
+  return `Permission approval is required for ${toolName}, but no interactive UI is available. ${formatSettingsPaths(loaded)}`;
 }
 
 function buildRejectedReason(toolName: string): string {

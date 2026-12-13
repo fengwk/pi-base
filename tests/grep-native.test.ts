@@ -799,8 +799,7 @@ if (process.argv.includes("--files-with-matches")) {
       limit: 1,
     }, undefined, undefined, { cwd: root });
 
-    expect(getText(result)).toContain("1 matches limit reached");
-    expect(getText(result)).toContain("Some lines truncated to 500 chars");
+    expect(getText(result)).toContain("[1 matches limit reached; additional matches omitted. Some lines truncated to 500 chars]");
     expect((result as any).details.matchLimitReached).toBe(1);
     expect((result as any).details.linesTruncated).toBe(true);
   });

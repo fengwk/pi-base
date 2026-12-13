@@ -34,7 +34,7 @@ function resolveWriteEncoding(
     if (existingDeclares && !contentDeclares && existingDeclares.name !== "UTF-8") {
       throw new Error(
         `The new content removes the ${existingDeclares.name} declaration of ${rawPath}. `
-        + "Keep the declaration, or declare the new encoding explicitly to convert the file.",
+        + "An explicit encoding declaration is required for this rewrite.",
       );
     }
     return target;

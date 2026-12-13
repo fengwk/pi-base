@@ -25,8 +25,5 @@ export function buildImageReadDowngradeMessage(absolutePath: string): string {
     `skill: ${IMAGE_UNDERSTANDING_SKILL_NAME}`,
     `skillDir: ${IMAGE_UNDERSTANDING_SKILL_DIR}`,
     `skillDoc: ${IMAGE_UNDERSTANDING_SKILL_DOC}`,
-    "",
-    "If you need to understand this image, read the image-understanding skill (`skillDoc` above).",
-
   ].join("\n");
 }

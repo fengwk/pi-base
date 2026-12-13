@@ -39,7 +39,6 @@ import { loadToolDescription, loadToolPromptSnippet } from "./tool-prompt.js";
 
 const EDIT_ARGUMENT_PARSE_ERROR_PREFIX = 'Invalid arguments for tool "edit":';
 const EDIT_ARGUMENT_VALIDATION_ERROR_PREFIX = 'Validation failed for tool "edit":';
-const EDIT_ARGUMENT_VALIDATION_HINT = "Hint: Adjust the input parameters and re-run the `edit` command.";
 
 interface EditRenderState {
   completedDiff: string | undefined;
@@ -55,10 +54,10 @@ interface EditReplacement {
 
 function readEditReplacements(params: any): EditReplacement[] {
   if (["old_string", "new_string", "replace_all"].some((key) => Object.prototype.hasOwnProperty.call(params ?? {}, key))) {
-    throw new Error("Put old_string, new_string and replace_all inside edits entries, not at the top level.");
+    throw new Error("old_string, new_string and replace_all are valid only inside edits entries, not at the top level.");
   }
   if (!Array.isArray(params?.edits) || params.edits.length === 0) {
-    throw new Error("edits must be a non-empty array of replacements; use one entry for a single change.");
+    throw new Error("edits must be a non-empty array of replacements.");
   }
   for (let index = 0; index < params.edits.length; index++) {
     const replacement = params.edits[index];
@@ -90,7 +89,7 @@ function prepareEditArguments(args: unknown, validationTool: any): any {
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     const prefix = message.startsWith(EDIT_ARGUMENT_VALIDATION_ERROR_PREFIX) ? "" : `${EDIT_ARGUMENT_VALIDATION_ERROR_PREFIX} `;
-    throw new Error(`${prefix}${message}\n\n${EDIT_ARGUMENT_VALIDATION_HINT}`);
+    throw new Error(`${prefix}${message}`);
   }
 }
 
@@ -542,7 +541,7 @@ export function registerEditTool(
         const normalizedReplacements = requestedReplacements.map((replacement, index) => {
           const prefix = `Edit ${index + 1}: `;
           if (replacement.old_string === "") {
-            throw new Error(`${prefix}old_string must not be empty. Use write to create or overwrite a file.`);
+            throw new Error(`${prefix}old_string must not be empty.`);
           }
           const oldText = normalizeToLF(replacement.old_string);
           const newText = normalizeToLF(replacement.new_string);
@@ -576,13 +575,13 @@ export function registerEditTool(
             if (spans.length > 1 && !replacement.replaceAll) {
               return {
                 kind: "error",
-                text: `${replacement.prefix}Found ${spans.length} exact matches for old_string in ${rawPath}. Provide more surrounding context to make the match unique, or set replace_all to true.`,
+                text: `${replacement.prefix}Found ${spans.length} exact matches for old_string in ${rawPath}. This edit requires a unique match. No changes written.`,
               };
             }
             if (replacement.replaceAll && hasOverlappingOccurrences(spans)) {
               return {
                 kind: "error",
-                text: `${replacement.prefix}Found overlapping exact matches for old_string in ${rawPath}. replace_all cannot safely apply overlapping replacements; provide a more specific old_string.`,
+                text: `${replacement.prefix}Found overlapping exact matches for old_string in ${rawPath}. replace_all cannot safely apply overlapping replacements.`,
               };
             }
             for (const span of spans) {
@@ -624,7 +623,7 @@ export function registerEditTool(
           if (resultEncoding !== decodedFile.encoding.name) {
             return {
               kind: "error",
-              text: `This change would change the encoding of ${rawPath} from ${decodedFile.encoding.name} to ${resultEncoding}. Use write with the complete content to convert the file.`,
+              text: `Cannot edit ${rawPath}: the encoding would change from ${decodedFile.encoding.name} to ${resultEncoding}.`,
             };
           }
           if (outputBytes.equals(rawBytes)) {
@@ -636,8 +635,7 @@ export function registerEditTool(
             && !decodedBytesRoundTrip(rawBytes, decodedFile)) {
             return {
               kind: "error",
-              text: `Cannot edit ${rawPath}: the original bytes do not round-trip in ${decodedFile.encoding.name} and U+FFFD (�) remains in the result. `
-                + "Recover the text using the correct encoding, or explicitly replace the undecodable text.",
+              text: `Cannot edit ${rawPath}: the original bytes do not round-trip in ${decodedFile.encoding.name} and U+FFFD (�) remains in the result.`,
             };
           }
 

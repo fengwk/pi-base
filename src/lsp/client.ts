@@ -288,7 +288,7 @@ export class LspClient {
     if (this.stopping || !this.proc) throw new Error("LSP client stopped");
     if (this.proc.exitCode !== null || this.proc.killed) {
       const detail = this.proc.exitCode === null ? "killed before start" : `exited with code ${this.proc.exitCode}`;
-      throw new Error(`LSP server '${this.server.command.join(" ")}' ${detail} for ${this.root}. Check that the server is installed and reachable on PATH.`);
+      throw new Error(`LSP server '${this.server.command.join(" ")}' ${detail} for ${this.root}.`);
     }
     const transportFailure = this.transportFailure as Error | null;
     if (transportFailure) throw new Error(transportFailure.message);
@@ -559,7 +559,7 @@ export class LspClient {
         } catch {
           // Preserve the actionable timeout when the cancellation notification cannot be sent.
         }
-        reject(new Error(`LSP request timeout (${method}) after ${this.requestTimeoutMs}ms. Increase lsp.servers.${this.server.id}.requestTimeoutMs if this server is legitimately slow, then run /reload for the change to take effect.`));
+        reject(new Error(`LSP request timeout (${method}) after ${this.requestTimeoutMs}ms. Server: ${this.server.id}.`));
       }, this.requestTimeoutMs);
       this.pending.set(id, {
         resolve: (value) => {

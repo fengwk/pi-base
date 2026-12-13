@@ -75,8 +75,7 @@ describe("lsp tools", () => {
       const result = await registry.getTool("lsp_goto_definition").execute("1", { workdir: ".", path: "src/example.ts", line: 1, character: 0 }, undefined, undefined, { cwd: process.cwd() });
       expect(result.isError).toBe(true);
       const text = getText(result);
-      expect(text).toContain("does not advertise go-to-definition");
-      expect(text).toContain("mock-server");
+      expect(text).toBe("Error: LSP server 'mock-server' does not advertise go-to-definition.");
     } finally {
       lspManager.getClient = original;
     }
@@ -200,8 +199,7 @@ describe("lsp tools", () => {
       const result = await registry.getTool("lsp_workspace_symbols").execute("1", { workdir: ".", path: "src/App.java", query: "App" }, undefined, undefined, { cwd: process.cwd() });
       expect(result.isError).toBe(true);
       const text = getText(result);
-      expect(text).toContain("does not advertise workspace/symbol support");
-      expect(text).toContain("mock-server");
+      expect(text).toBe("Error: LSP server 'mock-server' does not advertise workspace/symbol support.");
     } finally {
       lspManager.getClient = original;
     }

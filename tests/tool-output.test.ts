@@ -6,7 +6,7 @@ import { basename, dirname, join } from "node:path";
 import piBaseExtension from "../index.js";
 import { applyUnifiedOutputTruncation } from "../src/tool-output.js";
 import { formatBashWarnings } from "../src/bash-renderer-core.js";
-import { createTempWorkspace, createToolRegistry } from "./helpers.js";
+import { createTempWorkspace, createToolRegistry, getText } from "./helpers.js";
 
 describe("tool output truncation", () => {
   it("returns small text output unchanged", async () => {
@@ -58,6 +58,7 @@ describe("tool output truncation", () => {
         .filter((item: any) => item?.type === "text")
         .map((item: any) => String(item.text ?? ""))
         .join("\n\n");
+      expect(boundedText).not.toContain("Use grep");
       expect(Buffer.byteLength(boundedText, "utf8")).toBeLessThanOrEqual(50 * 1024);
       expect(boundedText.split("\n").length).toBeLessThanOrEqual(2000);
       expect((truncated.result as any).details?.source).toBe("test");
@@ -131,6 +132,7 @@ describe("tool output truncation", () => {
       const text = String((truncated.result.content[0] as any)?.text);
       expect(text).toContain("output was truncated");
       expect(text).toContain("Full output could not be saved to temporary storage");
+      expect(text).not.toContain("Re-run");
       expect(text.length).toBeLessThan(2_000);
       expect((truncated.result as any).details?.truncation?.outputPath).toBeUndefined();
     } finally {
@@ -363,6 +365,17 @@ describe("tool output truncation", () => {
       details: undefined,
     } as any);
     expect(truncated.truncated).toBe(false);
+  });
+
+  it("does not label a truncated tool failure as success", async () => {
+    // Intent: a saved log does not imply that the underlying call succeeded.
+    const { result } = await applyUnifiedOutputTruncation("grep", {
+      content: [{ type: "text", text: `Error: invalid pattern\n${"details\n".repeat(2500)}` }],
+      details: undefined,
+    });
+    expect(getText(result)).toContain("Error: invalid pattern");
+    expect(getText(result)).toContain("The error output was truncated. Full output");
+    expect(getText(result)).not.toContain("succeeded");
   });
 
   it("tool_result truncation applies to tools outside pi-base registrations", async () => {

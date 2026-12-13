@@ -186,7 +186,7 @@ describe("text encoding safety", () => {
     });
     expect(rejected.isError).toBe(true);
     expect(getText(rejected)).toContain("cannot be encoded in GBK");
-    expect(getText(rejected)).toContain("U+FFFD (�) marks bytes that could not be decoded");
+    expect(getText(rejected)).toContain("U+FFFD (�) can represent bytes that could not be decoded.");
     expect(await readFile(file)).toEqual(bytes);
 
     const accepted = await run(registry, "edit", root, { path: "sample.py", edits: [{ old_string: "\uFFFD", new_string: "ok" }] });
@@ -278,7 +278,7 @@ describe("text encoding safety", () => {
     const write = await run(registry, "write", root, { path: "sample.py", content: "中文\n" });
 
     expect(write.isError).toBe(true);
-    expect(getText(write)).toContain("The new content removes the GBK declaration of sample.py.");
+    expect(getText(write)).toContain("The new content removes the GBK declaration of sample.py. An explicit encoding declaration is required for this rewrite.");
     expect(await readFile(file)).toEqual(iconv.encode("# coding: gbk\n中文\n", "gbk"));
   });
 
@@ -296,7 +296,7 @@ describe("text encoding safety", () => {
     });
 
     expect(edit.isError).toBe(true);
-    expect(getText(edit)).toContain("This change would change the encoding of sample.html from GBK to UTF-8.");
+    expect(getText(edit)).toContain("Cannot edit sample.html: the encoding would change from GBK to UTF-8.");
     expect(await readFile(file)).toEqual(bytes);
   });
 

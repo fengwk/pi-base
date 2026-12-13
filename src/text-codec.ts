@@ -446,7 +446,7 @@ function resolveContentLabel(declared: DeclaredLabel, requestsBom: boolean): Tex
   if (/^utf[-_]?(16|32)(le|be)$/i.test(label)) {
     if (!requestsBom) {
       throw new EncodingDeclarationConflictError(
-        `Declared text encoding ${label.toUpperCase()} ${declared.where}, but the content has no byte order mark. Start the content with U+FEFF to write it with a byte order mark.`,
+        `Declared text encoding ${label.toUpperCase()} ${declared.where}, but the content has no byte order mark. This encoding label requires a leading U+FEFF.`,
       );
     }
     const encoding = resolveLabel(label, declared.source);
@@ -494,7 +494,7 @@ function lineOfOffset(text: string, offset: number): number {
 function describeUnrepresentable(encoding: TextEncoding, character: string, text: string, offset: number): UnrepresentableTextError {
   const hex = (character.codePointAt(0) ?? 0).toString(16).toUpperCase().padStart(4, "0");
   const explanation = character === "\uFFFD"
-    ? ` U+FFFD (\uFFFD) marks bytes that could not be decoded; replace it with text that ${encoding.name} can encode.`
+    ? ` U+FFFD (\uFFFD) can represent bytes that could not be decoded.`
     : "";
   return new UnrepresentableTextError(
     `The resulting text cannot be encoded in ${encoding.name}: "${character}" (U+${hex}) on line ${lineOfOffset(text, offset)}.${explanation}`,

@@ -33,7 +33,7 @@ export type GrepFactory = (cwd: string) => { execute: (toolCallId: string, param
 
 function explainRegexParseError(message: string, literal: boolean): string {
   if (literal || !/\bregex parse error\b/i.test(message)) return message;
-  return `${message}\n\nThe pattern was parsed as a regular expression, but its syntax is invalid. Use literal=true for exact text, or escape regex metacharacters.`;
+  return `${message}\n\nThe pattern was parsed as a regular expression, but its syntax is invalid.`;
 }
 
 function formatGrepPattern(value: unknown): string {
@@ -922,11 +922,11 @@ async function formatGrepResult(
   const details: Record<string, unknown> = {};
   const notices: string[] = [];
   if (limitReached) {
-    notices.push(`${options.limit} matches limit reached. Use limit=${options.limit * 2} for more, or refine pattern`);
+    notices.push(`${options.limit} matches limit reached; additional matches omitted`);
     details.matchLimitReached = options.limit;
   }
   if (linesTruncated) {
-    notices.push(`Some lines truncated to ${GREP_MAX_LINE_LENGTH} chars. Use read tool to see full lines`);
+    notices.push(`Some lines truncated to ${GREP_MAX_LINE_LENGTH} chars`);
     details.linesTruncated = true;
   }
   if (skippedPaths.length > 0) {

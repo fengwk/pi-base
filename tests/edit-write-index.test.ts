@@ -6,7 +6,7 @@ import { registerEditTool } from "../src/edit.js";
 import { createTempWorkspace, createToolRegistry, getText, writeWorkspaceFile } from "./helpers.js";
 
 describe("edit/write flow", () => {
-  it("adds retry guidance to edit argument validation failures", () => {
+  it("preserves edit validation diagnostics without retry guidance", () => {
     const registry = createToolRegistry();
     piBaseExtension(registry.pi as any);
     const editTool = registry.getTool("edit");
@@ -20,7 +20,7 @@ describe("edit/write flow", () => {
 
     expect(message).toContain("Validation failed for tool \"edit\":");
     expect(message).toContain("new_string");
-    expect(message).toContain("Adjust the input parameters and re-run the `edit` command.");
+    expect(message).not.toMatch(/Hint:|re-run/i);
   });
 
   it("write returns a simple success message", async () => {
@@ -202,7 +202,8 @@ describe("edit/write flow", () => {
       { cwd: root },
     );
     expect(result.isError).toBe(true);
-    expect(getText(result)).toContain("Found 2 exact matches");
+    expect(getText(result)).toContain("Found 2 exact matches for old_string in src/example.ts. This edit requires a unique match. No changes written.");
+    expect(getText(result)).not.toContain("replace_all");
   });
 
   it("rejects edit when old_string has overlapping matches", async () => {
@@ -220,7 +221,8 @@ describe("edit/write flow", () => {
       { cwd: root },
     );
     expect(result.isError).toBe(true);
-    expect(getText(result)).toContain("Found 2 exact matches");
+    expect(getText(result)).toContain("Found 2 exact matches for old_string in src/example.ts. This edit requires a unique match. No changes written.");
+    expect(getText(result)).not.toContain("replace_all");
     expect(await readFile(join(root, "src/example.ts"), "utf8")).toBe("aaa\n");
   });
 
