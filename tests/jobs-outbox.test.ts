@@ -1120,3 +1120,164 @@ it("guards late piggybacked-wake retries against spinning, quiet-only companions
     expect(hasPendingJobWake(h.owner)).toBe(true);
   }
 });
+
+const MIXED_BATCH_MATRIX = (["tui", "rpc"] as const).flatMap((mode) =>
+  (["wake-last", "quiet-last"] as const).flatMap((order) =>
+    (["loadout", "prompt", "none"] as const).map((point) => ({ mode, order, point })),
+  ),
+);
+
+it.each(MIXED_BATCH_MATRIX)(
+  "recovers late-failing mixed wake+quiet batch regardless of carrier order ($mode / $order / $point)",
+  async ({ mode, order, point }) => {
+    // Intent: P0-B — when a mixed batch (natural A + user-stopped B) uses quiet B as the triggerTurn
+    // carrier, and natural C is silently flushed before a late failure in _preparePromptAndToolLoadout
+    // or agent.prompt, B must still carry one recovery wake so A, B, and C reach the model once each.
+    const h = await fixture([{ toolCall: "shell" }, { text: "two" }, { toolCall: "shell" }, { text: "three" }, { text: "handled" }], undefined, mode);
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    cleanups.push(() => { error.mockRestore(); });
+    await h.session.prompt("second");
+    const injected = new Error(`mixed late failure at ${point}`);
+    let batched = false;
+    let extra = false;
+    h.pi.on("agent_before_settle", async () => {
+      if (batched || h.ids.length !== 3) return;
+      batched = true;
+      if (order === "quiet-last") expect(finishJob(h.ids[0], "completed", "MIXED-WAKE-FIRST")).toBe(true);
+      await stopJobs([h.ids[1]], "user", "jobs_panel");
+      if (order === "wake-last") expect(finishJob(h.ids[0], "completed", "MIXED-WAKE-FIRST")).toBe(true);
+    });
+    h.pi.on("agent_settled", () => {
+      if (!batched || extra) return;
+      extra = true;
+      const internal = h.session as unknown as { _preparePromptAndToolLoadout: (...args: unknown[]) => unknown };
+      if (point === "loadout") vi.spyOn(internal, "_preparePromptAndToolLoadout").mockImplementationOnce(() => { throw injected; });
+      if (point === "prompt") vi.spyOn(h.session.agent, "prompt").mockRejectedValueOnce(injected);
+      expect(finishJob(h.ids[2], "completed", "MIXED-WAKE-LATE")).toBe(true);
+    });
+
+    const run = h.session.prompt("third");
+    if (point === "none") await run;
+    else await expect(run).rejects.toBe(injected);
+
+    await expect.poll(() => h.requests.length).toBe(7);
+    await h.session.waitForIdle();
+
+    expect(jobRegistry.owned(h.owner)).toHaveLength(0);
+    expect(h.session.isIdle).toBe(true);
+    expect(pendingJobOutcomes(h.owner).size).toBe(0);
+    expect(hasPendingJobWake(h.owner)).toBe(false);
+    const endedIds = h.results().flatMap((entry) => ((entry.details as { endedJobIds?: string[] })?.endedJobIds ?? []));
+    expect([...endedIds].sort()).toEqual([h.ids[0], h.ids[1], h.ids[2]].sort());
+    expect(endedIds).toHaveLength(3);
+    const finalReq = JSON.stringify(h.requests[6]);
+    expect(finalReq).toContain("MIXED-WAKE-FIRST");
+    expect(finalReq).toContain("MIXED-WAKE-LATE");
+    expect(h.requests).toHaveLength(7);
+  },
+);
+
+it("keeps mixed quiet-carrier failures bounded (no spin without C, no wake for pure quiet, recovers if prepareRequest fails after agent_start)", async () => {
+  // Intent: P0-B controls — (1) quiet-last carrier failing without C stops after 1 attempt with
+  // hasPendingJobWake=true and no spin, (2) pure quiet user stops never trigger a model turn, and
+  // (3) if an earlier deferred Run X fails in prepareRequest (after agent_start, before assistant
+  // message_start), piggybacked C still funds one recovery wake.
+  const error = vi.spyOn(console, "error").mockImplementation(() => {});
+  cleanups.push(() => { error.mockRestore(); });
+
+  // 1) Mixed [A(wake), B(quiet)] fails once at loadout with NO C -> stops cleanly, no spin.
+  {
+    const h = await fixture([{ toolCall: "shell" }, { text: "two" }]);
+    const injected = new Error("mixed no-C loadout fail");
+    let batched = false;
+    let loadoutCalls = 0;
+    h.pi.on("agent_before_settle", async () => {
+      if (batched || h.ids.length !== 2) return;
+      batched = true;
+      expect(finishJob(h.ids[0], "completed", "MIXED-NO-C-A")).toBe(true);
+      await stopJobs([h.ids[1]], "user", "jobs_panel");
+    });
+    const internal = h.session as unknown as { _preparePromptAndToolLoadout: (...args: unknown[]) => unknown };
+    const origLoadout = internal._preparePromptAndToolLoadout;
+    vi.spyOn(internal, "_preparePromptAndToolLoadout").mockImplementation(function (this: unknown, ...args: unknown[]) {
+      if (batched) {
+        loadoutCalls++;
+        throw injected;
+      }
+      return origLoadout.apply(this, args);
+    });
+    await expect(h.session.prompt("second")).rejects.toBe(injected);
+    await h.session.waitForIdle();
+    await new Promise((resolve) => setTimeout(resolve, 25));
+
+    expect(loadoutCalls).toBe(1);
+    expect(h.requests).toHaveLength(4);
+    expect(h.results()).toHaveLength(1);
+    expect(hasPendingJobWake(h.owner)).toBe(true);
+  }
+
+  // 2) Pure quiet batch (only user-stopped jobs) never wakes the model.
+  {
+    const h = await fixture([{ toolCall: "shell" }, { text: "two" }]);
+    await h.session.prompt("second");
+    await stopJobs([h.ids[0], h.ids[1]], "user", "jobs_panel");
+    await h.session.waitForIdle();
+    await new Promise((resolve) => setTimeout(resolve, 25));
+
+    expect(h.requests).toHaveLength(4);
+    const stoppedIds = h.results().flatMap((entry) => ((entry.details as { endedJobIds?: string[] })?.endedJobIds ?? []));
+    expect([...stoppedIds].sort()).toEqual([h.ids[0], h.ids[1]].sort());
+    expect(hasPendingJobWake(h.owner)).toBe(false);
+  }
+
+  // 3) Earlier deferred Run X fails in prepareRequest (after agent_start, before assistant message_start)
+  // after piggybacking B, and then A fails at loadout -> B was never sent to the provider, so
+  // agent_start alone must not clear piggybackedWake and recovery wake still runs once.
+  {
+    let armed = false;
+    let queued = false;
+    const h = await fixture([{ toolCall: "shell" }, { text: "two" }, { text: "recovered after prepareRequest fail" }], (pi) => {
+      pi.on("agent_settled", () => {
+        if (!armed || queued || h.ids.length < 2) return;
+        queued = true;
+        void h.session.sendCustomMessage({ customType: "other-ext", content: "PREPARE-FAIL EXT", display: false }, { triggerTurn: true });
+        expect(finishJob(h.ids[0], "completed", "PREPARE-FAIL-A")).toBe(true);
+        expect(finishJob(h.ids[1], "completed", "PREPARE-FAIL-B")).toBe(true);
+      });
+    });
+    const origPrepare = h.session.agent.prepareRequest;
+    const prepareErr = new Error("prepareRequest rejected after agent_start");
+    let failedPrepareOnce = false;
+    h.session.agent.prepareRequest = (req, signal) => {
+      if (queued && !failedPrepareOnce) {
+        failedPrepareOnce = true;
+        throw prepareErr;
+      }
+      return origPrepare?.call(h.session.agent, req, signal);
+    };
+    cleanups.push(() => { h.session.agent.prepareRequest = origPrepare; });
+    const internal = h.session as unknown as { _preparePromptAndToolLoadout: (...args: unknown[]) => unknown };
+    const origLoadout = internal._preparePromptAndToolLoadout;
+    const loadoutErr = new Error("A loadout failed after X failed in prepareRequest");
+    let failedLoadoutOnce = false;
+    vi.spyOn(internal, "_preparePromptAndToolLoadout").mockImplementation(function (this: unknown, ...args: unknown[]) {
+      if (failedPrepareOnce && !failedLoadoutOnce) {
+        failedLoadoutOnce = true;
+        throw loadoutErr;
+      }
+      return origLoadout.apply(this, args);
+    });
+
+    armed = true;
+    await expect(h.session.prompt("second")).rejects.toBe(loadoutErr);
+    await expect.poll(() => h.requests.length).toBe(5);
+    await h.session.waitForIdle();
+
+    expect(failedPrepareOnce).toBe(true);
+    expect(failedLoadoutOnce).toBe(true);
+    const reqText = JSON.stringify(h.requests[4]);
+    expect(reqText).toContain("PREPARE-FAIL-A");
+    expect(reqText).toContain("PREPARE-FAIL-B");
+    expect(hasPendingJobWake(h.owner)).toBe(false);
+  }
+});

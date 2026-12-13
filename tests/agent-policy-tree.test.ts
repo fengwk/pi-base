@@ -1239,7 +1239,7 @@ async function openMultiModelPolicySession(options: {
   await writeFile(join(agentDir, "agents", "pair.md"), "---\nname: pair\ntools: [read, write]\n---\nPAIR\n");
   await writeFile(join(cwd, "input.txt"), "temporary-input\n");
 
-  const requests: Array<{ model: string; tools: string[]; result: unknown }> = [];
+  const requests: Array<{ model: string; tools: string[]; result: unknown; hasDelegation: boolean }> = [];
   const errors: unknown[] = [];
   const runtime = await ModelRuntime.create({
     authPath: join(agentDir, "auth.json"),
@@ -1263,6 +1263,7 @@ async function openMultiModelPolicySession(options: {
         model: model.id,
         tools: getCurrentTools(ctx.messages).map((t) => t.name).sort(),
         result: lastToolResult,
+        hasDelegation: (getCurrentSystemMessage(ctx.messages)?.sections?.subagents ?? "").includes("<available_subagents>"),
       });
       const base = { role: "assistant" as const, api: model.api, provider: model.provider, model: model.id, usage: USAGE };
       const message: AssistantMessage = "toolCall" in step
@@ -1497,3 +1498,99 @@ it("restores a persisted read-only role in an unbound headless session without b
   expect(reopened.requests[0]!.tools).toEqual(["read"]);
   expect(await reopened.disk()).toBeNull();
 });
+
+const HOST_SELECTION_MATRIX = (["read", "empty"] as const).flatMap((selection) =>
+  (["none", "mode"] as const).map((bind) => ({ selection, bind })),
+);
+
+it.each(HOST_SELECTION_MATRIX)(
+  "preserves explicit SDK host tool narrowing on reopened persisted role ($selection / bind=$bind)",
+  async ({ selection, bind }) => {
+    // Intent: P0-A — restoring a persisted role (including unbound headless sessions) applies the
+    // role as an authorization ceiling over the host's live selection rather than re-expanding
+    // ['read'] or [] back to the role's full [read, write] allowlist.
+    const first = await openMultiModelPolicySession({ bind: "mode", steps: [{ text: "seed" }] });
+    await first.session.prompt("/agent pair");
+    await first.session.prompt("seed");
+    const sessionFile = first.session.sessionFile!;
+    await first.session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
+    first.session.dispose();
+    extraSessions.delete(first.session);
+
+    const next = await openMultiModelPolicySession({
+      root: first.root,
+      bind,
+      settings: {},
+      sessionManager: SessionManager.open(sessionFile),
+      steps: [
+        { toolCall: "write", args: { path: "result.txt", content: "must-not-write" } },
+        { text: "blocked" },
+      ],
+    });
+    const expected = selection === "read" ? ["read"] : [];
+    next.session.setActiveToolsByName(expected);
+    expect(next.session.getActiveToolNames()).toEqual(expected);
+
+    await next.session.prompt("after host narrowing");
+    expect(next.requests[0]!.tools).toEqual(expected);
+    expect(await next.disk()).toBeNull();
+  },
+);
+
+const TASK_MODEL_SWITCH_MATRIX = (["m1", "m2"] as const).flatMap((allowed) =>
+  ([true, false] as const).map((explicit) => ({ allowed, explicit })),
+);
+
+it.each(TASK_MODEL_SWITCH_MATRIX)(
+  "restores toolModels-vetoed task and jobs when switching to an allowed model without undoing external removals (allowed=$allowed, explicit=$explicit)",
+  async ({ allowed, explicit }) => {
+    // Intent: P1-C — when toolModels.task hides task on a disallowed model, switching back (or first
+    // switching) to an allowed model must restore task, jobs, and <available_subagents>; externally
+    // removing task on an allowed model must NOT be undone by subsequent model switches.
+    const h = await openMultiModelPolicySession({
+      bind: "error",
+      settings: { yolo: true, toolModels: { task: [`contract/${allowed}`] } },
+    });
+    await writeFile(
+      join(h.agentDir, "agents", "parent.md"),
+      `---\nname: parent\n${explicit ? "tools: [read]\n" : ""}subagents: [reader]\n---\nPARENT\n`,
+    );
+    await h.session.prompt("/agent parent");
+
+    const trace: Array<{ model: string; tools: string[]; hasDelegation: boolean }> = [];
+    for (const model of ["m1", "m2", "m1"] as const) {
+      if (h.session.model?.id !== model) {
+        await h.session.setModel(h.runtime.getModel("contract", model)!);
+      }
+      await h.session.prompt(`turn-${model}`);
+      const req = h.requests.at(-1)!;
+      trace.push({ model, tools: req.tools, hasDelegation: req.hasDelegation });
+    }
+    for (const step of trace) {
+      const shouldDelegate = step.model === allowed;
+      expect(step.tools.includes("task")).toBe(shouldDelegate);
+      expect(step.hasDelegation).toBe(shouldDelegate);
+      if (explicit) {
+        expect(step.tools).toEqual(shouldDelegate ? ["jobs", "read", "task"] : ["read"]);
+      }
+    }
+
+    // Contrast: external removal of task while on an allowed model must stay removed across m1 <-> m2.
+    await h.session.setModel(h.runtime.getModel("contract", allowed)!);
+    expect(h.session.getActiveToolNames()).toContain("task");
+    h.session.setActiveToolsByName(["read"]);
+    const disallowed = allowed === "m1" ? "m2" : "m1";
+    await h.session.setModel(h.runtime.getModel("contract", disallowed)!);
+    await h.session.setModel(h.runtime.getModel("contract", allowed)!);
+    await h.session.prompt("after external removal");
+    expect(h.requests.at(-1)!.tools).toEqual(["read"]);
+    expect(h.requests.at(-1)!.hasDelegation).toBe(false);
+
+    // Explicit /agent parent still restores delegation on the allowed model.
+    await h.session.prompt("/agent parent");
+    await h.session.prompt("after explicit role");
+    expect(h.requests.at(-1)!.tools).toContain("task");
+    expect(h.requests.at(-1)!.hasDelegation).toBe(true);
+    expect(h.errors).toEqual([]);
+  },
+);

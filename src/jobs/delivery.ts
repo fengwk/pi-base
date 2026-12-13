@@ -340,6 +340,9 @@ function flush(b: Binding, allowWake: boolean): Promise<void> | undefined {
   }
   const wake = allowWake && active(b) && items.some(item => item.wake && item.wakeAttempts === 0);
   const wakeItem = wake ? items.at(-1) : undefined;
+  // A batch carrying a wake transfers its wake authorization to the carrier envelope
+  // even when that last envelope itself originated from a quiet stop.
+  if (wakeItem) wakeItem.wake = true;
   offer(b, items, wakeItem);
   let run: Promise<void> | undefined;
   for (const item of items) {
@@ -472,8 +475,18 @@ export function registerJobDelivery(pi: ExtensionAPI, stop?: () => Promise<unkno
       if (event.type === "agent_start") {
         if (b.phase !== "running") b.runAborted = false;
         b.phase = "running";
-        if (b.wakePending) b.wakePending.piggybackedWake = false;
         ensureRunAbortObserver(b);
+      }
+      // A non-error, non-aborted assistant message_end proves the provider actually answered
+      // after receiving any receipts piggybacked into this Run.
+      if (
+        event.type === "message_end"
+        && event.message.role === "assistant"
+        && event.message.stopReason !== "error"
+        && event.message.stopReason !== "aborted"
+        && b.wakePending
+      ) {
+        b.wakePending.piggybackedWake = false;
       }
       if (event.type === "agent_settled") {
         clearRunAbort(b);

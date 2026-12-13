@@ -174,46 +174,64 @@ describe("agent-tool-policy", () => {
     expect(noJobsPolicy.declared).toEqual(["shell"]);
     expect(noJobsPolicy.missingJobs).toBe(true);
 
-    // Explicit allowlist with respectOrigin acts as an authorization ceiling: narrows to origin,
-    // blocks unlisted tools, suppresses managed/task re-injection, and admits newly registered ceiling tools.
+    // "constrain" mode treats an explicit allowlist as an authorization ceiling over origin:
+    // narrows to origin, strips unlisted tools, admits explicitly sourced ceiling tools, and reports modelBlocked.
     const ceilingPolicy = evaluateAgentToolPolicy({
       agent: { tools: ["read", "shell", "search_only"], subagents: ["worker"] },
-      availableTools: [...available, makeTool("late_mcp"), makeTool("unlisted")],
+      availableTools: [...available, makeTool("late_mcp"), makeTool("unlisted"), makeTool("task")],
       model,
       origin: ["read", "unlisted"],
-      rules: { root_only: ["anthropic/*"], late_mcp: ["anthropic/*"] },
+      rules: { root_only: ["anthropic/*"], late_mcp: ["anthropic/*"], task: ["openai/*"] },
       runtimeOwned,
       taskToolName: "task",
       canDelegateNow: true,
       policyOptions: {
-        respectOrigin: true,
-        includeManaged: false,
-        injectTask: false,
-        admitFromCeiling: new Set(["late_mcp", "task", "unlisted"]),
+        mode: "constrain",
+        admit: new Set(["late_mcp", "task", "unlisted"]),
+        deriveJobs: false,
       },
     });
     expect(ceilingPolicy.declared).toEqual(["read", "late_mcp"]);
+    expect(ceilingPolicy.modelBlocked).toEqual(["task"]);
     expect(ceilingPolicy.callable("shell")).toBe(true);
     expect(ceilingPolicy.callable("unlisted")).toBe(false);
 
-    // excludeFromExpansion prevents re-adding Run-start filtered tools (including jobs/task/managed)
-    // while keeping origin-loaded deferred tools and admitting late tools absent from excludeFromExpansion.
+    // "constrain" mode with deriveJobs: true restores jobs when admitting a model-unblocked task;
+    // with deriveJobs: false it preserves origin-loaded deferred tools without auto-adding omitted jobs.
+    const restoredTaskPolicy = evaluateAgentToolPolicy({
+      agent: { tools: ["read"], subagents: ["worker"] },
+      availableTools: [...available, makeTool("task")],
+      model: makeModel("openai", "gpt-5"),
+      origin: ["read"],
+      rules: { task: ["openai/*"] },
+      runtimeOwned,
+      taskToolName: "task",
+      canDelegateNow: true,
+      policyOptions: {
+        mode: "constrain",
+        admit: new Set(["task"]),
+        deriveJobs: true,
+      },
+    });
+    expect(restoredTaskPolicy.declared).toEqual(["read", "task", "jobs"]);
+    expect(restoredTaskPolicy.modelBlocked).toEqual([]);
+
     const turnPolicy = evaluateAgentToolPolicy({
       agent: { tools: ["read", "shell", "search_only", "late_mcp"], subagents: ["worker"] },
       availableTools: [...available, makeTool("late_mcp")],
       model,
-      origin: ["read", "search_only"],
+      origin: ["read", "search_only", "shell"],
       rules: { root_only: ["anthropic/*"] },
       runtimeOwned,
       taskToolName: "task",
       canDelegateNow: true,
       policyOptions: {
-        includeManaged: false,
-        injectTask: false,
-        excludeFromExpansion: new Set(["shell", "jobs", "task", "root_only", "search_only"]),
+        mode: "constrain",
+        admit: new Set(["late_mcp"]),
+        deriveJobs: false,
       },
     });
-    expect(turnPolicy.declared).toEqual(["read", "search_only", "late_mcp"]);
+    expect(turnPolicy.declared).toEqual(["read", "search_only", "shell", "late_mcp"]);
     expect(turnPolicy.missingJobs).toBe(false);
   });
 

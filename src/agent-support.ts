@@ -144,12 +144,8 @@ export function registerAgentSupport(
   let warnedMissingJobs = false;
   let ownedSwitchHook: { sessionId: string; hook: SubagentAgentSwitchHook } | undefined;
   let knownRegisteredTools = new Set<string>();
-  let runRegisteredAtStart: ReadonlySet<string> | undefined;
-  let runExcludedTools: ReadonlySet<string> | undefined;
-  const clearRunToolState = (): void => {
-    runRegisteredAtStart = undefined;
-    runExcludedTools = undefined;
-  };
+  // Tools hidden solely by pi-base's toolModels veto on the current model (never external removals).
+  let modelHiddenTools = new Set<string>();
 
   const unregisterSwitchHook = (sessionId?: string): void => {
     if (!ownedSwitchHook) return;
@@ -279,9 +275,11 @@ export function registerAgentSupport(
     model = ctx.model,
     origin: readonly string[] = pi.getActiveTools(),
     policyOptions: ToolPolicyOptions = {},
+    trackModelHidden = policyOptions.mode !== "constrain",
   ) => {
     if (!agent) return [];
-    const { declared, missingJobs } = toolPolicy(agent, ctx, model, origin, policyOptions);
+    const { declared, modelBlocked, missingJobs } = toolPolicy(agent, ctx, model, origin, policyOptions);
+    if (trackModelHidden) modelHiddenTools = new Set(modelBlocked);
     warnMissingJobsIfNeeded(ctx, missingJobs);
     if (!sameTools(pi.getActiveTools(), declared)) pi.setActiveTools(declared);
     return declared;
@@ -306,6 +304,7 @@ export function registerAgentSupport(
     catalog: AgentCatalog;
     activeAgentName: string;
     implicitOrigin: readonly string[] | undefined;
+    modelHiddenTools: Set<string>;
     model: Model<Api> | undefined;
     thinking: AgentThinkingLevel;
     tools: string[];
@@ -325,6 +324,7 @@ export function registerAgentSupport(
     catalog,
     activeAgentName,
     implicitOrigin,
+    modelHiddenTools: new Set(modelHiddenTools),
     model: ctx.model,
     thinking: pi.getThinkingLevel(),
     tools: [...pi.getActiveTools()],
@@ -352,6 +352,7 @@ export function registerAgentSupport(
       catalog = snapshot.catalog;
       activeAgentName = snapshot.activeAgentName;
       implicitOrigin = snapshot.implicitOrigin;
+      modelHiddenTools = new Set(snapshot.modelHiddenTools);
     }
     if (restoreOptions.restoreModel) {
       if (!snapshot.model) {
@@ -594,7 +595,6 @@ export function registerAgentSupport(
 
     catalog = nextCatalog;
     activeAgentName = agent.name;
-    clearRunToolState();
     knownRegisteredTools = new Set(allRegisteredToolNames());
     updateStatus(ctx, agent.name);
     if (applyOptions.persist) {
@@ -723,7 +723,6 @@ export function registerAgentSupport(
           `Rollback failed: ${failures.map((item) => item.label).join("; ")}`,
         );
       }
-      clearRunToolState();
       knownRegisteredTools = new Set(allRegisteredToolNames());
       restored = true;
     };
@@ -762,7 +761,6 @@ export function registerAgentSupport(
       if (!sameTools(pi.getActiveTools(), expected)) throw new Error(`Could not apply tools for agent "${name}".`);
       catalog = nextCatalog;
       activeAgentName = name;
-      clearRunToolState();
       knownRegisteredTools = new Set(allRegisteredToolNames());
       updateStatus(ctx, name);
       persistActiveAgent(name);
@@ -799,9 +797,13 @@ export function registerAgentSupport(
     const target = resolveAgent(requested.name) ?? resolveAgent(DEFAULT_AGENT_NAME);
     if (!target) return;
     activeAgentName = target.name;
-    clearRunToolState();
     knownRegisteredTools = new Set(allRegisteredToolNames());
-    synchronizeTools(ctx, target, ctx.model, target.tools !== undefined ? [] : pi.getActiveTools());
+    // Restoring a persisted role on an unbound headless session constrains the host's live selection
+    // against the role ceiling without re-expanding tools the SDK host already narrowed or cleared.
+    synchronizeTools(ctx, target, ctx.model, pi.getActiveTools(), {
+      mode: "constrain",
+      deriveJobs: false,
+    }, true);
   };
 
   pi.on("session_start", async (event, ctx) => {
@@ -820,7 +822,6 @@ export function registerAgentSupport(
       catalog,
       AGENT_STATE_ENTRY,
     );
-    clearRunToolState();
     const active = pi.getActiveTools();
     const available = new Set(allRegisteredToolNames());
     knownRegisteredTools = available;
@@ -900,7 +901,6 @@ export function registerAgentSupport(
   });
 
   pi.on("session_tree", (_, ctx) => {
-    clearRunToolState();
     knownRegisteredTools = new Set(allRegisteredToolNames());
     catalog = readCatalog(ctx);
     activeAgentName = pickAgentFromEntries(ctx).name;
@@ -930,38 +930,44 @@ export function registerAgentSupport(
     synchronizeTools(ctx, targetAgent, ctx.model, branch.verifiedImplicitTools ?? sessionHostOrigin ?? implicitOrigin ?? defaultImplicitOrigin());
   });
 
+  const hasJobStarter = (names: ReadonlySet<string>): boolean =>
+    names.has("shell") || (subagentControls?.taskToolName !== undefined && names.has(subagentControls.taskToolName));
+
   pi.on("model_select", (event, ctx) => {
     ensurePersistedRoleRestored(ctx);
-    if (switchingModelDepth === 0) {
-      synchronizeTools(ctx, resolveActiveAgent(), event.model, pi.getActiveTools(), {
-        respectOrigin: true,
-        includeManaged: true,
-        injectTask: false,
-      });
+    if (switchingModelDepth !== 0) return;
+    const activeAgent = resolveActiveAgent();
+    if (!activeAgent) return;
+    const rules = options.getToolModels?.(ctx.cwd);
+    const availableNow = new Set(allRegisteredToolNames());
+    const admit = new Set(modelHiddenTools);
+    if (rules) {
+      for (const name of availableNow) {
+        if (!knownRegisteredTools.has(name) && Object.hasOwn(rules, name)) admit.add(name);
+      }
     }
+    knownRegisteredTools = availableNow;
+    synchronizeTools(ctx, activeAgent, event.model, pi.getActiveTools(), {
+      mode: "constrain",
+      ...(admit.size > 0 ? { admit } : {}),
+      deriveJobs: hasJobStarter(admit),
+    }, true);
   });
 
   // MCP's native startup waiter runs before this extension's before_agent_start. Re-read the
   // registry there and at turn boundaries (including turn_end before Pi prepares the next turn's
-  // tool diff), preserving live narrowing while admitting late-registered ceiling tools.
+  // tool diff), preserving live narrowing while admitting newly registered ceiling tools.
   const syncRunTurnTools = (ctx: ExtensionContext): void => {
     ensurePersistedRoleRestored(ctx);
     const activeAgent = resolveActiveAgent();
     const availableNow = new Set(allRegisteredToolNames());
     const newlyRegistered = new Set([...availableNow].filter((name) => !knownRegisteredTools.has(name)));
-    if (runRegisteredAtStart && runExcludedTools === undefined) {
-      const activeNow = new Set(pi.getActiveTools());
-      runExcludedTools = new Set([...runRegisteredAtStart].filter((name) => !activeNow.has(name)));
-    }
     knownRegisteredTools = availableNow;
+    const admit = activeAgent?.tools !== undefined && newlyRegistered.size > 0 ? newlyRegistered : undefined;
     synchronizeTools(ctx, activeAgent, ctx.model, pi.getActiveTools(), {
-      respectOrigin: true,
-      includeManaged: false,
-      injectTask: false,
-      ...(activeAgent?.tools !== undefined && newlyRegistered.size > 0
-        ? { admitFromCeiling: newlyRegistered }
-        : {}),
-      ...(runExcludedTools?.size ? { excludeFromExpansion: runExcludedTools } : {}),
+      mode: "constrain",
+      ...(admit ? { admit } : {}),
+      deriveJobs: Boolean(admit && hasJobStarter(admit)),
     });
   };
   pi.on("turn_start", (_event, ctx) => { syncRunTurnTools(ctx); });
@@ -1001,9 +1007,8 @@ export function registerAgentSupport(
         : activeAgent.tools === undefined;
       if (preHookEditedTools) {
         const policy = toolPolicy(activeAgent, ctx, ctx.model, promptOptions.selectedTools, {
-          respectOrigin: true,
-          includeManaged: false,
-          injectTask: false,
+          mode: "constrain",
+          deriveJobs: true,
         });
         warnMissingJobsIfNeeded(ctx, policy.missingJobs);
         effectiveTools = policy.declared;
@@ -1021,27 +1026,22 @@ export function registerAgentSupport(
         // Match Pi's native cross-Run semantics: when earlier hooks did not edit selectedTools,
         // live active tools remain authoritative and promptOptions.selectedTools stays untouched
         // so later hooks calling setActiveTools() or editing selectedTools still work natively.
+        const admit = activeAgent.tools !== undefined && newlyRegistered.size > 0 ? newlyRegistered : undefined;
         effectiveTools = synchronizeTools(ctx, activeAgent, ctx.model, pi.getActiveTools(), {
-          respectOrigin: true,
-          includeManaged: false,
-          injectTask: false,
-          ...(activeAgent.tools !== undefined && newlyRegistered.size > 0
-            ? { admitFromCeiling: newlyRegistered }
-            : {}),
+          mode: "constrain",
+          ...(admit ? { admit } : {}),
+          deriveJobs: Boolean(admit && hasJobStarter(admit)),
         });
       }
       knownRegisteredTools = availableNow;
-      runRegisteredAtStart = availableNow;
-      runExcludedTools = undefined;
       setStartToolsClamp(ctx, (finalOptions, before) => {
         const currentAgent = resolveActiveAgent();
         if (!currentAgent) return;
         const edited = before !== undefined && !sameOrderedTools(finalOptions.selectedTools, before);
         if (edited) {
           const policy = toolPolicy(currentAgent, ctx, ctx.model, finalOptions.selectedTools, {
-            respectOrigin: true,
-            includeManaged: false,
-            injectTask: false,
+            mode: "constrain",
+            deriveJobs: false,
           });
           // Clamp only removes tools outside the agent/model ceiling; never add tools a later hook omitted.
           const allowed = new Set(policy.declared);
@@ -1056,9 +1056,8 @@ export function registerAgentSupport(
         } else {
           const live = pi.getActiveTools();
           const policy = toolPolicy(currentAgent, ctx, ctx.model, live, {
-            respectOrigin: true,
-            includeManaged: false,
-            injectTask: false,
+            mode: "constrain",
+            deriveJobs: false,
           });
           const allowed = new Set(policy.declared);
           const clamped = live.filter((name) => allowed.has(name));
@@ -1192,12 +1191,10 @@ export function registerAgentSupport(
     });
   });
   pi.on("agent_settled", (_event, ctx) => {
-    clearRunToolState();
     setStartToolsClamp(ctx);
     setRequestPromptProjection(ctx);
   });
   pi.on("session_shutdown", (_event, ctx) => {
-    clearRunToolState();
     unregisterSwitchHook(ctx.sessionManager.getSessionId());
     setStartToolsClamp(ctx);
     setRequestPromptProjection(ctx);
