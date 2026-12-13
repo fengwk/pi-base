@@ -1,4 +1,5 @@
 import { prepareReadArguments } from "./read-core.js";
+import { LSP_TOOL_NAMES } from "./schemas/lsp.js";
 import { mapFilePathToPath } from "./tool-arg-aliases.js";
 
 const FILE_PATH_ALIAS_TOOL_NAMES = new Set([
@@ -7,9 +8,7 @@ const FILE_PATH_ALIAS_TOOL_NAMES = new Set([
   "find",
   "edit",
   "write",
-  "lsp_goto_definition",
-  "lsp_workspace_symbols",
-  "lsp_java_decompile",
+  ...LSP_TOOL_NAMES,
 ]);
 
 function isRecord(value: unknown): value is Record<string, unknown> {

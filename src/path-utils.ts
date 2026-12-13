@@ -1,5 +1,6 @@
 import { homedir } from "node:os";
 import { join, resolve as resolvePath } from "node:path";
+import { fileURLToPath } from "node:url";
 
 export function stripAtPrefix(value: string): string {
   return value.startsWith("@") ? value.slice(1) : value;
@@ -36,6 +37,12 @@ export function resolveToolPath(input: string, cwd: string): { rawPath: string; 
   const rawPath = stripAtPrefix(input);
   const expanded = expandHomePath(normalizeSlashes(rawPath));
   return { rawPath, absolutePath: resolvePath(cwd, expanded) };
+}
+
+/** Only LSP accepts a file URL in place of a local path. Keep both spellings for permission rules. */
+export function resolveLspToolPath(input: string, cwd: string): { rawPath: string; absolutePath: string } {
+  if (input.startsWith("file://")) return { rawPath: input, absolutePath: fileURLToPath(input) };
+  return resolveToolPath(input, cwd);
 }
 
 export function resolveToCwd(filePath: string, cwd: string): string {

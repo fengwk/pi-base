@@ -164,6 +164,8 @@ Path tools consider all of:
 - The path relative to the project root.
 - The absolute path.
 
+Spaces at either end of a path are significant. Wildcards also match line breaks in file names. For LSP tools, a `file://` path is checked as both the original URL and the decoded local path.
+
 The `shell` tool uses static command analysis; commands that cannot be conservatively analyzed and are not explicitly denied fall back to `ask`.
 
 Permission guards against accidental operations; it is not a security sandbox.

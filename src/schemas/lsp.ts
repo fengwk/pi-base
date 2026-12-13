@@ -1,5 +1,7 @@
 import { Type } from "typebox";
 
+export const LSP_TOOL_NAMES = ["lsp_goto_definition", "lsp_workspace_symbols", "lsp_java_decompile"] as const;
+
 export const lspGotoDefinitionSchema = Type.Object({
   path: Type.String({ description: "Existing source file path supported by an LSP server. This path is also used to infer the workspace root." }),
   workdir: Type.Optional(Type.String({ description: "Working directory for resolving relative paths. Defaults to the agent's current working directory. If provided, relative paths resolve from that directory." })),

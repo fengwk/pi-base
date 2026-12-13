@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { join } from "node:path";
+import { mkdir, writeFile } from "node:fs/promises";
 import piBaseExtension from "../index.js";
 import { createTempWorkspace, createToolRegistry, getText } from "./helpers.js";
 
@@ -29,6 +30,41 @@ describe("find: path is required", () => {
     const result = await registry.getTool("find").execute("1", { workdir: ".", pattern: "*.ts", path: "   " }, undefined, undefined, { cwd: root });
     expect(result.isError).toBe(true);
     expect(getText(result)).toMatch(/find requires an explicit `path`/);
+  });
+
+  it("rejects a bare @ marker rather than searching the working directory", async () => {
+    // Intent: the optional path marker alone does not specify a search root.
+    const root = await createTempWorkspace();
+    const registry = createToolRegistry();
+    piBaseExtension(registry.pi as never);
+    const result = await registry.getTool("find").execute("marker", { pattern: "*", path: "@" }, undefined, undefined, { cwd: root });
+    expect(result.isError).toBe(true);
+    expect(getText(result)).toContain("find requires an explicit `path`");
+  });
+
+  it("preserves spaces around a nonblank search root", async () => {
+    // Intent: the unpadded sibling is a different directory, even under a custom workdir.
+    const root = await createTempWorkspace();
+    const padded = process.platform === "win32" ? " src" : " src ";
+    for (const [dir, file] of [[padded, "wanted.ts"], ["src", "other.ts"]]) {
+      const path = join(root, "project", dir);
+      await mkdir(path, { recursive: true });
+      await writeFile(join(path, file), "");
+    }
+    const registry = createToolRegistry();
+    piBaseExtension(registry.pi as never);
+    const result = await registry.getTool("find").execute("spaces", { workdir: "project", pattern: "*.ts", path: padded }, undefined, undefined, { cwd: root });
+    expect(getText(result)).toBe("wanted.ts");
+  });
+
+  it.each(["", "./"])("reports an empty glob as a tool error without a timeout: %j", async (pattern) => {
+    // Intent: never turn an empty pattern into an unfiltered search or an unhandled rejection.
+    const root = await createTempWorkspace();
+    const registry = createToolRegistry();
+    piBaseExtension(registry.pi as never);
+    const result = await registry.getTool("find").execute("empty", { path: ".", pattern }, undefined, undefined, { cwd: root });
+    expect(result.isError).toBe(true);
+    expect(getText(result)).toContain("glob");
   });
 
   it("accepts an explicit '.' path", async () => {

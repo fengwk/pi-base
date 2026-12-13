@@ -2,7 +2,8 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { analyzeBashSurfaceCommand, buildBashSurfaceCandidates } from "./bash-command-analyzer.js";
 import { dirname, relative } from "node:path";
 import { type LoadedPiBaseSettings, type PermissionAction, type PermissionConfig, type PermissionRuleEntry } from "./config.js";
-import { describeToolWorkdirForDisplay, expandHomePath, normalizeSlashes, resolveToolPath, resolveToolWorkdir } from "./path-utils.js";
+import { describeToolWorkdirForDisplay, expandHomePath, normalizeSlashes, resolveLspToolPath, resolveToolPath, resolveToolWorkdir } from "./path-utils.js";
+import { LSP_TOOL_NAMES } from "./schemas/lsp.js";
 import { PI_BASE_PERMISSION_STATUS_KEY } from "./yolo-footer.js";
 import { loadRuntimePiBaseSettings, toggleRuntimeYolo } from "./runtime-settings.js";
 import { BACKGROUND_TIMEOUT_SECONDS, parseTimeoutSeconds, SHELL_TIMEOUT_SECONDS } from "./timeout.js";
@@ -13,17 +14,11 @@ const ALLOW_LABEL = "Yes";
 const DENY_LABEL = "No";
 const PERMISSION_PROMPT_MAX_CHARS = 80;
 
-
 interface TargetDescriptor {
   candidates: string[];
-  caseSensitive: boolean;
+  // Paths preserve spaces and follow platform case rules. Commands are trimmed and case-sensitive.
+  pathPlatform?: NodeJS.Platform;
 }
-
-
-function normalizeMatchValue(value: string): string {
-  return normalizeSlashes(value.trim());
-}
-
 
 function escapeRegexCharacter(value: string): string {
   return value.replace(/[|\\{}()[\]^$+?.]/g, "\\$&");
@@ -42,13 +37,8 @@ function wildcardToRegExp(pattern: string, caseSensitive: boolean): RegExp {
     }
     body += escapeRegexCharacter(char);
   }
-  return new RegExp(`^${body}$`, caseSensitive ? undefined : "i");
-}
-
-function wildcardMatches(pattern: string, candidate: string, caseSensitive: boolean): boolean {
-  const normalizedPattern = normalizeMatchValue(expandHomePath(pattern));
-  const normalizedCandidate = normalizeMatchValue(candidate);
-  return wildcardToRegExp(normalizedPattern, caseSensitive).test(normalizedCandidate);
+  // File names and command arguments can include line breaks. '*' must still match them.
+  return new RegExp(`^${body}$`, caseSensitive ? "s" : "is");
 }
 
 function uniqueStrings(values: Array<string | undefined>): string[] {
@@ -75,12 +65,11 @@ function projectRootFromSettingsPath(settingsPath: string): string {
 }
 
 function buildPathTargetDescriptor(
-  inputPath: string,
+  { rawPath, absolutePath }: ReturnType<typeof resolveToolPath>,
   cwd: string,
   loaded: LoadedPiBaseSettings,
   platform: NodeJS.Platform,
 ): TargetDescriptor {
-  const { rawPath, absolutePath } = resolveToolPath(inputPath, cwd);
   const normalizedAbsolutePath = normalizeSlashes(absolutePath);
   const relativeToCwd = normalizeRelativePath(relative(cwd, absolutePath));
   const projectRoot = projectRootFromSettingsPath(loaded.projectPath);
@@ -93,24 +82,18 @@ function buildPathTargetDescriptor(
       inProjectRoot ? relativeToProject : undefined,
       normalizedAbsolutePath,
     ]),
-    caseSensitive: platform !== "win32",
+    pathPlatform: platform,
   };
 }
 
 
 function buildCommandTargetDescriptor(commandValue: string): TargetDescriptor {
   const command = commandValue.trim() || "<missing-command>";
-  return {
-    candidates: [command],
-    caseSensitive: true,
-  };
+  return { candidates: [command] };
 }
 
 function buildGenericTargetDescriptor(_toolName: string): TargetDescriptor {
-  return {
-    candidates: ["*"],
-    caseSensitive: true,
-  };
+  return { candidates: ["*"] };
 }
 
 function describeTarget(
@@ -120,7 +103,7 @@ function describeTarget(
   loaded: LoadedPiBaseSettings,
   platform: NodeJS.Platform,
 ): TargetDescriptor {
-  if (typeof input.path === "string" && input.path.trim().length > 0) {
+  if (typeof input.path === "string" && input.path.length > 0) {
     // Argument validation belongs to the tool. Permission falls back to the session cwd when
     // workdir is malformed instead of throwing.
     let targetCwd: string;
@@ -129,7 +112,15 @@ function describeTarget(
     } catch {
       targetCwd = cwd;
     }
-    return buildPathTargetDescriptor(input.path, targetCwd, loaded, platform);
+    const resolvePath = LSP_TOOL_NAMES.some((name) => name === toolName) ? resolveLspToolPath : resolveToolPath;
+    let target: ReturnType<typeof resolveToolPath>;
+    try {
+      target = resolvePath(input.path, targetCwd);
+    } catch {
+      // A malformed file URL will be rejected by the LSP tool itself.
+      return buildGenericTargetDescriptor(toolName);
+    }
+    return buildPathTargetDescriptor(target, targetCwd, loaded, platform);
   }
   if (typeof input.command === "string") {
     return buildCommandTargetDescriptor(input.command);
@@ -138,11 +129,13 @@ function describeTarget(
 }
 
 function evaluateRules(target: TargetDescriptor, ...rulesets: Array<PermissionRuleEntry[] | undefined>): PermissionAction {
+  const normalize = (value: string) => normalizeSlashes(target.pathPlatform ? value : value.trim());
   let action: PermissionAction = "allow";
   for (const ruleset of rulesets) {
     if (!ruleset) continue;
     for (const rule of ruleset) {
-      if (target.candidates.some((candidate) => wildcardMatches(rule.pattern, candidate, target.caseSensitive))) {
+      const matcher = wildcardToRegExp(normalize(expandHomePath(rule.pattern)), target.pathPlatform !== "win32");
+      if (target.candidates.some((candidate) => matcher.test(normalize(candidate)))) {
         action = rule.action;
       }
     }
@@ -160,10 +153,7 @@ function evaluateBashRules(command: string, ...rulesets: Array<PermissionRuleEnt
 
   let action: PermissionAction = "allow";
   for (const segment of analysis.segments) {
-    const next = evaluateRules({
-      candidates: buildBashSurfaceCandidates(segment),
-      caseSensitive: true,
-    }, ...rulesets);
+    const next = evaluateRules({ candidates: buildBashSurfaceCandidates(segment) }, ...rulesets);
     if (next === "deny") return "deny";
     if (next === "ask") action = "ask";
   }

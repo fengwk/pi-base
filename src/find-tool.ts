@@ -48,11 +48,12 @@ export function createFindToolDefinition(cwd: string): any {
 
         (async () => {
           try {
+            if (typeof pattern !== "string" || !pattern.trim()) throw new Error("find requires a non-empty glob pattern.");
             const searchPath = resolveToCwd(searchDir || ".", cwd);
             const isWindows = process.platform === "win32";
             const glob = (isWindows && !path.isAbsolute(pattern) ? pattern.replaceAll("\\", "/") : pattern)
               .replace(/^(?:\.\/)+/, "");
-            if (pattern && !glob) throw new Error("find pattern must contain a glob after './'. Specify the search directory in path.");
+            if (!glob) throw new Error("find pattern must contain a glob after './'. Specify the search directory in path.");
             const isPathGlob = glob.includes("/");
             const isRelativePathGlob = isPathGlob && !path.isAbsolute(glob);
             const ignoreCase = glob === glob.toLowerCase();

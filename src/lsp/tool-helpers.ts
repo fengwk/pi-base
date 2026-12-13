@@ -2,7 +2,7 @@ import { dirname } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import type { CallRenderContextLike, CollapsedResultLinesResolver, CollapsedResultMaxCharsResolver } from "../render.js";
 import { formatInlineValue, formatOptionalArgs, renderStreamingCallText, renderRawResult, resolveCollapsedResultLines, resolveCollapsedResultMaxChars, shortenHomePath, styleAccent, styleOutput, styleToolTitle } from "../render.js";
-import { describeToolWorkdirForDisplay, resolveToCwd, resolveToolWorkdir } from "../path-utils.js";
+import { describeToolWorkdirForDisplay, resolveLspToolPath, resolveToolWorkdir } from "../path-utils.js";
 import { LspDiscoveryResolver } from "./discovery.js";
 
 const SYMBOL_KIND_NAMES: Record<number, string> = {
@@ -36,8 +36,7 @@ const SYMBOL_KIND_NAMES: Record<number, string> = {
 
 export function resolveFromCwd(filePath: string, cwd: string): string {
   if (filePath.startsWith("jdt://")) return filePath;
-  if (filePath.startsWith("file://")) return fileURLToPath(filePath);
-  return resolveToCwd(filePath, cwd);
+  return resolveLspToolPath(filePath, cwd).absolutePath;
 }
 
 export function extractJdtUri(target: string): string | null {

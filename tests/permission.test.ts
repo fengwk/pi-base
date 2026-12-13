@@ -2,6 +2,7 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { mkdir, readFile, readdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import piBaseExtension from "../index.js";
 import { registerBashRendererTool } from "../src/bash-renderer.js";
 import { registerPermissionGuard } from "../src/permission.js";
@@ -268,6 +269,40 @@ describe("permission guard", () => {
     expect(asked.isError).not.toBe(true);
     expect(prompts).toHaveLength(1);
     expect(prompts[0]).toBe("Permission request: write notes.txt in .");
+  });
+
+  it.each([" report.txt", "report.txt ", "line\nbreak.txt"])("matches the exact path against write permissions: %j", async (path) => {
+    // Intent: spaces name a different file, and '*' also covers embedded line breaks.
+    const root = await createTempWorkspace();
+    await writeProjectSettings(root, { permission: { write: { "*": "deny", "report.txt": "allow" } } });
+    const registry = createToolRegistry({ cwd: root });
+    registerPermissionGuard(registry.pi as never);
+    const check = (path: string) => registry.emit("tool_call", { toolName: "write", toolCallId: "check", input: { path } });
+    expect(await check(path)).toMatchObject({ block: true });
+    expect(await check("report.txt")).toBeUndefined();
+  });
+
+  it("keeps ignoring outer whitespace on command rules", async () => {
+    // Intent: preserving filename spaces must not change how existing shell deny rules match.
+    const root = await createTempWorkspace();
+    await writeProjectSettings(root, { permission: { shell: { " git status ": "deny" } } });
+    const registry = createToolRegistry({ cwd: root });
+    registerPermissionGuard(registry.pi as never);
+    const result = await registry.emit("tool_call", { toolName: "shell", toolCallId: "check", input: { command: "git status" } });
+    expect(result).toMatchObject({ block: true });
+  });
+
+  it("checks LSP file URLs against the same project-relative rule as local paths", async () => {
+    // Intent: percent-encoded file names and workdir must resolve just as in the LSP client.
+    const root = await createTempWorkspace();
+    await writeProjectSettings(root, { permission: { lsp_goto_definition: { "src/private file.ts": "deny" } } });
+    const registry = createToolRegistry({ cwd: root });
+    registerPermissionGuard(registry.pi as never);
+    const check = (path: string) => registry.emit("tool_call", {
+      toolName: "lsp_goto_definition", toolCallId: "check", input: { workdir: "src", path, line: 1 },
+    });
+    expect(await check("private file.ts")).toMatchObject({ block: true });
+    expect(await check(pathToFileURL(join(root, "src", "private file.ts")).href)).toMatchObject({ block: true });
   });
 
   it("uses the same separator semantics for permission and shared file tools", async () => {

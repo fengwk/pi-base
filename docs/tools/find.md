@@ -21,13 +21,13 @@ Finds files and directories with `fd` by glob.
 
 | Parameter | Required | Default | Description |
 |-----------|----------|---------|-------------|
-| `pattern` | yes | — | Glob file pattern |
+| `pattern` | yes | — | Nonblank glob; use `*` to match all names |
 | `path` | yes | — | Search root directory |
 | `workdir` | no | session cwd | Base for resolving relative paths |
 | `limit` | no | `1000` | Maximum number of results |
 | `timeout_seconds` | no | none | Optional timeout |
 
-`path` has no implicit default. Searching the current directory requires passing `"."` explicitly.
+`path` has no implicit default. Pass `"."` to search the current directory. A blank path or a lone `@` is rejected. Leading and trailing spaces in a directory name are preserved.
 
 ## Glob scope
 

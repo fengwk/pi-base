@@ -25,7 +25,8 @@ import { registerRuntimeDiagnosticHost, reportRuntimeWarning } from "./runtime-d
 import { registerResumeAllCommand } from "./resume-all.js";
 import { createTimeoutSignal, parseTimeoutSeconds } from "./timeout.js";
 import { withPiBaseErrorMarker } from "./tool-error-marker.js";
-import { describeToolWorkdirForDisplay, resolveToCwd, resolveToolWorkdir } from "./path-utils.js";
+import { describeToolWorkdirForDisplay, resolveToolPath, resolveToolWorkdir } from "./path-utils.js";
+import { LSP_TOOL_NAMES } from "./schemas/lsp.js";
 import { registerNotifySupport, type RegisterNotifySupportOptions } from "./notify.js";
 import { hasUnfinishedJobs } from "./jobs/control.js";
 import { hasPendingJobWake, resumeJobWake } from "./jobs/delivery.js";
@@ -70,9 +71,7 @@ const BASE_TOOL_NAMES = [
   "shell",
   "edit",
   "write",
-  "lsp_goto_definition",
-  "lsp_workspace_symbols",
-  "lsp_java_decompile",
+  ...LSP_TOOL_NAMES,
 ] as const;
 
 type RegisteredToolInfo = ReturnType<ExtensionAPI["getAllTools"]>[number];
@@ -173,29 +172,22 @@ export function registerFindTool(
       return renderRawResult(result, { ...renderOptions, collapsedLines, maxCollapsedChars }, theme, context);
     },
     async execute(toolCallId: string, params: any, signal: AbortSignal | undefined, onUpdate: any, ctx: any = {}) {
-      const rawPath = typeof params?.path === "string" ? params.path.trim() : "";
-      if (!rawPath) {
-        return {
-          content: [{
-            type: "text" as const,
-            text: "Error: find requires an explicit `path` argument. Specify the directory to search in (use \".\" for the current working directory).",
-          }],
-          isError: true,
-        };
-      }
       try {
-        const { cwd } = resolveToolWorkdir(params.workdir, ctx.cwd ?? process.cwd());
+        const { cwd } = resolveToolWorkdir(params?.workdir, ctx.cwd ?? process.cwd());
+        const { rawPath, absolutePath } = resolveToolPath(typeof params?.path === "string" ? params.path : "", cwd);
+        if (!rawPath.trim()) {
+          throw new Error('find requires an explicit `path` argument. Specify the directory to search in (use "." for the current working directory).');
+        }
         const scopedTool = createToolDefinition(cwd);
         const timeoutSeconds = params.timeout_seconds === undefined ? undefined : parseTimeoutSeconds(params.timeout_seconds, "timeout_seconds", 1);
-        const scopedParams = { ...params, path: resolveToCwd(rawPath, cwd) };
+        const scopedParams = { ...params, path: absolutePath };
         delete scopedParams.workdir;
         delete scopedParams.timeout_seconds;
-        if (timeoutSeconds === undefined) return scopedTool.execute(toolCallId, scopedParams, signal, onUpdate, ctx);
-        const timeout = createTimeoutSignal(signal, timeoutSeconds);
+        const timeout = timeoutSeconds === undefined ? undefined : createTimeoutSignal(signal, timeoutSeconds);
         try {
-          return await scopedTool.execute(toolCallId, scopedParams, timeout.signal, onUpdate, ctx);
+          return await scopedTool.execute(toolCallId, scopedParams, timeout?.signal ?? signal, onUpdate, ctx);
         } catch (error) {
-          if (timeout.didTimeout()) {
+          if (timeout?.didTimeout()) {
             return {
               content: [{
                 type: "text" as const,
@@ -206,7 +198,7 @@ export function registerFindTool(
           }
           throw error;
         } finally {
-          timeout.cleanup();
+          timeout?.cleanup();
         }
       } catch (error) {
         return { content: [{ type: "text" as const, text: `Error: ${(error as Error).message}` }], isError: true };
