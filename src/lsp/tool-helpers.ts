@@ -79,6 +79,18 @@ export function requireNonNegativeInteger(value: unknown, name: string, defaultV
   return Number(value);
 }
 
+function requireNonEmptyString(value: unknown, name: string): string {
+  if (value === undefined || value === null) throw new Error(`${name} is required.`);
+  if (typeof value !== "string" || value.trim().length === 0) throw new Error(`${name} must be a non-empty string.`);
+  return value;
+}
+
+function requireString(value: unknown, name: string): string {
+  if (value === undefined || value === null) throw new Error(`${name} is required.`);
+  if (typeof value !== "string") throw new Error(`${name} must be a string.`);
+  return value;
+}
+
 export function abortError(): Error {
   return new Error("Operation aborted");
 }
@@ -157,13 +169,14 @@ export function renderLspCall(text: string, theme: any, context: CallRenderConte
 export async function executeLspGotoDefinition(params: any, signal: AbortSignal | undefined, ctx: any, resolverFactory: LspResolverFactory | undefined, manager: { getClient: typeof import("./client.js").lspManager.getClient }): Promise<any> {
   try {
     throwIfAborted(signal);
-    const cwd = getToolCwd(params, ctx);
-    const filePath = resolveFromCwd(params.path, cwd);
-    if (params.line === undefined) throw new Error("line is required.");
+    const cwd = getToolCwd(params ?? {}, ctx ?? {});
+    const rawPath = requireNonEmptyString(params?.path, "path");
+    const filePath = resolveFromCwd(rawPath, cwd);
+    if (params?.line === undefined) throw new Error("line is required.");
     const line = requirePositiveInteger(params.line, "line");
     const character = requireNonNegativeInteger(params.character, "character", 0);
-    const resolver = getResolverForPath(params.path, cwd, resolverFactory);
-    const client = await withAbort(manager.getClient(filePath, resolver), signal);
+    const resolver = getResolverForPath(rawPath, cwd, resolverFactory);
+    const client = await withAbort(manager.getClient(filePath, resolver, signal), signal);
     if (!client.supportsMethod("textDocument/definition")) {
       return { content: [{ type: "text" as const, text: `Error: LSP server '${client.serverId()}' does not advertise go-to-definition.` }], isError: true };
     }
@@ -177,15 +190,17 @@ export async function executeLspGotoDefinition(params: any, signal: AbortSignal 
 export async function executeLspWorkspaceSymbols(params: any, signal: AbortSignal | undefined, ctx: any, resolverFactory: LspResolverFactory | undefined, manager: { getClient: typeof import("./client.js").lspManager.getClient }): Promise<any> {
   try {
     throwIfAborted(signal);
-    const cwd = getToolCwd(params, ctx);
-    const filePath = resolveFromCwd(params.path, cwd);
-    const limit = requireNonNegativeInteger(params.limit, "limit", 50);
-    const resolver = getResolverForPath(params.path, cwd, resolverFactory);
-    const client = await withAbort(manager.getClient(filePath, resolver), signal);
+    const cwd = getToolCwd(params ?? {}, ctx ?? {});
+    const rawPath = requireNonEmptyString(params?.path, "path");
+    const query = requireString(params?.query, "query");
+    const filePath = resolveFromCwd(rawPath, cwd);
+    const limit = requireNonNegativeInteger(params?.limit, "limit", 50);
+    const resolver = getResolverForPath(rawPath, cwd, resolverFactory);
+    const client = await withAbort(manager.getClient(filePath, resolver, signal), signal);
     if (!client.supportsMethod("workspace/symbol")) {
       return { content: [{ type: "text" as const, text: `Error: LSP server '${client.serverId()}' does not advertise workspace/symbol support.` }], isError: true };
     }
-    const result = await client.workspaceSymbols(params.query, signal);
+    const result = await client.workspaceSymbols(query, signal);
     return { content: [{ type: "text" as const, text: formatWorkspaceSymbols(result, limit) }] };
   } catch (error) {
     return { content: [{ type: "text" as const, text: `Error: ${(error as Error).message}` }], isError: true };
@@ -195,20 +210,22 @@ export async function executeLspWorkspaceSymbols(params: any, signal: AbortSigna
 export async function executeLspJavaDecompile(params: any, signal: AbortSignal | undefined, ctx: any, resolverFactory: LspResolverFactory | undefined, manager: { getClient: typeof import("./client.js").lspManager.getClient }): Promise<any> {
   try {
     throwIfAborted(signal);
-    const cwd = getToolCwd(params, ctx);
-    const workspaceFile = resolveFromCwd(params.path, cwd);
-    const resolver = getResolverForPath(params.path, cwd, resolverFactory);
-    const client = await withAbort(manager.getClient(workspaceFile, resolver), signal);
+    const cwd = getToolCwd(params ?? {}, ctx ?? {});
+    const rawPath = requireNonEmptyString(params?.path, "path");
+    const rawTarget = requireNonEmptyString(params?.target, "target");
+    const workspaceFile = resolveFromCwd(rawPath, cwd);
+    const resolver = getResolverForPath(rawPath, cwd, resolverFactory);
+    const client = await withAbort(manager.getClient(workspaceFile, resolver, signal), signal);
     if (!client.supportsMethod("java/classFileContents")) {
       return { content: [{ type: "text" as const, text: `Error: lsp_java_decompile is only supported by jdtls; current server is '${client.serverId()}'.` }], isError: true };
     }
-    const jdt = extractJdtUri(String(params.target));
+    const jdt = extractJdtUri(rawTarget);
     if (jdt) {
       const source = await client.classFileContents(jdt, signal);
       if (!source) return { content: [{ type: "text" as const, text: "Error: Could not load Java class file contents." }], isError: true };
       return { content: [{ type: "text" as const, text: source }] };
     }
-    const targetUri = fileUrlForTarget(String(params.target), cwd);
+    const targetUri = fileUrlForTarget(rawTarget, cwd);
     const source = await client.decompileClass(targetUri, signal);
     if (!source) return { content: [{ type: "text" as const, text: "Error: Could not decompile class." }], isError: true };
     return { content: [{ type: "text" as const, text: source }] };

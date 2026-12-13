@@ -100,6 +100,8 @@ describe("LspClient internals", () => {
     ["file.mjs", "javascript"],
     ["file.cjs", "javascript"],
     ["file.pyi", "python"],
+    ["APP.TS", "typescript"],
+    ["Main.JAVA", "java"],
   ])("uses the correct didOpen languageId for %s", async (fileName, languageId) => {
     const root = await createTempWorkspace();
     const filePath = await writeWorkspaceFile(root, fileName, "export const x = 1;\n");
@@ -498,6 +500,49 @@ describe("LspClient internals", () => {
         vi.useRealTimers();
       }
     });
+
+    it("stops retrying initialize immediately once the client dies or is stopped", async () => {
+      // Intent: retrying initialize against a dead/stopped process wastes backoff timers and masks exit failures.
+      vi.useFakeTimers();
+      try {
+        // 1. Process dies during first initialize attempt: must not retry or arm a backoff timer.
+        const deadClient = new LspClient("/tmp/demo", { id: "mock", command: ["mock-lsp"], extensions: [".x"] } as any);
+        const proc = { stdin: { write: () => undefined }, exitCode: null as number | null, killed: false };
+        (deadClient as any).proc = proc;
+        const deadSend = vi.spyOn(deadClient as any, "send").mockImplementation(async () => {
+          proc.exitCode = 1;
+          (deadClient as any).recordTransportFailure("LSP server exited (code: 1)");
+          throw new Error("LSP server exited (code: 1)");
+        });
+
+        await expect(deadClient.initialize()).rejects.toThrow("LSP initialize failed for mock-lsp: LSP server exited (code: 1)");
+        expect(deadSend).toHaveBeenCalledTimes(1);
+        expect(vi.getTimerCount()).toBe(0);
+
+        // 2. Client is stopped while waiting in the retry backoff sleep: wakes immediately and clears timer.
+        const stoppedClient = new LspClient("/tmp/demo", { id: "mock", command: ["mock-lsp"], extensions: [".x"] } as any);
+        (stoppedClient as any).proc = {
+          stdin: { write: () => undefined },
+          exitCode: null,
+          killed: false,
+          kill: () => undefined,
+        };
+        const stopSend = vi.spyOn(stoppedClient as any, "send").mockRejectedValue(new Error("transient"));
+        const initPromise = stoppedClient.initialize();
+        const initAssertion = expect(initPromise).rejects.toThrow("LSP client stopped");
+        await Promise.resolve();
+        await Promise.resolve();
+        expect(stopSend).toHaveBeenCalledTimes(1);
+        expect(vi.getTimerCount()).toBe(1);
+
+        await stoppedClient.stop({ shutdownGraceMs: 0 });
+        await initAssertion;
+        expect(stopSend.mock.calls.filter(([method]) => method === "initialize")).toHaveLength(1);
+        expect(vi.getTimerCount()).toBe(0);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
   });
 
   describe("LspManager", () => {
@@ -589,6 +634,52 @@ describe("LspClient internals", () => {
         expect(initializeSpy).toHaveBeenCalledTimes(1);
       } finally {
         await lspManager.shutdownAll();
+        startSpy.mockRestore();
+        initializeSpy.mockRestore();
+        stopSpy.mockRestore();
+      }
+    });
+
+    it("lets a single waiter abort without interrupting shared client initialization", async () => {
+      // Intent: cancelling one tool call must reject only that caller while the shared boot finishes for peers.
+      const root = await createTempWorkspace();
+      const binDir = join(root, "bin");
+      const fakeServer = join(binDir, "fake-lsp");
+      await mkdir(binDir, { recursive: true });
+      await writeFile(fakeServer, "#!/bin/sh\n", { encoding: "utf8", mode: 0o755 });
+      const filePath = await writeWorkspaceFile(root, "src/example.ts", "export const x = 1;\n");
+      const resolver = new LspDiscoveryResolver({
+        servers: { typescript: { command: [fakeServer], extensions: [".ts"] } },
+      });
+      let releaseInit!: () => void;
+      const initGate = new Promise<void>((resolve) => { releaseInit = resolve; });
+      const startSpy = vi.spyOn(LspClient.prototype, "start").mockImplementation(async function (this: any) {
+        this.proc = { stdin: { write: () => undefined }, exitCode: null, killed: false };
+      });
+      const initializeSpy = vi.spyOn(LspClient.prototype, "initialize").mockImplementation(async () => {
+        await initGate;
+      });
+      const stopSpy = vi.spyOn(LspClient.prototype, "stop").mockResolvedValue(undefined);
+      const manager = new LspManager();
+      try {
+        const firstController = new AbortController();
+        const secondController = new AbortController();
+        const firstWaiter = manager.getClient(filePath, resolver, firstController.signal);
+        const secondWaiter = manager.getClient(filePath, resolver, secondController.signal);
+
+        firstController.abort();
+        await expect(firstWaiter).rejects.toThrow("Operation aborted");
+        expect(stopSpy).not.toHaveBeenCalled();
+
+        releaseInit();
+        const client = await secondWaiter;
+        expect(client.isAlive()).toBe(true);
+        expect(startSpy).toHaveBeenCalledTimes(1);
+        expect(initializeSpy).toHaveBeenCalledTimes(1);
+        expect(stopSpy).not.toHaveBeenCalled();
+      } finally {
+        releaseInit();
+        await manager.shutdownAll();
         startSpy.mockRestore();
         initializeSpy.mockRestore();
         stopSpy.mockRestore();
@@ -1286,6 +1377,43 @@ describe("LspClient internals", () => {
         }
       } finally {
         vi.useRealTimers();
+      }
+    });
+
+    it("unrefs the idle eviction timer and clears it when the last client fails to replace", async () => {
+      // Intent: the idle eviction timer must never keep Node alive on exit and must be released
+      // once no live clients remain in the pool.
+      const root = await createTempWorkspace();
+      const binDir = join(root, "bin");
+      await mkdir(binDir, { recursive: true });
+      const executable = join(binDir, "fake-lsp");
+      await writeFile(executable, "#!/bin/sh\n", { encoding: "utf8", mode: 0o755 });
+      const filePath = await writeWorkspaceFile(root, "src/example.ts", "x\n");
+      const resolver = new LspDiscoveryResolver({
+        servers: { typescript: { command: [executable], extensions: [".ts"] } },
+      });
+      const startSpy = vi.spyOn(LspClient.prototype, "start")
+        .mockImplementationOnce(async function (this: any) {
+          this.proc = { stdin: { write: () => undefined }, exitCode: null, killed: false };
+        })
+        .mockRejectedValueOnce(new Error("replacement boot failed"));
+      const initSpy = vi.spyOn(LspClient.prototype, "initialize").mockResolvedValue(undefined);
+      const stopSpy = vi.spyOn(LspClient.prototype, "stop").mockResolvedValue(undefined);
+      const manager = new LspManager({ idleTimeoutMs: 60_000 });
+      try {
+        const client = await manager.getClient(filePath, resolver);
+        const timer = (manager as any).idleCheckTimer as NodeJS.Timeout | null;
+        expect(timer).not.toBeNull();
+        expect(timer!.hasRef()).toBe(false);
+
+        (client as any).proc = { stdin: { write: () => undefined }, exitCode: 1, killed: true };
+        await expect(manager.getClient(filePath, resolver)).rejects.toThrow("replacement boot failed");
+        expect((manager as any).idleCheckTimer).toBeNull();
+      } finally {
+        await manager.shutdownAll();
+        startSpy.mockRestore();
+        initSpy.mockRestore();
+        stopSpy.mockRestore();
       }
     });
   });

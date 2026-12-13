@@ -1,5 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
-import { closeSync, constants, fstatSync, lstatSync, openSync, readSync } from "node:fs";
+import fs from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { AgentSessionRuntime, SessionManager, type ExtensionCommandContext, type SessionHeader } from "@earendil-works/pi-coding-agent";
 import { getSessionRunner } from "./pi-session.js";
@@ -26,7 +26,7 @@ function storageDir(attempt: ResumeAttempt, cwd: string, hostDir?: string): stri
   if (!attempt.sdkSessionsDir) return hostDir;
   // Delegate file URLs, ~ and relative path normalization to the installed Pi version.
   const dir = projectSessionDir(SessionManager.inMemory(cwd).getCwd(), attempt.sdkSessionsDir);
-  if (lstatSync(dir, { throwIfNoEntry: false })?.isDirectory() === false) {
+  if (fs.lstatSync(dir, { throwIfNoEntry: false })?.isDirectory() === false) {
     throw new Error(`SDK session directory is not a real directory: ${dir}`);
   }
   return dir;
@@ -34,28 +34,41 @@ function storageDir(attempt: ResumeAttempt, cwd: string, hostDir?: string): stri
 
 // Match Pi's 1 MiB discovery budget. Opening a manager just to check the ID can repair or migrate a file.
 const HEADER_LIMIT = 1024 * 1024;
+const MID_READ_CHANGE_ERROR = "The session file changed while it was being verified. Reopen /resume-all.";
+
+function assertNotShortened(fd: number, initialSize: number): void {
+  const current = fs.fstatSync(fd);
+  if (!current.isFile() || current.size < initialSize) {
+    throw new Error(MID_READ_CHANGE_ERROR);
+  }
+}
+
 function readHeader(path: string): SessionHeader | undefined {
-  const fd = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK);
+  const fd = fs.openSync(path, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK);
   try {
-    const info = fstatSync(fd);
+    const info = fs.fstatSync(fd);
     if (!info.isFile()) return undefined;
     const buffer = Buffer.allocUnsafe(Math.min(info.size, HEADER_LIMIT));
     let start = 0, end = 0;
     while (end < buffer.length) {
-      const bytes = readSync(fd, buffer, end, Math.min(4096, buffer.length - end), null);
-      if (!bytes) return undefined;
+      const bytes = fs.readSync(fd, buffer, end, Math.min(4096, buffer.length - end), null);
+      if (!bytes) throw new Error(MID_READ_CHANGE_ERROR);
       const chunk = buffer.subarray(end, end + bytes);
       for (let lf = chunk.indexOf(10); lf !== -1; lf = chunk.indexOf(10, lf + 1)) {
         // Decode only complete lines: a UTF-8 character may straddle two reads.
         const entry = parseLine(buffer.toString("utf8", start, end + lf));
-        if (entry) return entry;
+        if (entry) {
+          assertNotShortened(fd, info.size);
+          return entry;
+        }
         start = end + lf + 1;
       }
       end += bytes;
     }
     if (info.size > HEADER_LIMIT) throw new Error("Session header exceeds the 1 MiB scan limit.");
+    assertNotShortened(fd, info.size);
     return parseLine(buffer.toString("utf8", start, end));
-  } finally { closeSync(fd); }
+  } finally { fs.closeSync(fd); }
 }
 
 function parseLine(line: string): SessionHeader | undefined {
@@ -78,7 +91,7 @@ function verified<T>(attempt: ResumeAttempt, target: ResumeSelection, use: (stor
     const root = attempt.sdkSessionsDir;
     if (root) {
       const dir = dirname(resolve(target.path));
-      if (dirname(dir) !== root || !lstatSync(root).isDirectory() || !lstatSync(dir).isDirectory() || !lstatSync(target.path).isFile()) {
+      if (dirname(dir) !== root || !fs.lstatSync(root).isDirectory() || !fs.lstatSync(dir).isDirectory() || !fs.lstatSync(target.path).isFile()) {
         throw new Error("The selected session is no longer a regular file in this SDK profile.");
       }
     }

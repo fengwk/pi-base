@@ -1,3 +1,4 @@
+import type { RetryPolicy } from "@earendil-works/pi-ai";
 import { AgentSession, DefaultResourceLoader, type ContextWithSystemEvent, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 
 import { PI_BASE_MODULE_INSTANCE_MARKER, TASK_TOOL_NAME } from "./subagent/constants.js";
@@ -28,11 +29,23 @@ export interface AgentSettlementObserver {
   dispose(): void;
 }
 
+interface ProjectionHandle {
+  agent: AgentSession["agent"];
+  tryRestore(): boolean;
+  deactivate(): void;
+}
+
 interface SessionBinding {
   session: AgentSession;
+  active?: boolean;
   projectRequest?: RequestProjection;
-  projectionInstalled?: boolean;
+  projectionHandle?: ProjectionHandle;
+  prepareRunCleanup?: () => void;
 }
+
+type PrepareRunSession = {
+  _prepareRun?: (this: AgentSession, ...args: unknown[]) => unknown;
+};
 
 const BINDINGS = Symbol.for("pi-base.session-bindings");
 const START_TOOL_GUIDELINES = Symbol.for("pi-base.start-tool-guidelines");
@@ -68,8 +81,16 @@ export function observePiSessions(): void {
   if (!existingGuidelines) Object.defineProperty(prototype, START_TOOL_GUIDELINES, { value: guidelines });
   Object.defineProperty(prototype, START_SELECTED_TOOLS, { value: selectedTools });
   prototype._bindExtensionCore = function (...args) {
-    if (!existingBindings && bindings.get(this.sessionManager)?.session !== this) {
-      bindings.set(this.sessionManager, { session: this });
+    if (!existingBindings) {
+      const previous = bindings.get(this.sessionManager);
+      if (previous && previous.session !== this) {
+        disposeSessionBinding(previous);
+      }
+      if (previous?.session !== this) {
+        const binding: SessionBinding = { session: this, active: true };
+        bindings.set(this.sessionManager, binding);
+        installPrepareRunCleanup(binding);
+      }
     }
     const runner = this.extensionRunner;
     if (typeof runner?.emitBeforeAgentStart === "function" && !selectedTools.has(runner)
@@ -259,6 +280,21 @@ export function onRetryScheduled(ctx: SessionContext, listener: () => void): (()
   });
 }
 
+export function getSessionRetrySettings(ctx: SessionContext): RetryPolicy | undefined {
+  const settings = getBinding(ctx)?.session.settingsManager?.getRetrySettings?.();
+  if (
+    !settings
+    || typeof settings.enabled !== "boolean"
+    || typeof settings.maxRetries !== "number"
+    || !Number.isFinite(settings.maxRetries)
+    || typeof settings.baseDelayMs !== "number"
+    || !Number.isFinite(settings.baseDelayMs)
+  ) {
+    return undefined;
+  }
+  return settings;
+}
+
 export function getContextFilePolicy(ctx: SessionContext): ContextFilePolicy | undefined {
   const loader = getBinding(ctx)?.session.resourceLoader;
   if (!(loader instanceof DefaultResourceLoader)) return undefined;
@@ -268,18 +304,96 @@ export function getContextFilePolicy(ctx: SessionContext): ContextFilePolicy | u
   return undefined;
 }
 
+function clearRequestPromptProjection(binding: SessionBinding): void {
+  binding.projectRequest = undefined;
+  if (binding.projectionHandle?.tryRestore()) {
+    binding.projectionHandle = undefined;
+  }
+}
+
+function disposeSessionBinding(binding: SessionBinding): void {
+  binding.active = false;
+  binding.projectRequest = undefined;
+  binding.projectionHandle?.deactivate();
+  binding.projectionHandle = undefined;
+  binding.prepareRunCleanup?.();
+  binding.prepareRunCleanup = undefined;
+}
+
+function installPrepareRunCleanup(binding: SessionBinding): void {
+  if (binding.prepareRunCleanup) return;
+  const session = binding.session as unknown as PrepareRunSession;
+  if (typeof session._prepareRun !== "function") return;
+  const hadOwn = Object.hasOwn(session, "_prepareRun");
+  const original = session._prepareRun;
+  let active = true;
+  const wrapped = function (this: AgentSession, ...args: unknown[]): unknown {
+    if (!active) return original.apply(this, args);
+    // Clear any stale projection before preparing a run and whenever preparation fails
+    // before Pi enters the run's finally/agent_settled cleanup path.
+    clearRequestPromptProjection(binding);
+    let operation: unknown;
+    try {
+      operation = original.apply(this, args);
+    } catch (error) {
+      clearRequestPromptProjection(binding);
+      throw error;
+    }
+    if (operation && typeof (operation as PromiseLike<unknown>).then === "function") {
+      return Promise.resolve(operation).catch((error) => {
+        if (active) clearRequestPromptProjection(binding);
+        throw error;
+      });
+    }
+    return operation;
+  };
+  session._prepareRun = wrapped;
+  binding.prepareRunCleanup = () => {
+    if (!active) return;
+    active = false;
+    if (session._prepareRun === wrapped) {
+      if (hadOwn) session._prepareRun = original;
+      else delete session._prepareRun;
+    }
+  };
+}
+
 export function setRequestPromptProjection(ctx: SessionContext, projectRequest?: RequestProjection): void {
   const binding = getBinding(ctx);
-  if (!binding) return;
+  if (!binding || binding.active === false) return;
+  if (!projectRequest) {
+    clearRequestPromptProjection(binding);
+    return;
+  }
+  installPrepareRunCleanup(binding);
   binding.projectRequest = projectRequest;
-  if (!projectRequest || binding.projectionInstalled) return;
-
   const agent = binding.session.agent;
-  const transform = agent.transformContext;
+  if (binding.projectionHandle?.agent === agent) return;
+  if (binding.projectionHandle) {
+    binding.projectionHandle.deactivate();
+    binding.projectionHandle = undefined;
+  }
+
+  const hadOwn = Object.hasOwn(agent, "transformContext");
+  const original = agent.transformContext;
+  let active = true;
   // Run after the host has filtered hidden tool declarations and processed extension context hooks.
-  agent.transformContext = async (messages, signal) => {
-    const projected = transform ? await transform(messages, signal) : messages;
-    return binding.projectRequest ? binding.projectRequest(projected) : projected;
+  const wrapped: NonNullable<typeof original> = async function (this: typeof agent, messages, signal) {
+    const projected = original ? await original.call(this, messages, signal) : messages;
+    if (!active || binding.active === false || !binding.projectRequest) return projected;
+    return binding.projectRequest(projected);
   };
-  binding.projectionInstalled = true;
+  const tryRestore = (): boolean => {
+    if (agent.transformContext !== wrapped) return false;
+    active = false;
+    if (hadOwn) agent.transformContext = original;
+    else delete agent.transformContext;
+    return true;
+  };
+  const deactivate = (): void => {
+    active = false;
+    tryRestore();
+  };
+  agent.transformContext = wrapped;
+  binding.projectionHandle = { agent, tryRestore, deactivate };
 }

@@ -2,14 +2,56 @@ import { contentText } from "@earendil-works/pi-ai";
 import type { BeforeAgentStartEvent, ContextWithSystemEvent, ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import type { LoadedPiBaseSettings } from "./config.js";
 
-// Pi records rendered sections, not their origin. Match only its identity template, never
-// arbitrary <model> text in an extension's instructions, messages or tool results.
+const GENERATED_PREFIX = "<model>\nYou are powered by the model ";
+const GENERATED_SUFFIX = ").\n</model>";
+
+function findMatchingOpenParen(text: string, closeIndex: number): number {
+  let depth = 0;
+  for (let i = closeIndex; i >= 0; i--) {
+    const ch = text[i];
+    if (ch === ")") depth++;
+    else if (ch === "(") {
+      depth--;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+}
+
+function isPiModelDetails(details: string): boolean {
+  if (details.startsWith("provider: ")) return details.length > "provider: ".length;
+  if (details.startsWith("id: ")) {
+    const providerIndex = details.lastIndexOf(", provider: ");
+    return providerIndex > "id: ".length && providerIndex + ", provider: ".length < details.length;
+  }
+  return false;
+}
+
+function containsEarlierIdentitySentence(name: string): boolean {
+  let searchFrom = 0;
+  while (searchFrom < name.length) {
+    const closeIndex = name.indexOf(").", searchFrom);
+    if (closeIndex === -1) return false;
+    const openIndex = findMatchingOpenParen(name, closeIndex);
+    if (openIndex > 1 && name[openIndex - 1] === " " && isPiModelDetails(name.slice(openIndex + 1, closeIndex))) {
+      return true;
+    }
+    searchFrom = closeIndex + 2;
+  }
+  return false;
+}
+
+// Pi records rendered sections, not their origin. Match only its identity template using balanced
+// parentheses, never arbitrary <model> text in an extension's instructions, messages or tool results.
 function generatedIdentity(section: string): boolean {
-  const identity = /^<model>\nYou are powered by the model (.+)\)\.\n<\/model>$/.exec(section)?.[1];
-  // A second sentence belongs to the extension. Names and provider IDs can contain parentheses.
-  if (!identity || identity.includes(").")) return false;
-  const id = identity.indexOf(" (id: ");
-  return identity.includes(" (provider: ") || (id > 0 && identity.includes(", provider: ", id));
+  if (!section.startsWith(GENERATED_PREFIX) || !section.endsWith(GENERATED_SUFFIX)) return false;
+  const body = section.slice(GENERATED_PREFIX.length, -".\n</model>".length);
+  if (body.includes("\n")) return false;
+  const openIndex = findMatchingOpenParen(body, body.length - 1);
+  if (openIndex <= 1 || body[openIndex - 1] !== " ") return false;
+  const name = body.slice(0, openIndex - 1);
+  if (!name || containsEarlierIdentitySentence(name)) return false;
+  return isPiModelDetails(body.slice(openIndex + 1, -1));
 }
 
 type Messages = ContextWithSystemEvent["messages"];

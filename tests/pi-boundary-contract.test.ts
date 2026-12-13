@@ -1,8 +1,15 @@
+import { dirname, join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { getCurrentTools, getSystemMessageText } from "@earendil-works/pi-ai";
-import { SessionManager, type ContextEvent } from "@earendil-works/pi-coding-agent";
+import { createAgentSession, DefaultResourceLoader, ModelRuntime, SessionManager, SettingsManager, type ContextEvent } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { observeAgentSettled, observePiSessions, onCompactionInterrupt, onSessionAbort } from "../src/pi-session.js";
+import {
+  observeAgentSettled,
+  observePiSessions,
+  onCompactionInterrupt,
+  onSessionAbort,
+  setRequestPromptProjection,
+} from "../src/pi-session.js";
 import { customEntries, draft, gate, lastMessages, setup } from "./support/offline-session.js";
 
 observePiSessions();
@@ -588,5 +595,152 @@ describe("Pi boundary contract for background jobs", () => {
 
     // Keep unused import warning away if vi is only used for spies elsewhere.
     expect(vi.isMockFunction(h.session.abort)).toBe(false);
+  });
+
+  it("clears stale requestPromptProjection after _prepareRun fails so it cannot leak into later requests", async () => {
+    // Intent: when Pi's _prepareRun throws after before_agent_start (so agent_settled never fires),
+    // pi-session must drop the failed run's projection before any later transformContext or prompt runs.
+    let staleProjectionCalls = 0;
+    let triggerFailure = true;
+    const h = await setup([{ text: "recovered" }], (pi) => {
+      pi.on("before_agent_start", (event, ctx) => {
+        if (!triggerFailure) return;
+        setRequestPromptProjection(ctx, (messages) => {
+          staleProjectionCalls += 1;
+          return messages;
+        });
+        // Real Pi _preparePromptAndToolLoadout rejects invalid section names inside _prepareRun.
+        event.systemPromptOptions.sections["INVALID!"] = "boom";
+      });
+    });
+
+    await expect(h.session.prompt("fail-prepare")).rejects.toThrow("Invalid system prompt section name");
+    expect(h.requests).toHaveLength(0);
+
+    // Direct transformContext call after the failed prepare must not run the stale projection.
+    await h.session.agent.transformContext?.([], undefined);
+    expect(staleProjectionCalls).toBe(0);
+
+    // Subsequent run that installs no projection must also not see the stale projection.
+    triggerFailure = false;
+    await h.session.prompt("next-turn");
+    expect(h.requests).toHaveLength(1);
+    expect(staleProjectionCalls).toBe(0);
+  });
+
+  it("unwraps transformContext safely with outer wrappers and deactivates old bindings on session replacement", async () => {
+    // Intent: clearing a projection or replacing the bound AgentSession for a SessionManager must
+    // never clobber an outer wrapper, must turn inner wrappers into pass-throughs, and must isolate
+    // late callbacks on the outgoing session instance.
+    let sessionCtx!: Parameters<typeof setRequestPromptProjection>[0];
+    const h = await setup([], (pi) => {
+      pi.on("session_start", (_event, ctx) => { sessionCtx = { sessionManager: ctx.sessionManager }; });
+    });
+
+    const originalTransform = h.session.agent.transformContext;
+    let projCalls = 0;
+    setRequestPromptProjection(sessionCtx, (messages) => {
+      projCalls += 1;
+      return messages;
+    });
+    expect(h.session.agent.transformContext).not.toBe(originalTransform);
+
+    // 1. Clean restore when no outer wrapper sits above ours.
+    setRequestPromptProjection(sessionCtx);
+    expect(h.session.agent.transformContext).toBe(originalTransform);
+
+    // 2. Interleaved unwrapping: outer wrapper installed on top of our projection wrapper.
+    setRequestPromptProjection(sessionCtx, (messages) => {
+      projCalls += 1;
+      return messages;
+    });
+    const innerWrapper = h.session.agent.transformContext!;
+    let outerCalls = 0;
+    const outerWrapper: typeof innerWrapper = async (messages, signal) => {
+      outerCalls += 1;
+      return innerWrapper(messages, signal);
+    };
+    h.session.agent.transformContext = outerWrapper;
+
+    // Clearing our projection must NOT overwrite outerWrapper; inner becomes pass-through.
+    setRequestPromptProjection(sessionCtx);
+    expect(h.session.agent.transformContext).toBe(outerWrapper);
+    await h.session.agent.transformContext([], undefined);
+    expect(outerCalls).toBe(1);
+    expect(projCalls).toBe(0);
+
+    // Once outer restores innerWrapper, clearing again cleanly restores originalTransform.
+    h.session.agent.transformContext = innerWrapper;
+    setRequestPromptProjection(sessionCtx);
+    expect(h.session.agent.transformContext).toBe(originalTransform);
+
+    // 3. Interleaved non-LIFO unwrapping for onCompactionInterrupt.
+    const origCompact = h.session.compact;
+    const compactEvents: string[] = [];
+    h.session.compact = (async () => ({ summary: "ok", firstKeptEntryId: "1", tokensBefore: 1 })) as typeof h.session.compact;
+    const fakeStreaming = vi.spyOn(h.session, "isStreaming", "get").mockReturnValue(true);
+    try {
+      const offC1 = onCompactionInterrupt(sessionCtx, () => compactEvents.push("c1"))!;
+      const offC2 = onCompactionInterrupt(sessionCtx, () => compactEvents.push("c2"))!;
+      offC1();
+      await h.session.compact();
+      expect(compactEvents).toEqual(["c2"]);
+      offC2();
+      await h.session.compact();
+      expect(compactEvents).toEqual(["c2"]);
+    } finally {
+      fakeStreaming.mockRestore();
+      h.session.compact = origCompact;
+    }
+
+    // 4. Session replacement on the same SessionManager deactivates the old binding and isolates old callbacks.
+    let oldProjCalls = 0;
+    setRequestPromptProjection(sessionCtx, (messages) => {
+      oldProjCalls += 1;
+      return messages;
+    });
+    const oldWrapped = h.session.agent.transformContext!;
+    let oldOuterCalls = 0;
+    const oldOuter: typeof oldWrapped = async (messages, signal) => {
+      oldOuterCalls += 1;
+      return oldWrapped(messages, signal);
+    };
+    h.session.agent.transformContext = oldOuter;
+
+    const cwd = h.session.sessionManager.getCwd();
+    const agentDir = join(dirname(cwd), "agent");
+    const settingsManager = SettingsManager.inMemory();
+    const resourceLoader = new DefaultResourceLoader({
+      cwd, agentDir, settingsManager, noContextFiles: true, noSkills: true, noPromptTemplates: true, noExtensions: true,
+    });
+    await resourceLoader.reload();
+    const modelRuntime = await ModelRuntime.create({
+      authPath: join(agentDir, "auth.json"), modelsPath: null,
+      modelsStorePath: join(agentDir, "models-store.json"), allowModelNetwork: false,
+    });
+    const replacement = await createAgentSession({
+      cwd, agentDir, settingsManager, resourceLoader, modelRuntime, sessionManager: h.session.sessionManager,
+    });
+    try {
+      await replacement.session.bindExtensions({});
+
+      // Old session's outer wrapper stays intact, while inner projection is deactivated pass-through.
+      expect(h.session.agent.transformContext).toBe(oldOuter);
+      await h.session.agent.transformContext([], undefined);
+      expect(oldOuterCalls).toBe(1);
+      expect(oldProjCalls).toBe(0);
+
+      // New projection targets only the replacement session.
+      let newProjCalls = 0;
+      setRequestPromptProjection(sessionCtx, (messages) => {
+        newProjCalls += 1;
+        return messages;
+      });
+      await replacement.session.agent.transformContext?.([], undefined);
+      expect(newProjCalls).toBe(1);
+      expect(oldProjCalls).toBe(0);
+    } finally {
+      replacement.session.dispose();
+    }
   });
 });

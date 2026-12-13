@@ -318,6 +318,37 @@ describe("context compression", () => {
     expect(shouldApplyContextCompression(undefined, "xai")).toBe(false);
   });
 
+  it("rejects empty or missing providerId when enabledProviders allowlist is configured", () => {
+    // Intent: an explicit enabledProviders allowlist must fail closed when the active provider id is
+    // absent or blank, while still allowing direct applyContextCompressionToMessages calls after gating.
+    const allowlist = { tools: ["shell"], enabledProviders: ["openai"] };
+    expect(shouldApplyContextCompression(allowlist, undefined)).toBe(false);
+    expect(shouldApplyContextCompression(allowlist, "")).toBe(false);
+    expect(shouldApplyContextCompression(allowlist, "   ")).toBe(false);
+    expect(shouldApplyContextCompression({ tools: ["shell"], enabledProviders: [] }, undefined)).toBe(false);
+    expect(shouldApplyContextCompression({ tools: ["shell"], enabledProviders: [] }, "")).toBe(false);
+    expect(shouldApplyContextCompression({ tools: ["shell"], enabledProviders: ["", "openai"] }, "   ")).toBe(false);
+
+    // Without enabledProviders, missing/blank provider ids remain eligible for compression.
+    expect(shouldApplyContextCompression({ tools: ["shell"] }, undefined)).toBe(true);
+    expect(shouldApplyContextCompression({ tools: ["shell"] }, "")).toBe(true);
+    expect(shouldApplyContextCompression({ tools: ["shell"], disabledProviders: ["xai"] }, undefined)).toBe(true);
+
+    const messages = [
+      userMessage("round-1"),
+      ...toolExchange("shell", "s1", { command: "echo hi" }, { content: [{ type: "text", text: "hi" }] }),
+      assistantTextMessage("done-1"),
+      userMessage("round-2"),
+      assistantTextMessage("done-2"),
+    ];
+    const next = applyContextCompressionToMessages(messages, process.cwd(), {
+      ...allowlist,
+      retainedUserMessageRounds: 1,
+      retainedAssistantTurns: 1,
+    });
+    expect(getText(next[2])).toBe(BASH_OUTPUT_PLACEHOLDER);
+  });
+
   // Intent: age-based masking must hide old tool output while keeping recent rounds for working context.
   it.each(["shell", "bash"] as const)("masks %s transcript output using current shell compression settings", async (toolName) => {
     // Intent: shell is the current configured name and bash remains a readable historical transcript name.
@@ -397,5 +428,70 @@ describe("context compression", () => {
       systemPrompt: `<available_skills><skill><location>${skillFile}</location></skill></available_skills>`,
     });
     expect(getText(next[2])).toContain("# demo");
+  });
+
+  it("prefers the final visible structured available_skills block and ignores doc examples", async () => {
+    // Intent: example <available_skills> tags in AGENTS.md/project_context or earlier prose must not
+    // shadow the real <skills> section or exempt arbitrary documentation-listed files.
+    const root = await createTempWorkspace();
+    const realSkill = join(root, "skills", "real-skill", "SKILL.md");
+    const docExample = join(root, "docs", "fake-skill", "SKILL.md");
+    await mkdir(dirname(realSkill), { recursive: true });
+    await mkdir(dirname(docExample), { recursive: true });
+    await writeFile(realSkill, "# real", "utf8");
+    await writeFile(docExample, "# fake", "utf8");
+
+    const buildMessages = () => [
+      userMessage("load"),
+      { role: "assistant", content: [{ type: "toolCall", id: "r-doc", name: "read", arguments: { path: "docs/fake-skill/SKILL.md" } }] },
+      { role: "toolResult", toolCallId: "r-doc", toolName: "read", content: [{ type: "text", text: "# fake" }], isError: false },
+      { role: "assistant", content: [{ type: "toolCall", id: "r-real", name: "read", arguments: { path: "skills/real-skill/SKILL.md" } }] },
+      { role: "toolResult", toolCallId: "r-real", toolName: "read", content: [{ type: "text", text: "# real" }], isError: false },
+      assistantTextMessage("ok"),
+      userMessage("later"),
+      assistantTextMessage("done"),
+    ];
+    const compression = { tools: ["read"], retainedUserMessageRounds: 1, retainedAssistantTurns: 1 };
+
+    // 1. Earlier project_context example before real <skills> section: only the real skill stays visible.
+    const withProjectContextAndSkills = [
+      "<project_context>",
+      "Example skills block:",
+      `<available_skills><skill><location>${docExample}</location></skill></available_skills>`,
+      "</project_context>",
+      "",
+      "<skills>",
+      "The following skills provide specialized instructions.",
+      "",
+      "<available_skills>",
+      "  <skill>",
+      "    <name>real-skill</name>",
+      "    <description>Real</description>",
+      `    <location>${realSkill}</location>`,
+      "  </skill>",
+      "</available_skills>",
+      "</skills>",
+    ].join("\n");
+    const compressedWithSkills = applyContextCompressionToMessages(buildMessages(), root, compression, {
+      systemPrompt: withProjectContextAndSkills,
+    });
+    expect(getText(compressedWithSkills[2])).toBe(GENERIC_TOOL_OUTPUT_PLACEHOLDER);
+    expect(getText(compressedWithSkills[4])).toContain("# real");
+
+    // 2. Only a project_context or fenced-code example with no real <skills> section: do not trust doc paths.
+    const docOnlyPrompt = [
+      "<project_context>",
+      `<available_skills><skill><location>${docExample}</location></skill></available_skills>`,
+      "</project_context>",
+      "",
+      "```xml",
+      `<available_skills><skill><location>${realSkill}</location></skill></available_skills>`,
+      "```",
+    ].join("\n");
+    const compressedDocOnly = applyContextCompressionToMessages(buildMessages(), root, compression, {
+      systemPrompt: docOnlyPrompt,
+    });
+    expect(getText(compressedDocOnly[2])).toBe(GENERIC_TOOL_OUTPUT_PLACEHOLDER);
+    expect(getText(compressedDocOnly[4])).toBe(GENERIC_TOOL_OUTPUT_PLACEHOLDER);
   });
 });
