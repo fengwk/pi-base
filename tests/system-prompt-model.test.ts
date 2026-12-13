@@ -18,6 +18,7 @@ it("removes only generated identity patches, retaining the leading system slot, 
   const user = { role: "user" as const, content: generated, timestamp: 2 };
   const messages = [
     leading, user, patch(generated), patch(null),
+    patch("<model>\nYou are powered by the model Test (mini) (provider: internal (offline)).\n</model>"),
     { ...patch(generated), sections: { model: generated, rules: "keep" } },
     { ...patch(generated), toolsRemoved: [{ name: "example" }] },
     { ...patch(generated), toolsAdded: [{ name: "example", description: "Example", parameters: {} }] },
@@ -38,7 +39,8 @@ it("removes only generated identity patches, retaining the leading system slot, 
 it("preserves historical custom identities and their removal across turns", () => {
   // Intent: neither erase earlier overrides nor leave a stale one active when Pi restores its default.
   const customNote = "<model>\nYou are powered by the model of your choice (account: active, provider: user-selected).\n</model>";
-  const messages = [patch(custom), patch(customNote), patch(null)];
+  const extended = "<model>\nYou are powered by the model Fake (provider: contract). Deployment: staging (offline).\n</model>";
+  const messages = [patch(custom), patch(customNote), patch(extended), patch(null)];
   expect(stripModelSystemPromptSection(messages)).toBe(messages);
   const restored = stripModelSystemPromptSection([patch(custom), patch(generated), patch(generated)]);
   expect(restored).toEqual([patch(custom), patch(null)]);
@@ -77,13 +79,17 @@ it("respects project configuration after Pi reload and leaves the saved model sw
   expect(getCurrentSystemMessage(requests[3].messages)?.sections?.model).toBe(original?.sections?.model);
 });
 
-it("keeps a later extension's custom section, its removal and a forced prompt", async () => {
-  // Intent: Pi shares before_agent_start options and folds patches in order for some providers.
+it.each([
+  "Explicit custom model note",
+  "You are powered by the model Fake (id: fake, provider: contract).\nDeployment: staging (offline).",
+])("keeps a later extension's custom section, its removal and a forced prompt: %s", async note => {
+  // Intent: an extension can extend Pi's identity. Its extra instructions must survive historical replay.
+  const rendered = `<model>\n${note}\n</model>`;
   const { session, requests } = await setup([{ text: "ok" }, { text: "ok" }, { text: "ok" }], pi => {
     piBaseExtension(pi);
     pi.on("before_agent_start", event => {
       if (event.messageType !== "user") return;
-      if (event.prompt === "custom") event.systemPromptOptions.sections.model = "Explicit custom model note";
+      if (event.prompt === "custom") event.systemPromptOptions.sections.model = note;
       if (event.prompt === "forced") return { systemPrompt: "FORCED SYSTEM PROMPT" };
     });
   }, "print");
@@ -94,8 +100,8 @@ it("keeps a later extension's custom section, its removal and a forced prompt", 
   await session.prompt("custom");
   await session.prompt("default");
   await session.prompt("forced");
-  expect(getCurrentSystemMessage(requests[0].messages)?.sections?.model).toBe(custom);
-  expect(requests[1].messages[0]).toMatchObject({ sections: { model: custom } });
+  expect(getCurrentSystemMessage(requests[0].messages)?.sections?.model).toBe(rendered);
+  expect(requests[1].messages[0]).toMatchObject({ sections: { model: rendered } });
   expect(getCurrentSystemMessage(requests[1].messages)?.sections?.model).toBeUndefined();
   const forced = requests[2].messages.filter(message => message.role === "system");
   expect(forced).toHaveLength(1);

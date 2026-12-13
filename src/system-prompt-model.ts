@@ -5,8 +5,11 @@ import type { LoadedPiBaseSettings } from "./config.js";
 // Pi records rendered sections, not their origin. Match only its identity template, never
 // arbitrary <model> text in an extension's instructions, messages or tool results.
 function generatedIdentity(section: string): boolean {
-  return section.startsWith("<model>\nYou are powered by the model ") && section.endsWith(").\n</model>")
-    && (section.includes(" (provider: ") || (section.includes(" (id: ") && section.includes(", provider: ")));
+  const identity = /^<model>\nYou are powered by the model (.+)\)\.\n<\/model>$/.exec(section)?.[1];
+  // A second sentence belongs to the extension. Names and provider IDs can contain parentheses.
+  if (!identity || identity.includes(").")) return false;
+  const id = identity.indexOf(" (id: ");
+  return identity.includes(" (provider: ") || (id > 0 && identity.includes(", provider: ", id));
 }
 
 type Messages = ContextWithSystemEvent["messages"];
