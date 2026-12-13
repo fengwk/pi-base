@@ -21,11 +21,12 @@ const sections = {
 };
 
 function resultLabel(job: JobResultSummary, stop: Stop): string {
-  // Older stop receipts only recorded the intent and outcome.
   if (job.cleanup === "unconfirmed") return "stop unconfirmed";
   if (job.cleanup === "deferred_on_quit") return "stop requested on exit";
-  if (stop?.reason && job.outcome === "failed") return "stop unconfirmed";
-  if (stop?.cause === "quit" && job.outcome === "cancelled") return "stop requested on exit";
+  if (job.outcome === "cancelled" && stop?.reason === "session_closed") {
+    if (stop.cause === "switch") return "stopped on session switch";
+    if (stop.cause === "reload" || stop.cause === "fork") return `stopped on ${stop.cause}`;
+  }
   return resultLabels[job.outcome];
 }
 
@@ -53,7 +54,7 @@ function resultTitle(jobs: JobResultSummary[], stop: Stop, body: string): Receip
 }
 
 // Only format our receipt envelope. Decode field values *after* matching so quoted tags stay data.
-// Unrecognized text (including stop explanations and log paths) stays in place.
+// Match the log path in the same pass so a line inside a report is never decoded twice.
 function expandedReceipt(text: string, jobs: JobResultSummary[], stop: Stop, theme: Theme): string {
   const byId = new Map(jobs.map(job => [job.id, job]));
   const block = /<(shell|subagent)_result job_id="([^"]+)"(?: session_id="([^"]*)")? state="(\w+)"(?: exit_code="(-?\d+)")?>\n([\s\S]*?)\n<\/\1_result>/g;
@@ -65,8 +66,9 @@ function expandedReceipt(text: string, jobs: JobResultSummary[], stop: Stop, the
     if (session) header.push(`${styleMuted(theme, "Session")} ${unescapeXml(session)}`);
     if (code) header.push(`${styleMuted(theme, "Exit code")} ${code}`);
     let steer = 0;
-    const fields = body.replace(/<(command|output|task|steer|result|error|partial_result|detached)>([^<]*)<\/\1>/g,
-      (_field, tag: keyof typeof sections, value: string) => {
+    const fields = body.replace(/<(command|output|task|steer|result|error|partial_result|detached)>([^<]*)<\/\1>|^Log: .*$/gm,
+      (field, tag: keyof typeof sections | undefined, value: string) => {
+        if (!tag) return unescapeXml(field);
         const label = tag === "steer" ? `Steer ${++steer}` : sections[tag];
         const content = unescapeXml(tag === "command" ? value : value.replace(/^\n|\n$/g, ""));
         const output = tag === "output" && !content.trim() ? "(no output)" : content;

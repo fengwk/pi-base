@@ -137,10 +137,9 @@ export function readBranchJobRecords(branch: readonly SessionEntry[]) {
       const result = results.find((item) => item.id === id);
       const outcome = typeof value === "string" && OUTCOMES.has(value) ? value as JobOutcome : result?.outcome ?? fallback;
       if (outcome) outcomes.set(id, outcome);
-      // Older stop receipts and direct model cancellations only recorded the outcome.
       if (result?.cleanup) cleanup.set(id, result.cleanup);
-      else if (outcome === "failed" && (fallback === "cancelled" || (isRecord(details) && details.reason))) cleanup.set(id, "unconfirmed");
-      else if (outcome === "cancelled" && isRecord(details) && details.cause === "quit") cleanup.set(id, "deferred_on_quit");
+      // Direct model cancellation records store only outcomes, not receipt summaries.
+      else if (outcome === "failed" && fallback === "cancelled") cleanup.set(id, "unconfirmed");
     }
   }
   return { starts, ended, outcomes, cleanup };
@@ -153,14 +152,19 @@ export function readJobResults(details: unknown): JobResultSummary[] {
   if (!isRecord(details) || !Array.isArray(details.jobs)) return [];
   return details.jobs.flatMap((job): JobResultSummary[] => {
     if (!isRecord(job)) return [];
-    const { id, kind, outcome, summary, durationMs, agentType, cleanup } = job;
+    const { id, kind, outcome, summary, durationMs, agentType } = job;
     if (typeof id !== "string" || typeof summary !== "string") return [];
     if (kind !== "shell" && kind !== "subagent") return [];
     if (typeof outcome !== "string" || !OUTCOMES.has(outcome)) return [];
+    // Old receipts have only the stop intent and outcome. Interpret them the same way in jobs and the TUI.
+    let cleanup: JobResultSummary["cleanup"];
+    if (job.cleanup === "unconfirmed" || job.cleanup === "deferred_on_quit") cleanup = job.cleanup;
+    else if (outcome === "failed" && details.reason) cleanup = "unconfirmed";
+    else if (outcome === "cancelled" && details.cause === "quit") cleanup = "deferred_on_quit";
     return [{ id, kind, outcome: outcome as JobOutcome, summary,
       ...(typeof durationMs === "number" && Number.isFinite(durationMs) && durationMs >= 0 ? { durationMs } : {}),
       ...(kind === "subagent" && typeof agentType === "string" ? { agentType } : {}),
-      ...(cleanup === "unconfirmed" || cleanup === "deferred_on_quit" ? { cleanup } : {}),
+      ...(cleanup ? { cleanup } : {}),
     }];
   });
 }

@@ -207,7 +207,14 @@ async function execute(handle: SubagentSession, args: RunSubagentArgs, reservati
     if (job) {
       queue = new SteerQueue(job, activity.restart);
       jobRegistry.batch(() => {
-        startJob(job, { stop }, reservation);
+        startJob(job, {
+          stop,
+          // The stop may fail after the child already produced useful evidence.
+          cleanupFailureBlock: error => formatRunResult({
+            sessionId, state: "error", partialReport: activity.partial,
+            error: [failure ?? timeout, error].filter(Boolean).join("\n"),
+          }, args.prompt, { ...job, outcome: "failed" }, queue?.delivered),
+        }, reservation);
         started = true;
       });
       args.onStarted!(job);

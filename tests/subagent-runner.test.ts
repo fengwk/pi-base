@@ -12,6 +12,8 @@ import {
 import { ROOT_SESSION_ENTRY, rootSessionEntryData } from "../src/subagent/depth.js";
 import { jobRegistry, type SubagentJob } from "../src/jobs/registry.js";
 import { stopSelectedJobs } from "../src/jobs/control.js";
+import { attachSession, detachSession } from "../src/jobs/delivery.js";
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { createTempWorkspace } from "./helpers.js";
 
 afterEach(() => {
@@ -667,6 +669,30 @@ describe("runSubagent", () => {
       expect(result.block).toContain('state="timed_out"');
       expect(result.block).toContain("idle timeout after 30ms");
     } finally { release(); vi.useRealTimers(); }
+  });
+
+  it("keeps the task, partial report and original failure when child cleanup also fails", async () => {
+    // Intent: the parent's actual receipt, not just the runner return value, must retain the evidence.
+    const sendMessage = vi.fn();
+    attachSession("parent", { sendMessage } as unknown as ExtensionAPI, "tui");
+    const child = handleWithAssistantEvents("child-failed", [{ type: "message_end", message: {
+      role: "assistant", stopReason: "error", errorMessage: "provider failed", content: [{ type: "text", text: "work <done>" }],
+    } }]);
+    const emit = child.prompt;
+    child.prompt = async (text, enter) => { enter(); await emit(text, enter); };
+    child.dispose = async () => { throw Error("dispose failed"); };
+    try {
+      await runSubagent(fakeCtx(), { agentType: "worker", childDepth: 2, prompt: "original task", onStarted() {} },
+        { spawn: async () => child, resume: async () => child });
+      expect(sendMessage).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+        content: expect.stringContaining([
+          'session_id="se_child-failed" state="failed">', "<task>", "original task", "</task>",
+          "<error>", "provider failed", "Stop unconfirmed. dispose failed", "</error>",
+          "<partial_result>", "work &lt;done&gt;", "</partial_result>",
+        ].join("\n")),
+        details: expect.objectContaining({ jobs: [expect.objectContaining({ outcome: "failed", cleanup: "unconfirmed" })] }),
+      }), { triggerTurn: true });
+    } finally { detachSession("parent"); }
   });
 
   it("aborts a subagent that stays idle past idleTimeoutMs", async () => {

@@ -389,7 +389,7 @@ it("identifies the saved task and expands the original task and each steer in de
 it("shows shell output, exit status and timeout information without opening the log", () => {
   // Intent: timeout and exit status stay visible without previewing the output.
   const job = shell({ id: "jb_full-123456" });
-  const block = `<shell_result job_id="${job.id}" state="timed_out" exit_code="143">\n<command>run &amp;&amp; check</command>\n<output>\nfirst line\n2\n3\nlast &lt;/output&gt;\n</output>\nKilled after reaching timeout_seconds (3).\n</shell_result>`;
+  const block = `<shell_result job_id="${job.id}" state="timed_out" exit_code="143">\n<command>run &amp;&amp; check</command>\n<output>\nfirst line\n2\n3\nlast &lt;/output&gt;\n</output>\nReached timeout_seconds (3).\nLog: /tmp/a&amp;b.log\n</shell_result>`;
   const details = { jobs: [{ ...job, outcome: "timed_out" }] };
   const preview = receiptView(block, details);
   expect(preview).toBe("▸ Shell test  [timed out · exit 143 · jb_…123456]");
@@ -397,6 +397,7 @@ it("shows shell output, exit status and timeout information without opening the 
   expect(full).toContain(job.id);
   expect(full).toContain("143");
   expect(full).toMatch(/Command.*run && check.*Output.*first line.*last <\/output>.*timeout_seconds \(3\)/s);
+  expect(full).toContain("Log: /tmp/a&b.log");
   expect(full).not.toContain("<shell_result");
 });
 
@@ -496,6 +497,9 @@ it("registers receipt, reminder and steer summaries with expanded text", () => {
   const mixed = [stopped, { ...stopped, id: "jb_second" }, { ...jobs[1], id: "jb_third" }];
   expect(render(JOB_RESULT_MESSAGE, false, { reason: "user", jobs: mixed })).toEqual(["▸ Jobs  [2 stopped · 1 stop unconfirmed]"]);
   expect(render(JOB_RESULT_MESSAGE, false, { reason: "session_closed", cause: "quit", jobs: [stopped] })[0]).toContain("stop requested on exit");
+  for (const [cause, label] of [["switch", "session switch"], ["reload", "reload"], ["fork", "fork"]]) {
+    expect(render(JOB_RESULT_MESSAGE, false, { reason: "session_closed", cause, jobs: [stopped] })[0]).toContain(`stopped on ${label}`);
+  }
   expect(render(JOB_RESULT_MESSAGE, true, undefined, "text\x1b[31m\x07")).toEqual(["▾ Job result", "text"]);
   expect(render(JOB_REMINDER_MESSAGE, false, undefined, systemReminder("Reopened\nJobs:\n- jb_123456 shell, untracked: npm")))
     .toEqual(["▸ Jobs  [1 untracked]"]);
