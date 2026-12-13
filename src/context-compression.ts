@@ -121,13 +121,49 @@ function decodeXmlEntities(value: string): string {
     .replace(/&amp;/g, "&");
 }
 
+function stripDocumentationSections(systemPrompt: string): string {
+  return systemPrompt.replace(
+    /(?:^|\r?\n)<(project_context|docs)>[\s\S]*?<\/\1>(?=\r?\n|$)/g,
+    "",
+  );
+}
+
+function stripMarkdownCode(text: string): string {
+  return text
+    .replace(/(?:^|\r?\n)```[^\n]*\r?\n[\s\S]*?\r?\n```(?=\r?\n|$)/g, "")
+    .replace(/`[^`\n]+`/g, "");
+}
+
+function extractLocationsFromAvailableSkillsBlock(block: string): string[] {
+  const locations: string[] = [];
+  for (const skillMatch of block.matchAll(/<skill>([\s\S]*?)<\/skill>/g)) {
+    const skillBody = skillMatch[1] ?? "";
+    const locationMatch = skillBody.match(/<location>([\s\S]*?)<\/location>/);
+    const location = decodeXmlEntities(locationMatch?.[1] ?? "").trim();
+    if (location) locations.push(location);
+  }
+  return locations;
+}
+
+function extractLastAvailableSkillsBlock(text: string): string | undefined {
+  let lastBlock: string | undefined;
+  for (const match of text.matchAll(/<available_skills>([\s\S]*?)<\/available_skills>/g)) {
+    lastBlock = match[1];
+  }
+  return lastBlock;
+}
+
 function extractAvailableSkillLocations(systemPrompt: string | undefined): string[] {
   if (!systemPrompt) return [];
-  const block = systemPrompt.match(/<available_skills>([\s\S]*?)<\/available_skills>/)?.[1];
-  if (!block) return [];
-  return [...block.matchAll(/<location>([\s\S]*?)<\/location>/g)]
-    .map((match) => decodeXmlEntities(match[1] ?? "").trim())
-    .filter(Boolean);
+  const visiblePrompt = stripDocumentationSections(systemPrompt);
+  const skillsSections = [...visiblePrompt.matchAll(/(?:^|\r?\n)<skills>\r?\n([\s\S]*?)\r?\n<\/skills>(?=\r?\n|$)/g)];
+  if (skillsSections.length > 0) {
+    const lastSkillsSection = skillsSections.at(-1)?.[1] ?? "";
+    const block = extractLastAvailableSkillsBlock(lastSkillsSection);
+    return block ? extractLocationsFromAvailableSkillsBlock(block) : [];
+  }
+  const block = extractLastAvailableSkillsBlock(stripMarkdownCode(visiblePrompt));
+  return block ? extractLocationsFromAvailableSkillsBlock(block) : [];
 }
 
 function buildSkillRoots(cwd: string, options: ContextCompressionProjectionOptions | undefined): Set<string> {
@@ -271,17 +307,23 @@ function maskMessage<T extends ToolResultMessageLike>(message: T, toolName: stri
   };
 }
 
+function isContextCompressionConfigured(config: ContextCompressionConfig | undefined): config is ContextCompressionConfig {
+  if (!config) return false;
+  const hasAgeTools = Array.isArray(config.tools) && config.tools.length > 0;
+  const hasAnchorHygiene = config.anchorHygiene === true;
+  return hasAgeTools || hasAnchorHygiene;
+}
+
 export function shouldApplyContextCompression(
   config: ContextCompressionConfig | undefined,
   providerId: string | undefined,
 ): boolean {
-  if (!config) return false;
-  const hasAgeTools = Array.isArray(config.tools) && config.tools.length > 0;
-  const hasAnchorHygiene = config.anchorHygiene === true;
-  if (!hasAgeTools && !hasAnchorHygiene) return false;
-  if (!providerId) return true;
-  const normalized = providerId.trim().toLowerCase();
+  if (!isContextCompressionConfigured(config)) return false;
   const enabled = config.enabledProviders;
+  const normalized = providerId?.trim().toLowerCase() ?? "";
+  if (!normalized) {
+    return enabled === undefined;
+  }
   if (enabled !== undefined) {
     const matchedEnabled = enabled.some((entry) => entry.trim().toLowerCase() === normalized);
     if (!matchedEnabled) return false;
@@ -300,7 +342,7 @@ export function applyContextCompressionToMessages<T extends ToolResultMessageLik
   config?: ContextCompressionConfig,
   options?: ContextCompressionProjectionOptions,
 ): T[] {
-  if (!shouldApplyContextCompression(config, undefined)) return messages as T[];
+  if (!isContextCompressionConfigured(config)) return messages as T[];
   const toolCalls = buildToolCallIndex(messages);
   const toolCompressionOptions = resolveToolCompressionOptions(config);
   const ageCompressionEligibility = toolCompressionOptions ? buildAgeCompressionEligibility(messages, toolCompressionOptions) : undefined;

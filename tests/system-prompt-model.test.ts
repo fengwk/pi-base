@@ -36,6 +36,24 @@ it("removes only generated identity patches, retaining the leading system slot, 
   expect(stripModelSystemPromptSection(projected)).toBe(projected);
 });
 
+it("uses balanced parentheses so model names containing ). are stripped while appended sentences stay", () => {
+  // Intent: names like "Model (v1).2" are still Pi's generated template, whereas a second sentence
+  // ending with another parenthesized provider/detail clause belongs to an extension.
+  const dottedNameWithId = patch("<model>\nYou are powered by the model Model (v1).2 (id: model-v1.2, provider: acme).\n</model>");
+  const dottedNameSameId = patch("<model>\nYou are powered by the model Model (v1). (provider: acme (cloud)).\n</model>");
+  const nestedParens = patch("<model>\nYou are powered by the model Foo (bar).1 (id: foo (2026), provider: internal (offline)).\n</model>");
+  const stripped = stripModelSystemPromptSection([dottedNameWithId, dottedNameSameId, nestedParens]);
+  expect(stripped).toEqual([{ role: "system", content: "", timestamp: 1 }]);
+
+  const secondSentenceProvider = patch("<model>\nYou are powered by the model Fake (provider: contract). Backup (provider: secondary).\n</model>");
+  const secondSentenceWithId = patch("<model>\nYou are powered by the model Fake (id: fake, provider: contract). Note (id: n1, provider: ext).\n</model>");
+  const unbalanced = patch("<model>\nYou are powered by the model Fake (provider: contract) extra).\n</model>");
+  const emptyName = patch("<model>\nYou are powered by the model (provider: contract).\n</model>");
+  const customDetail = patch("<model>\nYou are powered by the model Fake (note: custom).\n</model>");
+  const customOnly = [secondSentenceProvider, secondSentenceWithId, unbalanced, emptyName, customDetail];
+  expect(stripModelSystemPromptSection(customOnly)).toBe(customOnly);
+});
+
 it("preserves historical custom identities and their removal across turns", () => {
   // Intent: neither erase earlier overrides nor leave a stale one active when Pi restores its default.
   const customNote = "<model>\nYou are powered by the model of your choice (account: active, provider: user-selected).\n</model>";

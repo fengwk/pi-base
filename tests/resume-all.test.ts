@@ -1,4 +1,5 @@
-import { lstat, mkdir, mkdtemp, readdir, readFile, rename, rmdir, symlink, utimes, writeFile } from "node:fs/promises";
+import fs from "node:fs";
+import { lstat, mkdir, mkdtemp, readdir, readFile, rename, rmdir, symlink, truncate, utimes, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -765,5 +766,75 @@ describe("resume-all command", () => {
 
     await emptyRegistry.runCommand("resume-all", "", { cwd: root, mode: "cli" });
     expect(emptyRegistry.getNotifications()).toContainEqual({ message: "No sessions found.", variant: "info" });
+  });
+
+  it("accepts a normal header without trailing newline and conservatively refuses mid-read shortening", async () => {
+    // Intent: valid files without a trailing newline must still verify, whereas a file truncated
+    // mid-read (premature EOF or post-read size drop) must be conservatively refused before open.
+    const cwd = await createTempWorkspace();
+    const flat = join(cwd, "sessions");
+    const current = SessionManager.create(cwd, flat);
+    const path = appendConversation(current, "Picked", "offline");
+    const headerLine = JSON.stringify(current.getHeader());
+    const registry = createToolRegistry({ cwd, hasUI: true });
+    registerResumeAllCommand(registry.pi);
+
+    // 1. Valid single-line header without trailing newline still passes verification.
+    await writeFile(path, headerLine, "utf8");
+    const switchOk = vi.fn(async () => ({ cancelled: true }));
+    registry.setUI({ select: async (_title, items) => items[0] });
+    await registry.runCommand("resume-all", "", { mode: "rpc", sessionManager: current, switchSession: switchOk });
+    expect(switchOk).toHaveBeenCalledOnce();
+
+    // 2. File truncated mid-read causing premature EOF before reaching initial fstat size.
+    const padded = `${headerLine}\n${" ".repeat(8192)}`;
+    await writeFile(path, padded, "utf8");
+    const originalReadSync = fs.readSync;
+    let firstRead = true;
+    const readSpy = vi.spyOn(fs, "readSync").mockImplementation(((fd: number, buffer: NodeJS.ArrayBufferView, offset: number, length: number, position: fs.ReadPosition | null) => {
+      if (firstRead) {
+        firstRead = false;
+        // Simulate concurrent truncation: file shrank to a shorter header-only snapshot without newline,
+        // so the first chunk returns fewer bytes and the next read hits premature EOF.
+        fs.truncateSync(path, headerLine.length);
+        return originalReadSync(fd, buffer, offset, Math.min(length, headerLine.length), position);
+      }
+      return originalReadSync(fd, buffer, offset, length, position);
+    }) as typeof fs.readSync);
+    const switchShortened = vi.fn(async () => ({ cancelled: false }));
+    try {
+      await registry.runCommand("resume-all", "", { mode: "rpc", sessionManager: current, switchSession: switchShortened });
+    } finally {
+      readSpy.mockRestore();
+    }
+    expect(switchShortened).not.toHaveBeenCalled();
+    expect(registry.getNotifications().at(-1)).toMatchObject({
+      variant: "warning",
+      message: expect.stringContaining("changed while it was being verified"),
+    });
+
+    // 3. File truncated mid-read after line 1 already had a newline: post-line fstat catches size drop.
+    await writeFile(path, padded, "utf8");
+    let shrinkAfterLine = true;
+    const readSpy2 = vi.spyOn(fs, "readSync").mockImplementation(((fd: number, buffer: NodeJS.ArrayBufferView, offset: number, length: number, position: fs.ReadPosition | null) => {
+      const bytes = originalReadSync(fd, buffer, offset, length, position);
+      if (shrinkAfterLine && bytes > headerLine.length) {
+        shrinkAfterLine = false;
+        fs.truncateSync(path, headerLine.length);
+      }
+      return bytes;
+    }) as typeof fs.readSync);
+    const switchShrunkAfterLine = vi.fn(async () => ({ cancelled: false }));
+    try {
+      await registry.runCommand("resume-all", "", { mode: "rpc", sessionManager: current, switchSession: switchShrunkAfterLine });
+    } finally {
+      readSpy2.mockRestore();
+      await truncate(path, headerLine.length);
+    }
+    expect(switchShrunkAfterLine).not.toHaveBeenCalled();
+    expect(registry.getNotifications().at(-1)).toMatchObject({
+      variant: "warning",
+      message: expect.stringContaining("changed while it was being verified"),
+    });
   });
 });

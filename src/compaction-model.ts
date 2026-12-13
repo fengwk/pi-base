@@ -1,9 +1,12 @@
+import type { RetryPolicy } from "@earendil-works/pi-ai";
 import { compact, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { CompactionModelConfig, CompactionThinkingLevel, PiBaseSettings } from "./config.js";
+import { getSessionRetrySettings } from "./pi-session.js";
 import { reportRuntimeWarning } from "./runtime-diagnostics.js";
 
 type CompactRunner = typeof compact;
 type CompactionModelSettings = Pick<PiBaseSettings, "compactionModel" | "compactionThinkingLevel">;
+type RetrySettingsResolver = (ctx: ExtensionContext) => RetryPolicy | undefined;
 
 function usesCurrentModel(ctx: ExtensionContext, configured: CompactionModelConfig): boolean {
   return ctx.model?.provider === configured.provider && ctx.model.id === configured.modelId;
@@ -30,6 +33,7 @@ export function registerCompactionModel(
   pi: Pick<ExtensionAPI, "on">,
   getConfiguredSettings: (cwd: string) => CompactionModelSettings,
   runCompact: CompactRunner = compact,
+  getRetrySettings: RetrySettingsResolver = getSessionRetrySettings,
 ): void {
   pi.on("session_before_compact", async (event, ctx) => {
     const { compactionModel: configured, compactionThinkingLevel } = getConfiguredSettings(ctx.cwd);
@@ -59,16 +63,33 @@ export function registerCompactionModel(
       }
       // Resolve request auth through the session runtime, just like ordinary prompts.
       // Replaying auth.apiKey would turn a stored OAuth token into an explicit API key.
-      const result = await runCompact(
-        event.preparation,
-        model,
-        undefined,
-        undefined,
-        event.customInstructions,
-        event.signal,
-        compactionThinkingLevel ?? ctx.thinkingLevel,
-        (requestModel, context, options) => ctx.modelRegistry.streamSimple(requestModel, context, options),
-      );
+      // Forward the host retry policy directly to Pi's compact() without adding a second retry loop.
+      const streamFn = (requestModel: typeof model, context: Parameters<typeof ctx.modelRegistry.streamSimple>[1], options: Parameters<typeof ctx.modelRegistry.streamSimple>[2]) =>
+        ctx.modelRegistry.streamSimple(requestModel, context, options);
+      const retry = getRetrySettings(ctx);
+      const result = retry !== undefined
+        ? await runCompact(
+          event.preparation,
+          model,
+          undefined,
+          undefined,
+          event.customInstructions,
+          event.signal,
+          compactionThinkingLevel ?? ctx.thinkingLevel,
+          streamFn,
+          undefined,
+          retry,
+        )
+        : await runCompact(
+          event.preparation,
+          model,
+          undefined,
+          undefined,
+          event.customInstructions,
+          event.signal,
+          compactionThinkingLevel ?? ctx.thinkingLevel,
+          streamFn,
+        );
       if (event.signal.aborted) return { cancel: true };
       return { compaction: result };
     } catch (error) {
