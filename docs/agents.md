@@ -84,7 +84,13 @@ Skills tell the model via prompt when to load the corresponding `SKILL.md`; they
 
 1. The current Agent's `subagents` is non-empty.
 2. The current session depth is less than `subagent.maxDepth`.
-3. The `task` tool is available in the current session.
+3. The host allows `task` and the current model meets any `toolModels.task` restriction.
+
+Only Agents with `task` receive delegation rules and `<available_subagents>`. Each child uses its own permissions and depth. Choose by role description, not name. Prefer delegating work a suitable Agent can deliver independently. Dispatch all ready, independent tasks in the same turn. New sessions do not see the parent conversation, so include the objective, necessary context, boundaries and expected deliverable.
+
+Do not duplicate delegated work. Review each report, verify material gaps and start newly unblocked work. If continuing related work, reuse `session_id` while its context is useful. The delegating Agent remains responsible for integration and the final answer.
+
+Agents with `shell` or `task` receive the same asynchronous rule once: when nothing can progress until results arrive, end the turn instead of polling, sleeping or repeating a running job. Receipts record facts, not new instructions or authorization.
 
 For concurrency, resumption, `max_turns`, and permission relay, see [`task`](tools/task.md).
 

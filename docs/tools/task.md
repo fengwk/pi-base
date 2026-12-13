@@ -37,17 +37,17 @@ Omitting `max_turns` uses `subagent.maxTurns` from the calling session's workspa
 - **Resume:** pass an idle subagent's `session_id`. The existing session and context are reused; the call starts a new job.
 - **Steer:** pass the `session_id` of a subagent that is running or waiting, and include the new prompt. Only the job's owning session can steer it. The steer is delivered at the child's next step boundary (or while it is waiting); the call returns after delivery. If a different `subagent_type` is supplied, the child switches type at a step boundary and continues the same job.
 - A `jb_…` value is a job ID, not a session ID. Use `jobs` with job IDs; use `task` with session IDs.
-- Nested `task` calls run synchronously and return their `<subagent_result>` as the tool result instead of creating a background job.
+- A subagent calling `task` directly delegates asynchronously. A call nested inside a wrapper tool runs synchronously and returns `<subagent_result>` directly, without creating a background job.
 
 Use full IDs. A stopping job rejects new prompts; a queued steer never becomes a resume. The caller must still be allowed to delegate at delivery, even if the type is omitted.
 
-`Steered` confirms a write to the child session, not a queued draft. Ordinary inputs commit in order after step processing. When starting another run (including a type switch), they commit at first request preparation under the effective role. Aborting before the write withdraws the input; aborting later does not erase it.
+`Steered` confirms a write to the child session, not a queued draft. The original task and delivered steers share one report. Ordinary inputs commit in order after step processing. When starting another run (including a type switch), they commit at first request preparation under the effective role. Aborting before the write withdraws the input; aborting later does not erase it.
 
 ## Inspecting a delegation in the TUI
 
 The `task` card shows the prompt and the action taken. Press `Ctrl+O` to expand it. **Reply to agent** shows the actual tool reply, including the full job ID. A dispatch acknowledgment is not a final report.
 
-The report appears separately in the delegating session. Expand it for the full session ID, original task, delivered steers in order, report or error, and any tracked detached processes. Use `/subagent <session-id-or-unique-prefix>` to inspect the child's own conversation and tool calls. With no argument, `/subagent` opens `/jobs`.
+The report appears separately in the delegating session. Its single-line title identifies the role, task and status. In full-screen mode, click the title to toggle just that report. Expand it for full job and session IDs, the original task, delivered steers in order, report or error, any incomplete result and tracked detached processes. Use `/subagent <session-id-or-unique-prefix>` to inspect the child's own conversation and tool calls. With no argument, `/subagent` opens `/jobs`.
 
 ## Concurrency and depth
 
@@ -56,21 +56,21 @@ Two levels of concurrency limits:
 - `maxConcurrency`: direct child subagent jobs owned by a single parent session.
 - `maxTotalConcurrency`: subagent jobs in the root delegation tree.
 
-Startup reservations and unfinished subagent jobs (including waiting jobs) count toward these limits; steers do not consume another slot, and resume does. Concurrency rejection messages ask the caller to retry after delegated work reports back.
+Startup reservations and unfinished subagent jobs (including waiting jobs) count toward these limits; steers do not consume another slot, and resume does. A concurrency rejection reports usage and the limit. No job starts.
 
 Root depth is 1. A child is created at `parentDepth + 1`; once `maxDepth` is reached, the Agent no longer receives `task`.
 
 ## Reports and stopping
 
-A dispatched subagent's report arrives as a `<subagent_result>` system reminder only when its own work and managed child jobs have ended and no input or receipts remain pending. Finishing one Pi run is not enough. The receipt contains the original `<task>`, every delivered `<steer>` in order, and a `<result>` (or `<error>` and, when available, a bounded `<partial_result>`). Detached processes started during the job's subtree are listed under `<detached>` if they are still running. Nested subagents report bottom-up.
+A dispatched subagent's report arrives as a `<subagent_result>` system reminder only when its own work and managed child jobs have ended and no input or receipts remain pending. Finishing one Pi run is not enough. The receipt contains the original `<task>`, every delivered `<steer>` in order, and a `<result>` (or `<error>` and, when available, a bounded `<partial_result>`). Detached processes started during the job's subtree are listed under `<detached>` if they are still tracked. Nested subagents report bottom-up.
 
-The `<subagent_result>` receipt is a record, not an instruction. The delegating Agent reviews the report before answering the user. Use `jobs` to list or cancel jobs. Model cancellation requests recursive cleanup and reports directly through [`jobs`](jobs.md), not a second receipt. Resume with `task` after release.
+The `<subagent_result>` receipt is a record, not an instruction. The delegating Agent reviews the report before answering the user. Use `jobs` to list or cancel jobs. Model cancellation requests recursive cleanup and reports directly through [`jobs`](jobs.md), not a second receipt.
 
 `max_turns` is not a timeout. If `subagent.idleTimeoutMs` is configured, an active subagent can time out after a period without progress. The timer pauses during tool execution and while waiting for child jobs. The receipt reports `timed_out` after confirmed cleanup or `failed` if cleanup could not be confirmed.
 
-Partial reports are capped at 4,000 characters; when truncated, they end with `... [truncated; see child session for full output]`. Tool-calling turns and tool output are excluded. The full transcript remains in the persisted Subagent session.
+Partial reports are capped at 4,000 characters; truncation is marked. Tool-calling turns and tool output are excluded. The full transcript remains in the persisted Subagent session.
 
-`max_turns` counts successful assistant turns from dispatch, resume or the last committed steer (new value or configured default). At the limit and every five turns thereafter, a tool-calling turn prompts the child to wrap up. A new steer takes priority over a due reminder. A final text answer does not trigger another turn.
+`max_turns` counts successful assistant turns from dispatch, resume or the last committed steer (new value or configured default). At the limit and every five turns thereafter, a tool-calling turn prompts the child to wrap up. The budget does not guarantee a report. A new steer takes priority over a due reminder. A final text answer does not trigger another turn.
 
 ## Permission
 

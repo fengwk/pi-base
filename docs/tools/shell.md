@@ -58,10 +58,10 @@ The local operations follow the command transport selected by `getShellConfig`: 
 ## Execution modes and child processes
 
 - **Foreground (default):** waits for the command and returns its output. The default timeout is 120 seconds. Timeout requests termination and reports the effective limit. The tool never switches modes automatically.
-- **Background (`background: true`):** returns immediately with a `jb_` job ID. The default timeout is 1800 seconds. Output is appended to a per-job log under the system temporary directory; completion or failure is delivered asynchronously as a `<shell_result>` receipt. Background mode is rejected for nested tool calls because they cannot receive later messages.
-- **Detach (`detach: true`):** starts a process independent of the session, waits about one second, then returns a `jb_` ID, PID, and log path if it is still running. It has no timeout and sends no completion result. Use `jobs` to cancel it. It cannot be combined with `background` or `timeout_seconds`.
+- **Background (`background: true`):** returns a `jb_` job ID and log path after launch and registration. The default timeout is 1800 seconds. Output is appended to a per-job log under the system temporary directory; completion or failure is delivered asynchronously as a `<shell_result>` receipt. Background mode is rejected for nested tool calls because they cannot receive later messages.
+- **Detach (`detach: true`):** starts a process independent of the session, waits about one second, then returns a `jb_` ID, PID, and log path if it is still running. This does not establish readiness. It has no timeout and sends no completion result. Use `jobs` to cancel it. It cannot be combined with `background` or `timeout_seconds`.
 - Nested calls may use detach. If the process exits during startup, the reply includes its exit code and output instead of a running record. Nonzero exit, signal termination and spawn failure are errors.
-- A normal exit follows the shell leader. Plain `&` does not register a service. With `detach`, run the service in the foreground of its own shell: a launcher that exits can leave an untracked child. When stopping a background command, Pi requests termination of the group (tree on Windows), escalates after 3 seconds and waits up to 5 seconds total. If cleanup is unconfirmed, check the PID and log before restarting. Model cancellation reports directly through [`jobs`](jobs.md).
+- A normal exit follows the shell leader. Plain `&` does not register a service. With `detach`, run the service in the foreground of its own shell: a launcher that exits can leave an untracked child. When stopping a background command, Pi requests termination of the group (tree on Windows), escalates after 3 seconds and waits up to 5 seconds total. Unconfirmed cleanup means the process may still be running. Model cancellation reports directly through [`jobs`](jobs.md).
 - After the foreground shell exits, the tool waits at most one second for remaining output. If a descendant still holds the pipes open, later output is discarded without closing the pipes or keeping Pi alive.
 
 Detached processes survive session switches and `/reload`. The launching session and its original ancestors can manage them again within the same Pi process. A fork or a new parent does not inherit access. Restarting Pi loses management handles, not necessarily the processes.
@@ -93,9 +93,10 @@ The `shell` renderer:
 - The streaming status shows elapsed time.
 - The completed status shows total duration.
 - Collapsed successful results keep trailing output first.
-- A background command's receipt appears separately in the originating session. Press `Ctrl+O` to see the command, the output delivered to the Agent, and any nonzero exit code or timeout note. If the receipt only contains the tail, use the indicated log path for the full output.
 - Errors keep a limited amount of diagnostics even when configured for zero lines.
 - When the upstream result already contains `fullOutputPath` or a truncation footer, the renderer does not add similar information again.
+
+Background [receipts](jobs.md) appear separately in the originating session. The collapsed title shows the command and status on one line, without output or diagnostics. Click the title in full-screen mode or use the view-wide shortcut (default `Ctrl+O`) for the full job ID, command, captured output and any exit code, timeout, stop status or log path. Expanding does not fetch omitted output.
 
 ## Error
 

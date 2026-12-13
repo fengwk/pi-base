@@ -52,7 +52,7 @@ The workspace root is computed from `.git` boundaries, `rootMarkers`, and `first
 
 ## Capability
 
-Before sending a request, the tool checks whether the server declares `textDocument/definition`. If not declared, no request is sent and an error is returned; the error message includes alternative suggestions using `grep` or `read`.
+Before sending a request, the tool checks whether the server declares `textDocument/definition`. If not, it reports the missing capability without sending a request.
 
 ## Position encoding
 
