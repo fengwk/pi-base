@@ -26,7 +26,7 @@ The injection logic lives in [`src/agent-support.ts`](../../src/agent-support.ts
 |------|------|------|------|
 | `subagent_type` | for a new subagent | — | A type from `<available_subagents>`. With `session_id`, omit it to keep the current type; pass another type to switch. |
 | `prompt` | yes | — | Instructions for a new subagent, or the new prompt for the subagent given by `session_id`. |
-| `title` | no | First line of `prompt` | Short, single-line display label. The runtime trims whitespace, collapses whitespace runs to single spaces and keeps at most 80 Unicode code points. A blank title uses the default. |
+| `title` | no | First line of `prompt` | A short, one-line label. The 80 Unicode code point limit applies only to display. Longer titles are accepted on dispatch and resume. A blank title uses the default. |
 | `session_id` | no | — | Existing Subagent session ID (`se_…`), from the dispatch reply or its `<subagent_result>`. Do not pass a job ID (`jb_…`). |
 | `max_turns` | no | configured value, default 50 | Soft reminder budget, not a hard stop. |
 

@@ -14,7 +14,7 @@ export const taskSchema = Type.Object({
     description: "Instructions for a new subagent, or the new prompt for the subagent given by session_id.",
   }),
   title: Type.Optional(Type.String({
-    description: "Short job label (up to 80 characters), not instructions. Defaults to the first prompt line on dispatch or resume. Ignored when steering.",
+    description: "Short job label, not instructions. Long titles are accepted and shortened for display. Defaults to the first prompt line on dispatch or resume. Ignored when steering.",
   })),
   max_turns: Type.Optional(Type.Integer({
     minimum: 1,

@@ -136,7 +136,9 @@ describe("task tool", () => {
     } }));
     const args = { subagent_type: "worker", title, prompt: "First line\r\nSecond line" };
     const result = await tool.execute("start", args, undefined, undefined, ctx());
+    expect(result.isError).toBeFalsy();
     expect(result).toMatchObject({ details: { job: { summary } } });
+    expect(prompt).toHaveBeenCalledOnce();
     expect(prompt.mock.calls[0][0]).toBe(args.prompt);
     const context = { args, state: {} };
     expect(render(tool.renderCall(args, {}, context))).toContain("Second line");

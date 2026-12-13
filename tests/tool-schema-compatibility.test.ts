@@ -34,6 +34,12 @@ describe("tool schemas with Pi's argument validator", () => {
     expect(validate(name, args)).toEqual(args);
   });
 
+  it("accepts task titles beyond the display limit without changing the input", () => {
+    // Intent: a display constraint must never require a second tool call with a shorter title.
+    const title = "核对🔧".repeat(100);
+    expect(validate("task", { subagent_type: "coder", prompt: "Inspect.", title }).title).toBe(title);
+  });
+
   it("preserves aliases, numeric coercion and optional-null handling", () => {
     // Intent: prepareArguments still precedes validation, and parsers must receive usable
     // values regardless of whether Pi preserves a numeric string in a number|string union.

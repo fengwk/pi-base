@@ -2,6 +2,7 @@ import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { finishJob, finishJobAfter, hasUnfinishedJobs, startJob, stopOwnedJobs } from "../jobs/control.js";
 import { continueWithJobResults, hasPendingJobWake, setPendingInput, wakeSession } from "../jobs/delivery.js";
 import { newJobId, sessionRef } from "../jobs/ids.js";
+import { shortJobLabel } from "../jobs/records.js";
 import { jobRegistry, type Reservation, type StopReason, type SubagentJob } from "../jobs/registry.js";
 import { formatRunResult } from "./receipt.js";
 import { readRootSessionId } from "./depth.js";
@@ -148,7 +149,7 @@ async function execute(handle: SubagentSession, args: RunSubagentArgs, reservati
   const job: SubagentJob | undefined = args.onStarted && {
     id: newJobId(), kind: "subagent", ownerSessionId: reservation.ownerSessionId, rootSessionId: reservation.rootSessionId,
     sessionId, agentType: type!, state: "running", turns: 0, toolCount: 0, startedAt: Date.now(),
-    summary: args.title || args.prompt.split(/\r?\n/, 1)[0],
+    summary: shortJobLabel(args.title ?? "") || args.prompt.split(/\r?\n/, 1)[0],
   };
   let started = false;
   let queue: SteerQueue | undefined;
