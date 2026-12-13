@@ -123,7 +123,7 @@ describe("JobRegistry", () => {
 
   it("resolves subagent ancestry for detached-process visibility", () => {
     // Intent: a detached process is listed for the session that started it and every ancestor,
-    // never for siblings (§5.3).
+    // never for siblings (§2).
     const table = new JobRegistry();
     table.add(subagentJob("root", "a"));
     table.add(subagentJob("a", "b"));

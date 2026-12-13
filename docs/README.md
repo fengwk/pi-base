@@ -14,7 +14,9 @@ This directory contains pi-base configuration, architecture, tool implementation
   - Lifecycle events
   - Shared tool execution chain
   - Relationships between Agent, native MCP, LSP, Goal, and Subagent
-- [Background jobs design record](background-jobs-design.zh-CN.md) (in Chinese)
+- [Background job architecture](background-jobs-design.zh-CN.md) (in Chinese)
+  - Shell process management, Subagent scheduling, and the job tree
+  - Receipt delivery, wake-ups, recursive stops, and branch reconciliation
 - [Markdown Agents](agents.md)
   - Agent file format
   - Tool, skill, and subagent allowlists
@@ -41,6 +43,6 @@ This directory contains pi-base configuration, architecture, tool implementation
 
 ## Maintenance principles
 
-- The schema, configuration validation, and tests are the source of truth for implementations; documentation-level public mechanisms are only explained in the [Architecture](architecture.md).
+- Check behavior against schemas, configuration validation, and tests. [Architecture](architecture.md) covers shared mechanisms. [Background job architecture](background-jobs-design.zh-CN.md) defines how the job components work together.
 - The [Tool implementation index](tools/README.md) is the only complete inventory of tool documentation; each tool page only describes behavior specific to that tool.
 - When changing public parameters, defaults, error semantics, or lifecycle, update the corresponding documentation accordingly.

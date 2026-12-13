@@ -9,7 +9,7 @@ import { customEntries, draft, gate, lastMessages, setup } from "./support/offli
 // before upgrading. A local provider keeps every run offline and deterministic.
 
 describe("Pi boundary contract for background jobs", () => {
-  it("turn_end entries reach the next request of the same run, after the tool results (§7.1, §5.2)", async () => {
+  it("turn_end entries reach the next request of the same run, after the tool results (§7.1, §6.3)", async () => {
     // Receipts and steers are written at the step boundary. They must be persisted, follow the
     // tool results (never split a tool call from its result), and be visible to the very next request.
     const h = await setup([{ toolCall: "noop" }, { text: "done" }], (pi) => {
@@ -106,7 +106,7 @@ describe("Pi boundary contract for background jobs", () => {
     expect(customEntries(h.session, "probe-receipt")).toHaveLength(1);
   });
 
-  it("wrapping session.agent.finishTurn ends the run after the current step; the next prompt starts a run with a new system prompt (§5.2 type switch)", async () => {
+  it("wrapping session.agent.finishTurn ends the run after the current step; the next prompt starts a run with a new system prompt (§6.3 type switch)", async () => {
     // A steer that switches the subagent type ends the run at the step boundary, then starts a new
     // run so before_agent_start can apply the new role prompt.
     let settles = 0;
@@ -310,7 +310,7 @@ describe("Pi boundary contract for background jobs", () => {
   });
 
   it("aborting a running turn reports aborted: true in agent_settled (§8.3 Esc)", async () => {
-    // A user abort of the main agent's run is detected from this event.
+    // This flag can pause root wake-ups, but cannot identify who interrupted the run.
     const settled: boolean[] = [];
     const h = await setup([{ block: true }], (pi) => {
       pi.on("agent_settled", (event) => { settled.push(event.aborted); });
@@ -324,7 +324,7 @@ describe("Pi boundary contract for background jobs", () => {
     expect(settled).toEqual([true]);
   });
 
-  it("a nested executeTool call gets the id `<calling id>/<n>` (§5.1, §5.2 nested calls)", async () => {
+  it("a nested executeTool call gets the id `<calling id>/<n>` (§5.2 nested calls)", async () => {
     // Background shell jobs are rejected and task runs synchronously inside nested calls.
     let innerId: string | undefined;
     let outerId: string | undefined;

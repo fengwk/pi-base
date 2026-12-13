@@ -49,7 +49,7 @@ afterEach(async () => {
 
 describe("job stop control", () => {
   it("uses the prescribed introduction for each stop reason and cause", async () => {
-    // Intent: every user/session-close stop receipt begins with the exact §10.6 line, including singular panel stops.
+    // Intent: the §10.6 introduction identifies the stop source, including singular panel stops.
     const cases: Array<{ reason: StopReason; cause?: StopCause; intro: string }> = [
       { reason: "user", cause: "jobs_panel", intro: "The user stopped this background job:" },
       { reason: "owner_stopped", intro: "You were stopped, so these background jobs you started were stopped too:" },

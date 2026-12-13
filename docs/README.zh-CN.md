@@ -14,7 +14,9 @@
   - 生命周期事件
   - 工具公共执行链
   - Agent、原生 MCP、LSP、Goal 与 Subagent 的关系
-- [后台任务设计记录](background-jobs-design.zh-CN.md)（中文）
+- [后台任务架构设计](background-jobs-design.zh-CN.md)
+  - Shell 进程管理、Subagent 调度与任务树
+  - 回执送达、自动唤醒、递归停止与分支对账
 - [Markdown Agent](agents.zh-CN.md)
   - Agent 文件格式
   - Tool、skill 与 subagent allowlist
@@ -41,6 +43,6 @@
 
 ## 维护原则
 
-- 实现真值以 schema、配置校验和测试为准；文档层的公共机制只在[架构概览](architecture.zh-CN.md)中解释。
+- 以 schema、配置校验和测试核对实现。[架构概览](architecture.zh-CN.md)说明公共机制，后台任务的跨模块行为统一在[后台任务架构设计](background-jobs-design.zh-CN.md)中说明。
 - [工具实现索引](tools/README.zh-CN.md)是工具文档的唯一完整清单；各工具页只描述本工具特有行为。
 - 修改公共参数、默认值、错误语义或生命周期时，应同步更新对应文档。

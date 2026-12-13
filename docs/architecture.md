@@ -55,7 +55,7 @@ Registration order is constrained by the following dependencies: Goal's settled 
 | [`src/agent-support.ts`](../src/agent-support.ts) | Markdown Agent loading, switching, and tool and skill allowlists |
 | [`src/subagent/`](../src/subagent/) | `task`, session creation/resumption, concurrency, permission relay, and UI |
 | [`src/jobs/`](../src/jobs/) | IDs and the active job registry (`ids`, `registry`), transcript records (`records`), start/stop control (`control`), receipt delivery (`delivery`), lifecycle and reminders (`lifecycle`, `reminders`), shell execution and process cleanup (`shell-jobs`, `guardian`), and the `jobs` tool (`jobs-tool`) |
-| [`src/jobs/ui/`](../src/jobs/ui/) | Job tree widget, `/jobs` panel, command panel, and job message renderers; see [design §11](background-jobs-design.zh-CN.md#11-界面) |
+| [`src/jobs/ui/`](../src/jobs/ui/) | [Job tree, panels, and message renderers](background-jobs-design.zh-CN.md#11-界面) |
 | [`src/goal/`](../src/goal/) | Persistent Goals, budget, auto-resume, and control tools |
 | [`src/lsp/`](../src/lsp/) | LSP discovery, client pool, and tool implementations |
 | [`src/permission.ts`](../src/permission.ts) | Tool call permission matching and confirmation |
@@ -74,7 +74,7 @@ At root session startup or reload:
 - Restore the current Agent, Goal, and runtime state.
 - Pi native MCP establishes per-session server connections in the background.
 - Restore the Agent policy without warning merely for not-yet-ready MCP tools.
-- Register the Subagent permission host, diagnostics host, and live tree widget on the UI root session.
+- Register the root session's diagnostic relay. A root with a UI also handles Subagent permission requests and displays the live job tree.
 
 Subagent sessions carry their own depth, root session id, and Agent state, and do not duplicate root UI resources.
 
@@ -105,16 +105,9 @@ Synchronize the Agent's tool selection with current registrations at
 
 ### Background jobs
 
-- Each session attaches to job delivery on `session_start`. Receipts are checked against the current branch's start records before delivery.
-- `turn_end` appends queued receipts to the turn and may request another turn. `agent_before_settle` can hold a `print` or `json` run, including Subagent sessions in `print` mode, while it owns unfinished jobs. In TUI and RPC, after a normal run, pending and later receipts can wake the idle root.
-- [Interrupting the active root run](tools/jobs.md#user-controls) pauses root wake-ups at `agent_settled`, not dispatched jobs. Queued and later receipts still reach the branch once. Idle Esc and idle RPC `abort` leave this state unchanged. Manual compaction's preliminary abort does not set the pause.
-- `message_end` for a `user` message restores future wake-ups. This includes Pi's `sendUserMessage()` and queued steers or follow-ups once delivered. Opening `/jobs`, intercepted input and custom triggers do not. Setting a Goal, editing an active objective or resuming a Goal also restores wake-ups on success. A plain message does not resume a paused Goal; use `/goal resume`.
-- Each binding has its own outbox. A draft is not delivery: confirm the entry on the branch. After manual compaction or navigation, recheck the binding and branch at idle. Pending wake-ups count as work for Goal and Notify.
-- The first confirmed end reason wins. Stop children before parents. On switch, fork or reload, await managed cleanup and record failures in the old session without waking it. Only actual Pi exit can hand off termination without confirming it. `/tree` stops work missing a start record on the new path.
-- Direct model cancellation records `details.endedJobIds`. Pi does not persist nested tool results separately, so nested cancellation appends a model-invisible `pi-base-job-end` custom entry (`reason: "model"`, owned ended IDs and outcomes) before returning. Neither path sends an extra receipt.
-- On session start and `/tree`, lost-job detection finds unfinished managed jobs no longer tracked by the runtime. The next `before_agent_start` adds a reminder if they are still missing. Compaction can save a snapshot of jobs and visible detached processes; context reconstruction can insert its reminder after the compaction summary.
+The session that starts a background shell command or directly delegates a Subagent owns the job across Pi runs. Results go to the owner's active branch. Interrupting the root run pauses automatic wake-ups but leaves dispatched jobs running. Explicit stops apply recursively to managed children. Detached processes live outside the job tree.
 
-See the [background jobs design record](background-jobs-design.zh-CN.md) (in Chinese).
+[Background job architecture](background-jobs-design.zh-CN.md) (in Chinese) covers [Subagent scheduling](background-jobs-design.zh-CN.md#6-子代理调度), [delivery and wake-ups](background-jobs-design.zh-CN.md#7-回执送达与唤醒), [stops and session lifecycle](background-jobs-design.zh-CN.md#8-停止与会话生命周期), and [branch reconciliation and compaction](background-jobs-design.zh-CN.md#9-分支对账与压缩).
 
 ### tool_call
 
@@ -154,8 +147,8 @@ The implementation is in [`src/tool-result.ts`](../src/tool-result.ts), [`src/to
 | `/agent [name]` | Select or switch the Markdown Agent; `/agent default` restores the built-in default Agent | [Markdown Agents](agents.md) |
 | `/goal ...` | Create, view, pause, resume, or end a long-term Goal | [Goal tools](tools/goal-tools.md) |
 | `/mcp` | Manage Pi native MCP servers, inspect tools, reconnect, OAuth sign-in, and toggle exposure | [MCP tools](tools/mcp.md) |
-| `/jobs` | View and stop background jobs or detached processes in the root TUI | [Design §11.2](background-jobs-design.zh-CN.md#112-jobs) |
-| `/subagent [id-or-prefix]` | Without arguments, opens `/jobs`; with an ID or prefix, opens that Subagent session view directly | [Design §11.2](background-jobs-design.zh-CN.md#112-jobs) |
+| `/jobs` | View and stop background jobs or detached processes in the root TUI | [Jobs panel](background-jobs-design.zh-CN.md#112-jobs) |
+| `/subagent [id-or-prefix]` | Without arguments, opens `/jobs`; with an ID or prefix, opens that Subagent session view directly | [Subagent session viewer](background-jobs-design.zh-CN.md#114-子代理会话视图) |
 | `/yolo` | Toggle the current runtime's Permission bypass without writing back to configuration | [Configuration reference](configuration.md#yolo) |
 | `/resume-all` | Pick a session across projects in the current Agent directory, or from the explicitly configured flat session directory | [`src/resume-all.ts`](../src/resume-all.ts) |
 
@@ -199,7 +192,9 @@ Path-based tools support:
 - Absolute paths.
 - One optional leading `@` in `path` or `workdir`. To name a directory that literally starts with `@`, use `./@team` or `@@team`.
 - `~/`, `$HOME/`, `${HOME}/`.
-- Compatible alias mapping from `filePath` to `path`.
+- When `path` is absent, exactly one of `file`, `filePath`, or `file_path` can supply it.
+
+Permission checks preserve leading and trailing spaces in paths. For LSP tools, the guard checks both the `file://` URL and the decoded local path used for execution.
 
 `edit` and `write` use a file change queue to serialize the read-modify-write process for the same target. Existing targets are decoded with the shared replacement decoder: invalid byte sequences become U+FFFD (�), while binary files and unsupported declared encodings are rejected. A declaration is written in ASCII bytes, so labels that would rewrite them (for example UTF-7) are unsupported and a BOM-less explicit UTF-16/32 byte order is a conflict. `edit` keeps the file's encoding (a change that would convert it is refused) and preserves its BOM and line endings; `write` keeps an existing BOM and encoding, while a declaration in `content` may convert a file without a BOM. Both write in place to the target path after validation. A symlink is followed and the resolved file's inode is kept, so hard links, owner/group, and ordinary file permissions follow normal in-place semantics. Validation failures do not write; a crash or full disk during the write can leave partial content. Use the `shell` tool to delete or move files.
 
@@ -225,7 +220,7 @@ See [Native MCP tools](tools/mcp.md) for names, configuration, and the call chai
 
 ### Subagent
 
-`task` is injected only when the current Agent declares a non-empty `subagents` and the depth has not reached the limit. Direct `task` calls start or resume Subagents as background jobs; nested tool calls (such as through code mode) wait for the result. The final tool set automatically includes `jobs` when it includes `shell` or `task`.
+`task` requires a valid, non-empty `subagents` allowlist, remaining delegation depth, and an eligible model. `/agent` completions and the picker preview definitions without applying them until a switch succeeds. `task` reloads definitions when checking delegation. If the current Agent is missing or invalid, delegation fails without weakening the active tool restrictions. `/tree` restores the destination branch's Agent and recalculates the tool set. See [tool selection and authorization](background-jobs-design.zh-CN.md#4-工具选择与授权).
 
 Child sessions resolve native tools from their own settings and registrations, not a copied parent active-tool list. The child Agent's explicit allowlist still applies; omitted `tools` preserves the current default policy.
 
