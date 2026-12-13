@@ -1,11 +1,14 @@
 import { afterEach, describe, expect, it } from "vitest";
+import { mkdir, writeFile } from "node:fs/promises";
+import { join } from "node:path";
 import piBaseExtension from "../index.js";
+import { registerPermissionGuard } from "../src/permission.js";
 import {
   askSubagentPermissionHost,
   clearSubagentPermissionHost,
   hasSubagentPermissionHost,
 } from "../src/subagent/permission-host.js";
-import { createToolRegistry } from "./helpers.js";
+import { createTempWorkspace, createToolRegistry } from "./helpers.js";
 
 afterEach(() => {
   clearSubagentPermissionHost();
@@ -224,5 +227,67 @@ describe("subagent permission relay", () => {
     expect(controller.signal.aborted).toBe(false);
     await expect(decision).rejects.toBe(uiError);
     await registry.emit("session_shutdown", { reason: "quit" }, rootCtx);
+  });
+
+  it("relays tightened permission asks from headless subagents to the root host and blocks when unavailable", async () => {
+    // Intent: outside-workdir path writes and unresolvable targets must relay asks from a headless
+    // subagent to the root UI host, and block cleanly when no root host is active.
+    const root = await createTempWorkspace();
+    const outside = await createTempWorkspace();
+    await mkdir(join(root, ".pi"), { recursive: true });
+    await writeFile(join(root, ".pi", "pi-base.json"), JSON.stringify({
+      permission: { write: { "*": "ask", "src/*.ts": "allow" } },
+    }), "utf8");
+
+    const prompts: string[] = [];
+    const rootRegistry = createToolRegistry({
+      hasUI: true,
+      cwd: root,
+      ui: {
+        select: async (title) => {
+          prompts.push(title);
+          return "No";
+        },
+      },
+    });
+    piBaseExtension(rootRegistry.pi as any);
+    const rootCtx = {
+      cwd: root,
+      hasUI: true,
+      sessionManager: {
+        getSessionId: () => "root-relay-tightened",
+        getEntries: () => [],
+        getBranch: () => [],
+      },
+    };
+    await rootRegistry.emit("session_start", { reason: "startup" }, rootCtx);
+
+    const childRegistry = createToolRegistry({ hasUI: false, cwd: root });
+    registerPermissionGuard(childRegistry.pi as any, {
+      resolveSubagentInfo: () => ({ agentType: "worker", depth: 2, rootSessionId: "root-relay-tightened" }),
+    });
+
+    const relayed = await childRegistry.emit("tool_call", {
+      type: "tool_call",
+      toolName: "write",
+      toolCallId: "child-outside",
+      input: { workdir: outside, path: "src/evil.ts", content: "x" },
+    }, { cwd: root, hasUI: false });
+    expect(relayed).toMatchObject({ block: true, reason: "Permission denied by user for write." });
+    expect(prompts).toHaveLength(1);
+    expect(prompts[0]).toContain("subagent「worker」(depth 2)");
+
+    await rootRegistry.emit("session_shutdown", { reason: "quit" }, rootCtx);
+
+    const blockedNoHost = await childRegistry.emit("tool_call", {
+      type: "tool_call",
+      toolName: "write",
+      toolCallId: "child-no-host",
+      input: { workdir: outside, path: "src/evil.ts", content: "x" },
+    }, { cwd: root, hasUI: false });
+    expect(blockedNoHost).toMatchObject({
+      block: true,
+      reason: expect.stringContaining("no interactive UI is available"),
+    });
   });
 });

@@ -1,8 +1,17 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { lstat, realpath } from "node:fs/promises";
 import { analyzeBashSurfaceCommand, buildBashSurfaceCandidates } from "./bash-command-analyzer.js";
-import { dirname, relative } from "node:path";
 import { type LoadedPiBaseSettings, type PermissionAction, type PermissionConfig, type PermissionRuleEntry } from "./config.js";
-import { describeToolWorkdirForDisplay, expandHomePath, normalizeSlashes, resolveLspToolPath, resolveToolPath, resolveToolWorkdir } from "./path-utils.js";
+import {
+  describeToolWorkdirForDisplay,
+  expandHomePath,
+  normalizeSlashes,
+  pathApiForPlatform,
+  relativePathWithinRoot,
+  resolveLspToolPath,
+  resolveToolPath,
+  resolveToolWorkdir,
+} from "./path-utils.js";
 import { LSP_TOOL_NAMES } from "./schemas/lsp.js";
 import { PI_BASE_PERMISSION_STATUS_KEY } from "./yolo-footer.js";
 import { loadRuntimePiBaseSettings, toggleRuntimeYolo } from "./runtime-settings.js";
@@ -14,8 +23,23 @@ const ALLOW_LABEL = "Yes";
 const DENY_LABEL = "No";
 const PERMISSION_PROMPT_MAX_CHARS = 80;
 
+export interface PermissionPathFs {
+  realpath: (path: string) => Promise<string>;
+  lstat: (path: string) => Promise<{ isSymbolicLink(): boolean; isDirectory(): boolean }>;
+}
+
+const DEFAULT_PATH_FS: PermissionPathFs = {
+  realpath: (path) => realpath(path),
+  lstat: (path) => lstat(path),
+};
+
 interface TargetDescriptor {
-  candidates: string[];
+  /** Trusted canonical target spellings that may grant `allow` (and also match `ask`/`deny`). */
+  allowCandidates: string[];
+  /** Additional legacy/untrusted aliases that may only match restrictive (`ask`/`deny`) rules. */
+  restrictiveAliases?: string[];
+  /** True when the real filesystem target could not be reliably determined. */
+  indeterminate?: boolean;
   // Paths preserve spaces and follow platform case rules. Commands are trimmed and case-sensitive.
   pathPlatform?: NodeJS.Platform;
 }
@@ -41,7 +65,7 @@ function wildcardToRegExp(pattern: string, caseSensitive: boolean): RegExp {
   return new RegExp(`^${body}$`, caseSensitive ? "s" : "is");
 }
 
-function uniqueStrings(values: Array<string | undefined>): string[] {
+function uniquePathStrings(values: Array<string | undefined>): string[] {
   const seen = new Set<string>();
   const result: string[] = [];
   for (const value of values) {
@@ -54,73 +78,198 @@ function uniqueStrings(values: Array<string | undefined>): string[] {
   return result;
 }
 
-
 function normalizeRelativePath(value: string): string {
   const normalized = normalizeSlashes(value);
   return normalized === "" ? "." : normalized;
 }
 
-function projectRootFromSettingsPath(settingsPath: string): string {
-  return dirname(dirname(settingsPath));
+function getErrorCode(error: unknown): string | undefined {
+  return error && typeof error === "object" && "code" in error && typeof error.code === "string"
+    ? error.code
+    : undefined;
 }
 
-function buildPathTargetDescriptor(
-  { rawPath, absolutePath }: ReturnType<typeof resolveToolPath>,
-  cwd: string,
-  loaded: LoadedPiBaseSettings,
-  platform: NodeJS.Platform,
-): TargetDescriptor {
-  const normalizedAbsolutePath = normalizeSlashes(absolutePath);
-  const relativeToCwd = normalizeRelativePath(relative(cwd, absolutePath));
-  const projectRoot = projectRootFromSettingsPath(loaded.projectPath);
-  const relativeToProject = normalizeRelativePath(relative(projectRoot, absolutePath));
-  const inProjectRoot = relativeToProject !== ".." && !relativeToProject.startsWith("../");
-  return {
-    candidates: uniqueStrings([
-      rawPath,
-      relativeToCwd,
-      inProjectRoot ? relativeToProject : undefined,
-      normalizedAbsolutePath,
-    ]),
-    pathPlatform: platform,
-  };
+function isWindowsDriveOrUncPath(value: string): boolean {
+  return /^[A-Za-z]:[\\/]/.test(value) || /^\\\\[^\\]/.test(value) || /^\/\/[^/]/.test(value);
 }
 
+function resolvePathSyntaxPlatform(platform: NodeJS.Platform, cwd: string, hasCustomFs: boolean): NodeJS.Platform {
+  if (platform !== "win32") return platform;
+  if (process.platform === "win32" || hasCustomFs || isWindowsDriveOrUncPath(cwd)) return "win32";
+  return process.platform;
+}
+
+function resolveTrustedRoot(cwd: string, loaded: LoadedPiBaseSettings, syntaxPlatform: NodeJS.Platform): string {
+  const pathApi = pathApiForPlatform(syntaxPlatform);
+  if (loaded.projectPath) {
+    return pathApi.resolve(pathApi.dirname(pathApi.dirname(loaded.projectPath)));
+  }
+  return pathApi.resolve(cwd);
+}
+
+type CanonicalPathResolution =
+  | { ok: true; canonicalPath: string }
+  | { ok: false };
+
+async function resolveCanonicalPath(
+  absolutePath: string,
+  syntaxPlatform: NodeJS.Platform,
+  fsOps: PermissionPathFs,
+): Promise<CanonicalPathResolution> {
+  const pathApi = pathApiForPlatform(syntaxPlatform);
+  try {
+    return { ok: true, canonicalPath: await fsOps.realpath(absolutePath) };
+  } catch (error) {
+    if (getErrorCode(error) !== "ENOENT") return { ok: false };
+  }
+
+  const remaining: string[] = [];
+  let cursor = absolutePath;
+  while (true) {
+    let entryStat: { isSymbolicLink(): boolean; isDirectory(): boolean } | undefined;
+    try {
+      entryStat = await fsOps.lstat(cursor);
+    } catch (error) {
+      if (getErrorCode(error) !== "ENOENT") return { ok: false };
+    }
+
+    if (entryStat) {
+      if (remaining.length === 0) {
+        // The leaf exists according to lstat, yet realpath threw ENOENT -> broken symlink (or race).
+        if (entryStat.isSymbolicLink()) return { ok: false };
+        try {
+          return { ok: true, canonicalPath: await fsOps.realpath(absolutePath) };
+        } catch {
+          return { ok: false };
+        }
+      }
+
+      let canonicalParent: string;
+      try {
+        canonicalParent = await fsOps.realpath(cursor);
+      } catch {
+        return { ok: false };
+      }
+
+      let parentStat: { isDirectory(): boolean };
+      try {
+        parentStat = await fsOps.lstat(canonicalParent);
+      } catch {
+        return { ok: false };
+      }
+      if (!parentStat.isDirectory()) return { ok: false };
+
+      return {
+        ok: true,
+        canonicalPath: pathApi.join(canonicalParent, ...remaining.reverse()),
+      };
+    }
+
+    const parent = pathApi.dirname(cursor);
+    if (parent === cursor) return { ok: false };
+    remaining.push(pathApi.basename(cursor));
+    cursor = parent;
+  }
+}
 
 function buildCommandTargetDescriptor(commandValue: string): TargetDescriptor {
   const command = commandValue.trim() || "<missing-command>";
-  return { candidates: [command] };
+  return { allowCandidates: [command] };
 }
 
 function buildGenericTargetDescriptor(_toolName: string): TargetDescriptor {
-  return { candidates: ["*"] };
+  return { allowCandidates: ["*"] };
 }
 
-function describeTarget(
+async function describeTarget(
   toolName: string,
   input: Record<string, unknown>,
   cwd: string,
   loaded: LoadedPiBaseSettings,
   platform: NodeJS.Platform,
-): TargetDescriptor {
+  syntaxPlatform: NodeJS.Platform,
+  fsOps: PermissionPathFs,
+): Promise<TargetDescriptor> {
   if (typeof input.path === "string" && input.path.length > 0) {
-    // Argument validation belongs to the tool. Permission falls back to the session cwd when
-    // workdir is malformed instead of throwing.
+    const pathApi = pathApiForPlatform(syntaxPlatform);
+    const trustedRoot = resolveTrustedRoot(cwd, loaded, syntaxPlatform);
     let targetCwd: string;
+    let malformedWorkdir = false;
     try {
-      targetCwd = resolveToolWorkdir(input.workdir, cwd).cwd;
+      targetCwd = resolveToolWorkdir(input.workdir, cwd, syntaxPlatform).cwd;
     } catch {
-      targetCwd = cwd;
+      // Argument validation belongs to the tool. Keep session cwd aliases for explicit deny rules,
+      // and treat the target as indeterminate so malformed workdir cannot auto-grant allow.
+      malformedWorkdir = true;
+      targetCwd = pathApi.resolve(cwd);
     }
     const resolvePath = LSP_TOOL_NAMES.some((name) => name === toolName) ? resolveLspToolPath : resolveToolPath;
-    let target: ReturnType<typeof resolveToolPath>;
+    let target: { rawPath: string; absolutePath: string };
     try {
-      target = resolvePath(input.path, targetCwd);
+      target = resolvePath(input.path, targetCwd, syntaxPlatform);
     } catch {
-      // A malformed file URL will be rejected by the LSP tool itself.
-      return buildGenericTargetDescriptor(toolName);
+      // A malformed file URL will be rejected by the LSP tool itself; preserve the raw input for
+      // explicit deny rules and avoid auto-allowing when restrictive rules apply.
+      return {
+        allowCandidates: [],
+        restrictiveAliases: uniquePathStrings([input.path]),
+        indeterminate: true,
+        pathPlatform: platform,
+      };
     }
-    return buildPathTargetDescriptor(target, targetCwd, loaded, platform);
+
+    const relativeToWorkdir = normalizeRelativePath(pathApi.relative(targetCwd, target.absolutePath));
+    const lexicalRelativeToTrustedRoot = relativePathWithinRoot(trustedRoot, target.absolutePath, syntaxPlatform);
+    const lexicalAliases = uniquePathStrings([
+      target.rawPath,
+      relativeToWorkdir,
+      lexicalRelativeToTrustedRoot,
+      target.absolutePath,
+    ]);
+
+    if (malformedWorkdir) {
+      return {
+        allowCandidates: [],
+        restrictiveAliases: lexicalAliases,
+        indeterminate: true,
+        pathPlatform: platform,
+      };
+    }
+
+    let canonicalRoot: string;
+    try {
+      canonicalRoot = await fsOps.realpath(trustedRoot);
+    } catch {
+      return {
+        allowCandidates: [],
+        restrictiveAliases: lexicalAliases,
+        indeterminate: true,
+        pathPlatform: platform,
+      };
+    }
+
+    const resolvedTarget = await resolveCanonicalPath(target.absolutePath, syntaxPlatform, fsOps);
+    if (!resolvedTarget.ok) {
+      return {
+        allowCandidates: [],
+        restrictiveAliases: lexicalAliases,
+        indeterminate: true,
+        pathPlatform: platform,
+      };
+    }
+
+    const canonicalRelative = relativePathWithinRoot(canonicalRoot, resolvedTarget.canonicalPath, syntaxPlatform);
+    const allowCandidates = uniquePathStrings([
+      canonicalRelative,
+      resolvedTarget.canonicalPath,
+    ]);
+    const allowSet = new Set(allowCandidates);
+    const restrictiveAliases = lexicalAliases.filter((alias) => !allowSet.has(alias));
+    return {
+      allowCandidates,
+      restrictiveAliases,
+      pathPlatform: platform,
+    };
   }
   if (typeof input.command === "string") {
     return buildCommandTargetDescriptor(input.command);
@@ -128,17 +277,48 @@ function describeTarget(
   return buildGenericTargetDescriptor(toolName);
 }
 
+function hasRestrictiveRule(...rulesets: Array<PermissionRuleEntry[] | undefined>): boolean {
+  for (const ruleset of rulesets) {
+    if (!ruleset) continue;
+    for (const rule of ruleset) {
+      if (rule.action !== "allow") return true;
+    }
+  }
+  return false;
+}
+
+function normalizeRulePattern(pattern: string, isPathTarget: boolean): string {
+  return isPathTarget ? normalizeSlashes(expandHomePath(pattern)) : pattern.trim();
+}
+
+function normalizeCandidateValue(value: string, isPathTarget: boolean): string {
+  return isPathTarget ? normalizeSlashes(value) : value.trim();
+}
+
 function evaluateRules(target: TargetDescriptor, ...rulesets: Array<PermissionRuleEntry[] | undefined>): PermissionAction {
-  const normalize = (value: string) => normalizeSlashes(target.pathPlatform ? value : value.trim());
+  const isPathTarget = target.pathPlatform !== undefined;
+  const caseSensitive = target.pathPlatform !== "win32";
+  const allowCandidates = target.allowCandidates.map((value) => normalizeCandidateValue(value, isPathTarget));
+  const restrictiveCandidates = target.restrictiveAliases
+    ? [...allowCandidates, ...target.restrictiveAliases.map((value) => normalizeCandidateValue(value, isPathTarget))]
+    : allowCandidates;
+
   let action: PermissionAction = "allow";
   for (const ruleset of rulesets) {
     if (!ruleset) continue;
     for (const rule of ruleset) {
-      const matcher = wildcardToRegExp(normalize(expandHomePath(rule.pattern)), target.pathPlatform !== "win32");
-      if (target.candidates.some((candidate) => matcher.test(normalize(candidate)))) {
+      const matcher = wildcardToRegExp(normalizeRulePattern(rule.pattern, isPathTarget), caseSensitive);
+      if (rule.action === "allow") {
+        if (!target.indeterminate && allowCandidates.some((candidate) => matcher.test(candidate))) {
+          action = "allow";
+        }
+      } else if (restrictiveCandidates.some((candidate) => matcher.test(candidate))) {
         action = rule.action;
       }
     }
+  }
+  if (target.indeterminate) {
+    return action === "deny" ? "deny" : "ask";
   }
   return action;
 }
@@ -146,14 +326,32 @@ function evaluateRules(target: TargetDescriptor, ...rulesets: Array<PermissionRu
 function evaluateBashRules(command: string, ...rulesets: Array<PermissionRuleEntry[] | undefined>): PermissionAction {
   const analysis = analyzeBashSurfaceCommand(command);
   if (analysis.kind === "unsupported") {
-    const staticAction = evaluateRules(buildCommandTargetDescriptor(command), ...rulesets);
-    return staticAction === "deny" ? "deny" : "ask";
+    const staticAction = evaluateRules({
+      allowCandidates: [],
+      restrictiveAliases: [command.trim() || "<missing-command>"],
+      indeterminate: true,
+    }, ...rulesets);
+    if (staticAction === "deny") return "deny";
+    for (const segment of analysis.segments) {
+      const segmentAction = evaluateRules({
+        allowCandidates: [],
+        restrictiveAliases: buildBashSurfaceCandidates(segment),
+        indeterminate: true,
+      }, ...rulesets);
+      if (segmentAction === "deny") return "deny";
+    }
+    return "ask";
   }
   if (analysis.segments.length === 0) return evaluateRules(buildCommandTargetDescriptor(command), ...rulesets);
 
   let action: PermissionAction = "allow";
   for (const segment of analysis.segments) {
-    const next = evaluateRules({ candidates: buildBashSurfaceCandidates(segment) }, ...rulesets);
+    const trimmed = segment.trim();
+    const restrictiveAliases = buildBashSurfaceCandidates(trimmed).filter((candidate) => candidate !== trimmed);
+    const next = evaluateRules({
+      allowCandidates: [trimmed],
+      restrictiveAliases,
+    }, ...rulesets);
     if (next === "deny") return "deny";
     if (next === "ask") action = "ask";
   }
@@ -287,6 +485,8 @@ export function registerPermissionGuard(
     resolveSubagentInfo?: (ctx: ExtensionContext) => { agentType: string; depth: number; rootSessionId: string; originSessionId?: string; originTurn?: number } | undefined;
     /** Overrides the runtime platform for deterministic path-matching tests. */
     platform?: NodeJS.Platform;
+    /** Overrides async filesystem canonicalization for deterministic cross-platform/error tests. */
+    pathFs?: PermissionPathFs;
   } = {},
 ): void {
   const loadSettings = options.loadSettings ?? loadRuntimePiBaseSettings;
@@ -296,6 +496,8 @@ export function registerPermissionGuard(
   const onPermissionRejected = options.onPermissionRejected;
   const resolveSubagentInfo = options.resolveSubagentInfo;
   const platform = options.platform ?? process.platform;
+  const pathFs = options.pathFs ?? DEFAULT_PATH_FS;
+  const hasCustomFs = options.pathFs !== undefined;
 
   pi.registerCommand("yolo", {
     description: "Toggle yolo mode (bypass permission checks)",
@@ -323,12 +525,18 @@ export function registerPermissionGuard(
     const permission = loaded.settings.permission;
     if (!permission) return undefined;
 
-    const target = describeTarget(event.toolName, event.input, ctx.cwd, loaded, platform);
     const globalRules = getToolPermissionRules(permission, "*");
     const toolRules = getToolPermissionRules(permission, event.toolName);
+    if (!hasRestrictiveRule(globalRules, toolRules)) return undefined;
+
+    const syntaxPlatform = resolvePathSyntaxPlatform(platform, ctx.cwd, hasCustomFs);
     const action = event.toolName === "shell" && typeof event.input.command === "string"
       ? evaluateBashRules(event.input.command, globalRules, toolRules)
-      : evaluateRules(target, globalRules, toolRules);
+      : evaluateRules(
+          await describeTarget(event.toolName, event.input, ctx.cwd, loaded, platform, syntaxPlatform, pathFs),
+          globalRules,
+          toolRules,
+        );
 
     if (action === "allow") return undefined;
     if (action === "deny") {

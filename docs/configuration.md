@@ -157,18 +157,25 @@ Supports `allow`, `ask`, and `deny`.
 }
 ```
 
-Rules can be strings or `pattern -> action` objects. Rules override in order; the last match wins.
+Rules can be strings or `pattern -> action` objects. Global rules (`*`) run before tool-specific rules, and within each scope the last matching rule wins. When a target can be resolved and no rule matches, the default action remains `allow`; writing only `allow` rules does not create a deny-by-default allowlist unless preceded by `"*": "ask"` or `"*": "deny"`.
 
-Path tools consider all of:
+Path tools reuse the tool's real path resolution (`@`, `~`/`$HOME`/`${HOME}`, spaces, platform separators, and LSP `file://` URLs). `workdir` affects file localization only and never shifts the trusted authorization root, which is the directory of the loaded project `.pi/pi-base.json` (or the session `cwd` when no project config exists):
 
-- The raw path.
-- The path relative to the workdir.
-- The path relative to the project root.
-- The absolute path.
+- **`allow` rules** match only the canonical real target: the `realpath`-resolved absolute path (or nearest existing ancestor directory plus remaining segments for new paths) and, only when that canonical target is strictly contained inside the trusted root, its normalized path relative to the trusted root. Different drives, UNC shares, parent traversal (`..`), outside `workdir` aliases, and symlink escapes cannot satisfy relative `allow` rules; authorize targets outside the trusted root with explicit absolute rules.
+- **Restrictive (`deny` / `ask`) rules** match both the canonical target and legacy input/workdir/lexical aliases (including raw LSP `file://` URLs) so existing restrictions are never silently weakened. Untrusted aliases neither grant `allow` nor trigger an extra `ask` when no restrictive rule matches.
+- **Unresolvable targets** (broken symlinks, symlink loops, inaccessible directories, non-directory parents, malformed `workdir`, or malformed `file://` URLs) preserve explicit `deny` rules and otherwise fall back to `ask` (blocked without interactive UI or subagent relay) whenever restrictive rules apply.
 
-Spaces at either end of a path are significant. Wildcards also match line breaks in file names. For LSP tools, a `file://` path is checked as both the original URL and the decoded local path.
+Spaces at either end of a path are significant. Wildcards also match line breaks in file names.
 
-The `shell` tool uses static command analysis; commands that cannot be conservatively analyzed and are not explicitly denied fall back to `ask`.
+> **Path migration notes:** Relative `allow` rules (such as `"src/*.ts": "allow"`) no longer match calls targeting another directory via `workdir`, traversal spellings like `src/../secret.ts`, or symlinks pointing outside the trusted root. Anchor relative `allow` rules to the trusted root (for example `"repo/src/*.ts": "allow"`) or use explicit absolute rules for targets outside the root. Existing `deny` and `ask` rules remain compatible.
+
+The `shell` tool applies the same static command analysis across foreground, `background`, and `detach` modes. Shell rules trim outer whitespace and match case-sensitively without path slash replacement or `HOME` expansion:
+
+- **`allow` rules** match only the complete normalized command segment. Extra arguments require an explicit wildcard (for example `"git status*"` or `"git *"` rather than bare `"git status"`), and candidates obtained by stripping environment assignments, executable paths/quoting, or trailing arguments do not grant extra `allow`.
+- **Restrictive (`deny` / `ask`) rules** still match both the complete segment and stripped/normalized compatibility candidates (such as environment-prefixed, quoted, escaped, or absolute-path invocations and bare command prefixes) so legacy restrictions are never downgraded.
+- Composite commands merge segment decisions with `deny > ask > allow`. Commands that cannot be conservatively analyzed (such as `$((...))`, `((...))`, `[[...]]`, unquoted `{`/`}`, `$'...'`/`$"..."`, complex `${...}`, `builtin`/wrapper launchers, FD-prefixed or unterminated heredocs, or substitutions) keep explicit `deny` rules (including on already-parsed segments) and otherwise fall back to `ask` whenever restrictive rules apply.
+
+> **Shell migration notes:** Exact `allow` rules without `*` (such as `"git status": "allow"`) now match only the exact command without extra arguments, `"npm *": "allow"` requires a space and argument (and no longer auto-allows `NODE_ENV=test npm test` or `/usr/bin/npm test`), and shell syntax like `$((...))`, `((...))`, `[[...]]`, unquoted `{...}`, or `builtin` now falls back to `ask` unless explicitly denied. Add explicit wildcards (such as `"git status*"`) or explicit prefixed rules (such as `"NODE_ENV=test npm *"`) where intended. Existing `deny` and `ask` rules remain compatible.
 
 Permission guards against accidental operations; it is not a security sandbox.
 

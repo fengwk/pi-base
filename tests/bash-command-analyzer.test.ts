@@ -74,13 +74,17 @@ describe("bash command analyzer", () => {
     });
   });
 
-  it("keeps quoted or escaped command-substitution markers literal", () => {
-    // Intent: conservative detection must not turn data protected by single quotes or escaping
-    // into a false dynamic-execution finding.
+  it("keeps quoted or escaped command-substitution markers literal while rejecting double-quoted arithmetic", () => {
+    // Intent: conservative detection keeps single-quoted or escaped markers literal, while
+    // double-quoted arithmetic expansion `$((...))` is conservatively unsupported because Bash
+    // evaluates arithmetic expressions (including indirect array subscripts) at runtime.
     expect(segments("printf '%s' '$(rm -rf tmp)' '`whoami`'")).toEqual(["printf '%s' '$(rm -rf tmp)' '`whoami`'"]);
     expect(segments("echo \\$(date)")).toEqual(["echo \\$(date)"]);
     expect(segments('echo \\`date\\`')).toEqual(['echo \\`date\\`']);
-    expect(segments('echo "$((1 + 2))"')).toEqual(['echo "$((1 + 2))"']);
+    expect(analyzeBashSurfaceCommand('echo "$((1 + 2))"')).toMatchObject({
+      kind: "unsupported",
+      reason: "arithmetic_expansion",
+    });
   });
 
   it("marks process substitutions as unsupported but preserves literal markers", () => {
@@ -110,17 +114,22 @@ describe("bash command analyzer", () => {
       "cleanup () { rm -rf tmp; }; cleanup",
       "if test -d tmp; then rm -rf tmp; fi",
       "! rm -rf tmp",
+      "(( 1 + 2 )) && echo done",
     ]) {
       expect(analyzeBashSurfaceCommand(command)).toMatchObject({ kind: "unsupported", reason: "compound_shell_syntax" });
     }
-    expect(segments("echo $((1 + 2))")).toEqual(["echo $((1 + 2))"]);
+    expect(analyzeBashSurfaceCommand("echo $((1 + 2))")).toMatchObject({
+      kind: "unsupported",
+      reason: "arithmetic_expansion",
+    });
   });
 
-  it("does not split separators inside double-bracket tests", () => {
-    expect(segments('[[ "$x" == "a && b" || "$y" == z ]] && echo ok')).toEqual([
-      '[[ "$x" == "a && b" || "$y" == z ]]',
-      "echo ok",
-    ]);
+  it("marks double-bracket conditional syntax unsupported instead of trusting its inner operators", () => {
+    // Intent: `[[ ... ]]` can trigger arithmetic evaluation and must not hide top-level separators.
+    expect(analyzeBashSurfaceCommand('[[ "$x" == "a && b" || "$y" == z ]] && echo ok')).toMatchObject({
+      kind: "unsupported",
+      reason: "compound_shell_syntax",
+    });
   });
 
   it("ignores comments and treats non-comment hashes as ordinary characters", () => {
@@ -171,7 +180,11 @@ describe("bash command analyzer", () => {
     expect(segments("cat <<'EOF'\n$(rm -rf tmp)\nEOF")).toEqual(["cat <<'EOF'\n$(rm -rf tmp)\nEOF"]);
     expect(segments("cat <<\\EOF\n`rm -rf tmp`\nEOF")).toEqual(["cat <<\\EOF\n`rm -rf tmp`\nEOF"]);
     expect(segments("cat <<\"E\\OF\"\n$(rm -rf tmp)\nE\\OF")).toEqual(["cat <<\"E\\OF\"\n$(rm -rf tmp)\nE\\OF"]);
-    expect(segments("cat <<EOF\n$((1 + 2))\nEOF")).toEqual(["cat <<EOF\n$((1 + 2))\nEOF"]);
+    // Expanding heredocs evaluate `$((...))` at runtime, so they are conservatively unsupported.
+    expect(analyzeBashSurfaceCommand("cat <<EOF\n$((1 + 2))\nEOF")).toMatchObject({
+      kind: "unsupported",
+      reason: "arithmetic_expansion",
+    });
   });
 
   it("rejects nested command substitutions before interpreting their inner comments", () => {
@@ -295,5 +308,76 @@ describe("bash command analyzer", () => {
     const echoCandidates = buildBashSurfaceCandidates('echo "$(rm -rf tmp)"');
     expect(echoCandidates).toContain("echo *");
     expect(echoCandidates).not.toContain("rm *");
+  });
+
+  it("handles line continuations, comments, quotes, and escapes in one lexical pass", () => {
+    // Intent: line continuations must not extend comments, break single quotes, split tokens, or
+    // turn escaped backslashes before newlines into continuations.
+    expect(segments("git status # comment \\\nrm -rf tmp")).toEqual(["git status", "rm -rf tmp"]);
+    expect(segments("echo hi\\ # && rm -rf tmp")).toEqual(["echo hi\\ #", "rm -rf tmp"]);
+    expect(segments('echo hi ""# && rm -rf tmp')).toEqual(['echo hi ""#', "rm -rf tmp"]);
+    expect(segments("echo \\\\\nrm -rf tmp")).toEqual(["echo \\\\", "rm -rf tmp"]);
+    expect(segments("echo 'a\\\nb'")).toEqual(["echo 'a\\\nb'"]);
+    expect(segments("r\\\nm -rf tmp")).toEqual(["rm -rf tmp"]);
+    expect(segments("echo hi &\\\n& rm -rf tmp")).toEqual(["echo hi", "rm -rf tmp"]);
+    expect(segments("echo a \\>&rm -rf tmp")).toEqual(["echo a \\>", "rm -rf tmp"]);
+    expect(segments('echo a ">"|rm -rf tmp')).toEqual(['echo a ">"', "rm -rf tmp"]);
+    expect(analyzeBashSurfaceCommand("ba\\\nsh -c 'rm -rf tmp'")).toMatchObject({
+      kind: "unsupported",
+      reason: "dynamic_shell_wrapper",
+    });
+    expect(analyzeBashSurfaceCommand("echo $\\\n(rm -rf tmp)")).toMatchObject({
+      kind: "unsupported",
+      reason: "command_substitution",
+    });
+    expect(analyzeBashSurfaceCommand('echo "$\\\n(rm -rf tmp)"')).toMatchObject({
+      kind: "unsupported",
+      reason: "command_substitution",
+    });
+  });
+
+  it("conservatively rejects arithmetic, arg-position braces, double brackets, special quotes, complex expansions, builtin, and unsafe heredocs", () => {
+    // Intent: bash constructs that evaluate arithmetic, hide separators, invoke builtins, or use
+    // non-standard heredoc/quoting forms must fall back to unsupported instead of trusting outer prefixes.
+    for (const [command, expectedReason] of [
+      ["echo $((1 + 2))", "arithmetic_expansion"],
+      ['echo "$((1 + 2))"', "arithmetic_expansion"],
+      ["cat <<EOF\n$((1 + 2))\nEOF", "arithmetic_expansion"],
+      ["(( x = 1 )) && echo ok", "compound_shell_syntax"],
+      ["echo { && rm -rf tmp && echo }", "compound_shell_syntax"],
+      ["echo {a,b}", "compound_shell_syntax"],
+      ["echo [[ && rm -rf tmp && echo ]]", "compound_shell_syntax"],
+      ['[[ "$x" == "a && b" || "$y" == z ]] && echo ok', "compound_shell_syntax"],
+      ["echo $'\\'' && rm -rf tmp #'", "special_quoting"],
+      ['echo $"hello"', "special_quoting"],
+      ['echo "${a:x}"', "parameter_expansion"],
+      ['echo "${x@P}"', "parameter_expansion"],
+      ["cat <<EOF\n${a:x}\nEOF", "parameter_expansion"],
+      ["cat <<EOF\n$\\\n(rm -rf tmp)\nEOF", "command_substitution"],
+      ["builtin eval 'rm -rf tmp'", "dynamic_shell_wrapper"],
+      ["b'u'iltin source ./setup.sh", "dynamic_shell_wrapper"],
+      ["cat 0<<EOF\nhello\nEOF", "unsupported_heredoc"],
+      ["cat 3<<-'EOF'\nhello\nEOF", "unsupported_heredoc"],
+      ["echo foo<<'EOF'\n'\nEOF\nrm -rf tmp # '", "unsupported_heredoc"],
+      ["cat <<EOF>out\nhello\nEOF", "unsupported_heredoc"],
+      ["cat <<", "unsupported_heredoc"],
+      ["cat <<EOF", "unterminated_heredoc"],
+      ["cat <<EOF && echo ok", "unterminated_heredoc"],
+      ["echo (a && rm -rf tmp)", "compound_shell_syntax"],
+      ["A=(1 2) && echo ok", "compound_shell_syntax"],
+      ["FOO[x]=1", "compound_shell_syntax"],
+    ] as const) {
+      expect(analyzeBashSurfaceCommand(command), command).toMatchObject({
+        kind: "unsupported",
+        reason: expectedReason,
+      });
+    }
+
+    // Quoted/escaped literal forms and simple double-quoted variable reads remain supported.
+    expect(segments("echo '$((1 + 2))'")).toEqual(["echo '$((1 + 2))'"]);
+    expect(segments("cat <<'EOF'\n$((1 + 2))\nEOF")).toEqual(["cat <<'EOF'\n$((1 + 2))\nEOF"]);
+    expect(segments("echo '{a,b}' '[['")).toEqual(["echo '{a,b}' '[['"]);
+    expect(segments('echo "{a,b}" "[[" "${HOME}"')).toEqual(['echo "{a,b}" "[[" "${HOME}"']);
+    expect(segments("echo \\{ \\[\\[")).toEqual(["echo \\{ \\[\\["]);
   });
 });
