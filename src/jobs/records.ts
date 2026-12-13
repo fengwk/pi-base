@@ -61,11 +61,15 @@ export interface JobResultSummary {
   cleanup?: "unconfirmed" | "deferred_on_quit";
 }
 
+export type StopOrigin = StopCause | "model" | "branch_left" | Exclude<JobOutcome, "cancelled">;
+
 /** `details` of a receipt (`JOB_RESULT_MESSAGE`). `reason` and `cause` are absent for natural ends. */
 export interface JobResultDetails extends JobEndDetails {
   jobs: JobResultSummary[];
   reason?: StopReason;
   cause?: StopCause;
+  /** Original trigger for recursive owner_stopped receipts only. */
+  origin?: StopOrigin;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -105,6 +109,7 @@ export function readBranchJobRecords(branch: readonly SessionEntry[]) {
   const starts = new Map<string, JobStartRecord>();
   const ended = new Set<string>();
   const outcomes = new Map<string, JobOutcome | "lost">();
+  const cleanup = new Map<string, NonNullable<JobResultSummary["cleanup"]>>();
   for (const entry of branch) {
     let details: unknown;
     let fallback: "lost" | "cancelled" | undefined;
@@ -129,12 +134,16 @@ export function readBranchJobRecords(branch: readonly SessionEntry[]) {
     for (const id of readEndedJobIds(details)) {
       ended.add(id);
       const value = explicit?.[id];
-      const outcome = typeof value === "string" && OUTCOMES.has(value) ? value as JobOutcome
-        : results.find((item) => item.id === id)?.outcome ?? fallback;
+      const result = results.find((item) => item.id === id);
+      const outcome = typeof value === "string" && OUTCOMES.has(value) ? value as JobOutcome : result?.outcome ?? fallback;
       if (outcome) outcomes.set(id, outcome);
+      // Older stop receipts and direct model cancellations only recorded the outcome.
+      if (result?.cleanup) cleanup.set(id, result.cleanup);
+      else if (outcome === "failed" && (fallback === "cancelled" || (isRecord(details) && details.reason))) cleanup.set(id, "unconfirmed");
+      else if (outcome === "cancelled" && isRecord(details) && details.cause === "quit") cleanup.set(id, "deferred_on_quit");
     }
   }
-  return { starts, ended, outcomes };
+  return { starts, ended, outcomes, cleanup };
 }
 
 const OUTCOMES: ReadonlySet<string> = new Set(["completed", "failed", "timed_out", "cancelled"]);

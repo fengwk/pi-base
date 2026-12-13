@@ -211,7 +211,7 @@ describe("background job reminders with a real offline Pi session", () => {
     expect(text).toContain(firstLine);
     expect(text).toContain("</system_reminder>");
     expect(text).toContain(tip);
-    expect(text).not.toMatch(/unexpected exit|, stopped:/);
+    expect(text).not.toMatch(/unexpected exit|, stopped:|Tip:|rerun|resume only/i);
     expect(text).toContain("make build");
     expect(text).toContain("/tmp/jobs/lost.log");
     const details = customEntries(h.session, JOB_REMINDER_MESSAGE)[0] as { details?: { endedJobIds?: string[] } };
@@ -253,7 +253,8 @@ describe("background job reminders with a real offline Pi session", () => {
     const snapshotData = (snapshots[0] as { data?: { compactionEntryId?: string; text?: string } }).data;
     expect(snapshotData?.compactionEntryId).toBe(compactionIds[0]);
     expect(snapshotData?.text).toContain("The conversation was just compacted.");
-    expect(snapshotData?.text).toContain("Jobs:");
+    expect(snapshotData?.text).toContain("These jobs were active at compaction.\nJobs:");
+    expect(snapshotData?.text).not.toMatch(/Tip:|poll|rerun/);
     expect(snapshotData?.text).toContain("npm run e2e");
 
     await h.session.prompt("first request after compaction");
@@ -302,8 +303,8 @@ describe("background job reminders with a real offline Pi session", () => {
     expect(serialized[summaryIndex + 1]).toContain("npm run e2e");
   });
 
-  it("uses the detached-only compaction tip without a Jobs section", async () => {
-    // Intent: a tracked detached process alone produces the detached-specific snapshot tip and omits the empty Jobs section.
+  it("uses the detached-only compaction snapshot without a Jobs section", async () => {
+    // Intent: a tracked detached process alone produces the detached-specific snapshot and omits the empty Jobs section.
     const seeds: StartSeed[] = [{ name: "detached-only", kind: "detached", summary: "npm run dev", trackedDetached: true }];
     const h = await setup(startSteps(1, { text: "Detached process registered" }, { text: "Summary text: detached process" }), (pi) => {
       registerJobSupport(pi);
@@ -315,7 +316,8 @@ describe("background job reminders with a real offline Pi session", () => {
     const snapshot = h.session.sessionManager.getBranch().find((entry) => entry.type === "custom" && entry.customType === JOB_SNAPSHOT_ENTRY);
     const text = snapshot?.type === "custom" ? (snapshot.data as { text?: string } | undefined)?.text : undefined;
     expect(text).toContain("The conversation was just compacted.");
-    expect(text).toContain("Tip: These detached processes were tracked at compaction.");
+    expect(text).toContain("These detached processes were tracked at compaction.");
+    expect(text).not.toMatch(/Tip:|use jobs/);
     expect(text).toContain("Detached processes (no result):");
     expect(text).toContain("PID 41235");
     expect(text).not.toContain("Jobs:");

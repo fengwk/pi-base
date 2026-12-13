@@ -2,6 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { startDetachedShell, stopDetached } from "../src/jobs/shell-jobs.js";
 import { stopJobs } from "../src/jobs/control.js";
+import { JOB_RESULT_MESSAGE } from "../src/jobs/records.js";
 import { adaptChild } from "../src/subagent/adapter.js";
 import type { AgentSession, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { detachSession } from "../src/jobs/delivery.js";
@@ -444,7 +445,12 @@ describe("offline real-session async subagent integration", () => {
     await jobRegistry.busy("late");
     expect(dispose).toHaveBeenCalledOnce();
     expect(prompt).not.toHaveBeenCalled();
-    expect(JSON.stringify(SessionManager.open(b.session.sessionManager.getSessionFile()!).getBranch())).toContain("owner_stopped");
+    const restored = SessionManager.open(b.session.sessionManager.getSessionFile()!).getBranch();
+    expect(restored.filter(entry => entry.type === "custom_message" && entry.customType === JOB_RESULT_MESSAGE)).toMatchObject([{
+      content: expect.stringContaining("Original trigger: the model requested cancellation."),
+      details: { reason: "owner_stopped", origin: "model", endedJobIds: [child.id] },
+    }]);
+    expect(b.requests).toHaveLength(2);
   });
 
   it("processes an already committed receipt when its companion steer is withdrawn", async () => {

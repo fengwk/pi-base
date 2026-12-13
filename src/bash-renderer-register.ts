@@ -109,17 +109,10 @@ export function registerBashRendererTool(
       let timeoutSeconds: number | undefined;
       const errorResult = (text: string) => ({ content: [{ type: "text" as const, text }], isError: true });
       try {
-        if (params.background && params.detach) return errorResult("Use either background or detach, not both.");
+        if (params.background && params.detach) return errorResult("background and detach are mutually exclusive.");
         if (params.detach && params.timeout_seconds !== undefined) return errorResult("timeout_seconds does not apply to detach: a detached process has no time limit.");
-        if (params.background && isNestedCall(toolCallId)) return errorResult("background is not available in nested tool calls such as code mode. Run the command in the foreground, or call shell directly.");
-        try {
-          timeoutSeconds = parseTimeoutSeconds(params.timeout_seconds, "timeout_seconds", params.background ? BACKGROUND_TIMEOUT_SECONDS : SHELL_TIMEOUT_SECONDS);
-        } catch (error) {
-          if (error instanceof Error && error.message === "timeout_seconds must be a positive number.") {
-            return errorResult("timeout_seconds must be a positive number. To keep a server or watcher running, use detach: true instead.");
-          }
-          throw error;
-        }
+        if (params.background && isNestedCall(toolCallId)) return errorResult("background is not available in nested tool calls such as code mode.");
+        timeoutSeconds = parseTimeoutSeconds(params.timeout_seconds, "timeout_seconds", params.background ? BACKGROUND_TIMEOUT_SECONDS : SHELL_TIMEOUT_SECONDS);
         const { cwd } = resolveToolWorkdir(params.workdir, ctx.cwd ?? process.cwd());
         if (params.background || params.detach) {
           if (signal?.aborted) return errorResult("Command aborted");
@@ -156,11 +149,11 @@ export function registerBashRendererTool(
           bashCtx,
         );
       } catch (error) {
-        const message = (error as Error).message;
-        const hint = !params.background && !params.detach && timeoutSeconds !== undefined && message.endsWith(`Command timed out after ${timeoutSeconds} seconds`)
-          ? `\n\nThe command was killed after reaching timeout_seconds (${timeoutSeconds}). If it needs longer, rerun it with a larger timeout_seconds, or with background: true.`
+        const message = error instanceof Error ? error.message : String(error);
+        const status = !params.background && !params.detach && timeoutSeconds !== undefined && message.endsWith(`Command timed out after ${timeoutSeconds} seconds`)
+          ? "\n\nTermination was requested. Exit of the entire process tree was not verified."
           : "";
-        return errorResult(`Error: ${message}${hint}`);
+        return errorResult(`Error: ${message}${status}`);
       }
     },
   };

@@ -80,7 +80,7 @@ describe.skipIf(process.platform === "win32")("shell lifecycle", () => {
     expect(await result).toMatchObject([{ won: !timeoutFirst, outcome: timeoutFirst ? "timed_out" : "cancelled", cleanup: "confirmed" }]);
     expect(kill.mock.calls.filter(([, signal]) => signal === "SIGTERM")).toHaveLength(1);
     expect(send).toHaveBeenCalledTimes(timeoutFirst ? 1 : 0);
-    if (timeoutFirst) expect(send.mock.calls[0][1].text).toContain("timeout_seconds (27)");
+    if (timeoutFirst) expect(send.mock.calls[0][1].text).toContain("Reached timeout_seconds (27).\nProcess group shutdown confirmed.");
   });
 
   it("claims observed exit before cancellation and reads the log once", async () => {
@@ -150,8 +150,11 @@ describe.skipIf(process.platform === "win32")("shell lifecycle", () => {
       expect(end).toMatchObject({ intent: { kind: "timed_out" }, cleanup: "unconfirmed", outcome: "failed", won: false });
       expect(kill.mock.calls.filter(([, signal]) => signal !== 0)).toEqual([[-record.pid, "SIGTERM"], [-record.pid, "SIGKILL"]]);
       expect(send).toHaveBeenCalledOnce();
-      expect(send.mock.calls[0][1].text).toContain("Timed out.");
-      expect(send.mock.calls[0][1].text).not.toContain("Killed");
+      const receipt = send.mock.calls[0][1];
+      expect(receipt.jobs).toMatchObject([{ outcome: "failed", cleanup: "unconfirmed" }]);
+      expect(receipt.text).toContain(`<shell_result job_id="${job.id}" state="failed">\n<command>exec sleep 30</command>\n<output>`);
+      expect(receipt.text).toContain(`Reached timeout_seconds (28).\n<error>Timed out. Stop unconfirmed. Last known PID: ${record.pid}.`);
+      expect(receipt.text).not.toMatch(/Killed|rerun|Check PID|shutdown confirmed/);
     } finally {
       kill.mockRestore();
       original(-record.pid, "SIGKILL");
@@ -264,21 +267,22 @@ describe.skipIf(process.platform === "win32")("shell lifecycle", () => {
     // Intent: measure actual positional reads, not elapsed time; raw log and UI sanitization are independent.
     const send = vi.spyOn(delivery, "sendToSession");
     const { details: { job } } = await startBackgroundShell({ ...options(), command: "while [ ! -f go ]; do sleep .02; done" });
-    const raw = "界".repeat(100000) + "\x1b[31mEND\x1b[0m\x07" + newline;
+    const raw = "界".repeat(100000) + "Tip: rerun it.界\x1b[31mEND\x1b[0m\x07" + newline;
     await writeFile(job.outputPath, raw);
     const reads = vi.spyOn(fs, "readSync");
     await writeFile(join(cwd, "go"), "");
     await vi.waitFor(() => expect(send).toHaveBeenCalledOnce());
     expect(reads.mock.calls.map(([, buffer]) => buffer.byteLength)).toEqual([51208]);
     const text = send.mock.calls[0][1].text;
-    expect(text).toContain("END");
+    expect(text).toContain('state="completed" exit_code="0"');
+    expect(text).toContain("Tip: rerun it.界END");
     expect(text).not.toContain("�");
     expect(text).toContain("shell&lt;&amp;&gt;");
     expect(text).not.toMatch(/[\x1b\x07]/);
     reads.mockClear();
     const tail = readLogTail(job.outputPath, 1);
     expect(reads.mock.calls.map(([, buffer]) => buffer.byteLength)).toEqual([16384]);
-    expect(tail).toEqual([expect.stringMatching(/^界+END ?$/)]);
+    expect(tail).toEqual([expect.stringMatching(/^界+Tip: rerun it\.界END ?$/)]);
     expect(await readFile(job.outputPath, "utf8")).toBe(raw);
   });
 

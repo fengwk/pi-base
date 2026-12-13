@@ -51,12 +51,12 @@ describe("job stop control", () => {
   it("uses the prescribed introduction for each stop reason and cause", async () => {
     // Intent: the §10.6 introduction identifies the stop source, including singular panel stops.
     const cases: Array<{ reason: StopReason; cause?: StopCause; intro: string }> = [
-      { reason: "user", cause: "jobs_panel", intro: "The user stopped this background job:" },
-      { reason: "owner_stopped", intro: "You were stopped, so these background jobs you started were stopped too:" },
+      { reason: "user", cause: "jobs_panel", intro: "The user requested a stop for this background job:" },
+      { reason: "owner_stopped", intro: "The owning job was stopping, so shutdown was requested for its background jobs." },
       { reason: "session_closed", cause: "quit", intro: "pi is exiting and requested shutdown of these background jobs:" },
-      { reason: "session_closed", cause: "switch", intro: "The user switched to another session, so these background jobs were stopped:" },
-      { reason: "session_closed", cause: "fork", intro: "This conversation was forked into a new session, so these background jobs were stopped here:" },
-      { reason: "session_closed", cause: "reload", intro: "pi reloaded its extensions, so these background jobs were stopped:" },
+      { reason: "session_closed", cause: "switch", intro: "The session switched. Shutdown was requested for these background jobs:" },
+      { reason: "session_closed", cause: "fork", intro: "This conversation was forked into a new session. Shutdown was requested for these background jobs here:" },
+      { reason: "session_closed", cause: "reload", intro: "pi reloaded its extensions. Shutdown was requested for these background jobs:" },
     ];
     for (const { reason, cause, intro } of cases) {
       const f = fixture();
@@ -81,7 +81,7 @@ describe("job stop control", () => {
     await stopJobs([first.id, second.id], "user", "jobs_panel");
     expect(sendMessage).toHaveBeenCalledWith(expect.objectContaining({
       customType: JOB_RESULT_MESSAGE,
-      content: expect.stringMatching(/^<system_reminder>\nThe user stopped these background jobs:\n/),
+      content: expect.stringMatching(/^<system_reminder>\nThe user requested a stop for these background jobs:\n/),
     }), expect.any(Object));
   });
 
@@ -97,14 +97,13 @@ describe("job stop control", () => {
     expect(job.state).toBe("running");
   });
 
-  it("writes one combined cancelled receipt with structured details and only includes the subagent tip when applicable", async () => {
+  it("writes one combined cancelled receipt with structured details and no action advice", async () => {
     // Intent: stop receipts preserve one UI summary per ended job and wrap the exact handler blocks in a system reminder.
     const f = fixture();
     const sendMessage = f.owner(f.root);
     const shell = f.shell();
     const agent = f.subagent(f.root, `${f.root}-worker`);
     startJob(shell, { stop: async () => `<shell_result id="${shell.id}" state="cancelled">shell stopped</shell_result>` });
-    // The formatter uses job kind, not the opaque block text, to select the tip.
     startJob(agent, { stop: async () => "agent stopped" });
 
     await stopJobs([shell.id, agent.id], "user", "jobs_panel");
@@ -112,7 +111,7 @@ describe("job stop control", () => {
     expect(sendMessage).toHaveBeenCalledTimes(1);
     expect(sendMessage).toHaveBeenCalledWith({
       customType: JOB_RESULT_MESSAGE,
-      content: `<system_reminder>\nThe user stopped these background jobs:\n<shell_result id="${shell.id}" state="cancelled">shell stopped</shell_result>\nagent stopped\nTip: A stopped subagent keeps its session; resume it with task if you still need it.\n</system_reminder>`,
+      content: `<system_reminder>\nThe user requested a stop for these background jobs:\n<shell_result id="${shell.id}" state="cancelled">shell stopped</shell_result>\nagent stopped\n</system_reminder>`,
       display: true,
       details: {
         endedJobIds: [shell.id, agent.id],
@@ -208,6 +207,38 @@ describe("job stop control", () => {
     expect(jobs.every((job) => job.state === "ended" && job.outcome === "cancelled")).toBe(true);
   });
 
+  it.each([
+    ["jobs_panel", "the user requested a stop in the jobs panel"],
+    ["quit", "pi is exiting"],
+    ["model", "the model requested cancellation"],
+    ["timed_out", "an ancestor job timed out"],
+    ["failed", "an ancestor job failed"],
+  ] as const)("keeps the first %s trigger across two quiet recursive stops", async (origin, text) => {
+    // Intent: a later panel stop cannot claim the leaf or turn inherited provenance into a wake.
+    const f = fixture();
+    const parent = f.subagent(f.root, `${f.root}-parent`);
+    const child = f.subagent(parent.sessionId, `${f.root}-child`);
+    const leaf = f.shell(child.sessionId);
+    const root = f.owner(f.root), middle = f.owner(parent.sessionId), last = f.owner(child.sessionId);
+    for (const job of [parent, child, leaf]) startJob(job, { stop: async () => job.id });
+    if (origin === "timed_out" || origin === "failed") finishJobAfter(parent.id, origin, async () => parent.id);
+    else if (origin === "jobs_panel") void stopJobs([parent.id], "user", origin);
+    else if (origin === "quit") void stopJobs([parent.id], "session_closed", origin);
+    else void stopJobs([parent.id], origin);
+    const [joined] = await stopSelectedJobs([leaf.id], "user", "jobs_panel");
+    await parent.ending!.done;
+    expect(joined).toMatchObject({ won: false, intent: { by: "owner_stopped", origin } });
+    for (const [send, id] of [[middle, child.id], [last, leaf.id]] as const) {
+      expect(send).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+        content: expect.stringContaining(`Original trigger: ${text}.\n${id}`),
+        details: expect.objectContaining({ reason: "owner_stopped", origin, endedJobIds: [id] }),
+      }), { triggerTurn: false });
+      expect(send.mock.calls[0][0].details.cause).toBeUndefined();
+    }
+    expect(root).toHaveBeenCalledTimes(origin === "model" ? 0 : 1);
+    if (origin === "quit") expect(root.mock.calls[0][0].details.jobs[0].cleanup).toBe("deferred_on_quit");
+  });
+
   it("seals every descendant before notifying synchronous registry subscribers", async () => {
     // Intent: a reentrant stop listener cannot dispatch into a sibling or the subtree being closed.
     const f = fixture();
@@ -251,8 +282,11 @@ describe("job stop control", () => {
     expect(failed).toMatchObject({ state: "ended", outcome: "failed" });
     expect(sibling).toMatchObject({ state: "ended", outcome: "cancelled" });
     expect(sendMessage).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
-      content: expect.stringMatching(/could not be confirmed stopped[\s\S]*<error>stop failed&lt;\/error&gt; &amp;[\s\S]*sibling stopped/),
-      details: expect.objectContaining({ endedJobIds: [failed.id, sibling.id] }),
+      content: expect.stringMatching(/The user requested a stop.*\n.*state="failed">\n<error>Stop unconfirmed.*stop failed&lt;\/error&gt; &amp;[\s\S]*sibling stopped/),
+      details: expect.objectContaining({ endedJobIds: [failed.id, sibling.id], jobs: [
+        expect.objectContaining({ outcome: "failed", cleanup: "unconfirmed" }),
+        expect.objectContaining({ outcome: "cancelled" }),
+      ] }),
     }), { triggerTurn: false });
   });
 

@@ -1,16 +1,40 @@
 import { escapeJobText } from "../xml.js";
 import { sendToSession, wakeSession } from "./delivery.js";
-import { JOB_RESULT_MESSAGE, systemReminder, type JobResultSummary } from "./records.js";
+import { JOB_RESULT_MESSAGE, systemReminder, type JobResultSummary, type StopOrigin } from "./records.js";
 import { jobRegistry, type Job, type JobOutcome, type Reservation, type StopCause, type StopReason } from "./registry.js";
 
 export interface JobControl {
   stop(reason: StopReason, cause?: StopCause): Promise<string>;
   /** Claim a leader exit that Node has already observed, before a later cancellation. */
   checkExit?(): void;
+  cleanupFailureBlock?(error: string): string;
 }
 
 type NaturalOutcome = Exclude<JobOutcome, "cancelled">;
-export type EndIntent = { kind: NaturalOutcome } | { kind: "cancel"; by: StopReason; cause?: StopCause };
+export type EndIntent = { kind: NaturalOutcome } | { kind: "cancel"; by: StopReason; cause?: StopCause; origin?: StopOrigin };
+
+function stopOrigin(intent: EndIntent): StopOrigin | undefined {
+  if (intent.kind !== "cancel") return intent.kind;
+  switch (intent.by) {
+    case "owner_stopped": return intent.origin;
+    case "session_closed": case "user": return intent.cause;
+    default: return intent.by;
+  }
+}
+
+const origins: Record<StopOrigin, string> = {
+  jobs_panel: "the user requested a stop in the jobs panel",
+  model: "the model requested cancellation",
+  branch_left: "the session left the branch",
+  quit: "pi is exiting",
+  switch: "the session switched",
+  fork: "the session was forked",
+  reload: "extensions reloaded",
+  failed: "an ancestor job failed",
+  timed_out: "an ancestor job timed out",
+  completed: "an ancestor job completed",
+};
+
 export interface JobEnd {
   id: string;
   intent: EndIntent;
@@ -34,16 +58,16 @@ function stopIntro(reason: StopReason, cause: StopCause | undefined, count: numb
   switch (reason) {
     case "model":
     case "branch_left": return undefined;
-    case "owner_stopped": return "You were stopped, so these background jobs you started were stopped too:";
+    case "owner_stopped": return "The owning job was stopping, so shutdown was requested for its background jobs.";
     case "user":
-      if (cause === "jobs_panel") return count === 1 ? "The user stopped this background job:" : "The user stopped these background jobs:";
+      if (cause === "jobs_panel") return count === 1 ? "The user requested a stop for this background job:" : "The user requested a stop for these background jobs:";
       break;
     case "session_closed":
       switch (cause) {
         case "quit": return "pi is exiting and requested shutdown of these background jobs:";
-        case "switch": return "The user switched to another session, so these background jobs were stopped:";
-        case "fork": return "This conversation was forked into a new session, so these background jobs were stopped here:";
-        case "reload": return "pi reloaded its extensions, so these background jobs were stopped:";
+        case "switch": return "The session switched. Shutdown was requested for these background jobs:";
+        case "fork": return "This conversation was forked into a new session. Shutdown was requested for these background jobs here:";
+        case "reload": return "pi reloaded its extensions. Shutdown was requested for these background jobs:";
       }
   }
   throw new Error(`Invalid stop cause for ${reason}: ${cause ?? "missing"}.`);
@@ -55,18 +79,19 @@ function receipt(parts: ReceiptPart[], intent: EndIntent) {
   const jobs = parts.map(({ summary }) => summary);
   const lines = parts.map(({ block }) => block);
   if (intent.kind === "cancel") {
-    const failed = jobs.some((job) => job.outcome === "failed");
-    lines.unshift(failed ? "Some background jobs could not be confirmed stopped. Check each result below."
-      : stopIntro(intent.by, intent.cause, jobs.length)!);
-    if (!failed && jobs.some((job) => job.kind === "subagent")) {
-      lines.push("Tip: A stopped subagent keeps its session; resume it with task if you still need it.");
-    }
+    const source = intent.origin ? ` Original trigger: ${origins[intent.origin]}.` : "";
+    lines.unshift(stopIntro(intent.by, intent.cause, jobs.length)! + source);
   }
   return {
     customType: JOB_RESULT_MESSAGE, text: systemReminder(lines.join("\n")), jobs,
     endedJobIds: jobs.map(({ id }) => id),
     ...(intent.kind === "cancel" ? { reason: intent.by, cause: intent.cause } : {}),
+    ...(intent.kind === "cancel" && intent.origin ? { origin: intent.origin } : {}),
   };
+}
+
+export function sendsReceipt(intent: EndIntent): boolean {
+  return intent.kind !== "cancel" || (intent.by !== "model" && intent.by !== "branch_left");
 }
 
 interface Completion { job: Job; result: JobEnd; block: string }
@@ -82,11 +107,12 @@ function publish(completed: Completion[], intent: EndIntent): void {
       parts.push({ summary: {
         id, kind, summary, outcome: result.outcome, durationMs: Math.max(0, Date.now() - job.startedAt),
         ...(job.kind === "subagent" ? { agentType: job.agentType } : {}),
+        ...(result.cleanup === "unconfirmed" || result.cleanup === "deferred_on_quit" ? { cleanup: result.cleanup } : {}),
       }, block });
       byOwner.set(ownerSessionId, parts);
     }
     for (const [owner, parts] of byOwner) {
-      if (intent.kind === "cancel" && (intent.by === "model" || intent.by === "branch_left")) {
+      if (!sendsReceipt(intent)) {
         wakeSession(owner);
         continue;
       }
@@ -122,7 +148,7 @@ function claim(job: Job, intent: EndIntent, tree: Claim[]): Claim {
   job.ending = { intent, done };
   jobRegistry.markStopping(job.id);
   const children = job.kind === "subagent"
-    ? stopGroup(jobRegistry.owned(job.sessionId), { kind: "cancel", by: "owner_stopped" }, tree)
+    ? stopGroup(jobRegistry.owned(job.sessionId), { kind: "cancel", by: "owner_stopped", origin: stopOrigin(intent) }, tree)
     : Promise.resolve([]);
   const item = { job, children, resolve };
   if (job.kind === "subagent") tree.push(item);
@@ -167,8 +193,13 @@ async function clean(claim: Claim, intent: EndIntent, complete?: () => Promise<s
   } catch (error) {
     result.cleanup = "unconfirmed";
     result.outcome = "failed";
-    const hint = job.kind === "shell" ? ` It may still be running. Check PID ${job.pid} and ${job.outputPath} before restarting it.` : "";
-    result.error = `${intent.kind === "timed_out" ? "Timed out. " : ""}${error instanceof Error ? error.message : String(error)}${hint}`;
+    const timeout = intent.kind === "timed_out" ? "Timed out. " : "";
+    const process = job.kind === "shell" ? ` Last known PID: ${job.pid}. Log: ${job.outputPath}. It may still be running.` : "";
+    result.error = `${timeout}Stop unconfirmed.${process} ${error instanceof Error ? error.message : String(error)}`;
+    if (job.control?.cleanupFailureBlock && sendsReceipt(intent)) {
+      try { return { job, result, block: job.control.cleanupFailureBlock(result.error) }; }
+      catch { /* A formatter failure must not strand the stop claim. */ }
+    }
     const tag = `${job.kind}_result`;
     const session = job.kind === "subagent" ? ` session_id="se_${escapeJobText(job.sessionId)}"` : "";
     const block = `<${tag} job_id="${escapeJobText(job.id)}"${session} state="failed">\n<error>${escapeJobText(result.error)}</error>\n</${tag}>`;
