@@ -1,8 +1,11 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { getCurrentTools, getSystemMessageText } from "@earendil-works/pi-ai";
 import { SessionManager, type ContextEvent } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
+import { observeAgentSettled, observePiSessions, onCompactionInterrupt, onSessionAbort } from "../src/pi-session.js";
 import { customEntries, draft, gate, lastMessages, setup } from "./support/offline-session.js";
+
+observePiSessions();
 
 // Pins the Pi host behaviors that docs/background-jobs-design.zh-CN.md builds on. Each test names
 // the design section that depends on it: if one fails after a Pi upgrade, revisit that section
@@ -383,5 +386,207 @@ describe("Pi boundary contract for background jobs", () => {
     const summaryIndex = texts.findIndex((text) => text.includes("SUMMARY-TEXT"));
     expect(summaryIndex).toBeGreaterThanOrEqual(0);
     expect(texts[summaryIndex + 1]).toContain("SNAPSHOT-REMINDER");
+  });
+
+  it("outer _emitAgentSettled() covers all deferred actions even when waitForIdle() resolves between them, and propagates errors", async () => {
+    // Intent: pin the Pi deferred settlement chain boundary used by B2: waitForIdle() can resolve after
+    // an earlier deferred action while outer _emitAgentSettled() stays pending until every action completes or rejects.
+    const events: string[] = [];
+    let queued = false;
+    let observer!: ReturnType<typeof observeAgentSettled>;
+    let outerFrame!: NonNullable<ReturnType<NonNullable<typeof observer>["current"]>>;
+    const h = await setup([{ text: "first" }, { text: "ext1" }, { text: "ext2" }], (pi) => {
+      pi.on("session_start", (_event, ctx) => {
+        observer = observeAgentSettled(ctx);
+      });
+      pi.on("agent_settled", () => {
+        if (queued) {
+          events.push("inner_settled");
+          return;
+        }
+        queued = true;
+        outerFrame = observer!.current()!;
+        expect(outerFrame).toBeDefined();
+        void outerFrame.done.then((outcome) => events.push(`outer_done:${outcome.ok}`));
+        void h.session.sendCustomMessage({ customType: "ext-1", content: "ONE", display: false }, { triggerTurn: true });
+        void h.session.sendCustomMessage({ customType: "ext-2", content: "TWO", display: false }, { triggerTurn: true });
+      });
+    });
+
+    const run = h.session.prompt("go");
+    await expect.poll(() => events.includes("inner_settled")).toBe(true);
+    // waitForIdle() can resolve between ext-1 and ext-2; outer_done must only happen after all runs finish.
+    await run;
+    await outerFrame.done;
+    observer!.dispose();
+
+    expect(h.requests).toHaveLength(3);
+    expect(events.at(-1)).toBe("outer_done:true");
+  });
+
+  it("pi-session observers support interleaved unwrapping, nested settlement tokens, error propagation, and unsupported hosts", async () => {
+    // Intent: validate B1/B2 pi-session helper safety: no await before abort notify, interleaved wrapper
+    // pass-through, exact sync/async error propagation, nested settlement isolation, and missing-method degradation.
+    let sessionCtx!: Parameters<typeof onSessionAbort>[0];
+    const h = await setup([], (pi) => {
+      pi.on("session_start", (_event, ctx) => { sessionCtx = { sessionManager: ctx.sessionManager }; });
+    });
+
+    // 1. onSessionAbort notifies synchronously without waiting for original abort(), and handles interleaved unwrapping.
+    const abortGate = gate();
+    const origAbort = h.session.abort;
+    let origAbortCalls = 0;
+    h.session.abort = () => {
+      origAbortCalls += 1;
+      return abortGate.wait;
+    };
+    const abortEvents: string[] = [];
+    const offAbort1 = onSessionAbort(sessionCtx, () => abortEvents.push("a1"))!;
+    const offAbort2 = onSessionAbort(sessionCtx, () => abortEvents.push("a2"))!;
+    expect(offAbort1).toBeDefined();
+    expect(offAbort2).toBeDefined();
+
+    // Unwrap inner (a1) while outer (a2) still wraps it: a1 becomes pass-through, a2 stays active.
+    offAbort1();
+    const pendingAbort = h.session.abort();
+    expect(origAbortCalls).toBe(1);
+    expect(abortEvents).toEqual(["a2"]);
+    abortGate.open();
+    await pendingAbort;
+
+    // Sync throw still notifies and propagates exact error.
+    const syncAbortErr = new Error("sync abort boom");
+    offAbort2();
+    h.session.abort = () => { throw syncAbortErr; };
+    let notifiedOnThrow = false;
+    const offAbort3 = onSessionAbort(sessionCtx, () => { notifiedOnThrow = true; })!;
+    expect(() => h.session.abort()).toThrow(syncAbortErr);
+    expect(notifiedOnThrow).toBe(true);
+    offAbort3();
+    h.session.abort = origAbort;
+
+    // 2. onCompactionInterrupt interleaved unwrapping and clean prototype property deletion.
+    const hadOwnCompactBefore = Object.hasOwn(h.session, "compact");
+    const offCompact1 = onCompactionInterrupt(sessionCtx, () => {})!;
+    const offCompact2 = onCompactionInterrupt(sessionCtx, () => {})!;
+    offCompact2();
+    offCompact1();
+    expect(Object.hasOwn(h.session, "compact")).toBe(hadOwnCompactBefore);
+
+    // 3. observeAgentSettled: nested frames, sync/async error propagation, interleaved unwrap, unsupported host.
+    const settledHost = h.session as unknown as { _emitAgentSettled?: () => unknown };
+    const savedEmit = settledHost._emitAgentSettled;
+    const innerGate = gate();
+    const outerGate = gate();
+    let depth = 0;
+    let outerToken: symbol | undefined;
+    let innerToken: symbol | undefined;
+    let activeAfterInner: symbol | undefined;
+    let seenByObserver1 = false;
+    let seenByObserver2 = false;
+    let fifoCalls = 0;
+    settledHost._emitAgentSettled = () => {
+      fifoCalls += 1;
+      seenByObserver1 = observer1.current() !== undefined;
+      seenByObserver2 = observer2.current() !== undefined;
+    };
+    const observer1 = observeAgentSettled(sessionCtx)!;
+    const observer2 = observeAgentSettled(sessionCtx)!;
+    expect(observer1).toBeDefined();
+    expect(observer2).toBeDefined();
+    // Unwrap observer1 while observer2 is still installed (interleaved FIFO): observer1 passes through, observer2 stays live.
+    observer1.dispose();
+    expect(observer1.current()).toBeUndefined();
+    settledHost._emitAgentSettled!();
+    expect(fifoCalls).toBe(1);
+    expect(seenByObserver1).toBe(false);
+    expect(seenByObserver2).toBe(true);
+    observer2.dispose();
+    // Both disposed: calling through remaining pass-through wrapper still invokes original without activating either observer.
+    seenByObserver1 = seenByObserver2 = false;
+    settledHost._emitAgentSettled!();
+    expect(fifoCalls).toBe(2);
+    expect(seenByObserver1).toBe(false);
+    expect(seenByObserver2).toBe(false);
+
+    // Clean LIFO unwrap restores prototype lookup with no own property left behind.
+    delete settledHost._emitAgentSettled;
+    const lifo1 = observeAgentSettled(sessionCtx)!;
+    const lifo2 = observeAgentSettled(sessionCtx)!;
+    lifo2.dispose();
+    lifo1.dispose();
+    expect(Object.hasOwn(h.session, "_emitAgentSettled")).toBe(false);
+
+    // Test nested settlement stack & exact async rejection propagation.
+    const asyncBoom = new Error("outer settled boom");
+    settledHost._emitAgentSettled = async function () {
+      const level = ++depth;
+      if (level === 1) {
+        outerToken = nestedObserver.current()?.token;
+        await settledHost._emitAgentSettled!();
+        activeAfterInner = nestedObserver.current()?.token;
+        await outerGate.wait;
+        throw asyncBoom;
+      }
+      innerToken = nestedObserver.current()?.token;
+      await innerGate.wait;
+    };
+    const nestedObserver = observeAgentSettled(sessionCtx)!;
+    const outerCall = settledHost._emitAgentSettled!() as Promise<void>;
+    await expect.poll(() => innerToken !== undefined).toBe(true);
+    const outerFrame = nestedObserver.current();
+    expect(outerToken).toBeDefined();
+    expect(innerToken).toBeDefined();
+    expect(innerToken).not.toBe(outerToken);
+    expect(outerFrame?.token).toBe(innerToken);
+
+    let outerDoneResolved = false;
+    const firstFrameOutcome = (async () => {
+      innerGate.open();
+      await expect.poll(() => activeAfterInner === outerToken).toBe(true);
+      const currentOuter = nestedObserver.current()!;
+      expect(currentOuter.token).toBe(outerToken);
+      const outcomePromise = currentOuter.done.then((outcome) => {
+        outerDoneResolved = true;
+        expect(outcome).toEqual({ ok: false, error: asyncBoom });
+      });
+      expect(outerDoneResolved).toBe(false);
+      outerGate.open();
+      await outcomePromise;
+    })();
+    await expect(outerCall).rejects.toBe(asyncBoom);
+    await firstFrameOutcome;
+    expect(nestedObserver.current()).toBeUndefined();
+    nestedObserver.dispose();
+
+    // Test sync throw propagation and sync non-promise return.
+    const syncBoom = new Error("sync settled boom");
+    settledHost._emitAgentSettled = () => { throw syncBoom; };
+    const syncObserver = observeAgentSettled(sessionCtx)!;
+    expect(() => settledHost._emitAgentSettled!()).toThrow(syncBoom);
+    expect(syncObserver.current()).toBeUndefined();
+    syncObserver.dispose();
+
+    settledHost._emitAgentSettled = () => "sync-ok";
+    const plainObserver = observeAgentSettled(sessionCtx)!;
+    expect(settledHost._emitAgentSettled!()).toBe("sync-ok");
+    expect(plainObserver.current()).toBeUndefined();
+    plainObserver.dispose();
+
+    // Test graceful degradation when _emitAgentSettled is missing on an unsupported Pi host.
+    const proto = Object.getPrototypeOf(h.session) as { _emitAgentSettled?: unknown };
+    const protoEmit = proto._emitAgentSettled;
+    try {
+      delete settledHost._emitAgentSettled;
+      proto._emitAgentSettled = undefined;
+      expect(observeAgentSettled(sessionCtx)).toBeUndefined();
+    } finally {
+      proto._emitAgentSettled = protoEmit;
+      if (savedEmit && Object.hasOwn(h.session, "_emitAgentSettled")) settledHost._emitAgentSettled = savedEmit;
+      else delete settledHost._emitAgentSettled;
+    }
+
+    // Keep unused import warning away if vi is only used for spies elsewhere.
+    expect(vi.isMockFunction(h.session.abort)).toBe(false);
   });
 });

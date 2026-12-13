@@ -87,3 +87,77 @@ it("stops jobs before yielding to shared LSP shutdown", async () => {
     expect(requests).toEqual([]);
   } finally { shutdown.mockRestore(); }
 });
+
+it("does not fire desktop completion early when an earlier deferred extension action finishes before our pending job wake", async () => {
+  // Intent: nested settlement after an earlier deferred action must keep hasPendingJobWake true so notify.ts
+  // waits until our queued job wake actually runs and settles before firing session.completed.
+  const notifications: string[] = [];
+  let queued = false;
+  const { session, requests, pi } = await setup(
+    [{ text: "initial" }, { text: "earlier ext" }, { text: "handled receipt" }],
+    (extPi) => {
+      extPi.on("session_start", async (_, ctx) => {
+        await mkdir(join(ctx.cwd, ".pi"), { recursive: true });
+        await writeFile(join(ctx.cwd, ".pi", "pi-base.json"), JSON.stringify({ notify: { agentEnd: true } }));
+      });
+      piBaseExtension(extPi, { notify: { sendNotification: async ({ kind }) => { notifications.push(kind); } } });
+    },
+    "tui",
+    { uiContext: ui => ({ ...ui }) },
+  );
+  const job = startBackgroundJob(session);
+  pi.on("agent_settled", () => {
+    if (queued) return;
+    queued = true;
+    void session.sendCustomMessage({ customType: "other-ext", content: "EARLIER EXT", display: false }, { triggerTurn: true });
+    finishJob(job.id, "completed", "LATE AFTER EXT");
+  });
+
+  await session.prompt("go");
+  await session.waitForIdle();
+
+  expect(requests).toHaveLength(3);
+  expect(JSON.stringify(requests[2])).toContain("LATE AFTER EXT");
+  expect(notifications).toEqual(["session.completed"]);
+  await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
+});
+
+it("suppresses desktop completion and automatic wake after an aborted root run until a user message arrives", async () => {
+  // Intent: aborting an active root run pauses wake and keeps later receipts quiet without desktop completion,
+  // while a delivered user prompt restores both auto-wake and final completion notification.
+  const notifications: string[] = [];
+  const { session, requests } = await setup(
+    [{ block: true }, { text: "resumed" }, { text: "after wake" }],
+    (extPi) => {
+      extPi.on("session_start", async (_, ctx) => {
+        await mkdir(join(ctx.cwd, ".pi"), { recursive: true });
+        await writeFile(join(ctx.cwd, ".pi", "pi-base.json"), JSON.stringify({ notify: { agentEnd: true } }));
+      });
+      piBaseExtension(extPi, { notify: { sendNotification: async ({ kind }) => { notifications.push(kind); } } });
+    },
+    "tui",
+    { uiContext: ui => ({ ...ui }) },
+  );
+  const firstJob = startBackgroundJob(session);
+  const run = session.prompt("start");
+  await expect.poll(() => requests.length).toBe(1);
+  await session.abort();
+  await run;
+
+  expect(finishJob(firstJob.id, "completed", "QUIET RESULT")).toBe(true);
+  await session.waitForIdle();
+  expect(requests).toHaveLength(1);
+  expect(notifications).toEqual([]);
+
+  const secondJob = startBackgroundJob(session);
+  await session.prompt("resume");
+  expect(requests).toHaveLength(2);
+  expect(notifications).toEqual([]);
+
+  expect(finishJob(secondJob.id, "completed", "WOKEN RESULT")).toBe(true);
+  await expect.poll(() => requests.length).toBe(3);
+  await session.waitForIdle();
+  expect(JSON.stringify(requests[2])).toContain("WOKEN RESULT");
+  expect(notifications).toEqual(["session.completed"]);
+  await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
+});

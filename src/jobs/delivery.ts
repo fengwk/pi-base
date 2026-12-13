@@ -1,7 +1,15 @@
 import type {
   AgentBeforeSettleEvent, CustomMessageEntryDraft, ExtensionAPI, ExtensionContext, TurnEndEvent,
 } from "@earendil-works/pi-coding-agent";
-import { getDeliverySession, onCompactionInterrupt } from "../pi-session.js";
+import {
+  getDeliverySession,
+  observeAgentSettled,
+  onCompactionInterrupt,
+  onSessionAbort,
+  type AgentSettlementFrame,
+  type AgentSettlementObserver,
+  type AgentSettlementOutcome,
+} from "../pi-session.js";
 import { isRootSession } from "../subagent/depth.js";
 import { hasUnfinishedJobs } from "./control.js";
 import { readBranchJobRecords, type JobResultDetails, type JobResultSummary } from "./records.js";
@@ -9,6 +17,7 @@ import { jobRegistry } from "./registry.js";
 
 type SessionInput = { customType: string; text: string; endedJobIds: string[] }
   & Partial<Omit<JobResultDetails, "endedJobIds">>;
+type WaitOutcome = "recheck" | "abort";
 interface DeliveryOptions {
   wake: boolean;
   select?: (ids: ReadonlySet<string>) => SessionInput;
@@ -16,6 +25,13 @@ interface DeliveryOptions {
 interface Receipt extends DeliveryOptions {
   input: SessionInput;
   attempts: number;
+  wakeAttempts: number;
+}
+interface WakeAttempt {
+  item: Receipt;
+  jobIds: readonly string[];
+  details: Omit<SessionInput, "customType" | "text">;
+  settlementToken?: symbol;
 }
 interface Binding {
   id: string;
@@ -23,14 +39,17 @@ interface Binding {
   mode: ExtensionContext["mode"];
   ctx?: ExtensionContext;
   sdk?: ReturnType<typeof getDeliverySession>;
+  settlement?: AgentSettlementObserver;
   unsubscribe?: () => void;
   outbox: Receipt[];
-  recheck?: () => void;
+  recheck?: (outcome?: WaitOutcome) => void;
   pendingInput?: () => boolean;
-  wakePending?: Receipt;
+  wakePending?: WakeAttempt;
   idleWait?: boolean;
   closing?: boolean;
   wakePaused?: boolean;
+  runAborted?: boolean;
+  offRunAbort?: () => void;
   interruptingCompact?: Promise<unknown>;
   phase?: "running" | "settling";
 }
@@ -51,6 +70,23 @@ function handleSignal(): void {
   });
 }
 
+function clearRunAbort(b: Binding): void {
+  b.offRunAbort?.();
+  b.offRunAbort = undefined;
+  b.runAborted = false;
+}
+
+function handleRunAbort(b: Binding): void {
+  if (sessions.get(b.id) !== b) return;
+  b.runAborted = true;
+  b.recheck?.("abort");
+}
+
+function ensureRunAbortObserver(b: Binding): void {
+  if (b.offRunAbort || !b.ctx || (!finite(b) && !child(b))) return;
+  b.offRunAbort = onSessionAbort(b.ctx, () => handleRunAbort(b));
+}
+
 export function attachSession(id: string, pi: ExtensionAPI, mode: ExtensionContext["mode"]): void {
   detachSession(id);
   sessions.set(id, { id, pi, mode, outbox: [] });
@@ -59,15 +95,17 @@ export function attachSession(id: string, pi: ExtensionAPI, mode: ExtensionConte
 export function detachSession(id: string): void {
   const binding = sessions.get(id);
   sessions.delete(id);
-  binding?.unsubscribe?.();
-  binding?.recheck?.();
+  if (!binding) return;
+  clearRunAbort(binding);
+  binding.unsubscribe?.();
+  binding.recheck?.("recheck");
 }
 
 export function beginJobShutdown(id: string, pi: ExtensionAPI): (() => void) | undefined {
   const binding = sessions.get(id);
   if (binding?.pi !== pi) return;
   binding.closing = true;
-  binding.recheck?.();
+  binding.recheck?.("recheck");
   return () => {
     if (sessions.get(id) !== binding) return;
     try {
@@ -83,8 +121,8 @@ export function beginJobShutdown(id: string, pi: ExtensionAPI): (() => void) | u
 export function sendToSession(id: string, input: SessionInput, options: DeliveryOptions): void {
   const binding = sessions.get(id);
   if (!binding) return;
-  binding.outbox.push({ input, ...options, attempts: 0 });
-  if (binding.recheck) binding.recheck();
+  binding.outbox.push({ input, ...options, attempts: 0, wakeAttempts: 0 });
+  if (binding.recheck) binding.recheck("recheck");
   else schedule(binding);
 }
 
@@ -96,7 +134,7 @@ export function setPendingInput(id: string, check: () => boolean): () => void {
 }
 
 export function wakeSession(id: string): void {
-  sessions.get(id)?.recheck?.();
+  sessions.get(id)?.recheck?.("recheck");
 }
 
 function child(b: Binding): boolean {
@@ -143,55 +181,118 @@ function report(b: Binding, error: unknown): void {
   else console.error(message);
 }
 
+function isWakeCommitted(
+  attempt: WakeAttempt,
+  branch: ReturnType<ExtensionContext["sessionManager"]["getBranch"]>,
+  starts: { has(id: string): boolean },
+  ended: ReadonlySet<string>,
+): boolean {
+  if (attempt.jobIds.length) {
+    return attempt.jobIds.every(id => ended.has(id) || !starts.has(id));
+  }
+  return branch.some(entry => entry.type === "custom_message" && entry.details === attempt.details);
+}
+
 // Read the whole branch only at safe boundaries: while a tool runs its start may not exist yet.
 // Keep offered drafts until Pi actually commits them. Another extension may replace any subset.
 function reconcile(b: Binding): void {
-  if (!b.ctx || !b.outbox.length) return;
-  const { starts, ended } = readBranchJobRecords(b.ctx.sessionManager.getBranch());
+  if (!b.ctx || (!b.outbox.length && !b.wakePending)) return;
+  const branch = b.ctx.sessionManager.getBranch();
+  const { starts, ended } = readBranchJobRecords(branch);
+  if (b.wakePending && isWakeCommitted(b.wakePending, branch, starts, ended)) {
+    b.wakePending = undefined;
+  }
+  if (!b.outbox.length) return;
+  const seen = new Set(ended);
   b.outbox = b.outbox.filter(item => {
     const ids = item.input.endedJobIds;
     if (!ids.length) return true;
-    const keep = new Set(ids.filter(id => starts.has(id) && !ended.has(id)));
+    const keep = new Set(ids.filter(id => starts.has(id) && !seen.has(id)));
     if (!keep.size) return false;
     if (keep.size !== ids.length) {
       if (!item.select) return false;
       item.input = item.select(keep);
     }
-    for (const id of keep) ended.add(id);
+    for (const id of keep) seen.add(id);
     return true;
   });
 }
 
 function batch(b: Binding): Receipt[] {
   reconcile(b);
+  const pendingItem = b.wakePending?.item;
   b.outbox = b.outbox.filter(item => {
-    if (item === b.wakePending || item.attempts < 2) return true;
+    if (item === pendingItem || item.attempts < 2) return true;
     report(b, `no committed record for ${item.input.endedJobIds.join(", ")}`);
     return false;
   });
-  return b.outbox.filter(item => item !== b.wakePending);
+  return b.outbox.filter(item => item !== pendingItem);
 }
 
-function offer(b: Binding, items: Receipt[]): void {
-  for (const item of items) item.attempts++;
+function offer(b: Binding, items: Receipt[], wakeItem?: Receipt): void {
+  for (const item of items) {
+    if (item === wakeItem) item.wakeAttempts++;
+    else item.attempts++;
+  }
   // Test-only sessions without a manager and untracked inputs have no job record to confirm.
-  b.outbox = b.outbox.filter(item => !item.attempts || (b.ctx && item.input.endedJobIds.length));
+  b.outbox = b.outbox.filter(item => (!item.attempts && !item.wakeAttempts) || (b.ctx && item.input.endedJobIds.length));
 }
 
 function message({ input: { customType, text, ...details } }: Receipt) {
   return { customType, content: text, display: true, details };
 }
 
+function onWakeFinished(b: Binding, attempt: WakeAttempt, outcome: AgentSettlementOutcome): void {
+  if (sessions.get(b.id) !== b) return;
+  if (!b.sdk?.isStreaming) reconcile(b);
+  if (b.wakePending !== attempt) return;
+  b.wakePending = undefined;
+  if (!outcome.ok && !b.closing) report(b, outcome.error);
+}
+
 function send(b: Binding, item: Receipt, triggerTurn: boolean): Promise<void> {
+  const payload = message(item);
   if (!b.sdk) {
-    b.pi.sendMessage(message(item), { triggerTurn });
+    b.pi.sendMessage(payload, { triggerTurn });
     return Promise.resolve();
   }
-  const sent = b.sdk.sendCustomMessage(message(item), { triggerTurn });
-  // Background sends have no caller to catch failures. The child runner also awaits the original Run.
+  let attempt: WakeAttempt | undefined;
+  let settlement: AgentSettlementFrame | undefined;
+  if (triggerTurn && b.ctx) {
+    settlement = b.settlement?.current();
+    attempt = {
+      item,
+      jobIds: [...item.input.endedJobIds],
+      details: payload.details,
+      settlementToken: settlement?.token,
+    };
+    b.wakePending = attempt;
+  }
+  let sent: Promise<void>;
+  try {
+    sent = Promise.resolve(b.sdk.sendCustomMessage(payload, { triggerTurn }));
+  } catch (error) {
+    sent = Promise.reject(error);
+  }
+  if (attempt) {
+    const currentAttempt = attempt;
+    if (settlement) {
+      void settlement.done.then((outcome) => onWakeFinished(b, currentAttempt, outcome));
+      void sent.catch((error: unknown) => onWakeFinished(b, currentAttempt, { ok: false, error }));
+    } else if (b.phase === "settling") {
+      // Unsupported host version without _emitAgentSettled observation: never guess from sent resolving.
+      void sent.catch((error: unknown) => onWakeFinished(b, currentAttempt, { ok: false, error }));
+    } else {
+      void sent.then(
+        () => onWakeFinished(b, currentAttempt, { ok: true }),
+        (error: unknown) => onWakeFinished(b, currentAttempt, { ok: false, error }),
+      );
+    }
+    return sent;
+  }
+  // Background quiet sends have no caller to catch failures.
   void sent.catch((error: unknown) => {
     if (sessions.get(b.id) !== b) return;
-    if (b.wakePending === item) b.wakePending = undefined;
     if (!b.sdk?.isStreaming) reconcile(b);
     // Retry a rejected quiet append once while still idle. Pi flushes startup messages
     // outside its Run's try/finally, so deferring a known bad write there can wedge abort().
@@ -211,12 +312,13 @@ function send(b: Binding, item: Receipt, triggerTurn: boolean): Promise<void> {
 // inside Pi's own boundary handlers (agent_settled defers that Run until all handlers return).
 function flush(b: Binding, allowWake: boolean): Promise<void> | undefined {
   const items = batch(b);
-  offer(b, items);
-  const wake = allowWake && active(b) && items.some(item => item.wake);
-  if (wake && b.ctx) b.wakePending = items.at(-1);
+  if (!items.length) return undefined;
+  const wake = allowWake && active(b) && items.some(item => item.wake && item.wakeAttempts === 0);
+  const wakeItem = wake ? items.at(-1) : undefined;
+  offer(b, items, wakeItem);
   let run: Promise<void> | undefined;
   for (const item of items) {
-    const trigger = wake && item === items.at(-1);
+    const trigger = item === wakeItem;
     const sent = send(b, item, trigger);
     if (trigger) run = sent;
   }
@@ -261,34 +363,53 @@ function boundaryResult(b: Binding, event: TurnEndEvent | AgentBeforeSettleEvent
   return { entries: [...event.entries, ...drafts], continue: event.continue || (resume && pending.some(item => item.wake)) };
 }
 
-async function beforeSettle(b: Binding, event: AgentBeforeSettleEvent) {
+async function beforeSettle(b: Binding, event: AgentBeforeSettleEvent, signal?: AbortSignal) {
   let pending = batch(b);
   let off: (() => void) | undefined;
+  let offSignal: (() => void) | undefined;
+  let offLocalAbort: (() => void) | undefined;
+  const isAborted = () => !!signal?.aborted || !!b.runAborted;
   try {
     for (;;) {
-      const resume = active(b) && event.outcome === "completed" && !b.pendingInput?.() && !b.ctx?.hasPendingMessages();
+      const aborted = isAborted();
+      const resume = !aborted && active(b) && event.outcome === "completed" && !b.pendingInput?.() && !b.ctx?.hasPendingMessages();
       const nested = child(b);
       if (!resume || event.continue || pending.some(item => item.wake) || (!finite(b) && !nested) || !hasUnfinishedJobs(b.id)) {
         return boundaryResult(b, event, pending, resume);
       }
-      const changed = new Promise<void>((resolve) => { b.recheck = resolve; });
-      if (!off) {
-        if (!nested) {
-          holders.add(b);
-          if (holders.size === 1) {
-            process.on("SIGTERM", handleSignal);
-            process.on("SIGHUP", handleSignal);
-          }
-        }
-        off = jobRegistry.onChange(() => { if (!hasUnfinishedJobs(b.id)) b.recheck?.(); });
-        jobRegistry.setWaiting(b.id, true);
+      if (!offSignal && signal) {
+        const onAbort = () => { b.recheck?.("abort"); };
+        signal.addEventListener("abort", onAbort, { once: true });
+        offSignal = () => { signal.removeEventListener("abort", onAbort); };
+      } else if (!signal && !b.offRunAbort && !offLocalAbort && b.ctx) {
+        offLocalAbort = onSessionAbort(b.ctx, () => handleRunAbort(b));
       }
-      await changed;
+      if (isAborted()) return boundaryResult(b, event, pending, false);
+      const outcome = await new Promise<WaitOutcome>((resolve) => {
+        b.recheck = (next = "recheck") => resolve(next);
+        if (!off) {
+          if (!nested) {
+            holders.add(b);
+            if (holders.size === 1) {
+              process.on("SIGTERM", handleSignal);
+              process.on("SIGHUP", handleSignal);
+            }
+          }
+          off = jobRegistry.onChange(() => { if (!hasUnfinishedJobs(b.id)) b.recheck?.("recheck"); });
+          jobRegistry.setWaiting(b.id, true);
+        }
+      });
+      b.recheck = undefined;
       if (sessions.get(b.id) !== b) return boundaryResult(b, event, pending, false);
       pending = batch(b);
+      if (outcome === "abort" || isAborted()) {
+        return boundaryResult(b, event, pending, false);
+      }
     }
   } finally {
     b.recheck = undefined;
+    offSignal?.();
+    offLocalAbort?.();
     off?.();
     if (holders.delete(b) && !holders.size) {
       process.off("SIGTERM", handleSignal);
@@ -310,7 +431,8 @@ export function registerJobDelivery(pi: ExtensionAPI, stop: () => Promise<unknow
     const b = sessions.get(id)!;
     b.ctx = ctx;
     b.sdk = getDeliverySession(ctx);
-    const offCompact = !finite(b) && isRootSession(ctx) ? onCompactionInterrupt(ctx, operation => {
+    b.settlement = observeAgentSettled(ctx);
+    const offCompact = isRootSession(ctx) ? onCompactionInterrupt(ctx, operation => {
       b.interruptingCompact = operation;
       const done = () => {
         if (sessions.get(id) !== b || b.interruptingCompact !== operation) return;
@@ -318,18 +440,37 @@ export function registerJobDelivery(pi: ExtensionAPI, stop: () => Promise<unknow
         schedule(b);
       };
       void operation.then(done, done);
-    }) : undefined;
+    }, () => !!b.runAborted) : undefined;
     const unsubscribe = b.sdk?.subscribe(event => {
       if (sessions.get(id) !== b) return;
-      if (event.type === "queue_update") b.recheck?.();
-      if (event.type === "agent_start") b.phase = "running";
-      if (event.type === "agent_settled") b.phase = undefined;
-      if (event.type === "entry_appended" && b.outbox.length && event.entry.type === "custom_message") {
+      if (event.type === "queue_update") b.recheck?.("recheck");
+      if (event.type === "agent_start") {
+        if (b.phase !== "running") b.runAborted = false;
+        b.phase = "running";
+        ensureRunAbortObserver(b);
+      }
+      if (event.type === "agent_settled") {
+        clearRunAbort(b);
+        b.phase = undefined;
+      }
+      if (event.type === "entry_appended" && event.entry.type === "custom_message" && (b.outbox.length || b.wakePending)) {
         const { ended } = readBranchJobRecords([event.entry]);
-        b.outbox = b.outbox.filter(({ input }) => !input.endedJobIds.length || input.endedJobIds.some(id => !ended.has(id)));
+        if (b.outbox.length) {
+          b.outbox = b.outbox.filter(({ input }) => !input.endedJobIds.length || input.endedJobIds.some(jobId => !ended.has(jobId)));
+        }
+        if (b.wakePending && (b.wakePending.jobIds.length
+          ? b.wakePending.jobIds.every(jobId => ended.has(jobId))
+          : event.entry.details === b.wakePending.details)) {
+          b.wakePending = undefined;
+        }
       }
     });
-    b.unsubscribe = () => { unsubscribe?.(); offCompact?.(); };
+    b.unsubscribe = () => {
+      unsubscribe?.();
+      offCompact?.();
+      b.settlement?.dispose();
+      b.settlement = undefined;
+    };
   });
   pi.on("message_end", (event, ctx) => {
     // Unlike input or before_agent_start, this excludes handled prompts and includes delivered steers.
@@ -340,10 +481,8 @@ export function registerJobDelivery(pi: ExtensionAPI, stop: () => Promise<unknow
   pi.on("before_agent_start", (_event, ctx) => {
     const b = current(ctx);
     if (!b) return;
-    if (b.wakePaused && (finite(b) || child(b))) b.wakePaused = false;
-    // Pi queues these before the starting message. The trigger itself is already in flight.
+    // Pi queues these before the starting message. Any in-flight wake is confirmed only after commit.
     void flush(b, false);
-    b.wakePending = undefined;
   });
   pi.on("turn_end", (event, ctx) => {
     const b = current(ctx);
@@ -353,16 +492,18 @@ export function registerJobDelivery(pi: ExtensionAPI, stop: () => Promise<unknow
   });
   pi.on("agent_before_settle", (event, ctx) => {
     const b = current(ctx);
-    if (b && !b.interruptingCompact) return beforeSettle(b, event);
+    if (b && !b.interruptingCompact) return beforeSettle(b, event, ctx.signal);
   });
   pi.on("agent_settled", (event, ctx) => {
     const b = current(ctx);
     if (!b) return;
-    // Interrupt the Run, not its jobs. A later custom Run must not silently re-arm delivery.
-    if (event.aborted && !b.closing && !b.interruptingCompact) {
+    clearRunAbort(b);
+    // Interrupt the root Run, not its jobs. A later custom Run must not silently re-arm delivery.
+    if (event.aborted && !b.closing && !b.interruptingCompact && !child(b)) {
       b.wakePaused = true;
       jobRegistry.changed();
     }
+    reconcile(b);
     b.phase = "settling";
     schedule(b);
   });

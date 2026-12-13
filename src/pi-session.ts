@@ -14,6 +14,20 @@ export interface ContextFilePolicy {
   noContextFiles?: boolean;
 }
 
+export type AgentSettlementOutcome =
+  | { ok: true }
+  | { ok: false; error: unknown };
+
+export interface AgentSettlementFrame {
+  readonly token: symbol;
+  readonly done: Promise<AgentSettlementOutcome>;
+}
+
+export interface AgentSettlementObserver {
+  current(): AgentSettlementFrame | undefined;
+  dispose(): void;
+}
+
 interface SessionBinding {
   session: AgentSession;
   projectRequest?: RequestProjection;
@@ -103,19 +117,140 @@ export function getDeliverySession(ctx: SessionContext): Pick<AgentSession,
 
 /** Pi's manual compact() aborts the active Run *before* publishing compaction_start.
  * Observe that one entry point on the bound session, never abort() itself. */
-export function onCompactionInterrupt(ctx: SessionContext, listener: (operation: Promise<unknown>) => void): (() => void) | undefined {
+export function onCompactionInterrupt(
+  ctx: SessionContext,
+  listener: (operation: Promise<unknown>) => void,
+  wasAlreadyAborted?: () => boolean,
+): (() => void) | undefined {
   const session = getBinding(ctx)?.session;
-  if (!session) return;
+  if (!session || typeof session.compact !== "function") return undefined;
+  const hadOwn = Object.hasOwn(session, "compact");
   const original = session.compact;
-  const compact: typeof original = (...args) => {
-    // An earlier Esc/RPC abort may still be unwinding the stream. Compact did not initiate it.
-    const interruptsRun = session.isStreaming && !session.agent.signal?.aborted;
-    const operation = original.call(session, ...args);
+  let active = true;
+  const compact: typeof original = function (this: AgentSession, ...args) {
+    if (!active) return original.apply(this, args);
+    // An earlier Esc/RPC/before-settle abort may still be unwinding. Compact did not initiate it.
+    const interruptsRun = session.isStreaming && !session.agent.signal?.aborted && !wasAlreadyAborted?.();
+    const operation = original.apply(this, args);
     if (interruptsRun) listener(operation);
     return operation;
   };
   session.compact = compact;
-  return () => { if (session.compact === compact) session.compact = original; };
+  return () => {
+    if (!active) return;
+    active = false;
+    if (session.compact === compact) {
+      if (hadOwn) session.compact = original;
+      else delete (session as Partial<AgentSession>).compact;
+    }
+  };
+}
+
+/**
+ * Observe abort() on a bound session without awaiting its return value.
+ * Used per-Run while agent_before_settle lacks a host AbortSignal so abort()/dispose()
+ * can exit a held wait instead of deadlocking on waitForIdle().
+ */
+export function onSessionAbort(ctx: SessionContext, listener: () => void): (() => void) | undefined {
+  const session = getBinding(ctx)?.session;
+  if (!session || typeof session.abort !== "function") return undefined;
+  const hadOwn = Object.hasOwn(session, "abort");
+  const original = session.abort;
+  let active = true;
+  const abort: typeof original = function (this: AgentSession, ...args) {
+    if (!active) return original.apply(this, args);
+    let notified = false;
+    const notify = () => {
+      if (notified) return;
+      notified = true;
+      listener();
+    };
+    try {
+      const operation = original.apply(this, args);
+      notify();
+      return operation;
+    } catch (error) {
+      notify();
+      throw error;
+    }
+  };
+  session.abort = abort;
+  return () => {
+    if (!active) return;
+    active = false;
+    if (session.abort === abort) {
+      if (hadOwn) session.abort = original;
+      else delete (session as Partial<AgentSession>).abort;
+    }
+  };
+}
+
+type SettledSession = {
+  _emitAgentSettled?: (this: AgentSession, ...args: unknown[]) => unknown;
+};
+
+/**
+ * Observe the outer _emitAgentSettled() Promise on a bound session instance so deferred
+ * agent_settled wakes reconcile only after the enclosing host settlement chain finishes
+ * or rejects. Degrades to undefined when a host version does not expose _emitAgentSettled.
+ */
+export function observeAgentSettled(ctx: SessionContext): AgentSettlementObserver | undefined {
+  const session = getBinding(ctx)?.session as unknown as SettledSession | undefined;
+  if (!session || typeof session._emitAgentSettled !== "function") return undefined;
+  const hadOwn = Object.hasOwn(session, "_emitAgentSettled");
+  const original = session._emitAgentSettled;
+  const stack: AgentSettlementFrame[] = [];
+  let active = true;
+
+  const wrapped = function (this: AgentSession, ...args: unknown[]): unknown {
+    if (!active) return original.apply(this, args);
+    let resolveDone!: (outcome: AgentSettlementOutcome) => void;
+    const done = new Promise<AgentSettlementOutcome>((resolve) => { resolveDone = resolve; });
+    const frame: AgentSettlementFrame = { token: Symbol("agent_settled"), done };
+    stack.push(frame);
+    let settled = false;
+    const finish = (outcome: AgentSettlementOutcome) => {
+      if (settled) return;
+      settled = true;
+      const index = stack.lastIndexOf(frame);
+      if (index >= 0) stack.splice(index, 1);
+      resolveDone(outcome);
+    };
+
+    let operation: unknown;
+    try {
+      operation = original.apply(this, args);
+    } catch (error) {
+      finish({ ok: false, error });
+      throw error;
+    }
+
+    if (operation && typeof (operation as PromiseLike<unknown>).then === "function") {
+      void (operation as PromiseLike<unknown>).then(
+        () => finish({ ok: true }),
+        (error: unknown) => finish({ ok: false, error }),
+      );
+      return operation;
+    }
+
+    finish({ ok: true });
+    return operation;
+  };
+
+  session._emitAgentSettled = wrapped;
+
+  return {
+    current: () => (active ? stack.at(-1) : undefined),
+    dispose: () => {
+      if (!active) return;
+      active = false;
+      stack.length = 0;
+      if (session._emitAgentSettled === wrapped) {
+        if (hadOwn) session._emitAgentSettled = original;
+        else delete session._emitAgentSettled;
+      }
+    },
+  };
 }
 
 export function onRetryScheduled(ctx: SessionContext, listener: () => void): (() => void) | undefined {

@@ -336,4 +336,42 @@ describe("background job lifecycle on real Pi sessions", () => {
     expect(stopCalls).toEqual([]);
     expect(jobRegistry.owned(sessionId(h))).toHaveLength(1);
   });
+
+  for (const mode of ["print", "json"] as const) {
+    it(`disposes a held ${mode} runtime cleanly without finishing jobs manually`, async () => {
+      // Intent: runtime.dispose() in finite modes aborts the held beforeSettle wait first, then emits
+      // session_shutdown(quit) so lifecycle stops owned jobs and persists the quit receipt before invalidating.
+      const stopCalls: Stop[] = [];
+      const h = await setup([{ toolCall: "shell" }, { text: "holding" }], (pi) => registerLifecycleProbe(pi, { stopCalls }), mode);
+      const id = sessionId(h);
+      const { modelRuntime, resourceLoader, settingsManager, sessionManager } = h.session;
+      const cwd = sessionManager.getCwd();
+      const agentDir = join(cwd, "..", "agent");
+      const runtime = new AgentSessionRuntime(h.session, {
+        cwd, agentDir, modelRuntime, resourceLoader, settingsManager, diagnostics: [],
+      }, async ({ sessionManager: nextSm, sessionStartEvent }) => {
+        const services = await createAgentSessionServices({
+          cwd, agentDir, modelRuntime,
+          resourceLoaderOptions: { noExtensions: true, noSkills: true, noContextFiles: true, extensionFactories: [registerJobSupport] },
+        });
+        const result = await createAgentSessionFromServices({ services, sessionManager: nextSm, sessionStartEvent, model: h.session.model });
+        return { ...result, services, diagnostics: services.diagnostics };
+      });
+
+      const run = h.session.prompt("start job");
+      await expect.poll(() => jobRegistry.isWaiting(id)).toBe(true);
+      const jobId = jobRegistry.owned(id)[0]!.id;
+
+      await Promise.all([runtime.dispose(), run]);
+
+      expect(stopCalls).toEqual([{ id: jobId, reason: "session_closed" }]);
+      expect(jobRegistry.get(jobId)).toBeUndefined();
+      expect(jobRegistry.isWaiting(id)).toBe(false);
+      expect(customEntries(h.session, JOB_RESULT_MESSAGE)).toEqual([
+        expect.objectContaining({
+          details: expect.objectContaining({ endedJobIds: [jobId], reason: "session_closed", cause: "quit" }),
+        }),
+      ]);
+    });
+  }
 });

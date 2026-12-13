@@ -1,7 +1,8 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { Type } from "typebox";
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { setPendingInput, continueWithJobResults, detachSession, hasPendingJobWake, sendToSession, wakeSession } from "../src/jobs/delivery.js";
+import { join } from "node:path";
+import { AgentSessionRuntime, createAgentSessionFromServices, createAgentSessionServices, runPrintMode, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { setPendingInput, continueWithJobResults, detachSession, hasPendingJobWake, isJobWakePaused, sendToSession, wakeSession } from "../src/jobs/delivery.js";
 import { finishJob, startJob, stopJobs, type JobControl } from "../src/jobs/control.js";
 import { newJobId } from "../src/jobs/ids.js";
 import { registerJobSupport } from "../src/jobs/index.js";
@@ -389,5 +390,343 @@ describe("background job delivery with a real Pi session", () => {
     expect(lastMessages(h.requests[3]!, 1)[0]?.text).toContain("AT SETTLED");
     expect(wakePendingAtSettle).toEqual([true, false]);
     expect(customEntries(h.session, JOB_RESULT_MESSAGE)).toHaveLength(3);
+  });
+
+  for (const mode of ["print", "json"] as const) {
+    it(`unblocks ${mode} before-settle on abort without stopping the job, and only resumes wake on user input`, async () => {
+      // Intent: aborting a held finite root run returns without finishing the job, keeps the job running,
+      // stays paused across custom turns and manual compact, and re-arms only after a real user message.
+      let tool!: ReturnType<typeof jobTool>;
+      const modes = { SIGTERM: process.listenerCount("SIGTERM"), SIGHUP: process.listenerCount("SIGHUP") };
+      const h = await setup(
+        [{ toolCall: "shell" }, { text: "waiting" }, { text: "custom reply" }, { text: "summary" }, { text: "user reply" }, { text: "woken" }],
+        (pi) => { registerDeliveryProbe(pi); tool = jobTool(pi); },
+        mode,
+      );
+      const id = sessionId(h);
+      const run = h.session.prompt("go");
+      await expect.poll(() => jobRegistry.isWaiting(id)).toBe(true);
+
+      const raced = await Promise.race([
+        Promise.all([h.session.abort(), run]).then(() => "settled" as const),
+        new Promise<"timed_out">((resolve) => setTimeout(() => resolve("timed_out"), 1500)),
+      ]);
+      expect(raced).toBe("settled");
+
+      expect(tool.job.state).toBe("running");
+      expect(tool.stopReasons).toEqual([]);
+      expect(jobRegistry.isWaiting(id)).toBe(false);
+      expect(isJobWakePaused(id)).toBe(true);
+      expect(process.listenerCount("SIGTERM")).toBe(modes.SIGTERM);
+      expect(process.listenerCount("SIGHUP")).toBe(modes.SIGHUP);
+      expect(h.requests).toHaveLength(2);
+
+      // An unrelated custom run must not unlock wakePaused even in finite mode.
+      await h.session.sendCustomMessage({ customType: "other", content: "ping", display: false }, { triggerTurn: true });
+      expect(isJobWakePaused(id)).toBe(true);
+      expect(h.requests).toHaveLength(3);
+
+      // Manual compact preserves the paused state.
+      await h.session.compact();
+      expect(isJobWakePaused(id)).toBe(true);
+      const requestsAfterCompact = h.requests.length;
+
+      // Late natural completion writes quietly once with zero automatic turns.
+      expect(finishJob(tool.job.id, "completed", "QUIET AFTER FINITE ABORT")).toBe(true);
+      await h.session.waitForIdle();
+      expect(h.requests).toHaveLength(requestsAfterCompact);
+      expect(customEntries(h.session, JOB_RESULT_MESSAGE)).toEqual([
+        expect.objectContaining({
+          content: expect.stringContaining("QUIET AFTER FINITE ABORT"),
+          details: expect.objectContaining({ endedJobIds: [tool.job.id] }),
+        }),
+      ]);
+
+      // Only a real user message re-arms automatic wake.
+      await h.session.prompt("resume");
+      expect(isJobWakePaused(id)).toBe(false);
+      expect(h.requests).toHaveLength(requestsAfterCompact + 1);
+    });
+
+    it(`unblocks ${mode} before-settle on runtime.dispose() and stops jobs via shutdown contract`, async () => {
+      // Intent: runtime.dispose() awaits session.abort() before emitting session_shutdown(quit);
+      // held finite sessions must exit before-settle immediately and then clean up jobs cleanly.
+      let tool!: ReturnType<typeof jobTool>;
+      const h = await setup([{ toolCall: "shell" }, { text: "waiting" }], (pi) => {
+        registerDeliveryProbe(pi);
+        tool = jobTool(pi);
+      }, mode);
+      const id = sessionId(h);
+      const { modelRuntime, resourceLoader, settingsManager, sessionManager } = h.session;
+      const cwd = sessionManager.getCwd();
+      const agentDir = join(cwd, "..", "agent");
+      const runtime = new AgentSessionRuntime(h.session, {
+        cwd, agentDir, modelRuntime, resourceLoader, settingsManager, diagnostics: [],
+      }, async ({ sessionManager: nextSm, sessionStartEvent }) => {
+        const services = await createAgentSessionServices({
+          cwd, agentDir, modelRuntime,
+          resourceLoaderOptions: { noExtensions: true, noSkills: true, noContextFiles: true, extensionFactories: [registerJobSupport] },
+        });
+        const result = await createAgentSessionFromServices({ services, sessionManager: nextSm, sessionStartEvent, model: h.session.model });
+        return { ...result, services, diagnostics: services.diagnostics };
+      });
+
+      const run = h.session.prompt("go");
+      await expect.poll(() => jobRegistry.isWaiting(id)).toBe(true);
+
+      const raced = await Promise.race([
+        Promise.all([runtime.dispose(), run]).then(() => "disposed" as const),
+        new Promise<"timed_out">((resolve) => setTimeout(() => resolve("timed_out"), 1500)),
+      ]);
+      expect(raced).toBe("disposed");
+
+      expect(tool.stopReasons).toEqual(["session_closed"]);
+      expect(jobRegistry.get(tool.job.id)).toBeUndefined();
+      expect(jobRegistry.isWaiting(id)).toBe(false);
+      expect(h.requests).toHaveLength(2);
+      expect(customEntries(h.session, JOB_RESULT_MESSAGE)).toEqual([
+        expect.objectContaining({
+          details: expect.objectContaining({ endedJobIds: [tool.job.id], reason: "session_closed", cause: "quit" }),
+        }),
+      ]);
+    });
+  }
+
+  it("exits before-settle when abort arrives before waiting registers and commits valid pending receipts without continuing", async () => {
+    // Intent: run-scoped abort observation covers abort calls that happen before beforeSettle awaits,
+    // exiting even while another job is still running and still committing valid receipts quietly.
+    const reached = gate();
+    const release = gate();
+    cleanups.push(release.open);
+    let tool!: ReturnType<typeof jobTool>;
+    const jobs: ShellJob[] = [];
+    const h = await setup([{ toolCall: "shell" }, { toolCall: "shell" }, { text: "waiting" }, { text: "unexpected" }], (pi) => {
+      pi.on("agent_before_settle", async () => {
+        reached.open();
+        await release.wait;
+      });
+      registerDeliveryProbe(pi);
+      tool = jobTool(pi, (job) => { jobs.push(job); });
+    }, "print");
+    const id = sessionId(h);
+    const run = h.session.prompt("go");
+    await reached.wait;
+
+    // Abort while an earlier agent_before_settle handler is still running, before beforeSettle enters.
+    // A quiet receipt is pending while Job 1 stays running so beforeSettle would otherwise enter its wait.
+    const aborting = h.session.abort();
+    await stopJobs([jobs[0]!.id], "user", "jobs_panel");
+    release.open();
+
+    const raced = await Promise.race([
+      Promise.all([aborting, run]).then(() => "settled" as const),
+      new Promise<"timed_out">((resolve) => setTimeout(() => resolve("timed_out"), 1500)),
+    ]);
+    expect(raced).toBe("settled");
+
+    expect(jobs[1]!.state).toBe("running");
+    expect(tool.stopReasons).toEqual(["user"]);
+    expect(jobRegistry.isWaiting(id)).toBe(false);
+    expect(h.requests).toHaveLength(3);
+    expect(customEntries(h.session, JOB_RESULT_MESSAGE)).toEqual([
+      expect.objectContaining({
+        details: expect.objectContaining({ endedJobIds: [jobs[0]!.id], reason: "user", cause: "jobs_panel" }),
+      }),
+    ]);
+  });
+
+  it("preserves wake state across manual compact while holding in print mode, and keeps prior abort paused", async () => {
+    // Intent: manual compact interrupting a held finite run neither pauses wake nor undoes an earlier abort.
+    let tool!: ReturnType<typeof jobTool>;
+    const h = await setup([{ toolCall: "shell" }, { text: "waiting" }, { text: "summary" }, { text: "after" }], (pi) => {
+      registerDeliveryProbe(pi);
+      tool = jobTool(pi);
+    }, "print");
+    const id = sessionId(h);
+    const run = h.session.prompt("go");
+    await expect.poll(() => jobRegistry.isWaiting(id)).toBe(true);
+
+    await Promise.all([h.session.compact(), run]);
+    expect(isJobWakePaused(id)).toBe(false);
+    expect(tool.job.state).toBe("running");
+
+    // Start a second run, abort while holding, then compact before settling: abort must win.
+    const run2 = h.session.prompt("again");
+    await expect.poll(() => jobRegistry.isWaiting(id)).toBe(true);
+    const aborting = h.session.abort();
+    const compacting = h.session.compact();
+    await Promise.all([aborting, compacting, run2]);
+    expect(isJobWakePaused(id)).toBe(true);
+  });
+
+  it("keeps print/json agent_settled wake synchronous so prompt() and waitForIdle() include the final answer", async () => {
+    // Intent: deferring via microtask/timer would let prompt() and waitForIdle() return after 1 request;
+    // synchronous registration during agent_settled must keep both requests inside the original prompt().
+    for (const mode of ["print", "json"] as const) {
+      let id = "";
+      let sent = false;
+      const h = await setup([{ text: "first answer" }, { text: "final answer" }], (pi) => {
+        pi.on("session_start", (_event, ctx) => { id = ctx.sessionManager.getSessionId(); });
+        registerDeliveryProbe(pi);
+        pi.on("agent_settled", () => {
+          if (sent) return;
+          sent = true;
+          receipt(id, "LATE SETTLED RECEIPT");
+        });
+      }, mode);
+      const run = h.session.prompt("go");
+      const idle = h.session.waitForIdle();
+      await Promise.all([run, idle]);
+      expect(h.requests).toHaveLength(2);
+      const lastAssistant = [...h.session.state.messages].reverse().find((m) => m.role === "assistant");
+      expect(JSON.stringify(lastAssistant)).toContain("final answer");
+      expect(customEntries(h.session, JOB_RESULT_MESSAGE)).toHaveLength(1);
+    }
+  });
+
+  for (const mode of ["text", "json"] as const) {
+    it(`runPrintMode (${mode}) outputs the final answer for synchronous agent_settled wake and preserves error + quiet flush on failure`, async () => {
+      // Intent: verify real Pi runPrintMode stdout/stderr, exit code, and branch entries for both
+      // normal synchronous agent_settled wake (2 requests + final answer) and deferred wake failure.
+      for (const failDeferred of [false, true]) {
+        const stdout: string[] = [];
+        const writeSpy = vi.spyOn(process.stdout, "write").mockImplementation(((
+          chunk: string | Uint8Array,
+          encodingOrCb?: BufferEncoding | ((err?: Error | null) => void),
+          cb?: (err?: Error | null) => void,
+        ) => {
+          stdout.push(typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8"));
+          const done = typeof encodingOrCb === "function" ? encodingOrCb : cb;
+          done?.(null);
+          return true;
+        }) as typeof process.stdout.write);
+        const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+        const lateJobId = newJobId();
+        let delivered = false;
+        let failOnce = false;
+        try {
+          const h = await setup(
+            [{ text: "first answer" }, { text: "FINAL_PRINT_ANSWER" }],
+            (pi) => {
+              registerDeliveryProbe(pi);
+              let recordedStart = false;
+              pi.on("turn_end", (_event, ctx) => {
+                if (recordedStart) return;
+                recordedStart = true;
+                h.session.sessionManager.appendMessage({
+                  role: "toolResult", toolName: "shell", toolCallId: "late-start", timestamp: Date.now(),
+                  content: [{ type: "text", text: "started" }],
+                  details: { job: { id: lateJobId, kind: "shell", summary: "late" } }, isError: false,
+                });
+                void ctx;
+              });
+              pi.on("agent_settled", (_event, ctx) => {
+                if (delivered) return;
+                delivered = true;
+                if (failDeferred) failOnce = true;
+                sendToSession(ctx.sessionManager.getSessionId(), {
+                  customType: JOB_RESULT_MESSAGE,
+                  text: "LATE_PRINT_RECEIPT",
+                  endedJobIds: [lateJobId],
+                  jobs: [{ id: lateJobId, kind: "shell", summary: "late", outcome: "completed" }],
+                }, { wake: true });
+              });
+            },
+            mode === "json" ? "json" : "print",
+          );
+          const sm = h.session.sessionManager;
+          const sessionInternal = h.session as unknown as { _checkCompaction: (...args: unknown[]) => Promise<boolean> };
+          const origCheck = sessionInternal._checkCompaction;
+          vi.spyOn(sessionInternal, "_checkCompaction").mockImplementation(async function (this: unknown, ...args: unknown[]) {
+            if (failOnce) {
+              failOnce = false;
+              throw new Error("deferred cli failure");
+            }
+            return origCheck.apply(this, args);
+          });
+          const { modelRuntime, resourceLoader, settingsManager } = h.session;
+          const cwd = sm.getCwd();
+          const agentDir = join(cwd, "..", "agent");
+          const runtime = new AgentSessionRuntime(h.session, {
+            cwd, agentDir, modelRuntime, resourceLoader, settingsManager, diagnostics: [],
+          }, async ({ sessionManager: nextSm, sessionStartEvent }) => {
+            const services = await createAgentSessionServices({
+              cwd, agentDir, modelRuntime,
+              resourceLoaderOptions: { noExtensions: true, noSkills: true, noContextFiles: true, extensionFactories: [registerJobSupport] },
+            });
+            const result = await createAgentSessionFromServices({ services, sessionManager: nextSm, sessionStartEvent, model: h.session.model });
+            return { ...result, services, diagnostics: services.diagnostics };
+          });
+
+          const exitCode = await runPrintMode(runtime, { mode, initialMessage: "go" });
+          const rawOutput = stdout.join("");
+          const branchReceipts = customEntries(h.session, JOB_RESULT_MESSAGE);
+          const diag = JSON.stringify({ failDeferred, exitCode, errors: errorSpy.mock.calls, requests: h.requests.length });
+          expect(exitCode, diag).toBe(failDeferred ? 1 : 0);
+          expect(branchReceipts, diag).toEqual([
+            expect.objectContaining({
+              content: "LATE_PRINT_RECEIPT",
+              details: expect.objectContaining({ endedJobIds: [lateJobId] }),
+            }),
+          ]);
+          if (failDeferred) {
+            expect(h.requests).toHaveLength(1);
+            expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining("deferred cli failure"));
+          } else {
+            expect(h.requests).toHaveLength(2);
+            expect(rawOutput).toContain("FINAL_PRINT_ANSWER");
+            if (mode === "json") {
+              const events = rawOutput.trim().split("\n").map((line) => JSON.parse(line) as { type?: string });
+              expect(events.some((event) => event.type === "agent_end" && JSON.stringify(event).includes("FINAL_PRINT_ANSWER"))).toBe(true);
+            }
+          }
+        } finally {
+          writeSpy.mockRestore();
+          errorSpy.mockRestore();
+        }
+      }
+    });
+  }
+
+  it("does not pause wake on child abort and prefers a host public ctx.signal in agent_before_settle", async () => {
+    // Intent: child sessions are arbitrated by the subagent runner (not root wakePaused), and if a host
+    // exposes ctx.signal on agent_before_settle, beforeSettle honors it directly without needing session.abort.
+    let tool!: ReturnType<typeof jobTool>;
+    const h = await setup([{ toolCall: "shell" }, { text: "waiting" }], (pi) => {
+      registerDeliveryProbe(pi);
+      tool = jobTool(pi);
+    }, "print");
+    const id = sessionId(h);
+    h.session.sessionManager.appendCustomEntry(DEPTH_ENTRY, { depth: 2 });
+
+    const run = h.session.prompt("child start");
+    await expect.poll(() => jobRegistry.isWaiting(id)).toBe(true);
+    await Promise.all([h.session.abort(), run]);
+    expect(isJobWakePaused(id)).toBe(false);
+    expect(tool.job.state).toBe("running");
+
+    // Simulate a future host providing ctx.signal directly on agent_before_settle.
+    const controller = new AbortController();
+    const runner = h.session.extensionRunner as unknown as {
+      createContext: (...args: unknown[]) => Record<string, unknown>;
+    };
+    const origCreateContext = runner.createContext.bind(runner);
+    const spy = vi.spyOn(runner, "createContext").mockImplementation((...args) => ({
+      ...origCreateContext(...args),
+      signal: controller.signal,
+    }));
+    try {
+      const boundary = h.session.extensionRunner.emitBoundary(
+        { type: "agent_before_settle", outcome: "completed" },
+        () => ({ contextEntries: [], contextMessages: [], llmMessages: [], pendingMessages: [], canContinue: true }),
+      );
+      await expect.poll(() => jobRegistry.isWaiting(id)).toBe(true);
+      controller.abort();
+      const result = await boundary;
+      expect(result.continue).toBe(false);
+      expect(jobRegistry.isWaiting(id)).toBe(false);
+    } finally {
+      spy.mockRestore();
+    }
   });
 });
