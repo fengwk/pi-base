@@ -11,6 +11,7 @@ import {
   Container,
   type Component,
   type KeybindingsManager,
+  type TuiMouseEvent,
   matchesKey,
   Spacer,
   type TUI,
@@ -19,11 +20,9 @@ import {
   visibleWidth,
 } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
-import type { RenderConfig } from "../config.js";
 import type { JobRegistry } from "../jobs/registry.js";
-import { JOB_REMINDER_MESSAGE, JOB_RESULT_MESSAGE, JOB_STEER_MESSAGE } from "../jobs/records.js";
-import { expandHint, firstLine } from "../jobs/ui/format.js";
-import { createJobMessageComponent } from "../jobs/ui/messages.js";
+import { firstLine } from "../jobs/ui/format.js";
+import { createJobMessageComponent, JobReceipt } from "../jobs/ui/messages.js";
 import type {
   SubagentActiveTool,
   SubagentAssistantMessage,
@@ -35,31 +34,6 @@ import type {
 type CustomMessage = Extract<SubagentViewMessage, { role: "custom" }>;
 
 const PANEL_MARGIN_ROWS = 2;
-
-class ExpandableJobMessageComponent implements Component {
-  private child: Component | undefined;
-
-  constructor(
-    private readonly create: (expanded: boolean) => Component | undefined,
-    private expanded: boolean,
-  ) {
-    this.child = create(expanded);
-  }
-
-  setExpanded(expanded: boolean): void {
-    if (this.expanded === expanded) return;
-    this.expanded = expanded;
-    this.child = this.create(expanded);
-  }
-
-  render(width: number): string[] {
-    return [...(this.child?.render(width) ?? [])];
-  }
-
-  invalidate(): void {
-    this.child?.invalidate?.();
-  }
-}
 
 function historicalToolDefinition(name: string): ToolDefinition {
   // A definition selects the SDK's expandable default renderer, without replacing its
@@ -125,13 +99,12 @@ export class SubagentSessionPanel implements Component {
   private readonly tui: TUI;
   private readonly theme: Theme;
   private readonly keybindings: KeybindingsManager;
-  private readonly renderConfig?: RenderConfig;
   private readonly done: () => void;
   private readonly sessionId: string;
   private readonly source: SubagentViewSource;
   private readonly jobRegistry: Pick<JobRegistry, "currentSubagentJob" | "isWaiting" | "onChange">;
   private readonly viewportKeybindings: SubagentViewportKeybindings;
-  private readonly jobMessageComponents = new Set<ExpandableJobMessageComponent>();
+  private readonly jobMessageComponents = new Set<JobReceipt>();
   private readonly transcript = new Container();
   private readonly pendingTools = new Map<string, ToolExecutionComponent>();
   private readonly toolComponents = new Set<ToolExecutionComponent>();
@@ -141,6 +114,9 @@ export class SubagentSessionPanel implements Component {
   private scrollTop = 0;
   private lastMaxScroll = 0;
   private lastViewportHeight = 1;
+  private lastRenderedWidth = 0;
+  private lastRenderedScrollTop = 0;
+  private readonly lastReceiptHeaders = new Map<number, JobReceipt>();
   private closed = false;
   private readonly subscriptions: Array<() => void> = [];
 
@@ -148,7 +124,6 @@ export class SubagentSessionPanel implements Component {
     tui: TUI;
     theme: Theme;
     keybindings: KeybindingsManager;
-    renderConfig?: RenderConfig;
     done: () => void;
     sessionId: string;
     source: SubagentViewSource;
@@ -158,7 +133,6 @@ export class SubagentSessionPanel implements Component {
     this.tui = options.tui;
     this.theme = options.theme;
     this.keybindings = options.keybindings;
-    this.renderConfig = options.renderConfig;
     this.done = options.done;
     this.sessionId = options.sessionId;
     this.source = options.source;
@@ -204,13 +178,8 @@ export class SubagentSessionPanel implements Component {
   }
 
   private addJobMessage(message: CustomMessage): void {
-    if (message.customType !== JOB_STEER_MESSAGE
-      && message.customType !== JOB_RESULT_MESSAGE
-      && message.customType !== JOB_REMINDER_MESSAGE) return;
-    const component = new ExpandableJobMessageComponent(expanded => createJobMessageComponent(message, expanded, {
-      theme: this.theme, render: this.renderConfig,
-      hint: expandHint({ keyText: () => this.keybindings.getKeys("app.tools.expand").join("/") }),
-    }), this.toolsExpanded);
+    const component = createJobMessageComponent(message, this.toolsExpanded, { theme: this.theme });
+    if (!component) return;
     this.jobMessageComponents.add(component);
     if (this.transcript.children.length > 0) this.transcript.addChild(new Spacer(1));
     this.transcript.addChild(component);
@@ -264,6 +233,7 @@ export class SubagentSessionPanel implements Component {
   }
 
   private rebuildFromSnapshot(): void {
+    this.lastReceiptHeaders.clear();
     this.streamingComponent = undefined;
     this.transcript.clear();
     this.pendingTools.clear();
@@ -450,6 +420,22 @@ export class SubagentSessionPanel implements Component {
     }
   }
 
+  handleMouse(event: TuiMouseEvent): { handled?: boolean } | undefined {
+    if (this.closed || event.type !== "click" || event.button !== "left") return undefined;
+    // The framed panel's first row is a border; map using the last rendered scroll position.
+    if (event.y < 1 || event.y >= this.lastViewportHeight + 1 || event.x < 1 || event.x >= this.lastRenderedWidth - 1) return undefined;
+    const transcriptY = this.lastRenderedScrollTop + event.y - 1;
+    const receipt = this.lastReceiptHeaders.get(transcriptY);
+    if (!receipt) return undefined;
+    receipt.toggle();
+    // Leave space for details even when the clicked title was the very last visible row.
+    this.scrollTop = event.y === this.lastViewportHeight ? transcriptY : this.lastRenderedScrollTop;
+    this.followTail = false;
+    this.lastReceiptHeaders.clear();
+    this.tui.requestRender();
+    return { handled: true };
+  }
+
   invalidate(): void {
     this.transcript.invalidate();
   }
@@ -457,9 +443,16 @@ export class SubagentSessionPanel implements Component {
   render(width: number): string[] {
     const safeWidth = Math.max(4, width);
     const innerWidth = Math.max(1, safeWidth - 2);
+    this.lastRenderedWidth = safeWidth;
     const maxHeight = Math.max(4, this.tui.terminal.rows - PANEL_MARGIN_ROWS);
     const viewportHeight = Math.max(1, maxHeight - 2);
-    const transcriptLines = this.transcript.render(innerWidth);
+    const transcriptLines: string[] = [];
+    this.lastReceiptHeaders.clear();
+    for (const child of this.transcript.children) {
+      const lines = child.render(innerWidth);
+      if (child instanceof JobReceipt && lines.length > 0) this.lastReceiptHeaders.set(transcriptLines.length, child);
+      for (const line of lines) transcriptLines.push(line);
+    }
     const contentLines = transcriptLines.length > 0
       ? transcriptLines
       : [this.theme.fg("muted", "Waiting for subagent output...")];
@@ -468,6 +461,7 @@ export class SubagentSessionPanel implements Component {
     else this.scrollTop = Math.min(this.scrollTop, maxScroll);
     this.lastMaxScroll = maxScroll;
     this.lastViewportHeight = viewportHeight;
+    this.lastRenderedScrollTop = this.scrollTop;
 
     const job = this.jobRegistry.currentSubagentJob(this.sessionId);
     const waiting = this.jobRegistry.isWaiting(this.sessionId);

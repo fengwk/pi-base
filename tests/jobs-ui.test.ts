@@ -1,7 +1,7 @@
 import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { initTheme, type ExtensionAPI, type ExtensionCommandContext, type Theme } from "@earendil-works/pi-coding-agent";
-import { type Component, type KeybindingsManager, type TUI, visibleWidth } from "@earendil-works/pi-tui";
+import { type Component, type KeybindingsManager, type TUI, type TuiMouseEvent, visibleWidth } from "@earendil-works/pi-tui";
 import { afterEach, expect, it, vi } from "vitest";
 import piBaseExtension from "../index.js";
 import { startJob } from "../src/jobs/control.js";
@@ -121,6 +121,11 @@ it("wires the root widget, polls only for visible shells and cleans up on shutdo
   expect(registry.getWidget(JOBS_WIDGET_KEY)).toBeUndefined();
 });
 
+function click(y: number, width = 100, height = 28): TuiMouseEvent {
+  return { type: "click", button: "left", x: width - 2, y, width, height, screenX: width - 2, screenY: y + 1,
+    alt: false, ctrl: false, shift: false };
+}
+
 function harness(registeredHandler?: Parameters<ExtensionAPI["registerCommand"]>[1]["handler"]) {
   const stopJobs = vi.fn(async (_ids: string[]) => {});
   const stopDetached = vi.fn(async (_id: string) => {});
@@ -144,7 +149,7 @@ function harness(registeredHandler?: Parameters<ExtensionAPI["registerCommand"]>
       options.onHandle({ setHidden });
     }) },
   } as unknown as ExtensionCommandContext);
-  return { finished, stopJobs, stopDetached, confirm, setHidden, requestRender,
+  return { finished, stopJobs, stopDetached, confirm, setHidden, requestRender, mouse: (event: TuiMouseEvent) => panel.handleMouse?.(event),
     press: (key: string) => panel.handleInput?.(key), render: () => panel.render(100).join("\n"), close: () => panel.dispose() };
 }
 
@@ -233,7 +238,10 @@ it("moves through the tree and confirms only child and bulk stops", async () => 
 it.each(["live", "persisted"] as const)("opens the %s subagent view on Enter", async (kind) => {
   // Intent: prefer the live source and look up the persisted session only when it is unavailable.
   const source: SubagentViewSource = {
-    cwd: "/work", agentType: `${kind} agent`, getMessages: () => [{ role: "user", content: `${kind} transcript`, timestamp: 0 }], getStreamingMessage: () => undefined,
+    cwd: "/work", agentType: `${kind} agent`, getMessages: () => [
+      { role: "user", content: `${kind} transcript`, timestamp: 0 },
+      { role: "custom", customType: JOB_RESULT_MESSAGE, content: "saved detail", display: true, timestamp: 1, details: {} },
+    ], getStreamingMessage: () => undefined,
     getActiveTools: () => [], getCompletedTools: () => [], getModel: () => undefined, getThinkingLevel: () => undefined,
     getToolDefinition: () => undefined, subscribe: () => () => {},
   };
@@ -247,6 +255,17 @@ it.each(["live", "persisted"] as const)("opens the %s subagent view on Enter", a
     expect(ui.render()).toContain("explorer · running · turns: 2 · tool calls: 3 · reading files");
     jobRegistry.setWaiting("child", true);
     expect(ui.render()).toContain("explorer · waiting");
+    // Intent: clicks cross both overlay and jobs list without operating on the selected job.
+    const row = ui.render().split("\n").findIndex(line => line.includes("▸ Job result"));
+    expect(ui.mouse(click(row))?.handled).toBe(true);
+    expect(ui.render()).toContain("saved detail");
+    expect(ui.mouse(click(row + 1))?.handled).not.toBe(true);
+    expect(ui.mouse(click(row))?.handled).toBe(true);
+    expect(ui.render()).not.toContain("saved detail");
+    expect(ui.stopJobs).not.toHaveBeenCalled();
+    expect(ui.stopDetached).not.toHaveBeenCalled();
+    ui.close();
+    expect(ui.mouse(click(row))).toBeUndefined();
     expect(getLiveSubagentView).toHaveBeenCalledExactlyOnceWith("child");
     if (kind === "live") expect(getPersistedSubagentView).not.toHaveBeenCalled();
     else expect(getPersistedSubagentView).toHaveBeenCalledExactlyOnceWith("/work", "child");
@@ -351,17 +370,14 @@ function receiptView(content: string, details: unknown, expanded = false): strin
   return component.render(120).map((line: string) => line.trimEnd()).join("\n");
 }
 
-it("previews the report and expands the original task and each steer in delivery order", () => {
+it("identifies the saved task and expands the original task and each steer in delivery order", () => {
   // Intent: formatting an actual receipt must not interpret quoted tags in the report as markup.
-  const job = agent({ id: "jb_full-agent1" });
+  const job = agent({ id: "jb_full-agent1", summary: "Check A & B" });
   const report = "Found <result> & &lt;literal&gt;\nsecond\nthird\nfinal detail";
   const block = formatRunResult({ sessionId: job.sessionId, state: "completed", report }, "Check A & B", job, ["first input", "second input"]);
   const details = { jobs: [{ ...job, outcome: "completed", durationMs: 2500 }] };
   const preview = receiptView(block, details);
-  expect(preview).toContain("explorer completed · 2s");
-  expect(preview).toContain("Found <result> & &lt;literal&gt;");
-  expect(preview).toContain("alt+o to expand");
-  expect(preview).not.toMatch(/Check A|first input|final detail|system_reminder/);
+  expect(preview).toBe("▸ Subagent explorer · Check A & B  [completed · 2s · jb_…agent1]");
   const full = receiptView(block, details, true);
   expect(full).toContain(job.id);
   expect(full).toContain("se_child");
@@ -371,14 +387,12 @@ it("previews the report and expands the original task and each steer in delivery
 });
 
 it("shows shell output, exit status and timeout information without opening the log", () => {
-  // Intent: the tail is useful by default; expansion preserves the full delivered output and timeout note.
+  // Intent: timeout and exit status stay visible without previewing the output.
   const job = shell({ id: "jb_full-123456" });
   const block = `<shell_result job_id="${job.id}" state="timed_out" exit_code="143">\n<command>run &amp;&amp; check</command>\n<output>\nfirst line\n2\n3\nlast &lt;/output&gt;\n</output>\nKilled after reaching timeout_seconds (3).\n</shell_result>`;
   const details = { jobs: [{ ...job, outcome: "timed_out" }] };
   const preview = receiptView(block, details);
-  expect(preview).toContain("timed out");
-  expect(preview).toContain("last </output>");
-  expect(preview).not.toContain("first line");
+  expect(preview).toBe("▸ Shell test  [timed out · exit 143 · jb_…123456]");
   const full = receiptView(block, details, true);
   expect(full).toContain(job.id);
   expect(full).toContain("143");
@@ -386,8 +400,8 @@ it("shows shell output, exit status and timeout information without opening the 
   expect(full).not.toContain("<shell_result");
 });
 
-it("honors per-tool preview limits without hiding diagnostics or changing expanded results", async () => {
-  // Intent: suppressing task previews still allows a user to inspect the report and see failures.
+it("ignores per-tool preview limits for receipts", async () => {
+  // Intent: diagnostic text is also confined to the expanded body.
   const cwd = await createTempWorkspace();
   await mkdir(join(cwd, ".pi"), { recursive: true });
   await writeFile(join(cwd, ".pi/pi-base.json"), JSON.stringify({ render: {
@@ -405,9 +419,9 @@ it("honors per-tool preview limits without hiding diagnostics or changing expand
     };
     expect(render(agent(), "<result>success</result>")).not.toContain("success");
     expect(render(agent(), "<result>success</result>", true)).toContain("success");
-    expect(render(agent(), "<error>connection lost</error>", false, "failed")).toContain("Error: connection lost");
-    expect(render(shell(), "<output>earlier 🔧ok</output>")).toContain("…🔧ok");
-    expect(render(shell(), "<output>\n\n</output>")).toContain("(no output)");
+    expect(render(agent(), "<error>connection lost</error>", false, "failed")).toBe("▸ Subagent explorer · test  [failed · jb_…agent1]");
+    expect(render(shell(), "<output>earlier 🔧ok</output>")).not.toContain("🔧ok");
+    expect(render(shell(), "<output>\n\n</output>", true)).toContain("(no output)");
   } finally {
     await registry.emit("session_shutdown", { reason: "quit" }, { cwd });
   }
@@ -421,7 +435,7 @@ it("keeps errors, partial results and detached services associated with the righ
   const failure = '<shell_result job_id="jb_test" state="failed">\n<error>Check PID 17\x1b[31m\x07</error>\n</shell_result>';
   const content = `Some background jobs could not be confirmed stopped.\n${block}\n${failure}`;
   const details = { reason: "user", jobs: [{ ...job, outcome: "cancelled" }, { ...shell(), id: "jb_test", outcome: "failed" }] };
-  expect(receiptView(content, details)).toContain("you stopped 1 job · 1 job may still be running");
+  expect(receiptView(content, details)).toBe("▸ Jobs  [1 stopped · 1 stop unconfirmed]");
   const full = receiptView(content, details, true);
   expect(full).toMatch(/could not be confirmed.*jb_agent1.*Partial result.*partial work.*Detached.*PID 123.*jb_test.*Error.*Check PID 17/s);
   expect(full).not.toMatch(/\x1b|\x07|<partial_result>|<detached>|<error>/);
@@ -434,6 +448,7 @@ it("renders the saved compaction state even after the live jobs disappear", asyn
   const child = agent({ id: "jb_original-agent1", summary: "Inspect <index> & verify" });
   jobRegistry.add(child);
   jobRegistry.add(shell({ ownerSessionId: child.sessionId }));
+  jobRegistry.add(shell({ id: "jb_direct", command: "echo 'job, untracked: text'" }));
   jobRegistry.setWaiting(child.sessionId, true);
   jobRegistry.addDetached({ ...detached, cleanupError: "not confirmed" });
   try {
@@ -447,11 +462,16 @@ it("renders the saved compaction state even after the live jobs disappear", asyn
   const renderer = registry.getEntryRenderer(JOB_SNAPSHOT_ENTRY)!;
   const render = (expanded: boolean) => renderer(entry, { expanded } as never, {} as Theme)!.render(120).join("\n");
   const preview = render(false);
-  expect(preview).toContain("Jobs at compaction");
-  expect(preview).toContain("waiting for 1 job");
-  expect(preview).toContain("Inspect <index> & verify");
-  expect(preview).toContain("detached PID 123, stop unconfirmed");
-  expect(preview).toContain("ctrl+o to expand");
+  expect(preview).toBe(" ▸ Jobs at compaction  [2 jobs · 1 detached]");
+  const card = renderer(entry, { expanded: false } as never, {} as Theme)!;
+  card.render(120);
+  expect(card.handleMouse?.(click(0, 120, 1))?.handled).toBe(true);
+  const full = card.render(120).join("\n");
+  expect(full).toContain("waiting for 1 job");
+  expect(full).toContain("Inspect <index> & verify");
+  expect(full).toContain("detached PID 123, stop unconfirmed");
+  card.handleMouse?.(click(0, 120, full.split("\n").length));
+  expect(card.render(120)).toEqual([preview]);
   expect(render(true)).toContain(child.id);
   expect(render(true)).not.toMatch(/<system_reminder>|to expand/);
   expect(registry.getMessages()).toEqual([]);
@@ -465,23 +485,80 @@ it("registers receipt, reminder and steer summaries with expanded text", () => {
     { content: [{ type: "text", text }], details }, { expanded }, {},
   ).render(100).map((line: string) => line.trimEnd());
   const jobs = ["completed", "failed", "timed_out"].map((outcome) => ({ id: "jb_123456", kind: "shell", summary: "npm test", outcome }));
-  expect(render(JOB_RESULT_MESSAGE, false, { jobs })).toEqual(["✓ jb_…123456 npm test completed", "✗ jb_…123456 npm test failed", "✗ jb_…123456 npm test timed out"]);
+  expect(render(JOB_RESULT_MESSAGE, false, { jobs })).toEqual(["▸ Jobs  [1 completed · 1 failed · 1 timed out]"]);
   // Intent: a switched child shows the final role and elapsed time from the persisted receipt even on replay.
   expect(render(JOB_RESULT_MESSAGE, false, { jobs: [{ ...jobs[0], kind: "subagent", agentType: "coder", durationMs: 252000 }] }))
-    .toEqual(["✓ jb_…123456 coder completed · 4m12s"]);
+    .toEqual(["▸ Subagent coder · npm test  [completed · 4m12s · jb_…123456]"]);
   expect(render(JOB_RESULT_MESSAGE, false, { jobs: [{ ...jobs[0], durationMs: 12000 }] }))
-    .toEqual(["✓ jb_…123456 npm test completed · 12s"]);
+    .toEqual(["▸ Shell npm test  [completed · 12s · jb_…123456]"]);
   // Intent: only confirmed cancellations count as stopped; failed cleanup remains visible collapsed.
   const stopped = { ...jobs[0], outcome: "cancelled" };
   const mixed = [stopped, { ...stopped, id: "jb_second" }, { ...jobs[1], id: "jb_third" }];
-  expect(render(JOB_RESULT_MESSAGE, false, { reason: "user", jobs: mixed })).toEqual(["■ you stopped 2 jobs · 1 job may still be running"]);
-  expect(render(JOB_RESULT_MESSAGE, false, { reason: "user", jobs: [stopped] })).toEqual(["■ you stopped 1 job"]);
-  expect(render(JOB_RESULT_MESSAGE, true, undefined, "text\x1b[31m\x07")).toEqual(["text"]);
-  expect(render(JOB_REMINDER_MESSAGE)).toEqual(["ℹ first line"]);
+  expect(render(JOB_RESULT_MESSAGE, false, { reason: "user", jobs: mixed })).toEqual(["▸ Jobs  [2 stopped · 1 stop unconfirmed]"]);
+  expect(render(JOB_RESULT_MESSAGE, false, { reason: "session_closed", cause: "quit", jobs: [stopped] })[0]).toContain("stop requested on exit");
+  expect(render(JOB_RESULT_MESSAGE, true, undefined, "text\x1b[31m\x07")).toEqual(["▾ Job result", "text"]);
+  expect(render(JOB_REMINDER_MESSAGE, false, undefined, systemReminder("Reopened\nJobs:\n- jb_123456 shell, untracked: npm")))
+    .toEqual(["▸ Jobs  [1 untracked]"]);
   const steer = "New input from the delegating agent for your current task:\n\nfirst line\nsecond line";
-  expect(render(JOB_STEER_MESSAGE, false, undefined, steer)).toEqual(["↪ steer from parent: first line"]);
-  expect(render(JOB_REMINDER_MESSAGE, false, undefined, "<system_reminder>\nfirst line\nsecond line\n</system_reminder>")).toEqual(["ℹ first line"]);
+  expect(render(JOB_STEER_MESSAGE, false, undefined, steer)).toEqual(["▸ Steer from parent"]);
+  expect(render(JOB_REMINDER_MESSAGE, false, undefined, systemReminder("first line\nsecond line"))).toEqual(["▸ Jobs"]);
   for (const type of [JOB_RESULT_MESSAGE, JOB_REMINDER_MESSAGE, JOB_STEER_MESSAGE]) {
-    expect(render(type, true)).toEqual(["first line", "second line"]);
+    expect(render(type, true)).toEqual([expect.stringMatching(/^▾ /), "first line", "second line"]);
   }
+});
+
+it("reserves actual columns for risk ahead of long commands and mixed stop counts", () => {
+  // Intent: the same padded component adapts to resizing without wrapping, even with wide graphemes.
+  const registry = createToolRegistry();
+  piBaseExtension(registry.pi as never);
+  const job = { ...shell(), summary: `\x1b[31m检查${"é中🔧".repeat(50)}\nignored`, outcome: "failed", durationMs: 1500 };
+  const make = (jobs: unknown[]): Component => registry.getMessageRenderer(JOB_RESULT_MESSAGE)(
+    { content: "private output", details: { jobs } }, { expanded: false, outputPad: 2 }, {},
+  );
+  const stopped = { ...job, outcome: "cancelled" };
+  const cards = [
+    [make([job]), "failed"],
+    [make([{ ...job, outcome: "timed_out" }]), "timed out"],
+    [make([{ ...stopped, cleanup: "deferred_on_quit" }]), "stop requested on exit"],
+    [make([stopped, { ...job, cleanup: "unconfirmed" }, { ...stopped, cleanup: "deferred_on_quit" }]), "1 stop unconfirmed"],
+  ] as const;
+  for (const [card, risk] of cards) {
+    for (const width of [40, 80, 120, 8, 3, 1]) {
+      const lines = card.render(width);
+      expect(lines).toHaveLength(1);
+      expect(visibleWidth(lines[0])).toBeLessThanOrEqual(width < 4 ? width : width - 2);
+      expect(lines[0]).not.toMatch(/\x1b\[31m|\n|ignored|private output/);
+      if (width >= 40) expect(lines[0]).toContain(risk);
+    }
+  }
+  expect(cards[0][0].render(80)[0]).toContain("检查");
+  expect(cards[3][0].render(80)[0]).toContain("1 stopped · 1 stop unconfirmed · 1 stop requested on exit");
+});
+
+it("keeps root receipt clicks local and resets on host reconstruction", () => {
+  // Intent: only a left click on the title toggles; old unparseable data stays readable and inert.
+  const registry = createToolRegistry();
+  piBaseExtension(registry.pi as never);
+  const make = (summary: string, expanded = false): Component => registry.getMessageRenderer(JOB_RESULT_MESSAGE)(
+    { content: "<unknown>legacy\x07</unknown>", details: { jobs: [{ ...agent({ summary }), outcome: "completed" }] } },
+    { expanded, keyText: () => "" }, {},
+  );
+  const a = make("first");
+  const b = make("second");
+  const title = a.render(100);
+  expect(title[0]).toContain("explorer · first");
+  expect(b.render(100)[0]).toContain("explorer · second");
+  const event = click(0, 100, 1);
+  for (const type of ["press", "drag", "release", "wheel"] as const) expect(a.handleMouse?.({ ...event, type })?.handled).not.toBe(true);
+  expect(a.handleMouse?.({ ...event, button: "right" })?.handled).not.toBe(true);
+  expect(a.handleMouse?.(event)?.handled).toBe(true);
+  a.invalidate();
+  expect(a.render(100)[1].trim()).toBe("<unknown>legacy</unknown>");
+  expect(a.handleMouse?.(click(1, 100, 2))?.handled).not.toBe(true);
+  expect(b.render(100)).toHaveLength(1);
+  expect(a.handleMouse?.(click(0, 100, 2))?.handled).toBe(true);
+  expect(a.render(100)).toEqual(title);
+  expect(make("first", true).render(100)).toHaveLength(2);
+  expect(registry.getEntries()).toEqual([]);
+  expect(registry.getMessages()).toEqual([]);
 });

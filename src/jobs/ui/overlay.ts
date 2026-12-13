@@ -84,6 +84,7 @@ export function createOverlayHost(pi: CommandHost) {
           render: (width) => current.render(width),
           invalidate: () => current.invalidate(),
           handleInput: (data) => { if (!disposed) current.handleInput?.(data); },
+          handleMouse: (event) => disposed ? undefined : current.handleMouse?.(event),
           dispose,
         };
       }, {

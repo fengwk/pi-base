@@ -1,5 +1,5 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { matchesKey, type Component } from "@earendil-works/pi-tui";
+import { matchesKey, type Component, type TuiMouseEvent } from "@earendil-works/pi-tui";
 import type { SubagentViewportKeybindings } from "../../subagent/session-panel.js";
 import { sessionRef, shortId } from "../ids.js";
 import { jobRegistry, type Job } from "../registry.js";
@@ -89,6 +89,10 @@ export function createJobsPanel(options: PanelOptions): Disposable {
       const start = Math.max(0, cursor - height + 1);
       return frame(width, "Jobs", body.length ? body.slice(start, start + height) : ["No jobs or detached processes."],
         "↑↓ select · Enter open · x stop · X stop all jobs · Esc close");
+    },
+    handleMouse(event: TuiMouseEvent) {
+      if (!detail || signal.aborted) return undefined;
+      return detail.handleMouse?.(event);
     },
     handleInput(data) {
       if (matchesKey(data, "escape")) return options.close();
