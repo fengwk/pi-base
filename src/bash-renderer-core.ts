@@ -203,23 +203,190 @@ export function resolveBashToolCwd(rawWorkdir: string, parentCwd: string): strin
   return resolveToCwd(rawWorkdir, parentCwd);
 }
 
-export function buildBashRenderText(result: any, renderOptions: any, theme: any, context: any, collapsedLinesResolver?: (cwd: string, toolName: string) => number | undefined, maxCharsResolver?: (cwd: string, toolName: string) => number | undefined): { text: Text; collapsedLines: number; maxCollapsedChars: number | undefined; cwd: string; state: any } {
-  const state = context?.state ?? {};
-  if (state.startedAt !== undefined && renderOptions?.isPartial && !state.interval) {
-    state.interval = setInterval(() => context.invalidate?.(), 1000);
+export class BashRenderText extends Text {
+  private onDispose?: () => void;
+
+  setOnDispose(callback: (() => void) | undefined): void {
+    this.onDispose = callback;
   }
+
+  dispose(): void {
+    const callback = this.onDispose;
+    this.onDispose = undefined;
+    callback?.();
+  }
+}
+
+interface ActiveBashRefreshEntry {
+  state: Record<string, any>;
+  toolCallId?: string;
+  invalidate: () => void;
+  interval: ReturnType<typeof setInterval>;
+  component?: BashRenderText;
+  disposed: boolean;
+  dispose: () => void;
+}
+
+export interface BashRenderTimerRegistry {
+  ensure(options: {
+    state: Record<string, any>;
+    toolCallId?: string;
+    invalidate: () => void;
+    component?: BashRenderText;
+  }): void;
+  clearState(state: Record<string, any> | undefined): void;
+  clearToolCall(toolCallId: string | undefined): void;
+  clearAll(): void;
+}
+
+export function createBashRenderTimerRegistry(): BashRenderTimerRegistry {
+  const entries = new Set<ActiveBashRefreshEntry>();
+  const byState = new Map<Record<string, any>, ActiveBashRefreshEntry>();
+  const byToolCallId = new Map<string, ActiveBashRefreshEntry>();
+
+  const clearForeignInterval = (state: Record<string, any>) => {
+    if (!state.interval) return;
+    clearInterval(state.interval);
+    state.interval = undefined;
+  };
+
+  const disposeEntry = (entry: ActiveBashRefreshEntry | undefined) => {
+    if (!entry || entry.disposed) return;
+    entry.disposed = true;
+    clearInterval(entry.interval);
+    if (entry.state.interval === entry.interval) {
+      entry.state.interval = undefined;
+    }
+    if (entry.state.dispose === entry.dispose) {
+      entry.state.dispose = undefined;
+    }
+    entries.delete(entry);
+    if (byState.get(entry.state) === entry) {
+      byState.delete(entry.state);
+    }
+    if (entry.toolCallId !== undefined && byToolCallId.get(entry.toolCallId) === entry) {
+      byToolCallId.delete(entry.toolCallId);
+    }
+    if (entry.component) {
+      entry.component.setOnDispose(undefined);
+      entry.component = undefined;
+    }
+    entry.invalidate = () => undefined;
+  };
+
+  const attachComponent = (entry: ActiveBashRefreshEntry, component: BashRenderText | undefined) => {
+    if (entry.component === component) return;
+    entry.component?.setOnDispose(undefined);
+    entry.component = component;
+    component?.setOnDispose(entry.dispose);
+  };
+
+  return {
+    ensure({ state, toolCallId, invalidate, component }) {
+      const existing = byState.get(state);
+      if (existing && !existing.disposed && state.interval === existing.interval) {
+        if (toolCallId !== undefined && existing.toolCallId !== toolCallId) {
+          if (existing.toolCallId !== undefined && byToolCallId.get(existing.toolCallId) === existing) {
+            byToolCallId.delete(existing.toolCallId);
+          }
+          const displaced = byToolCallId.get(toolCallId);
+          if (displaced && displaced !== existing) disposeEntry(displaced);
+          existing.toolCallId = toolCallId;
+          byToolCallId.set(toolCallId, existing);
+        }
+        existing.invalidate = invalidate;
+        attachComponent(existing, component);
+        return;
+      }
+
+      disposeEntry(existing);
+      if (toolCallId !== undefined) {
+        disposeEntry(byToolCallId.get(toolCallId));
+      }
+      clearForeignInterval(state);
+
+      const entry: ActiveBashRefreshEntry = {
+        state,
+        toolCallId,
+        invalidate,
+        interval: undefined as unknown as ReturnType<typeof setInterval>,
+        component: undefined,
+        disposed: false,
+        dispose: () => disposeEntry(entry),
+      };
+      const interval = setInterval(() => {
+        if (entry.disposed || entry.state.endedAt !== undefined || entry.state.interval !== interval) {
+          disposeEntry(entry);
+          return;
+        }
+        try {
+          entry.invalidate();
+        } catch {
+          disposeEntry(entry);
+        }
+      }, 1000);
+      interval.unref?.();
+
+      entry.interval = interval;
+      state.interval = interval;
+      state.dispose = entry.dispose;
+      entries.add(entry);
+      byState.set(state, entry);
+      if (toolCallId !== undefined) {
+        byToolCallId.set(toolCallId, entry);
+      }
+      attachComponent(entry, component);
+    },
+    clearState(state) {
+      if (!state) return;
+      disposeEntry(byState.get(state));
+      clearForeignInterval(state);
+    },
+    clearToolCall(toolCallId) {
+      if (!toolCallId) return;
+      disposeEntry(byToolCallId.get(toolCallId));
+    },
+    clearAll() {
+      for (const entry of [...entries]) {
+        disposeEntry(entry);
+      }
+    },
+  };
+}
+
+const defaultBashRenderTimerRegistry = createBashRenderTimerRegistry();
+
+export function buildBashRenderText(
+  result: any,
+  renderOptions: any,
+  theme: any,
+  context: any,
+  collapsedLinesResolver?: (cwd: string, toolName: string) => number | undefined,
+  maxCharsResolver?: (cwd: string, toolName: string) => number | undefined,
+  timerRegistry: BashRenderTimerRegistry = defaultBashRenderTimerRegistry,
+): { text: Text; collapsedLines: number; maxCollapsedChars: number | undefined; cwd: string; state: any } {
+  const state = context?.state ?? {};
+  const toolCallId = typeof context?.toolCallId === "string" && context.toolCallId.length > 0
+    ? context.toolCallId
+    : undefined;
+  const text = context?.lastComponent instanceof Text ? context.lastComponent : new BashRenderText("", 0, 0);
+
   if (!renderOptions?.isPartial || context?.isError) {
     state.endedAt ??= Date.now();
-    if (state.interval) {
-      clearInterval(state.interval);
-      state.interval = undefined;
-    }
+    timerRegistry.clearState(state);
+    if (toolCallId) timerRegistry.clearToolCall(toolCallId);
+  } else if (state.startedAt !== undefined && typeof context?.invalidate === "function") {
+    timerRegistry.ensure({
+      state,
+      toolCallId,
+      invalidate: context.invalidate,
+      component: text instanceof BashRenderText ? text : undefined,
+    });
   }
 
   const cwd = resolveToCwd(String(context?.args?.workdir ?? "."), context?.cwd ?? process.cwd());
   const collapsedLines = resolveCollapsedResultLines("shell", undefined, context, collapsedLinesResolver) ?? 20;
   const maxCollapsedChars = resolveCollapsedResultMaxChars("shell", undefined, context, maxCharsResolver);
-  const text = (context.lastComponent as Text | undefined) ?? new Text("", 0, 0);
   text.setText(withLeadingResultNewline(formatBashResultText(result, renderOptions, theme, { ...context, state }, collapsedLines, maxCollapsedChars)));
   return { text, collapsedLines, maxCollapsedChars, cwd, state };
 }

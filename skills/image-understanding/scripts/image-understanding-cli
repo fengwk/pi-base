@@ -9,6 +9,7 @@ Anthropic-compatible Messages endpoint and prints the model's text answer.
   (Pillow or ImageMagick)
 """
 import base64
+import http.client
 import json
 import mimetypes
 import os
@@ -18,12 +19,15 @@ import sys
 import tempfile
 import urllib.error
 import urllib.request
+import uuid
 
 API_URL = "https://api.minimaxi.com/anthropic/v1/messages"
 MODEL = "MiniMax-M3"
 MAX_TOKENS = 4096
 MAX_IMAGES = 30
-MAX_IMAGE_BYTES = 10 * 1024 * 1024  # 10 MB
+MAX_IMAGE_BYTES = 10 * 1024 * 1024  # 10 MiB (10 MB)
+CONVERSION_TIMEOUT_SECONDS = 30
+REQUEST_TIMEOUT_SECONDS = 180
 
 NATIVE_IMAGE_MIME = {
     ".jpg": "image/jpeg",
@@ -92,18 +96,28 @@ def is_url(s: str) -> bool:
     return s.lower().startswith(("http://", "https://"))
 
 
+def sanitize_message(message: str, api_key: str | None) -> str:
+    if api_key:
+        return message.replace(api_key, "[REDACTED]")
+    return message
+
+
 def convert_image(path: str, tmpdir: str) -> str:
-    """Convert an image to PNG. Tries Pillow first, then ImageMagick."""
-    out = os.path.join(tmpdir, os.path.splitext(os.path.basename(path))[0] + ".png")
-    err = None
+    """Convert a local image's first frame to a unique PNG in tmpdir. Tries Pillow first, then ImageMagick."""
+    abspath = os.path.abspath(path)
+    out = os.path.join(tmpdir, f"converted-{uuid.uuid4().hex}.png")
+    err: Exception | None = None
     try:
         from PIL import Image
 
         try:
-            img = Image.open(path)
-            img.load()
-            img.convert("RGBA").save(out, "PNG")
-            return out
+            with Image.open(abspath) as img:
+                img.load()
+                with img.convert("RGBA") as rgba:
+                    rgba.save(out, "PNG")
+            if os.path.isfile(out) and os.path.getsize(out) > 0:
+                return out
+            err = RuntimeError("converter did not produce an output file")
         except Exception as e:  # Pillow missing codec (e.g. HEIC) or corrupt file
             err = e
     except ImportError:
@@ -111,9 +125,26 @@ def convert_image(path: str, tmpdir: str) -> str:
     magick = shutil.which("magick") or shutil.which("convert")
     if magick:
         try:
-            subprocess.run([magick, path, out], check=True, capture_output=True)
-            return out
+            subprocess.run(
+                [magick, f"{abspath}[0]", out],
+                check=True,
+                capture_output=True,
+                timeout=CONVERSION_TIMEOUT_SECONDS,
+            )
+            if os.path.isfile(out) and os.path.getsize(out) > 0:
+                return out
+            err = RuntimeError("converter did not produce an output file")
+        except subprocess.TimeoutExpired as e:
+            timeout_err = RuntimeError(f"conversion timed out after {CONVERSION_TIMEOUT_SECONDS}s")
+            timeout_err.__cause__ = e
+            err = timeout_err
         except subprocess.CalledProcessError as e:
+            stderr_text = (e.stderr or b"").decode("utf-8", errors="replace").strip()
+            detail = stderr_text.splitlines()[0] if stderr_text else f"exit status {e.returncode}"
+            proc_err = RuntimeError(detail)
+            proc_err.__cause__ = e
+            err = proc_err
+        except OSError as e:
             err = e
     raise RuntimeError(
         f"Failed to convert image {path}: {err or 'no converter available'} "
@@ -139,11 +170,14 @@ def build_source(value: str, tmpdir: str) -> dict:
         path = convert_image(value, tmpdir)
         mime = "image/png"
 
-    size = os.path.getsize(path)
-    if size > MAX_IMAGE_BYTES:
-        raise RuntimeError(f"Image too large: {size} bytes (max {MAX_IMAGE_BYTES} bytes)")
-    with open(path, "rb") as f:
-        data = base64.b64encode(f.read()).decode("ascii")
+    try:
+        size = os.path.getsize(path)
+        if size > MAX_IMAGE_BYTES:
+            raise RuntimeError(f"Image too large: {size} bytes (max {MAX_IMAGE_BYTES} bytes)")
+        with open(path, "rb") as f:
+            data = base64.b64encode(f.read()).decode("ascii")
+    except OSError as e:
+        raise RuntimeError(f"Failed to read image {value}: {e.strerror or e}") from e
     return {"type": "base64", "media_type": mime, "data": data}
 
 
@@ -158,23 +192,55 @@ def call_api(payload: dict, api_key: str) -> dict:
         method="POST",
     )
     try:
-        with urllib.request.urlopen(req, timeout=180) as resp:
-            return json.loads(resp.read().decode("utf-8"))
+        with urllib.request.urlopen(req, timeout=REQUEST_TIMEOUT_SECONDS) as resp:
+            raw = resp.read().decode("utf-8")
+            parsed = json.loads(raw)
     except urllib.error.HTTPError as e:
-        body = e.read().decode("utf-8", errors="replace")
+        try:
+            body = e.read().decode("utf-8", errors="replace")
+        except OSError:
+            body = ""
         detail = ""
         try:
             err = json.loads(body)
             if isinstance(err, dict):
                 if isinstance(err.get("error"), dict) and err["error"].get("message"):
                     detail = f": {err['error']['message']}"
-                elif isinstance(err.get("base_resp"), dict):
-                    detail = f": {err['base_resp'].get('status_msg', '')}"
+                elif isinstance(err.get("base_resp"), dict) and err["base_resp"].get("status_msg"):
+                    detail = f": {err['base_resp']['status_msg']}"
         except ValueError:
             pass
         raise RuntimeError(f"API error: HTTP {e.code}{detail}") from e
     except urllib.error.URLError as e:
         raise RuntimeError(f"Network error: {e.reason}") from e
+    except TimeoutError as e:
+        raise RuntimeError(f"Network timeout: {e}") from e
+    except (http.client.HTTPException, OSError) as e:
+        raise RuntimeError(f"Network error: {e}") from e
+    except (UnicodeDecodeError, ValueError) as e:
+        raise RuntimeError(f"API error: invalid JSON response ({e})") from e
+
+    if not isinstance(parsed, dict):
+        raise RuntimeError("Invalid API response: expected a JSON object")
+    return parsed
+
+
+def extract_text_response(resp: object) -> str:
+    if not isinstance(resp, dict):
+        raise RuntimeError("Invalid API response: expected a JSON object")
+    blocks = resp.get("content")
+    if not isinstance(blocks, list):
+        raise RuntimeError("Invalid API response: missing content list")
+    texts: list[str] = []
+    for block in blocks:
+        if not isinstance(block, dict):
+            raise RuntimeError("Invalid API response: malformed content block")
+        if block.get("type") == "text":
+            text = block.get("text")
+            if not isinstance(text, str):
+                raise RuntimeError("Invalid API response: text block is missing string text")
+            texts.append(text)
+    return "\n".join(texts)
 
 
 def main() -> int:
@@ -194,8 +260,7 @@ def main() -> int:
         return 2
     if len(images) > MAX_IMAGES:
         print(
-            f"最多支持 {MAX_IMAGES} 张图片，当前传入了 {len(images)} 张。"
-            "请减少图片数量后重试。",
+            f"Too many images: {len(images)} provided (max {MAX_IMAGES})",
             file=sys.stderr,
         )
         return 2
@@ -205,8 +270,9 @@ def main() -> int:
         print("MINIMAX_API_KEY is required", file=sys.stderr)
         return 2
 
-    tmpdir = tempfile.mkdtemp(prefix="imgskill-")
+    tmpdir: str | None = None
     try:
+        tmpdir = tempfile.mkdtemp(prefix="imgskill-")
         content: list[dict] = [{"type": "text", "text": prompt}]
         for value in images:
             content.append({"type": "image", "source": build_source(value, tmpdir)})
@@ -216,17 +282,19 @@ def main() -> int:
             "messages": [{"role": "user", "content": content}],
         }
         resp = call_api(payload, api_key)
+        if not isinstance(resp, dict):
+            raise RuntimeError("Invalid API response: expected a JSON object")
         if as_json:
             print(json.dumps(resp, ensure_ascii=False, indent=2))
             return 0
-        texts = [b["text"] for b in resp.get("content", []) if b.get("type") == "text"]
-        print("\n".join(texts))
+        print(extract_text_response(resp))
         return 0
-    except RuntimeError as e:
-        print(f"Error: {e}", file=sys.stderr)
+    except (RuntimeError, OSError) as e:
+        print(f"Error: {sanitize_message(str(e), api_key)}", file=sys.stderr)
         return 1
     finally:
-        shutil.rmtree(tmpdir, ignore_errors=True)
+        if tmpdir:
+            shutil.rmtree(tmpdir, ignore_errors=True)
 
 
 if __name__ == "__main__":

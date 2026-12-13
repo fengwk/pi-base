@@ -284,7 +284,7 @@ export function registerPermissionGuard(
     onPermissionAsked?: (input: { ctx: ExtensionContext }) => Promise<void>;
     onPermissionRejected?: (input: { ctx: ExtensionContext }) => void;
     /** Resolve the delegating agent/depth/root-session of a headless subagent session, for the relayed prompt label. */
-    resolveSubagentInfo?: (ctx: ExtensionContext) => { agentType: string; depth: number; rootSessionId: string } | undefined;
+    resolveSubagentInfo?: (ctx: ExtensionContext) => { agentType: string; depth: number; rootSessionId: string; originSessionId?: string; originTurn?: number } | undefined;
     /** Overrides the runtime platform for deterministic path-matching tests. */
     platform?: NodeJS.Platform;
   } = {},
@@ -344,6 +344,8 @@ export function registerPermissionGuard(
           agentType: info.agentType,
           depth: info.depth,
           rootSessionId: info.rootSessionId,
+          originSessionId: info.originSessionId,
+          originTurn: info.originTurn,
           prompt: buildPrompt(event.toolName, event.input, ctx.cwd),
           signal,
         });
