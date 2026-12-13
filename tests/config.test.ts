@@ -3,7 +3,7 @@ import { describe, expect, it } from "vitest";
 import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { homedir } from "node:os";
-import { loadPiBaseSettings } from "../src/config.js";
+import { loadPiBaseSettings, loadPiBaseSettingsWithRenderFallback } from "../src/config.js";
 import { LspDiscoveryResolver } from "../src/lsp/discovery.js";
 import { createTempWorkspace } from "./helpers.js";
 
@@ -385,13 +385,41 @@ describe("pi-base config", () => {
     });
   });
 
-  it("rejects independent jobs model rules", async () => {
-    // Intent: never silently bypass an existing jobs restriction.
+  it("rejects legacy jobs keys and independent job_* toolModels across permission, toolModels, render, and contextCompression", async () => {
+    // Intent: never silently weaken permission.jobs to default allow or accept independent toolModels for job tools.
     const root = await createTempWorkspace();
     await mkdir(join(root, ".pi"));
-    await withTempGlobalSettings(async () => {
+    await withTempGlobalSettings(async (globalPath) => {
       await writeFile(join(root, ".pi", "pi-base.json"), JSON.stringify({ toolModels: { jobs: [] } }));
-      expect(() => loadPiBaseSettings(root)).toThrow(/toolModels.jobs.*toolModels.shell.*toolModels.task.*permission.jobs/);
+      expect(() => loadPiBaseSettings(root)).toThrow(/toolModels\.jobs.*toolModels\.shell.*toolModels\.task.*permission\.job_list/);
+
+      for (const name of ["job_list", "job_cancel", "job_wait"]) {
+        await writeFile(join(root, ".pi", "pi-base.json"), JSON.stringify({ toolModels: { [name]: ["openai/*"] } }));
+        expect(() => loadPiBaseSettings(root)).toThrow(new RegExp(`toolModels\\.${name}.*toolModels\\.shell.*toolModels\\.task.*permission\\.${name}`));
+      }
+
+      // Project-level permission.jobs (including mixed old + new keys) must fail closed.
+      await writeFile(join(root, ".pi", "pi-base.json"), JSON.stringify({ permission: { jobs: "deny" } }));
+      expect(() => loadPiBaseSettings(root)).toThrow(/permission\.jobs.*job_list.*job_cancel.*job_wait/);
+      await writeFile(join(root, ".pi", "pi-base.json"), JSON.stringify({ permission: { jobs: "ask", job_list: "allow" } }));
+      expect(() => loadPiBaseSettings(root)).toThrow(/permission\.jobs.*job_list.*job_cancel.*job_wait/);
+
+      // Global-level permission.jobs (including global old + project new) must also fail closed.
+      await writeFile(globalPath, JSON.stringify({ permission: { jobs: { "*": "deny" } } }));
+      await writeFile(join(root, ".pi", "pi-base.json"), JSON.stringify({ permission: { job_list: "allow" } }));
+      expect(() => loadPiBaseSettings(root)).toThrow(/permission\.jobs.*job_list.*job_cancel.*job_wait/);
+      await writeFile(globalPath, JSON.stringify({}));
+
+      // contextCompression.tools and render collapsedToolResult* reject legacy "jobs".
+      await writeFile(join(root, ".pi", "pi-base.json"), JSON.stringify({ contextCompression: { tools: ["jobs"] } }));
+      expect(() => loadPiBaseSettings(root)).toThrow(/contextCompression\.tools.*job_list.*job_cancel.*job_wait/);
+
+      await writeFile(join(root, ".pi", "pi-base.json"), JSON.stringify({ render: { collapsedToolResultLines: { jobs: 5 } } }));
+      expect(() => loadPiBaseSettings(root)).toThrow(/collapsedToolResultLines\.jobs.*job_list.*job_cancel.*job_wait/);
+      const renderWarnings: string[] = [];
+      const fallback = loadPiBaseSettingsWithRenderFallback(root, (msg) => renderWarnings.push(msg));
+      expect(fallback.settings.render).toBeUndefined();
+      expect(renderWarnings).toEqual([expect.stringContaining("collapsedToolResultLines.jobs")]);
     });
   });
 

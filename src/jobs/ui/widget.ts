@@ -1,12 +1,27 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
-import { isJobWakePaused } from "../delivery.js";
+import { getActiveWaitTargetCount, isJobWakePaused } from "../delivery.js";
 import { jobRegistry, type DetachedProcess, type Job } from "../registry.js";
 import { duration, firstLine, jobTree, plainText, withJobSummary } from "./format.js";
 import { readLogTail } from "./tail.js";
 
 export const JOBS_WIDGET_KEY = "pi-base-jobs";
 const MAX_WIDGET_LINES = 10;
+
+export interface SubagentWidgetLiveInfo {
+  activeTool?: string;
+  model?: string;
+}
+
+export interface RenderJobsWidgetOptions {
+  rootWaitCount?: number;
+  getWaitTargetCount?: (sessionId: string) => number | undefined;
+  getSubagentLiveInfo?: (sessionId: string) => SubagentWidgetLiveInfo | undefined;
+}
+
+export interface MountJobsWidgetOptions {
+  getSubagentLiveInfo?: (sessionId: string) => SubagentWidgetLiveInfo | undefined;
+}
 
 function visibleRows(jobs: readonly Job[], detachedCount: number) {
   const limit = MAX_WIDGET_LINES - 1 - Number(detachedCount > 0);
@@ -45,6 +60,35 @@ function formatShellWidgetRow(
   return `${head}${truncateToWidth(cmd, cmdBudget, "…")}${status}${logShown}`;
 }
 
+function formatLiveSubagentWidgetRow(
+  prefix: string,
+  job: Extract<Job, { kind: "subagent" }>,
+  liveInfo: SubagentWidgetLiveInfo,
+  elapsed: string,
+  width: number,
+): string {
+  const activity = plainText(liveInfo.activeTool ?? "").replace(/\s+/g, " ").trim() || "running";
+  const head = `${prefix}${job.agentType}`;
+  const tail = ` · ${activity} · ${elapsed}`;
+  const model = plainText(liveInfo.model ?? "").replace(/\s+/g, " ").trim();
+  const modelSuffix = model ? ` · ${model}` : "";
+  const title = firstLine(job.summary).replace(/\s+/g, " ").trim();
+
+  // Prioritize role · short title · verified active tool · elapsed; append model only on wider screens.
+  const baseWithModel = `${head}${tail}${modelSuffix}`;
+  if (title) {
+    const withTitleAndModel = `${head} · ${truncateToWidth(title, 32, "…")}${tail}${modelSuffix}`;
+    if (modelSuffix && visibleWidth(withTitleAndModel) <= width) return withTitleAndModel;
+    const spare = width - visibleWidth(head) - visibleWidth(tail) - 3;
+    if (spare >= 3) {
+      return `${head} · ${truncateToWidth(title, Math.min(32, spare), "…")}${tail}`;
+    }
+  } else if (modelSuffix && visibleWidth(baseWithModel) <= width) {
+    return baseWithModel;
+  }
+  return `${head}${tail}`;
+}
+
 export function renderJobsWidget(
   jobs: readonly Job[],
   detached: readonly DetachedProcess[],
@@ -53,14 +97,18 @@ export function renderJobsWidget(
   now: number,
   width: number,
   wakePaused = false,
+  options: RenderJobsWidgetOptions = {},
 ): string[] {
   if (!jobs.length && !detached.length) return [];
   const lines: string[] = [];
   if (jobs.length) {
     const stopping = jobs.filter((job) => job.state === "stopping").length;
     const running = jobs.length - stopping;
+    const waitHint = options.rootWaitCount && options.rootWaitCount > 0
+      ? ` · waiting for any of ${options.rootWaitCount}`
+      : "";
     const hint = wakePaused ? " · /jobs to manage · auto-wake paused until your next message" : "";
-    lines.push(`⟳ ${running} job${running === 1 ? "" : "s"} running${stopping ? ` · ${stopping} stopping` : ""}${hint}`);
+    lines.push(`⟳ ${running} job${running === 1 ? "" : "s"} running${stopping ? ` · ${stopping} stopping` : ""}${waitHint}${hint}`);
   }
   const rows = visibleRows(jobs, detached.length);
   for (const { job, prefix, childCount } of rows) {
@@ -72,14 +120,24 @@ export function renderJobsWidget(
     } else if (job.state === "stopping") {
       lines.push(withJobSummary(`${prefix}${job.agentType} · stopping · ${elapsed}`, job.summary, width));
     } else if (isWaiting(job.sessionId)) {
-      const waitingLabel = childCount > 0 ? `waiting for ${childCount} job${childCount === 1 ? "" : "s"}` : "waiting";
+      const explicitWait = options.getWaitTargetCount?.(job.sessionId);
+      const waitingLabel = explicitWait && explicitWait > 0
+        ? `waiting for any of ${explicitWait}`
+        : childCount > 0
+          ? `waiting for ${childCount} job${childCount === 1 ? "" : "s"}`
+          : "waiting";
       const row = `${prefix}${job.agentType} · ${waitingLabel} · ${elapsed}`;
       lines.push(withJobSummary(row, job.summary, width));
     } else {
-      const row = `${prefix}${job.agentType} · ${elapsed} · turns ${job.turns} · tools ${job.toolCount}`;
-      const activity = plainText(job.lastActivity ?? "").replace(/\s+/g, " ").trim();
-      const activitySuffix = activity ? ` · ${activity}` : "";
-      lines.push(withJobSummary(row, job.summary, width - visibleWidth(activitySuffix)) + activitySuffix);
+      const liveInfo = options.getSubagentLiveInfo?.(job.sessionId);
+      if (liveInfo) {
+        lines.push(formatLiveSubagentWidgetRow(prefix, job, liveInfo, elapsed, width));
+      } else {
+        const row = `${prefix}${job.agentType} · ${elapsed} · turns ${job.turns} · tools ${job.toolCount}`;
+        const activity = plainText(job.lastActivity ?? "").replace(/\s+/g, " ").trim();
+        const activitySuffix = activity ? ` · ${activity}` : "";
+        lines.push(withJobSummary(row, job.summary, width - visibleWidth(activitySuffix)) + activitySuffix);
+      }
     }
   }
   // As in the previous widget, the overflow marker is outside the ten-line content cap.
@@ -92,7 +150,11 @@ export function renderJobsWidget(
   return lines.map((line) => truncateToWidth(firstLine(line), Math.max(0, width), "…"));
 }
 
-export function mountJobsWidget(ui: Pick<ExtensionContext["ui"], "setWidget">, rootId: string): () => void {
+export function mountJobsWidget(
+  ui: Pick<ExtensionContext["ui"], "setWidget">,
+  rootId: string,
+  options: MountJobsWidgetOptions = {},
+): () => void {
   let throttle: ReturnType<typeof setTimeout> | undefined;
   let poll: ReturnType<typeof setTimeout> | undefined;
   let samples = new Map<string, { at: number; line: string | undefined }>();
@@ -109,7 +171,11 @@ export function mountJobsWidget(ui: Pick<ExtensionContext["ui"], "setWidget">, r
     samples = logs;
     ui.setWidget(JOBS_WIDGET_KEY, jobs.length || detached.length ? () => ({
       render: (width) => renderJobsWidget(jobs, detached, (id) => jobRegistry.isWaiting(id),
-        (job) => logs.get(job.id)?.line, Date.now(), width, isJobWakePaused(rootId)),
+        (job) => logs.get(job.id)?.line, Date.now(), width, isJobWakePaused(rootId), {
+          rootWaitCount: getActiveWaitTargetCount(rootId),
+          getWaitTargetCount: getActiveWaitTargetCount,
+          getSubagentLiveInfo: options.getSubagentLiveInfo,
+        }),
       invalidate() {},
     }) : undefined);
     clearTimeout(poll);

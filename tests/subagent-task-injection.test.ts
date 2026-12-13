@@ -127,7 +127,7 @@ describe("task tool injection", () => {
     expect(sections.preamble).toBe("Orchestrate.");
     expect(sections.subagents).toMatch(/^<subagents>\n[\s\S]*<available_subagents>[\s\S]*<\/subagents>$/);
     expect(prompt).not.toContain("<pi_base_subagents>");
-    expect(result.systemPromptOptions.selectedTools).toEqual(["read", "grep", "task", "jobs"]);
+    expect(result.systemPromptOptions.selectedTools).toEqual(["read", "grep", "task", "job_list", "job_cancel", "job_wait"]);
     for (const name of ["existing_extension", "before_extension", "after_extension"]) {
       expect(sections[name]).toBeDefined();
     }
@@ -143,7 +143,8 @@ describe("task tool injection", () => {
     expect(normalizedPrompt).toContain("dispatch newly ready work without waiting for unrelated results");
     expect(normalizedPrompt).toContain("reuse `session_id` while its context is useful");
     expect(normalizedPrompt).toContain("not a hard stop or a guaranteed report");
-    expect(sections.rules).toContain("end your turn");
+    expect(sections.rules).toContain("job_wait");
+    expect(sections.rules).toContain("end the turn");
     expect(normalizedPrompt).toContain("The default is `7`");
     expect(normalizedPrompt).not.toContain("Maximize parallel delegation.");
     expect(prompt).toContain("<available_subagents>");

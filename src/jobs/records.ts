@@ -39,7 +39,7 @@ export interface JobStartRecord {
   pid?: number;
 }
 
-/** `details` of a receipt, a `jobs cancel` reply, or a lost-job reminder: the jobs it ends. */
+/** `details` of a receipt, a `job_cancel` (or legacy `jobs cancel`) reply, or a lost-job reminder: the jobs it ends. */
 export interface JobEndDetails {
   endedJobIds: string[];
   outcomes?: Record<string, JobOutcome>;
@@ -112,7 +112,7 @@ export function readBranchJobRecords(branch: readonly SessionEntry[]) {
     if (entry.type === "message" && entry.message.role === "toolResult") {
       const { toolName } = entry.message;
       details = entry.message.details;
-      if (toolName !== "jobs") {
+      if (toolName !== "job_cancel" && toolName !== "jobs") {
         const start = readJobStart(details);
         if (start && toolName === (start.kind === "subagent" ? "task" : "shell") && !starts.has(start.id)) starts.set(start.id, start);
         continue;

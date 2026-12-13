@@ -53,7 +53,7 @@ name: worker
 description: Worker role
 model: openai/gpt-5
 thinkingLevel: medium
-tools: [read, shell, bash, read]
+tools: [read, shell, bash, jobs, read]
 skills: [alpha, alpha]
 subagents: [reviewer, missing-role]
 ---
@@ -92,13 +92,14 @@ thinkingLevel: bogus
       description: "Worker role",
       model: { provider: "openai", modelId: "gpt-5" },
       thinkingLevel: "medium",
-      tools: ["read", "shell", "bash"],
+      tools: ["read", "shell", "bash", "jobs"],
       skills: ["alpha"],
       subagents: ["reviewer"],
       prompt: "Work carefully.",
     });
     expect(catalog.diagnostics).toEqual(expect.arrayContaining([
       expect.stringContaining('tool "bash" was renamed to "shell"'),
+      expect.stringContaining('tool "jobs" was split into "job_list", "job_cancel", and "job_wait"'),
       expect.stringContaining('duplicate agent name "reviewer"'),
       expect.stringContaining('reserved name "default"'),
       expect.stringContaining('invalid thinkingLevel "bogus"'),
@@ -113,7 +114,9 @@ describe("agent-tool-policy", () => {
     const allTools = [
       makeTool("read"),
       makeTool("shell"),
-      makeTool("jobs"),
+      makeTool("job_list"),
+      makeTool("job_cancel"),
+      makeTool("job_wait", "model-only"),
       makeTool("task"),
       makeTool("search_only", "deferred"),
       makeTool("root_only", "model-only"),
@@ -121,13 +124,13 @@ describe("agent-tool-policy", () => {
     ];
     const available = getAvailableTools(allTools);
     expect(available.map((t) => t.name)).not.toContain("secret");
-    expect(getDeclarableToolNames(available)).toEqual(["read", "shell", "jobs", "task", "root_only"]);
+    expect(getDeclarableToolNames(available)).toEqual(["read", "shell", "job_list", "job_cancel", "job_wait", "task", "root_only"]);
 
-    const defaultToolNames = ["read", "jobs", "shell"];
-    const runtimeOwned = new Set(["jobs", "task"]);
+    const defaultToolNames = ["read", "job_list", "job_cancel", "job_wait", "shell"];
+    const runtimeOwned = new Set(["job_list", "job_cancel", "job_wait", "task"]);
     const model = makeModel("anthropic", "claude-sonnet-4");
 
-    // Implicit agent with defaultToolNames preserves jobs position and derives task when delegating.
+    // Implicit agent with defaultToolNames preserves job tools position and derives task when delegating.
     const implicitPolicy = evaluateAgentToolPolicy({
       agent: { subagents: ["worker"] },
       availableTools: available,
@@ -139,13 +142,17 @@ describe("agent-tool-policy", () => {
       canDelegateNow: true,
       defaultToolNames,
     });
-    expect(implicitPolicy.declared).toEqual(["read", "jobs", "shell", "root_only", "task"]);
-    expect(implicitPolicy.missingJobs).toBe(false);
+    expect(implicitPolicy.declared).toEqual(["read", "job_list", "job_cancel", "job_wait", "shell", "root_only", "task"]);
+    expect(implicitPolicy.missingJobTools).toEqual([]);
     expect(implicitPolicy.callable("search_only")).toBe(true);
     expect(implicitPolicy.callable("root_only", false)).toBe(true);
     expect(implicitPolicy.callable("root_only", true)).toBe(false);
+    expect(implicitPolicy.callable("job_wait", false)).toBe(true);
+    expect(implicitPolicy.callable("job_wait", true)).toBe(false);
+    expect(implicitPolicy.callable("job_list", true)).toBe(true);
+    expect(implicitPolicy.callable("job_cancel", true)).toBe(true);
 
-    // Explicit allowlist appends jobs when shell is present and blocks unlisted tools.
+    // Explicit allowlist appends job tools when shell is present and blocks unlisted tools.
     const explicitPolicy = evaluateAgentToolPolicy({
       agent: { tools: ["read", "shell"] },
       availableTools: available,
@@ -156,23 +163,25 @@ describe("agent-tool-policy", () => {
       taskToolName: "task",
       canDelegateNow: false,
     });
-    expect(explicitPolicy.declared).toEqual(["read", "shell", "jobs"]);
+    expect(explicitPolicy.declared).toEqual(["read", "shell", "job_list", "job_cancel", "job_wait"]);
     expect(explicitPolicy.callable("read")).toBe(true);
-    expect(explicitPolicy.callable("jobs")).toBe(true);
+    expect(explicitPolicy.callable("job_list")).toBe(true);
+    expect(explicitPolicy.callable("job_cancel")).toBe(true);
+    expect(explicitPolicy.callable("job_wait")).toBe(true);
     expect(explicitPolicy.callable("search_only")).toBe(false);
 
-    // Reports missingJobs when jobs is excluded from availableTools while shell is declared.
-    const noJobsPolicy = evaluateAgentToolPolicy({
+    // Reports missingJobTools individually when one job tool is excluded without dropping the others.
+    const noWaitPolicy = evaluateAgentToolPolicy({
       agent: { tools: ["shell"] },
-      availableTools: available.filter((t) => t.name !== "jobs"),
+      availableTools: available.filter((t) => t.name !== "job_wait"),
       model,
       origin: [],
       rules: undefined,
       runtimeOwned,
       canDelegateNow: false,
     });
-    expect(noJobsPolicy.declared).toEqual(["shell"]);
-    expect(noJobsPolicy.missingJobs).toBe(true);
+    expect(noWaitPolicy.declared).toEqual(["shell", "job_list", "job_cancel"]);
+    expect(noWaitPolicy.missingJobTools).toEqual(["job_wait"]);
 
     // "constrain" mode treats an explicit allowlist as an authorization ceiling over origin:
     // narrows to origin, strips unlisted tools, admits explicitly sourced ceiling tools, and reports modelBlocked.
@@ -213,7 +222,7 @@ describe("agent-tool-policy", () => {
         admit: new Set(["task"]),
       },
     });
-    expect(restoredTaskPolicy.declared).toEqual(["read", "task", "jobs"]);
+    expect(restoredTaskPolicy.declared).toEqual(["read", "task", "job_list", "job_cancel", "job_wait"]);
     expect(restoredTaskPolicy.modelBlocked).toEqual([]);
 
     const blockedStarterPolicy = evaluateAgentToolPolicy({
@@ -232,7 +241,7 @@ describe("agent-tool-policy", () => {
     });
     expect(blockedStarterPolicy.declared).toEqual(["read", "shell"]);
     expect(blockedStarterPolicy.modelBlocked).toEqual(["task"]);
-    expect(blockedStarterPolicy.missingJobs).toBe(false);
+    expect(blockedStarterPolicy.missingJobTools).toEqual([]);
 
     const turnPolicy = evaluateAgentToolPolicy({
       agent: { tools: ["read", "shell", "search_only", "late_mcp"], subagents: ["worker"] },
@@ -250,7 +259,7 @@ describe("agent-tool-policy", () => {
       },
     });
     expect(turnPolicy.declared).toEqual(["read", "search_only", "shell", "late_mcp"]);
-    expect(turnPolicy.missingJobs).toBe(false);
+    expect(turnPolicy.missingJobTools).toEqual([]);
   });
 
   it("evaluates model patterns, skill filters, allowlist diffs, tool comparisons, and branch tool history", () => {

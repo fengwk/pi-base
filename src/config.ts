@@ -3,6 +3,7 @@ import { dirname, isAbsolute, join, resolve } from "node:path";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import type { LspDiscoveryConfig, LspServerEntry, LspWorkspaceDataConfig, LspWorkspaceDataMode } from "./lsp/discovery.js";
 import { expandHomePath, isHomeShortcutPath } from "./path-utils.js";
+import { JOB_TOOL_NAMES } from "./schemas/jobs.js";
 import { MAX_TIMEOUT_MS } from "./timeout.js";
 
 export type PermissionAction = "allow" | "ask" | "deny";
@@ -286,6 +287,9 @@ function sanitizePermissionConfig(value: unknown): PermissionConfig | undefined 
   const output: PermissionConfig = {};
   for (const [toolName, rule] of Object.entries(value as Record<string, unknown>)) {
     if (toolName === "bash") throw new Error("permission.bash: the bash tool was renamed to shell; move these rules to permission.shell.");
+    if (toolName === "jobs") {
+      throw new Error("permission.jobs: the jobs tool was split into job_list, job_cancel, and job_wait; replace permission.jobs with rules for permission.job_list, permission.job_cancel, and permission.job_wait.");
+    }
     output[toolName] = sanitizePermissionRule(rule, `permission.${toolName}`);
   }
   return Object.keys(output).length > 0 ? output : undefined;
@@ -309,6 +313,9 @@ function sanitizeCollapsedToolResultConfig(value: unknown, path: string): NonNeg
   for (const [toolName, count] of Object.entries(input)) {
     if (toolName === "bash") {
       throw new InvalidRenderValueError(`${path}.bash: the bash tool was renamed to shell; use ${path}.shell.`);
+    }
+    if (toolName === "jobs") {
+      throw new InvalidRenderValueError(`${path}.jobs: the jobs tool was split into job_list, job_cancel, and job_wait; use ${path}.job_list, ${path}.job_cancel, or ${path}.job_wait.`);
     }
     output[toolName] = sanitizeBoundedInteger(count, `${path}.${toolName}`, 0, "non-negative integer", InvalidRenderValueError);
   }
@@ -450,6 +457,9 @@ function sanitizeContextCompressionToolsConfig(value: unknown): string[] {
     const normalizedToolName = toolName.trim();
     if (!normalizedToolName) throw new Error("contextCompression.tools contains an empty tool name.");
     if (normalizedToolName === "bash") throw new Error('contextCompression.tools: the bash tool was renamed to shell; replace "bash" with "shell".');
+    if (normalizedToolName === "jobs") {
+      throw new Error('contextCompression.tools: the jobs tool was split into job_list, job_cancel, and job_wait; replace "jobs" with "job_list", "job_cancel", or "job_wait".');
+    }
     if (seen.has(normalizedToolName)) continue;
     seen.add(normalizedToolName);
     output.push(normalizedToolName);
@@ -508,7 +518,12 @@ function sanitizeToolModelsConfig(value: unknown): ToolModelsConfig {
       throw new Error(`toolModels key ${JSON.stringify(toolName)} must be an exact, non-empty tool name.`);
     }
     if (toolName === "bash") throw new Error("toolModels.bash: the bash tool was renamed to shell; move these rules to toolModels.shell.");
-    if (toolName === "jobs") throw new Error("toolModels.jobs: jobs follows shell and task automatically. Configure toolModels.shell or toolModels.task, or use permission.jobs to restrict calls.");
+    if (toolName === "jobs") {
+      throw new Error("toolModels.jobs: the jobs tool was split into job_list, job_cancel, and job_wait, which follow shell and task automatically. Configure toolModels.shell or toolModels.task, or use permission.job_list, permission.job_cancel, or permission.job_wait to restrict calls.");
+    }
+    if ((JOB_TOOL_NAMES as readonly string[]).includes(toolName)) {
+      throw new Error(`toolModels.${toolName}: ${toolName} follows shell and task automatically. Configure toolModels.shell or toolModels.task, or use permission.${toolName} to restrict calls.`);
+    }
     const path = `toolModels.${toolName}`;
     const normalized = requireStringArray(patterns, path).map((entry, index) => {
       const pattern = entry.trim();

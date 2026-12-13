@@ -1,5 +1,5 @@
 import { escapeJobText } from "../xml.js";
-import { sendToSession, wakeSession } from "./delivery.js";
+import { notifyJobsTerminated, sendToSession, wakeSession } from "./delivery.js";
 import { JOB_RESULT_MESSAGE, systemReminder, type JobResultSummary, type StopOrigin } from "./records.js";
 import { jobRegistry, type Job, type JobOutcome, type Reservation, type StopCause, type StopReason } from "./registry.js";
 
@@ -127,7 +127,7 @@ function publish(completed: Completion[], intent: EndIntent): void {
     }
     for (const [owner, parts] of byOwner) {
       if (!sendsReceipt(intent)) {
-        wakeSession(owner);
+        notifyJobsTerminated(owner, parts.map(({ summary }) => summary.id));
         continue;
       }
       const wake = intent.kind !== "cancel" || (intent.by === "user" && jobRegistry.currentSubagentJob(owner)?.state === "running");

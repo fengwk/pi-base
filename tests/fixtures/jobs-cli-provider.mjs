@@ -23,6 +23,55 @@ export default function fixture(pi) {
       if (fork) writeFileSync("fork-request", request);
       const start = call === 1 && scenario !== "resume" && !fork;
       writeFileSync(`request-${call}`, request);
+      if (scenario === "wait-two") {
+        let message;
+        if (call === 1) {
+          message = {
+            role: "assistant", api: model.api, provider: model.provider, model: model.id, timestamp: Date.now(),
+            usage: { input: 10, output: 10, cacheRead: 0, cacheWrite: 0, totalTokens: 20,
+              cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+            stopReason: "toolUse",
+            content: [
+              { type: "toolCall", name: "shell", id: "launch-a", arguments: { command: "exec node worker.mjs a", background: true } },
+              { type: "toolCall", name: "shell", id: "launch-b", arguments: { command: "exec node worker.mjs b", background: true } },
+            ],
+          };
+        } else if (call === 2) {
+          const ids = [...request.matchAll(/jb_[a-zA-Z0-9_-]+/g)].map(m => m[0]);
+          const uniqueIds = [...new Set(ids)];
+          const targetId = uniqueIds[1];
+          // Wait strictly on worker B so worker A's earlier exit records quietly without waking the model.
+          const signals = ["SIGTERM", "SIGHUP"];
+          const before = signals.map(signal => process.listenerCount(signal));
+          const timer = setInterval(() => {
+            if (signals.every((signal, i) => process.listenerCount(signal) > before[i])) {
+              clearInterval(timer);
+              writeFileSync("holding-wait", "");
+            }
+          }, 10).unref();
+          message = {
+            role: "assistant", api: model.api, provider: model.provider, model: model.id, timestamp: Date.now(),
+            usage: { input: 10, output: 10, cacheRead: 0, cacheWrite: 0, totalTokens: 20,
+              cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+            stopReason: "toolUse",
+            content: [
+              { type: "toolCall", name: "job_wait", id: "wait-b", arguments: { ids: [targetId] } },
+            ],
+          };
+        } else {
+          const sawBoth = request.includes("WORKER_A_FINISHED") && request.includes("WORKER_B_FINISHED");
+          message = {
+            role: "assistant", api: model.api, provider: model.provider, model: model.id, timestamp: Date.now(),
+            usage: { input: 10, output: 10, cacheRead: 0, cacheWrite: 0, totalTokens: 20,
+              cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+            stopReason: "stop",
+            content: [{ type: "text", text: sawBoth ? "FINAL_WAIT_ANSWER" : "MISSING_RESULTS" }],
+          };
+        }
+        stream.push({ type: "start", partial: message });
+        stream.push({ type: "done", reason: message.stopReason, message });
+        return stream;
+      }
       const task = scenario === "tui-task";
       const received = request.includes(task ? "CHILD_REPORT" : "WORKER_FINISHED");
       const mode = scenario === "foreground" ? {} : scenario === "detach" ? { detach: true } : { background: true };

@@ -1,11 +1,31 @@
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
 import { loadToolDescription, loadToolPromptSnippet } from "../tool-prompt.js";
-import { jobsSchema } from "../schemas/jobs.js";
-import { isNestedCall, sessionRef } from "./ids.js";
+import {
+  JOB_CANCEL_TOOL_NAME,
+  JOB_LIST_TOOL_NAME,
+  JOB_WAIT_TOOL_NAME,
+  jobCancelSchema,
+  jobListSchema,
+  jobWaitSchema,
+  validateJobIdsArgs,
+  validateJobListArgs,
+} from "../schemas/jobs.js";
+import { isJobId, isNestedCall, sessionRef } from "./ids.js";
 import { sendsReceipt, stopSelectedJobs } from "./control.js";
-import { pendingJobOutcomes } from "./delivery.js";
+import {
+  canAcceptJobWait,
+  getActiveWaitTargetCount,
+  pendingJobOutcomes,
+  proposeJobWait,
+} from "./delivery.js";
 import { formatElapsedDuration } from "./duration.js";
-import { JOB_END_ENTRY, readBranchJobRecords, type JobResultSummary } from "./records.js";
+import {
+  JOB_END_ENTRY,
+  JOB_REMINDER_MESSAGE,
+  readBranchJobRecords,
+  readEndedJobIds,
+  type JobResultSummary,
+} from "./records.js";
 import { jobRegistry, type DetachedProcess, type Job, type JobOutcome, type ShellJob } from "./registry.js";
 import { stopDetached } from "./shell-jobs.js";
 
@@ -26,8 +46,13 @@ function listJobs(sessionId: string): string {
       continue;
     }
     const waiting = job.state === "running" && jobRegistry.isWaiting(job.sessionId);
+    const explicitWait = waiting ? getActiveWaitTargetCount(job.sessionId) : undefined;
     const waitingJobs = waiting ? jobRegistry.owned(job.sessionId).length : 0;
-    const state = waiting ? (waitingJobs > 0 ? `waiting for ${waitingJobs} ${waitingJobs === 1 ? "job" : "jobs"}` : "waiting") : job.state;
+    const state = explicitWait
+      ? `waiting for any of ${explicitWait}`
+      : waiting
+        ? (waitingJobs > 0 ? `waiting for ${waitingJobs} ${waitingJobs === 1 ? "job" : "jobs"}` : "waiting")
+        : job.state;
     lines.push(`- ${job.id} subagent ${sessionRef(job.sessionId)} (${job.agentType}), ${state}, ${age(job.startedAt, now)}: "${job.summary}"`);
   }
   if (detached.length > 0) {
@@ -54,19 +79,39 @@ function endedLine(id: string, outcome?: JobOutcome | "lost", cleanup?: JobResul
   }
 }
 
+interface BranchJobStatus {
+  ended: boolean;
+  outcome?: JobOutcome | "lost";
+  cleanup?: JobResultSummary["cleanup"];
+}
+
+/** Shared factual lookup for a job ID against branch history and uncommitted outbox receipts. */
+function readJobStatusFacts(
+  id: string,
+  records: ReturnType<typeof readBranchJobRecords>,
+  queued: ReturnType<typeof pendingJobOutcomes>,
+): BranchJobStatus | undefined {
+  const ended = records.ended.has(id);
+  if (!ended && !queued.has(id)) return undefined;
+  // A committed end takes precedence over a receipt still being removed from the outbox.
+  const pending = queued.get(id);
+  return {
+    ended,
+    outcome: ended ? records.outcomes.get(id) : pending?.outcome,
+    cleanup: ended ? records.cleanup.get(id) : pending?.cleanup,
+  };
+}
+
 function historyResult(id: string, records: ReturnType<typeof readBranchJobRecords>, queued: ReturnType<typeof pendingJobOutcomes>) {
   const record = records.starts.get(id);
   if (!record) return { text: `- ${id}: not found among your running jobs.` };
-  const ended = records.ended.has(id);
-  if (!ended && !queued.has(id)) {
+  const status = readJobStatusFacts(id, records, queued);
+  if (!status) {
     const pid = record.pid === undefined ? "" : ` Last known PID: ${record.pid}.`;
     const log = record.outputPath ? ` Log: ${record.outputPath}.` : "";
     return { text: `- ${id}: untracked. Current state unknown.${pid}${log} No result will arrive here.` };
   }
-  // A committed end takes precedence over a receipt still being removed from the outbox.
-  const pending = queued.get(id);
-  const outcome = ended ? records.outcomes.get(id) : pending?.outcome;
-  const cleanup = ended ? records.cleanup.get(id) : pending?.cleanup;
+  const { ended, outcome, cleanup } = status;
   if (cleanup === "unconfirmed" || cleanup === "deferred_on_quit") {
     const delivery = ended ? " No further result is expected." : " A receipt is pending.";
     return { text: endedLine(id, outcome, cleanup) + delivery, isError: cleanup === "unconfirmed" };
@@ -179,22 +224,252 @@ async function cancelJobs(ids: string[], owner: string, ctx: ExtensionContext, n
   };
 }
 
-export function registerJobsTool(pi: ExtensionAPI): void {
+function verifySingleWaitCallBatch(branch: readonly SessionEntry[], toolCallId: string): { ok: true } | { ok: false; reason: string } {
+  for (let i = branch.length - 1; i >= 0; i--) {
+    const entry = branch[i]!;
+    if (entry.type !== "message" || entry.message.role !== "assistant") continue;
+    const content = Array.isArray(entry.message.content) ? entry.message.content : [];
+    const toolCalls = content.filter((part) => part.type === "toolCall");
+    const matching = toolCalls.filter((call) => call.id === toolCallId && call.name === JOB_WAIT_TOOL_NAME);
+    if (!matching.length) {
+      return { ok: false, reason: "Could not confirm the current tool call batch for job_wait. No wait was started." };
+    }
+    if (toolCalls.length !== 1) {
+      return { ok: false, reason: "job_wait must be the only tool call in your response. No wait was started." };
+    }
+    return { ok: true };
+  }
+  return { ok: false, reason: "Could not confirm the current tool call batch for job_wait. No wait was started." };
+}
+
+function findNotInheritedLostIds(branch: readonly SessionEntry[]): Set<string> {
+  const result = new Set<string>();
+  for (const entry of branch) {
+    if (entry.type !== "custom_message" || entry.customType !== JOB_REMINDER_MESSAGE) continue;
+    const text = typeof entry.content === "string"
+      ? entry.content
+      : Array.isArray(entry.content)
+        ? entry.content.flatMap((part) => part && typeof part === "object" && part.type === "text" && typeof part.text === "string" ? [part.text] : []).join("\n")
+        : "";
+    if (!text.includes("not inherited")) continue;
+    for (const id of readEndedJobIds(entry.details)) result.add(id);
+  }
+  return result;
+}
+
+function formatWaitImmediateLine(id: string, job: Job | undefined, status: BranchJobStatus | undefined): { text: string; isError?: boolean } {
+  if (job) {
+    return { text: `- ${id}: ${job.state}.` };
+  }
+  if (!status) {
+    return { text: `- ${id}: untracked; no result will arrive here.`, isError: true };
+  }
+  const { ended, outcome, cleanup } = status;
+  const delivery = ended ? "recorded in this session" : "receipt pending delivery";
+  if (cleanup === "unconfirmed") {
+    return { text: `- ${id}: stop unconfirmed; ${delivery}.`, isError: true };
+  }
+  if (cleanup === "deferred_on_quit") {
+    return { text: `- ${id}: shutdown requested on exit; termination was not confirmed; ${delivery}.` };
+  }
+  if (outcome === "cancelled") {
+    return {
+      text: ended
+        ? `- ${id}: cancelled; recorded in this session (may have no separate result).`
+        : `- ${id}: cancelled; receipt pending delivery.`,
+    };
+  }
+  if (outcome === "completed" || outcome === "failed" || outcome === "timed_out") {
+    return {
+      text: `- ${id}: ${outcome}; ${ended ? "result recorded in this session" : "receipt pending delivery"}.`,
+    };
+  }
+  return { text: `- ${id}: already ended; ${delivery}.` };
+}
+
+function waitJobs(
+  ids: string[],
+  toolCallId: string,
+  owner: string,
+  signal: AbortSignal | undefined,
+  ctx: ExtensionContext,
+  pi: ExtensionAPI,
+) {
+  // Priority 1: abort, nested, binding, host capability, single-call batch verification.
+  if (signal?.aborted) {
+    return { content: [{ type: "text" as const, text: "Operation aborted." }], isError: true, details: {} };
+  }
+  if (isNestedCall(toolCallId)) {
+    return {
+      content: [{ type: "text" as const, text: "job_wait can only be called directly by the model, not nested inside another tool. No wait was started." }],
+      isError: true,
+      details: {},
+    };
+  }
+  const bindingCheck = canAcceptJobWait(owner, pi);
+  if (!bindingCheck.ok) {
+    return { content: [{ type: "text" as const, text: bindingCheck.reason }], isError: true, details: {} };
+  }
+  const branch = ctx.sessionManager.getBranch();
+  const batchCheck = verifySingleWaitCallBatch(branch, toolCallId);
+  if (!batchCheck.ok) {
+    return { content: [{ type: "text" as const, text: batchCheck.reason }], isError: true, details: {} };
+  }
+
+  const records = readBranchJobRecords(branch);
+  const queued = pendingJobOutcomes(owner);
+  const owned = new Map(jobRegistry.owned(owner).map((job) => [job.id, job]));
+  const visibleDetached = new Map(jobRegistry.detachedVisibleTo(owner).map((process) => [process.id, process]));
+  let notInherited: Set<string> | undefined;
+
+  // Validate all targets before accepting (Priority 2 & 3 reject the entire batch).
+  const invalidLines: string[] = [];
+  let anyEndedOrPending = false;
+  const statuses = new Map<string, BranchJobStatus | undefined>();
+
+  for (const id of ids) {
+    if (!isJobId(id)) {
+      invalidLines.push(`- ${id}: not a waitable job in this session.`);
+      continue;
+    }
+    const start = records.starts.get(id);
+    if (visibleDetached.has(id) || start?.kind === "detached") {
+      invalidLines.push(`- ${id}: detached process; sends no result and cannot be waited on.`);
+      continue;
+    }
+    if (!start) {
+      invalidLines.push(`- ${id}: not a waitable job in this session.`);
+      continue;
+    }
+    const live = owned.get(id);
+    if (live) continue;
+    const status = readJobStatusFacts(id, records, queued);
+    if (!status || status.outcome === "lost") {
+      notInherited ??= findNotInheritedLostIds(branch);
+      invalidLines.push(
+        notInherited.has(id)
+          ? `- ${id}: not inherited in this session; no result will arrive here.`
+          : `- ${id}: untracked; no result will arrive here.`,
+      );
+      continue;
+    }
+    statuses.set(id, status);
+    anyEndedOrPending = true;
+  }
+
+  if (invalidLines.length > 0) {
+    invalidLines.push("No wait was started.");
+    return {
+      content: [{ type: "text" as const, text: invalidLines.join("\n") }],
+      isError: true,
+      details: {},
+    };
+  }
+
+  // Priority 4: any valid target has already ended or has a receipt pending delivery.
+  if (anyEndedOrPending) {
+    const lines: string[] = [];
+    let isError = false;
+    for (const id of ids) {
+      const formatted = formatWaitImmediateLine(id, owned.get(id), statuses.get(id));
+      lines.push(formatted.text);
+      if (formatted.isError) isError = true;
+    }
+    return {
+      content: [{ type: "text" as const, text: lines.join("\n") }],
+      details: {},
+      ...(isError ? { isError: true } : {}),
+    };
+  }
+
+  // Priority 5: all targets are live direct managed jobs (`running` or `stopping`).
+  const proposal = proposeJobWait(owner, pi, toolCallId, ids);
+  if (!proposal.ok) {
+    return { content: [{ type: "text" as const, text: proposal.reason }], isError: true, details: {} };
+  }
+  const text = ids.length === 1
+    ? "Wait requested for 1 job."
+    : `Wait requested for any of ${ids.length} jobs.`;
+  return {
+    content: [{ type: "text" as const, text }],
+    details: { waitFor: [...ids] },
+    terminate: true,
+  };
+}
+
+export function registerJobsTools(pi: ExtensionAPI): void {
   pi.registerTool({
-    name: "jobs",
-    label: "jobs",
-    description: loadToolDescription("jobs"),
-    promptSnippet: loadToolPromptSnippet("jobs"),
-    parameters: jobsSchema,
-    async execute(toolCallId, params, _signal, _onUpdate, ctx: ExtensionContext) {
+    name: JOB_LIST_TOOL_NAME,
+    label: JOB_LIST_TOOL_NAME,
+    description: loadToolDescription(JOB_LIST_TOOL_NAME),
+    promptSnippet: loadToolPromptSnippet(JOB_LIST_TOOL_NAME),
+    parameters: jobListSchema,
+    prepareArguments(args: unknown) {
+      return validateJobListArgs(args);
+    },
+    async execute(_toolCallId, params, _signal, _onUpdate, ctx: ExtensionContext) {
+      try {
+        validateJobListArgs(params);
+      } catch (error) {
+        return {
+          content: [{ type: "text" as const, text: error instanceof Error ? error.message : String(error) }],
+          isError: true,
+          details: {},
+        };
+      }
       const sessionId = ctx.sessionManager.getSessionId?.() ?? "";
-      if (params.action === "list") {
-        return { content: [{ type: "text" as const, text: listJobs(sessionId) }], details: { endedJobIds: [] } };
+      return { content: [{ type: "text" as const, text: listJobs(sessionId) }], details: {} };
+    },
+  });
+
+  pi.registerTool({
+    name: JOB_CANCEL_TOOL_NAME,
+    label: JOB_CANCEL_TOOL_NAME,
+    description: loadToolDescription(JOB_CANCEL_TOOL_NAME),
+    promptSnippet: loadToolPromptSnippet(JOB_CANCEL_TOOL_NAME),
+    parameters: jobCancelSchema,
+    prepareArguments(args: unknown) {
+      return validateJobIdsArgs(JOB_CANCEL_TOOL_NAME, args);
+    },
+    async execute(toolCallId, params, _signal, _onUpdate, ctx: ExtensionContext) {
+      let validated: { ids: string[] };
+      try {
+        validated = validateJobIdsArgs(JOB_CANCEL_TOOL_NAME, params);
+      } catch (error) {
+        return {
+          content: [{ type: "text" as const, text: error instanceof Error ? error.message : String(error) }],
+          isError: true,
+          details: { endedJobIds: [] },
+        };
       }
-      if (!params.ids?.length) {
-        return { content: [{ type: "text" as const, text: "cancel requires at least one job ID (jb_…). No stop requested." }], isError: true, details: { endedJobIds: [] } };
+      const sessionId = ctx.sessionManager.getSessionId?.() ?? "";
+      return cancelJobs(validated.ids, sessionId, ctx, isNestedCall(toolCallId) ? pi : undefined);
+    },
+  });
+
+  pi.registerTool({
+    name: JOB_WAIT_TOOL_NAME,
+    label: JOB_WAIT_TOOL_NAME,
+    exposure: "model-only",
+    description: loadToolDescription(JOB_WAIT_TOOL_NAME),
+    promptSnippet: loadToolPromptSnippet(JOB_WAIT_TOOL_NAME),
+    parameters: jobWaitSchema,
+    prepareArguments(args: unknown) {
+      return validateJobIdsArgs(JOB_WAIT_TOOL_NAME, args);
+    },
+    async execute(toolCallId, params, signal, _onUpdate, ctx: ExtensionContext) {
+      let validated: { ids: string[] };
+      try {
+        validated = validateJobIdsArgs(JOB_WAIT_TOOL_NAME, params);
+      } catch (error) {
+        return {
+          content: [{ type: "text" as const, text: error instanceof Error ? error.message : String(error) }],
+          isError: true,
+          details: {},
+        };
       }
-      return cancelJobs(params.ids, sessionId, ctx, isNestedCall(toolCallId) ? pi : undefined);
+      const sessionId = ctx.sessionManager.getSessionId?.() ?? "";
+      return waitJobs(validated.ids, toolCallId, sessionId, signal, ctx, pi);
     },
   });
 }

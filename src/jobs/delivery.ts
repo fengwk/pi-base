@@ -9,17 +9,22 @@ import {
   onSessionAbort,
   registerDeferredWakeGate,
   setBeforeWorkingRequestHook,
+  setFiniteRootTurnHold,
   type AgentSettlementFrame,
   type AgentSettlementObserver,
   type AgentSettlementOutcome,
 } from "../pi-session.js";
+import { JOB_WAIT_TOOL_NAME } from "../schemas/jobs.js";
 import { isRootSession } from "../subagent/depth.js";
-import { readBranchJobRecords, type JobResultDetails, type JobResultSummary } from "./records.js";
+import { JOB_RESULT_MESSAGE, readBranchJobRecords, type JobResultDetails, type JobResultSummary } from "./records.js";
 import { hasUnfinishedJobs, jobRegistry } from "./registry.js";
 
 type SessionInput = { customType: string; text: string; endedJobIds: string[] }
   & Partial<Omit<JobResultDetails, "endedJobIds">>;
 type WaitOutcome = "recheck" | "abort";
+type WaitSelection =
+  | { kind: "proposed"; callId: string; ids: ReadonlySet<string> }
+  | { kind: "waiting"; ids: ReadonlySet<string> };
 interface DeliveryOptions {
   wake: boolean;
   select?: (ids: ReadonlySet<string>) => SessionInput;
@@ -28,6 +33,7 @@ interface Receipt extends DeliveryOptions {
   input: SessionInput;
   attempts: number;
   wakeAttempts: number;
+  waitEvaluated?: boolean;
 }
 interface WakeAttempt {
   item: Receipt;
@@ -48,6 +54,8 @@ interface Binding {
   recheck?: (outcome?: WaitOutcome) => void;
   pendingInput?: () => boolean;
   wakePending?: WakeAttempt;
+  wait?: WaitSelection;
+  finiteHoldReady?: boolean;
   idleWait?: boolean;
   closing?: boolean;
   wakePaused?: boolean;
@@ -90,9 +98,18 @@ function clearRunAbort(b: Binding): void {
   b.runAborted = false;
 }
 
+function clearWait(b: Binding, notify = true): boolean {
+  if (!b.wait) return false;
+  const wasWaiting = b.wait.kind === "waiting";
+  b.wait = undefined;
+  if (notify && wasWaiting) jobRegistry.changed();
+  return true;
+}
+
 function handleRunAbort(b: Binding): void {
   if (sessions.get(b.id) !== b) return;
   b.runAborted = true;
+  clearWait(b, true);
   b.recheck?.("abort");
 }
 
@@ -110,6 +127,7 @@ export function detachSession(id: string): void {
   const binding = sessions.get(id);
   sessions.delete(id);
   if (!binding) return;
+  clearWait(binding, true);
   binding.wakePending = undefined;
   clearRunAbort(binding);
   binding.unsubscribe?.();
@@ -119,11 +137,13 @@ export function detachSession(id: string): void {
 export function beginJobShutdown(id: string, pi: ExtensionAPI): (() => void) | undefined {
   const binding = sessions.get(id);
   if (binding?.pi !== pi) return;
+  clearWait(binding, true);
   binding.closing = true;
   binding.recheck?.("recheck");
   return () => {
     if (sessions.get(id) !== binding) return;
     try {
+      clearWait(binding, false);
       binding.wakePending = undefined;
       void flush(binding, false);
       if (binding.outbox.length) report(binding, "shutdown before commit");
@@ -133,12 +153,83 @@ export function beginJobShutdown(id: string, pi: ExtensionAPI): (() => void) | u
   };
 }
 
+/** Single-point wake narrowing for confirmed job_wait selections (§4.3). */
+function applyWaitFilterToReceipts(b: Binding, items: readonly Receipt[]): boolean {
+  if (b.wait?.kind !== "waiting") return false;
+  const targets = b.wait.ids;
+  let branchRecords: ReturnType<typeof readBranchJobRecords> | undefined;
+  const isValidTargetId = (jobId: string): boolean => {
+    if (!targets.has(jobId)) return false;
+    if (!b.ctx) return true;
+    branchRecords ??= readBranchJobRecords(b.ctx.sessionManager.getBranch());
+    return branchRecords.starts.has(jobId) && !branchRecords.ended.has(jobId);
+  };
+  for (const item of items) {
+    if (item.waitEvaluated) continue;
+    const ids = item.input.endedJobIds;
+    if (!ids.length) continue;
+    const matched = ids.some(isValidTargetId);
+    item.waitEvaluated = true;
+    if (matched) {
+      clearWait(b, true);
+      return true;
+    }
+    item.wake = false;
+  }
+  return false;
+}
+
 export function sendToSession(id: string, input: SessionInput, options: DeliveryOptions): void {
   const binding = sessions.get(id);
   if (!binding) return;
-  binding.outbox.push({ input, ...options, attempts: 0, wakeAttempts: 0 });
+  const receipt: Receipt = { input, ...options, attempts: 0, wakeAttempts: 0 };
+  binding.outbox.push(receipt);
+  applyWaitFilterToReceipts(binding, [receipt]);
   if (binding.recheck) binding.recheck("recheck");
   else schedule(binding);
+}
+
+/** Release an active job_wait selection when a non-receipt stop (model cancel / branch_left) confirms target exit. */
+export function notifyJobsTerminated(id: string, endedIds: readonly string[]): void {
+  const binding = sessions.get(id);
+  if (!binding) return;
+  if (binding.wait?.kind === "waiting" && endedIds.some((jobId) => binding.wait!.ids.has(jobId))) {
+    clearWait(binding, true);
+  }
+  binding.recheck?.("recheck");
+}
+
+export function hasActiveJobWait(id: string): boolean {
+  return sessions.get(id)?.wait?.kind === "waiting";
+}
+
+export function getActiveWaitTargetCount(id: string): number | undefined {
+  const wait = sessions.get(id)?.wait;
+  return wait?.kind === "waiting" ? wait.ids.size : undefined;
+}
+
+export function canAcceptJobWait(id: string, pi: ExtensionAPI): { ok: true } | { ok: false; reason: string } {
+  const binding = sessions.get(id);
+  if (!binding || binding.pi !== pi || !binding.ctx || binding.closing || binding.runAborted) {
+    return { ok: false, reason: "Explicit waiting is unavailable in this session; end your turn to receive results automatically." };
+  }
+  if (finite(binding) && !child(binding) && !binding.finiteHoldReady) {
+    return { ok: false, reason: "Explicit waiting is unavailable in this host session; end your turn to receive results automatically." };
+  }
+  return { ok: true };
+}
+
+export function proposeJobWait(
+  id: string,
+  pi: ExtensionAPI,
+  callId: string,
+  ids: readonly string[],
+): { ok: true } | { ok: false; reason: string } {
+  const check = canAcceptJobWait(id, pi);
+  if (!check.ok) return check;
+  const binding = sessions.get(id)!;
+  binding.wait = { kind: "proposed", callId, ids: new Set(ids) };
+  return { ok: true };
 }
 
 export function setPendingInput(id: string, check: () => boolean): () => void {
@@ -417,48 +508,70 @@ export async function continueWithJobResults(id: string): Promise<boolean> {
   return true;
 }
 
-function flushBeforeWorkingRequest(b: Binding, signal?: AbortSignal): boolean {
+function flushBeforeWorkingRequest(
+  b: Binding,
+  signal?: AbortSignal,
+  options: { consumeWait?: boolean } = {},
+): boolean {
   if (sessions.get(b.id) !== b || !b.ctx || signal?.aborted || b.closing || b.interruptingCompact || b.sdk?.isCompacting) {
     return false;
   }
   const pending = batch(b);
-  if (!pending.length) return false;
-  if (b.wakePending && pending.some(item => item.wake && item.wakeAttempts === 0)) {
-    b.wakePending.piggybackedWake = true;
+  let committed = false;
+  if (pending.length) {
+    if (b.wakePending && pending.some(item => item.wake && item.wakeAttempts === 0)) {
+      b.wakePending.piggybackedWake = true;
+    }
+    offer(b, pending);
+    const drafts = pending.map((item): CustomMessageEntryDraft => ({ type: "custom_message", ...message(item) }));
+    try {
+      if (commitCustomMessageDrafts(b.ctx, drafts)) {
+        reconcile(b);
+        committed = true;
+      }
+    } catch (error) {
+      report(b, error);
+    }
   }
-  offer(b, pending);
-  const drafts = pending.map((item): CustomMessageEntryDraft => ({ type: "custom_message", ...message(item) }));
-  try {
-    if (!commitCustomMessageDrafts(b.ctx, drafts)) return false;
-  } catch (error) {
-    report(b, error);
-    return false;
+  if (options.consumeWait !== false && b.wait) {
+    // Entering an ordinary working request (never summary/preview/withdrawn steer)
+    // retires any prior job_wait selection without changing wakePaused.
+    clearWait(b, true);
   }
-  reconcile(b);
-  return true;
+  return committed;
 }
 
-function boundaryResult(b: Binding, event: TurnEndEvent | AgentBeforeSettleEvent, pending: Receipt[], resume: boolean) {
+function boundaryResult(
+  b: Binding,
+  event: TurnEndEvent | AgentBeforeSettleEvent,
+  pending: Receipt[],
+  resume: boolean,
+  forceContinue = false,
+) {
   if (!pending.length) return;
   offer(b, pending);
   const drafts = pending.map((item): CustomMessageEntryDraft => ({ type: "custom_message", ...message(item) }));
-  return { entries: [...event.entries, ...drafts], continue: event.continue || (resume && pending.some(item => item.wake)) };
+  return {
+    entries: [...event.entries, ...drafts],
+    continue: event.continue || forceContinue || (resume && pending.some(item => item.wake)),
+  };
 }
 
-async function beforeSettle(b: Binding, event: AgentBeforeSettleEvent, signal?: AbortSignal) {
-  let pending = batch(b);
+async function holdWhile(
+  b: Binding,
+  signal: AbortSignal | undefined,
+  shouldHold: () => boolean,
+  shouldWakeOnRegistryChange: () => boolean = () => !hasUnfinishedJobs(b.id),
+): Promise<WaitOutcome> {
   let off: (() => void) | undefined;
   let offSignal: (() => void) | undefined;
   let offLocalAbort: (() => void) | undefined;
+  const nested = child(b);
   const isAborted = () => !!signal?.aborted || !!b.runAborted;
   try {
     for (;;) {
-      const aborted = isAborted();
-      const resume = !aborted && active(b) && event.outcome === "completed" && !b.pendingInput?.() && !b.ctx?.hasPendingMessages();
-      const nested = child(b);
-      if (!resume || event.continue || pending.some(item => item.wake) || (!finite(b) && !nested) || !hasUnfinishedJobs(b.id)) {
-        return boundaryResult(b, event, pending, resume);
-      }
+      if (isAborted()) return "abort";
+      if (!shouldHold()) return "recheck";
       if (!offSignal && signal) {
         const onAbort = () => { b.recheck?.("abort"); };
         signal.addEventListener("abort", onAbort, { once: true });
@@ -466,7 +579,7 @@ async function beforeSettle(b: Binding, event: AgentBeforeSettleEvent, signal?: 
       } else if (!signal && !b.offRunAbort && !offLocalAbort && b.ctx) {
         offLocalAbort = onSessionAbort(b.ctx, () => handleRunAbort(b));
       }
-      if (isAborted()) return boundaryResult(b, event, pending, false);
+      if (isAborted()) return "abort";
       const outcome = await new Promise<WaitOutcome>((resolve) => {
         b.recheck = (next = "recheck") => resolve(next);
         if (!off) {
@@ -477,15 +590,13 @@ async function beforeSettle(b: Binding, event: AgentBeforeSettleEvent, signal?: 
               process.on("SIGHUP", handleSignal);
             }
           }
-          off = jobRegistry.onChange(() => { if (!hasUnfinishedJobs(b.id)) b.recheck?.("recheck"); });
+          off = jobRegistry.onChange(() => { if (shouldWakeOnRegistryChange()) b.recheck?.("recheck"); });
           jobRegistry.setWaiting(b.id, true);
         }
       });
       b.recheck = undefined;
-      if (sessions.get(b.id) !== b) return boundaryResult(b, event, pending, false);
-      pending = batch(b);
-      if (outcome === "abort" || isAborted()) {
-        return boundaryResult(b, event, pending, false);
+      if (sessions.get(b.id) !== b || outcome === "abort" || isAborted()) {
+        return outcome === "abort" || isAborted() ? "abort" : "recheck";
       }
     }
   } finally {
@@ -499,6 +610,116 @@ async function beforeSettle(b: Binding, event: AgentBeforeSettleEvent, signal?: 
     }
     if (off && !sessions.get(b.id)?.recheck) jobRegistry.setWaiting(b.id, false);
   }
+}
+
+async function holdFiniteRootTurn(
+  b: Binding,
+  decision: { action: "continue" | "end" } | undefined,
+  signal?: AbortSignal,
+): Promise<void> {
+  if (sessions.get(b.id) !== b || !finite(b) || child(b)) return;
+  if (decision?.action === "end" || decision?.action === "continue") return;
+  if (b.wait?.kind !== "waiting" || b.recheck) return;
+  await holdWhile(
+    b,
+    signal,
+    () =>
+      sessions.get(b.id) === b
+      && b.wait?.kind === "waiting"
+      && active(b)
+      && !b.interruptingCompact
+      && !b.pendingInput?.()
+      && !b.ctx?.hasPendingMessages()
+      && hasUnfinishedJobs(b.id)
+      && !b.outbox.some(item => item.wake),
+    () => !hasUnfinishedJobs(b.id) || b.wait?.kind !== "waiting",
+  );
+  // If user follow-up/steer arrived during the hold, commit ready quiet receipts now
+  // (after toolResult(wait), before Pi drains the queue) without retiring b.wait until delivery.
+  if (
+    sessions.get(b.id) === b
+    && !signal?.aborted
+    && !b.runAborted
+    && !b.closing
+    && !b.interruptingCompact
+    && b.ctx?.hasPendingMessages()
+  ) {
+    flushBeforeWorkingRequest(b, signal, { consumeWait: false });
+  }
+}
+
+async function beforeSettle(b: Binding, event: AgentBeforeSettleEvent, signal?: AbortSignal) {
+  let pending = batch(b);
+  const nested = child(b);
+  const isAborted = () => !!signal?.aborted || !!b.runAborted;
+  const canResume = () =>
+    !isAborted() && active(b) && event.outcome === "completed" && !b.pendingInput?.() && !b.ctx?.hasPendingMessages();
+  const outcome = await holdWhile(b, signal, () => {
+    if (sessions.get(b.id) !== b) return false;
+    pending = batch(b);
+    return canResume() && !event.continue && !pending.some(item => item.wake) && (finite(b) || nested) && hasUnfinishedJobs(b.id);
+  });
+  if (sessions.get(b.id) !== b) return boundaryResult(b, event, pending, false);
+  pending = batch(b);
+  return boundaryResult(b, event, pending, outcome !== "abort" && canResume());
+}
+
+function readWaitForIds(details: unknown): string[] | undefined {
+  if (!details || typeof details !== "object" || Array.isArray(details)) return undefined;
+  const raw = (details as Record<string, unknown>).waitFor;
+  if (!Array.isArray(raw) || !raw.length) return undefined;
+  if (!raw.every((item): item is string => typeof item === "string" && item.length > 0)) return undefined;
+  return raw;
+}
+
+function isSingleValidJobWaitTurn(
+  event: TurnEndEvent,
+  callId: string,
+  expectedIds: ReadonlySet<string>,
+): boolean {
+  if (event.outcome !== "completed") return false;
+  const msg = event.message as { role?: unknown; stopReason?: unknown; content?: unknown } | undefined;
+  if (!msg || msg.role !== "assistant" || msg.stopReason === "aborted" || msg.stopReason === "error" || msg.stopReason === "length") {
+    return false;
+  }
+  const content = Array.isArray(msg.content) ? msg.content : [];
+  const toolCalls = content.filter(
+    (part): part is { type: string; id?: unknown; name?: unknown } =>
+      !!part && typeof part === "object" && (part as { type?: unknown }).type === "toolCall",
+  );
+  if (toolCalls.length !== 1 || toolCalls[0]!.id !== callId || toolCalls[0]!.name !== JOB_WAIT_TOOL_NAME) {
+    return false;
+  }
+  if (event.toolResults.length !== 1) return false;
+  const result = event.toolResults[0]!;
+  if (result.toolCallId !== callId || result.toolName !== JOB_WAIT_TOOL_NAME || result.isError) {
+    return false;
+  }
+  const waitFor = readWaitForIds(result.details);
+  if (!waitFor || waitFor.length !== expectedIds.size) return false;
+  const unique = new Set(waitFor);
+  if (unique.size !== expectedIds.size) return false;
+  for (const id of expectedIds) {
+    if (!unique.has(id)) return false;
+  }
+  return true;
+}
+
+function wasQuietUserStopOnBranch(
+  branch: ReturnType<ExtensionContext["sessionManager"]["getBranch"]>,
+  jobId: string,
+  isChildSession: boolean,
+): boolean {
+  if (isChildSession) return false;
+  for (let i = branch.length - 1; i >= 0; i--) {
+    const entry = branch[i]!;
+    if (entry.type !== "custom_message" || entry.customType !== JOB_RESULT_MESSAGE) continue;
+    const details = entry.details as Partial<JobResultDetails> | undefined;
+    if (details?.cause === "jobs_panel" && Array.isArray(details.endedJobIds) && details.endedJobIds.includes(jobId)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 export function registerJobDelivery(pi: ExtensionAPI, stop?: () => Promise<unknown>): void {
@@ -559,19 +780,34 @@ export function registerJobDelivery(pi: ExtensionAPI, stop?: () => Promise<unkno
       }
     });
     const offBeforeRequest = setBeforeWorkingRequestHook(ctx, (signal) => flushBeforeWorkingRequest(b, signal));
+    const offFiniteHold = finite(b) && isRootSession(ctx)
+      ? setFiniteRootTurnHold(ctx, (decision, signal) => holdFiniteRootTurn(b, decision, signal))
+      : undefined;
+    b.finiteHoldReady = !!offFiniteHold;
     b.unsubscribe = () => {
       unsubscribe?.();
       offCompact?.();
       offBeforeRequest();
+      offFiniteHold?.();
+      b.finiteHoldReady = false;
       b.settlement?.dispose();
       b.settlement = undefined;
     };
+  });
+  pi.on("session_tree", (_event, ctx) => {
+    const b = current(ctx);
+    if (!b) return;
+    clearWait(b, true);
+    reconcile(b);
   });
   pi.on("message_end", (event, ctx) => {
     // Unlike input or before_agent_start, this excludes handled prompts and includes delivered steers.
     if (event.message.role !== "user") return;
     const b = current(ctx);
-    if (b) resumeJobWake(b.id);
+    if (b) {
+      clearWait(b, true);
+      resumeJobWake(b.id);
+    }
   });
   pi.on("before_agent_start", (_event, ctx) => {
     const b = current(ctx);
@@ -582,8 +818,57 @@ export function registerJobDelivery(pi: ExtensionAPI, stop?: () => Promise<unkno
   pi.on("turn_end", (event, ctx) => {
     const b = current(ctx);
     // An interrupted step cannot continue. Keep its receipts out of the summary for the post-compact Run.
-    if (!b || b.interruptingCompact) return;
-    return boundaryResult(b, event, batch(b), active(b) && event.outcome === "completed" && !b.pendingInput?.());
+    if (!b) return;
+    if (b.interruptingCompact) {
+      if (b.wait?.kind === "proposed") b.wait = undefined;
+      return;
+    }
+    let recoverContinue = false;
+    if (b.wait?.kind === "proposed") {
+      const proposed = b.wait;
+      b.wait = undefined;
+      const canContinueNormally = active(b) && event.outcome === "completed" && !b.runAborted && !b.pendingInput?.();
+      const validResult = isSingleValidJobWaitTurn(event, proposed.callId, proposed.ids);
+      if (!validResult) {
+        if (canContinueNormally && !event.continue) {
+          recoverContinue = true;
+        }
+      } else if (canContinueNormally && !event.continue) {
+        reconcile(b);
+        b.wait = { kind: "waiting", ids: proposed.ids };
+        const hitInOutbox = applyWaitFilterToReceipts(b, b.outbox);
+        if (!hitInOutbox && b.wait?.kind === "waiting") {
+          const branch = b.ctx ? b.ctx.sessionManager.getBranch() : undefined;
+          const records = branch ? readBranchJobRecords(branch) : undefined;
+          const missingTargets: string[] = [];
+          for (const id of proposed.ids) {
+            const live = jobRegistry.get(id);
+            const isOwnedLive = live?.ownerSessionId === b.id && (live.state === "running" || live.state === "stopping");
+            const validBranch = !records || (records.starts.has(id) && !records.ended.has(id));
+            if (!isOwnedLive || !validBranch) {
+              missingTargets.push(id);
+            }
+          }
+          if (missingTargets.length > 0) {
+            clearWait(b, false);
+            const anyNonQuietMissing = missingTargets.some(
+              (id) => !(branch && wasQuietUserStopOnBranch(branch, id, child(b))),
+            );
+            if (anyNonQuietMissing) recoverContinue = true;
+          } else {
+            jobRegistry.changed();
+          }
+        }
+      }
+    }
+    const resume = active(b) && event.outcome === "completed" && !b.pendingInput?.();
+    const pending = batch(b);
+    if (pending.length) {
+      return boundaryResult(b, event, pending, resume, recoverContinue);
+    }
+    if (recoverContinue && !event.continue) {
+      return { entries: event.entries, continue: true };
+    }
   });
   pi.on("agent_before_settle", (event, ctx) => {
     const b = current(ctx);
@@ -594,9 +879,12 @@ export function registerJobDelivery(pi: ExtensionAPI, stop?: () => Promise<unkno
     if (!b) return;
     clearRunAbort(b);
     // Interrupt the root Run, not its jobs. A later custom Run must not silently re-arm delivery.
-    if (event.aborted && !b.closing && !b.interruptingCompact && !child(b)) {
-      b.wakePaused = true;
-      jobRegistry.changed();
+    if (event.aborted && !b.closing && !b.interruptingCompact) {
+      clearWait(b, true);
+      if (!child(b)) {
+        b.wakePaused = true;
+        jobRegistry.changed();
+      }
     }
     reconcile(b);
     b.phase = "settling";

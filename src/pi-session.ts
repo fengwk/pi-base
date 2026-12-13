@@ -69,6 +69,7 @@ interface SessionBinding {
   deferredGateCleanup?: () => void;
   beforeWorkingRequest?: (signal?: AbortSignal) => boolean;
   beforeWorkingRequestCleanup?: () => void;
+  finiteTurnHoldCleanup?: () => void;
 }
 
 type PrepareRunSession = {
@@ -371,6 +372,8 @@ function disposeSessionBinding(binding: SessionBinding): void {
   binding.beforeWorkingRequest = undefined;
   binding.beforeWorkingRequestCleanup?.();
   binding.beforeWorkingRequestCleanup = undefined;
+  binding.finiteTurnHoldCleanup?.();
+  binding.finiteTurnHoldCleanup = undefined;
 }
 
 type BoundaryCommitSession = {
@@ -454,6 +457,45 @@ export function setBeforeWorkingRequestHook(
   binding.beforeWorkingRequest = hook;
   return () => {
     if (binding.beforeWorkingRequest === hook) binding.beforeWorkingRequest = undefined;
+  };
+}
+
+/**
+ * Compose `agent.finishTurn` on a bound finite-mode root session right after Pi's own
+ * turn_end boundary finishes (and before agent-core drains follow-up queues), so an active
+ * `job_wait` can wait for a target receipt or queued follow-up without an extra bare-tool turn.
+ */
+export function setFiniteRootTurnHold(
+  ctx: SessionContext,
+  hold: (decision: { action: "continue" | "end" } | undefined, signal?: AbortSignal) => Promise<void>,
+): (() => void) | undefined {
+  const binding = getBinding(ctx);
+  if (!binding || binding.active === false) return undefined;
+  const agent = binding.session.agent;
+  if (!agent || typeof agent.finishTurn !== "function") return undefined;
+  const hadOwn = Object.hasOwn(agent, "finishTurn");
+  const original = agent.finishTurn;
+  let active = true;
+  const wrapped: NonNullable<typeof original> = async function (this: typeof agent, turn, signal) {
+    const decision = (await original.call(this, turn, signal)) ?? undefined;
+    if (!active || binding.active === false || signal?.aborted) return decision;
+    await hold(decision, signal);
+    return decision;
+  };
+  agent.finishTurn = wrapped;
+  const cleanup = () => {
+    if (!active) return;
+    active = false;
+    if (agent.finishTurn === wrapped) {
+      if (hadOwn) agent.finishTurn = original;
+      else delete agent.finishTurn;
+    }
+  };
+  binding.finiteTurnHoldCleanup?.();
+  binding.finiteTurnHoldCleanup = cleanup;
+  return () => {
+    cleanup();
+    if (binding.finiteTurnHoldCleanup === cleanup) binding.finiteTurnHoldCleanup = undefined;
   };
 }
 

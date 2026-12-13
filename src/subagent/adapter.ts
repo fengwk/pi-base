@@ -10,7 +10,9 @@ import { AGENT_STATE_ENTRY, beginSubagentSwitch, type AgentRuntimeConfig } from 
 import type { ContextFilePolicy } from "../pi-session.js";
 import { PI_BASE_MODULE_INSTANCE_MARKER, TASK_TOOL_NAME } from "./constants.js";
 import { DEPTH_ENTRY, ROOT_SESSION_ENTRY, readRootSessionId, rootSessionEntryData } from "./depth.js";
+import { hasActiveJobWait } from "../jobs/delivery.js";
 import { JOB_RESULT_MESSAGE } from "../jobs/records.js";
+import { JOB_WAIT_TOOL_NAME } from "../schemas/jobs.js";
 import { collectFromMessages, record } from "./monitor.js";
 import { createLiveViewSource, findSubagentSessionPath, readPersistedAgentType, subagentSessionDir } from "./session-view.js";
 import type { SubagentSession, SubagentSessionFactory } from "./runner.js";
@@ -50,15 +52,21 @@ export function adaptChild(session: AgentSession, cwd: string, agentType: string
   const finishTurn: typeof finish = async (input, signal) => {
     const decision = await finish?.call(agent, input, signal);
     if (signal?.aborted || !step) return decision || undefined;
+    const waiting = hasActiveJobWait(sessionId);
+    const singleSuccessfulWait = input.toolResults.length === 1
+      && input.toolResults[0]?.toolName === JOB_WAIT_TOOL_NAME
+      && !input.toolResults[0]?.isError
+      && record(input.toolResults[0]?.details)
+      && Array.isArray((input.toolResults[0]!.details as Record<string, unknown>).waitFor);
     try {
-      const action = step(append);
+      const action = step(append, { yieldedWait: waiting || singleSuccessfulWait });
       if (action === "continue") refresh();
       if (action === "end") {
         ending = true;
         if (input.toolResults.length) unread = true;
       }
       if (action) return { action };
-      return unread ? { action: "continue" } : decision || undefined;
+      return unread && !waiting ? { action: "continue" } : decision || undefined;
     } catch (error) {
       // Pi may convert adapter errors to messages; preserve the original failure for the runner.
       failure = error;
@@ -151,7 +159,7 @@ export function adaptChild(session: AgentSession, cwd: string, agentType: string
       if (failure) throw failure;
       return collectFromMessages(fresh().flatMap(entry => entry.type === "message" ? [entry.message] : []));
     },
-    hasUnreadResults: () => unread,
+    hasUnreadResults: () => unread && !hasActiveJobWait(sessionId),
     pending: () => !session.isIdle || session.pendingMessageCount > 0,
     subscribe: listener => session.subscribe(listener),
     view: view.source,

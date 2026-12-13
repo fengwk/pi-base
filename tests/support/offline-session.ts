@@ -12,11 +12,19 @@ import {
 import { Type } from "typebox";
 import manifest from "../../package.json";
 
+export type StepToolCall = {
+  name: string;
+  args?: ToolCall["arguments"];
+  getArgs?: () => ToolCall["arguments"];
+};
+
 export type Step =
   | { text: string; wait?: Promise<void> }
-  | { toolCall: string; args?: ToolCall["arguments"] }
+  | { toolCall: string; args?: ToolCall["arguments"]; getArgs?: () => ToolCall["arguments"]; text?: string; wait?: Promise<void> }
   /** Never answers until the request is aborted. */
   | { block: true };
+
+export type MultiToolStep = Step | { toolCalls: StepToolCall[]; text?: string; wait?: Promise<void> };
 
 export interface Harness {
   session: AgentSession;
@@ -32,6 +40,8 @@ export interface OfflineSessionOptions {
   uiContext?: (defaultContext: ExtensionUIContext) => ExtensionUIContext;
   /** Use a real session file instead of SessionManager.inMemory(). */
   persistedSession?: boolean;
+  /** Capture extension errors locally instead of failing the global afterEach assertion. */
+  onExtensionError?: (error: unknown) => void;
 }
 export const cleanups: Array<() => void | Promise<void>> = [];
 
@@ -64,7 +74,7 @@ const USAGE = {
 };
 
 export async function setup(
-  steps: Step[], probe: (pi: ExtensionAPI) => void = () => undefined, mode?: ExtensionContext["mode"],
+  steps: MultiToolStep[], probe: (pi: ExtensionAPI) => void = () => undefined, mode?: ExtensionContext["mode"],
   options: OfflineSessionOptions = {},
 ): Promise<Harness> {
   expect(VERSION).toBe(manifest.devDependencies["@earendil-works/pi-coding-agent"]);
@@ -91,7 +101,7 @@ export async function setup(
     streamSimple(model, context, options) {
       requests.push(structuredClone(context));
       // Running past the script is a test bug: end with an error instead of looping.
-      const step: Step = steps[requests.length - 1] ?? { text: "SCRIPT EXHAUSTED" };
+      const step: MultiToolStep = steps[requests.length - 1] ?? { text: "SCRIPT EXHAUSTED" };
       const base = { role: "assistant" as const, api: model.api, provider: model.provider, model: model.id, usage: USAGE };
       const stream = createAssistantMessageEventStream();
       if ("block" in step) {
@@ -105,12 +115,30 @@ export async function setup(
         else options?.signal?.addEventListener("abort", abort, { once: true });
         return stream;
       }
-      const message: AssistantMessage = "toolCall" in step
+      const resolveArgs = (call: { args?: ToolCall["arguments"]; getArgs?: () => ToolCall["arguments"] }): ToolCall["arguments"] =>
+        call.getArgs ? call.getArgs() : (call.args ?? {});
+      const message: AssistantMessage = "toolCalls" in step
         ? {
           ...base, stopReason: "toolUse", timestamp: Date.now(),
-          content: [{ type: "toolCall", id: `call-${requests.length}`, name: step.toolCall, arguments: step.args ?? {} }],
+          content: [
+            ...(step.text ? [{ type: "text" as const, text: step.text }] : []),
+            ...step.toolCalls.map((call, idx) => ({
+              type: "toolCall" as const,
+              id: `call-${requests.length}-${idx + 1}`,
+              name: call.name,
+              arguments: resolveArgs(call),
+            })),
+          ],
         }
-        : { ...base, stopReason: "stop", timestamp: Date.now(), content: [{ type: "text", text: step.text }] };
+        : "toolCall" in step
+          ? {
+            ...base, stopReason: "toolUse", timestamp: Date.now(),
+            content: [
+              ...(step.text ? [{ type: "text" as const, text: step.text }] : []),
+              { type: "toolCall", id: `call-${requests.length}`, name: step.toolCall, arguments: resolveArgs(step) },
+            ],
+          }
+          : { ...base, stopReason: "stop", timestamp: Date.now(), content: [{ type: "text", text: step.text }] };
       stream.push({ type: "start", partial: message });
       const finish = () => stream.push({ type: "done", reason: message.stopReason === "toolUse" ? "toolUse" : "stop", message });
       if ("wait" in step && step.wait) void step.wait.then(finish);
@@ -153,7 +181,10 @@ export async function setup(
     retry: { enabled: false },
     compaction: { enabled: false, keepRecentTokens: 1 },
   });
-  created.session.extensionRunner.onError((error) => afterEachErrors.push(error));
+  created.session.extensionRunner.onError((error) => {
+    if (options.onExtensionError) options.onExtensionError(error);
+    else afterEachErrors.push(error);
+  });
   const uiContext = options.uiContext?.(created.session.extensionRunner.getUIContext());
   await created.session.bindExtensions({ mode, ...(uiContext ? { uiContext } : {}) });
   return { session: created.session, pi: api!, requests };
@@ -167,10 +198,10 @@ export function lastMessages(request: TranscriptContext, count: number): Array<{
   return request.messages.slice(-count).map((message) => ({ role: message.role, text: JSON.stringify(message) }));
 }
 
-export function customEntries(session: AgentSession, customType: string): Array<{ details?: unknown }> {
+export function customEntries(session: AgentSession, customType: string): Array<{ content?: unknown; details?: unknown }> {
   return session.sessionManager.getBranch()
     .filter((entry) => entry.type === "custom_message" && entry.customType === customType)
-    .map((entry) => entry as { details?: unknown });
+    .map((entry) => entry as { content?: unknown; details?: unknown });
 }
 
 export function gate(): { wait: Promise<void>; open: () => void } {

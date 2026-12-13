@@ -6,7 +6,7 @@ import { continueWithJobResults, detachSession, hasPendingJobWake, isJobWakePaus
 import { newJobId } from "../src/jobs/ids.js";
 import { jobRegistry } from "../src/jobs/registry.js";
 import { registerJobSupport } from "../src/jobs/index.js";
-import { registerJobsTool } from "../src/jobs/jobs-tool.js";
+import { registerJobsTools } from "../src/jobs/jobs-tool.js";
 import { JOB_RESULT_MESSAGE, JOB_REMINDER_MESSAGE, JOB_SNAPSHOT_ENTRY } from "../src/jobs/records.js";
 import { observePiSessions } from "../src/pi-session.js";
 import { DEPTH_ENTRY } from "../src/subagent/depth.js";
@@ -183,12 +183,12 @@ it("coalesces an additional result after the settlement handler into the deferre
 it("recognizes an ended job before its receipt reaches the next boundary", async () => {
   // Intent: a model can race the last exit during a tool call. Never report the queued result as unknown.
   const h = await fixture([{ toolCall: "cancelDuringTurn" }, { text: "done" }], pi => {
-    registerJobsTool(pi);
+    registerJobsTools(pi);
     pi.registerTool({
       name: "cancelDuringTurn", label: "cancel", description: "cancel", parameters: Type.Object({}),
       async execute(_call, _params, _signal, _update, ctx) {
         finishJob(h.id, "timed_out", "TIMEOUT RECEIPT");
-        const result = await ctx.executeTool("jobs", { action: "cancel", ids: [h.id] });
+        const result = await ctx.executeTool("job_cancel", { ids: [h.id] });
         return result.result;
       },
     });
@@ -201,11 +201,11 @@ it("recognizes an ended job before its receipt reaches the next boundary", async
 it("reports an unconfirmed stop as an error both before and after receipt delivery", async () => {
   // Intent: a racing or repeated cancel must neither hide the cleanup failure nor claim a second stop.
   const ids: string[] = [];
-  const cancel = { toolCall: "jobs", args: { action: "cancel", ids } };
-  const h = await fixture([cancel, { text: "noted" }, cancel, { text: "done" }], registerJobsTool);
+  const cancel = { toolCall: "job_cancel", args: { ids } };
+  const h = await fixture([cancel, { text: "noted" }, cancel, { text: "done" }], registerJobsTools);
   ids.push(h.id);
   h.pi.on("tool_call", async event => {
-    if (event.toolName !== "jobs") return;
+    if (event.toolName !== "job_cancel") return;
     const job = jobRegistry.get(h.id);
     if (!job) return;
     finishJobAfter(h.id, "timed_out", async () => { throw Error("cleanup failed"); });
@@ -213,7 +213,7 @@ it("reports an unconfirmed stop as an error both before and after receipt delive
   });
   await h.session.prompt("cancel");
   await h.session.prompt("cancel again");
-  const replies = h.session.messages.filter(m => m.role === "toolResult" && m.toolName === "jobs");
+  const replies = h.session.messages.filter(m => m.role === "toolResult" && m.toolName === "job_cancel");
   expect(replies).toMatchObject(["A receipt is pending.", "No further result is expected."].map(delivery => ({
     content: [{ text: `- ${h.id}: stop unconfirmed. ${delivery}` }], isError: true, details: { endedJobIds: [] },
   })));

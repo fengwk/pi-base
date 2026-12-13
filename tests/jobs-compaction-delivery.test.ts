@@ -21,9 +21,10 @@ import {
 import { Type } from "typebox";
 import { expect, it } from "vitest";
 import { finishJob, startJob, stopJobs } from "../src/jobs/control.js";
-import { detachSession, hasPendingJobWake, isJobWakePaused, pendingJobOutcomes } from "../src/jobs/delivery.js";
+import { detachSession, hasActiveJobWait, hasPendingJobWake, isJobWakePaused, pendingJobOutcomes } from "../src/jobs/delivery.js";
 import { newJobId } from "../src/jobs/ids.js";
 import { registerJobSupport } from "../src/jobs/index.js";
+import { registerJobsTools } from "../src/jobs/jobs-tool.js";
 import { JOB_RESULT_MESSAGE, JOB_SNAPSHOT_ENTRY } from "../src/jobs/records.js";
 import { observePiSessions } from "../src/pi-session.js";
 import { cleanups, customEntries, type Step } from "./support/offline-session.js";
@@ -166,7 +167,7 @@ async function compactionFixture(
           stopReason: "toolUse",
           usage: COMPACT_TRIGGER_USAGE,
           timestamp: Date.now(),
-          content: [{ type: "toolCall", id: `call-${stepIndex}`, name: step.toolCall, arguments: step.args ?? {} }],
+          content: [{ type: "toolCall", id: `call-${stepIndex}`, name: step.toolCall, arguments: step.getArgs ? step.getArgs() : (step.args ?? {}) }],
         }
         : {
           ...base,
@@ -193,6 +194,7 @@ async function compactionFixture(
   let extPi!: ExtensionAPI;
   const factory: ExtensionFactory = (pi) => {
     extPi = pi;
+    registerJobsTools(pi);
     registerJobSupport(pi);
     pi.on("session_before_compact", async () => {
       compacting = true;
@@ -334,7 +336,7 @@ it.each(POST_TOOL_MATRIX)(
       },
     );
     // Keep compaction disabled during step 0->1 so both jobs A and B launch before compact triggers on step 1->2.
-    h.settingsManager.applyOverrides({ compaction: { enabled: false } });
+    h.settingsManager.applyOverrides({ compaction: { enabled: false, keepRecentTokens: 1 } });
     h.pi.on("turn_end", () => {
       if (h.ids.length === 2 && h.summaryRequests.length === 0) {
         h.settingsManager.applyOverrides({ compaction: { enabled: true, reserveTokens: 99950, keepRecentTokens: 1 } });
@@ -436,7 +438,7 @@ it.each(["cancel", "fail"] as const)(
         },
       },
     );
-    h.settingsManager.applyOverrides({ compaction: { enabled: false } });
+    h.settingsManager.applyOverrides({ compaction: { enabled: false, keepRecentTokens: 1 } });
     h.pi.on("turn_end", () => {
       if (h.ids.length === 2 && !finishedOnce) {
         h.settingsManager.applyOverrides({ compaction: { enabled: true, reserveTokens: 99950, keepRecentTokens: 1 } });
@@ -516,4 +518,94 @@ it("T14: post-reply auto-compaction before agent_before_settle delivers receipts
   expect(h.reopenResults()).toHaveLength(1);
   expect(pendingJobOutcomes(h.owner).size).toBe(0);
   expect(isJobWakePaused(h.owner)).toBe(false);
+});
+
+it.each(["manual", "post_reply"] as const)(
+  "T14 + job_wait (%s compact): summary does not consume wait, non-target B stays quiet, and target A later wakes once with both B and A",
+  async (compactKind) => {
+    // Intent: T14 — while waiting ONLY on A, compaction summary must NOT consume job_wait;
+    // non-target B finishing during compaction is recorded quietly without waking; later A wakes once seeing both B and A.
+    let h!: Awaited<ReturnType<typeof compactionFixture>>;
+    h = await compactionFixture(
+      [
+        { toolCall: "shell" },
+        { toolCall: "shell" },
+        { toolCall: "job_wait", getArgs: () => ({ ids: [h.ids[0]!] }) },
+        { text: "FINAL-AFTER-WAIT-AND-COMPACT" },
+      ],
+      "tui",
+      {
+        onSummaryStart: () => {
+          // Non-target B finishes during summary generation!
+          expect(finishJob(h.ids[1]!, "completed", "NON-TARGET-B-DURING-COMPACT")).toBe(true);
+        },
+      },
+    );
+    h.settingsManager.applyOverrides({ compaction: { enabled: false, keepRecentTokens: 1 } });
+    if (compactKind === "post_reply") {
+      h.pi.on("turn_end", (event) => {
+        if (event.toolResults.some((tr) => tr.toolName === "job_wait") && h.summaryRequests.length === 0) {
+          h.settingsManager.applyOverrides({ compaction: { enabled: true, reserveTokens: 99950, keepRecentTokens: 1 } });
+        }
+      });
+    }
+
+    await h.session.prompt("start A and B then wait on A");
+    await h.session.waitForIdle();
+
+    if (compactKind === "manual") {
+      expect(hasActiveJobWait(h.owner)).toBe(true);
+      await h.session.compact();
+      await h.session.waitForIdle();
+    }
+
+    // Summary ran, wait on A is STILL active, non-target B committed quietly with ZERO extra working request!
+    expect(h.summaryRequests).toHaveLength(1);
+    expect(hasActiveJobWait(h.owner)).toBe(true);
+    expect(h.workingRequests).toHaveLength(3);
+    expect(h.reopenResults().map((e) => JSON.stringify(e)).join("\n")).toContain("NON-TARGET-B-DURING-COMPACT");
+
+    // Now target A finishes -> wakes ONCE, and request #4 sees BOTH B and A!
+    expect(finishJob(h.ids[0]!, "completed", "TARGET-A-AFTER-COMPACT")).toBe(true);
+    await expect.poll(() => h.workingRequests.length).toBe(4);
+    await expect.poll(() => h.session.isIdle).toBe(true);
+    expect(hasActiveJobWait(h.owner)).toBe(false);
+    const wakeText = JSON.stringify(h.workingRequests[3]);
+    expect(wakeText).toContain("NON-TARGET-B-DURING-COMPACT");
+    expect(wakeText).toContain("TARGET-A-AFTER-COMPACT");
+    expect(h.reopenResults()).toHaveLength(2);
+  },
+);
+
+it("T14 + job_wait: target A finishing during post-reply compaction clears wait and appears on the first post-compact working request", async () => {
+  let h!: Awaited<ReturnType<typeof compactionFixture>>;
+  h = await compactionFixture(
+    [
+      { toolCall: "shell" },
+      { toolCall: "shell" },
+      { toolCall: "job_wait", getArgs: () => ({ ids: [h.ids[0]!] }) },
+      { text: "SAW-TARGET-A-IMMEDIATELY" },
+    ],
+    "tui",
+    {
+      onSummaryStart: () => {
+        expect(finishJob(h.ids[0]!, "completed", "TARGET-A-IN-COMPACT")).toBe(true);
+      },
+    },
+  );
+  h.settingsManager.applyOverrides({ compaction: { enabled: false } });
+  h.pi.on("turn_end", (event) => {
+    if (event.toolResults.some((tr) => tr.toolName === "job_wait") && h.summaryRequests.length === 0) {
+      h.settingsManager.applyOverrides({ compaction: { enabled: true, reserveTokens: 99950, keepRecentTokens: 1 } });
+    }
+  });
+
+  await h.session.prompt("start A and B then wait on A");
+  await h.session.waitForIdle();
+
+  expect(h.summaryRequests).toHaveLength(1);
+  expect(h.workingRequests).toHaveLength(4);
+  expect(hasActiveJobWait(h.owner)).toBe(false);
+  expect(JSON.stringify(h.workingRequests[3])).toContain("TARGET-A-IN-COMPACT");
+  expect(h.reopenResults()).toHaveLength(1);
 });

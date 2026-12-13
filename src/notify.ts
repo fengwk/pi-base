@@ -7,6 +7,7 @@ import { basename, dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { LoadedPiBaseSettings, NotifyConfig } from "./config.js";
 import { onRetryScheduled } from "./pi-session.js";
+import { JOB_WAIT_TOOL_NAME } from "./schemas/jobs.js";
 
 const DEFAULT_NOTIFY_COMMAND = [resolve(dirname(fileURLToPath(import.meta.url)), "..", "scripts", "notify.sh")];
 const SUPPRESS_COMPLETED_DEFAULT_MS = 5_000;
@@ -277,9 +278,41 @@ function shouldNotifyForAgentEnd(config: NotifyConfig | undefined, ctx: Extensio
 function resolveAgentEndNotificationKind(
   event: AgentEndEvent,
 ): Exclude<PiBaseNotifyKind, "permission.requested"> | undefined {
-  const stopReason = findLastAssistantMessage(event.messages)?.stopReason;
+  const lastAssistant = findLastAssistantMessage(event.messages);
+  const stopReason = lastAssistant?.stopReason;
   if (stopReason === "aborted" || stopReason === "pending") return undefined;
-  return stopReason === "error" ? "session.error" : "session.completed";
+  if (stopReason === "error") return "session.error";
+  if (isJobWaitYield(event.messages, lastAssistant)) return undefined;
+  return "session.completed";
+}
+
+function isJobWaitYield(
+  messages: AgentEndEvent["messages"],
+  lastAssistant: AssistantMessage | undefined,
+): boolean {
+  if (!lastAssistant || !Array.isArray(lastAssistant.content)) return false;
+  const toolCalls: Array<{ id?: unknown; name?: unknown }> = [];
+  for (const part of lastAssistant.content) {
+    if (!part || typeof part !== "object") continue;
+    if (part.type === "toolCall") {
+      toolCalls.push(part as { id?: unknown; name?: unknown });
+    }
+  }
+  if (toolCalls.length !== 1 || toolCalls[0]!.name !== JOB_WAIT_TOOL_NAME || typeof toolCalls[0]!.id !== "string") {
+    return false;
+  }
+  const callId = toolCalls[0]!.id;
+  const assistantIndex = messages.lastIndexOf(lastAssistant);
+  for (let i = messages.length - 1; i > assistantIndex; i -= 1) {
+    const message = messages[i] as { role?: unknown; toolName?: unknown; toolCallId?: unknown; isError?: unknown; details?: unknown };
+    if (message?.role !== "toolResult" || message.toolCallId !== callId) continue;
+    if (message.toolName !== JOB_WAIT_TOOL_NAME || message.isError === true) return false;
+    const details = message.details;
+    return !!details && typeof details === "object" && !Array.isArray(details)
+      && Array.isArray((details as { waitFor?: unknown }).waitFor)
+      && (details as { waitFor: unknown[] }).waitFor.length > 0;
+  }
+  return false;
 }
 
 function findLastAssistantMessage(messages: AgentEndEvent["messages"]): AssistantMessage | undefined {

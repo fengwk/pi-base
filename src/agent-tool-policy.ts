@@ -2,6 +2,7 @@ import { getCurrentTools, type Api, type Model, type SystemMessage } from "@eare
 import type { ExtensionAPI, Skill } from "@earendil-works/pi-coding-agent";
 import { DEFAULT_AGENT_NAME, type AgentCatalog, type AgentDefinition } from "./agent-catalog.js";
 import type { ToolModelsConfig } from "./config.js";
+import { JOB_TOOL_NAMES } from "./schemas/jobs.js";
 
 export type RegisteredToolInfo = ReturnType<ExtensionAPI["getAllTools"]>[number];
 
@@ -20,14 +21,17 @@ export interface ToolPolicyOptions {
    */
   admit?: ReadonlySet<string>;
   /**
-   * Controls when runtime-owned `jobs` may be derived if absent from `origin`:
+   * Controls when runtime-owned job tools (`job_list`, `job_cancel`, `job_wait`) may be derived
+   * if absent from `origin`:
    * - `"always"` (default in `"apply"` mode): derive whenever `shell` or `task` is declared.
    * - `"on-admit"` (default in `"constrain"` mode): derive only when a job starter (`shell` or `task`)
-   *   is newly admitted into `declared` (absent from `origin`), preserving explicit `jobs` removals
+   *   is newly admitted into `declared` (absent from `origin`), preserving explicit removals
    *   when existing starters stay unchanged or admitted candidates remain model-blocked.
-   * - `"never"`: never add `jobs` when absent from `origin`.
+   * - `"never"`: never add job tools when absent from `origin`.
    */
   deriveJobs?: "always" | "on-admit" | "never";
+  /** Job management tools explicitly removed by a host/hook narrowing that must not be re-derived. */
+  excludeJobTools?: ReadonlySet<string>;
 }
 
 export interface ToolPolicyInput {
@@ -49,7 +53,7 @@ export interface ToolPolicyResult {
   modelBlocked: string[];
   callable: (name: string, nested?: boolean) => boolean;
   rules: ToolModelsConfig | undefined;
-  missingJobs: boolean;
+  missingJobTools: string[];
 }
 
 export interface BranchToolHistory {
@@ -146,13 +150,26 @@ export function evaluateAgentToolPolicy({
   const hasNewlyAdmittedStarter = starterNames.some((name) => declared.includes(name) && !origin.includes(name));
   const canDeriveJobs = deriveJobs === "always"
     || (deriveJobs === "on-admit" && hasNewlyAdmittedStarter);
-  const needsJobs = runtimeOwned.has("jobs")
-    && hasDeclaredStarter
-    && (origin.includes("jobs") || canDeriveJobs);
-  if (needsJobs && eligible("jobs") && declarable("jobs")) {
-    // Keep the startup fallback's stable order; role changes append jobs after the chosen tools.
-    const position = !agent.tools && origin === defaultToolNames ? origin.indexOf("jobs") : -1;
-    declared.splice(position < 0 ? declared.length : position, 0, "jobs");
+  const missingJobTools: string[] = [];
+  for (const jobToolName of JOB_TOOL_NAMES) {
+    const needsJobTool = runtimeOwned.has(jobToolName)
+      && hasDeclaredStarter
+      && !policyOptions.excludeJobTools?.has(jobToolName)
+      && (origin.includes(jobToolName) || canDeriveJobs);
+    if (!needsJobTool) continue;
+    if (eligible(jobToolName) && declarable(jobToolName)) {
+      // Keep the startup fallback's stable order; role changes append job tools after the chosen tools.
+      let position = -1;
+      if (!agent.tools && origin === defaultToolNames) {
+        const defaultIndex = origin.indexOf(jobToolName);
+        if (defaultIndex >= 0) {
+          position = origin.slice(0, defaultIndex).filter((name) => declared.includes(name)).length;
+        }
+      }
+      declared.splice(position < 0 ? declared.length : position, 0, jobToolName);
+    } else {
+      missingJobTools.push(jobToolName);
+    }
   }
   const callable = (name: string, nested = false) => {
     if (!eligible(name) || (nested && registered.get(name)?.exposure === "model-only")) return false;
@@ -160,7 +177,7 @@ export function evaluateAgentToolPolicy({
     // Implicit agents and native search may call allowed tools outside the direct declaration.
     return !authorized || authorized.has(name);
   };
-  return { declared, modelBlocked, callable, rules, missingJobs: needsJobs && !declared.includes("jobs") };
+  return { declared, modelBlocked, callable, rules, missingJobTools };
 }
 
 export function sameTools(active: readonly string[], expected: readonly string[]): boolean {

@@ -27,11 +27,12 @@ import { createTimeoutSignal, parseTimeoutSeconds } from "./timeout.js";
 import { withPiBaseErrorMarker } from "./tool-error-marker.js";
 import { describeToolWorkdirForDisplay, resolveToolPath, resolveToolWorkdir } from "./path-utils.js";
 import { LSP_TOOL_NAMES } from "./schemas/lsp.js";
+import { JOB_TOOL_NAMES } from "./schemas/jobs.js";
 import { registerNotifySupport, type RegisterNotifySupportOptions } from "./notify.js";
 import { hasUnfinishedJobs } from "./jobs/registry.js";
-import { hasPendingJobWake } from "./jobs/delivery.js";
+import { hasActiveJobWait, hasPendingJobWake } from "./jobs/delivery.js";
 import { registerJobSupport } from "./jobs/index.js";
-import { registerJobsTool } from "./jobs/jobs-tool.js";
+import { registerJobsTools } from "./jobs/jobs-tool.js";
 import { cleanJobLogsOnce } from "./jobs/shell-jobs.js";
 import { registerAgentSupport } from "./agent-support.js";
 import { getStartupCliOverrides } from "./cli-options.js";
@@ -46,7 +47,7 @@ import {
   setSubagentPermissionHost,
   type SubagentPermissionHost,
 } from "./subagent/permission-host.js";
-import { createRealSubagentFactory } from "./subagent/runner.js";
+import { createRealSubagentFactory, getLiveSubagentView } from "./subagent/runner.js";
 import { stopJobs } from "./jobs/control.js";
 import { stopDetached } from "./jobs/shell-jobs.js";
 import { registerJobsCommand } from "./jobs/ui/command.js";
@@ -271,7 +272,7 @@ export default function piBaseExtension(pi: ExtensionAPI, options: PiBaseExtensi
   // with the local grep/bash wrappers.
   registerFindTool(pi, createFindToolDefinition, { getCollapsedResultLines, getCollapsedResultMaxChars });
   registerBashRendererTool(pi, { getCollapsedResultLines, getCollapsedResultMaxChars });
-  registerJobsTool(pi);
+  registerJobsTools(pi);
   pi.on("session_start", async (_event, ctx) => {
     if (isRootSession(ctx)) await cleanJobLogsOnce();
   });
@@ -310,9 +311,9 @@ export default function piBaseExtension(pi: ExtensionAPI, options: PiBaseExtensi
     getSessionAgentDir: (ctx) => resolveAgentDir(ctx),
     getToolModels: (cwd) => loadSettings(cwd).settings.toolModels,
     getStartupCliOverrides,
-    defaultToolNames: [...BASE_TOOL_NAMES, "jobs"],
+    defaultToolNames: [...BASE_TOOL_NAMES, ...JOB_TOOL_NAMES],
     isToolActivatable: (tool) => !isReplacedBuiltinTool(tool) && tool.name !== "bash",
-    runtimeOwnedToolNames: ["jobs"],
+    runtimeOwnedToolNames: [...JOB_TOOL_NAMES],
   });
   pi.on("context", ({ messages }) => {
     // Exclude incomplete drafts before estimating the request. Pi would also replay retired
@@ -329,7 +330,8 @@ export default function piBaseExtension(pi: ExtensionAPI, options: PiBaseExtensi
     resolverFactory.clear();
     if (isRootSession(ctx)) await lspManager.shutdownAll();
   });
-  const hasJobWork = (sessionId: string) => hasUnfinishedJobs(sessionId) || hasPendingJobWake(sessionId);
+  const hasJobWork = (sessionId: string) =>
+    hasUnfinishedJobs(sessionId) || hasPendingJobWake(sessionId) || hasActiveJobWait(sessionId);
   const notifyHooks = registerNotifySupport(pi, {
     loadSettings,
     ...options.notify,
@@ -431,7 +433,15 @@ export default function piBaseExtension(pi: ExtensionAPI, options: PiBaseExtensi
     setSubagentPermissionHost(rootSessionId, host);
 
     unsubscribeWidget?.();
-    unsubscribeWidget = mountJobsWidget(ctx.ui, rootSessionId);
+    unsubscribeWidget = mountJobsWidget(ctx.ui, rootSessionId, {
+      getSubagentLiveInfo: (sessionId) => {
+        const view = getLiveSubagentView(sessionId);
+        if (!view) return undefined;
+        const activeTool = view.getActiveTools().find((tool) => tool.executionStarted)?.toolName;
+        const model = view.getModel?.()?.modelId;
+        return { activeTool, model };
+      },
+    });
   });
   pi.on("session_shutdown", async (_event, ctx) => {
     const shutdownRootSessionId = isRootSession(ctx) ? readRootSessionId(ctx) : null;

@@ -37,9 +37,10 @@ let closed: boolean;
 let output: string;
 let errors: string;
 const file = (name: string) => join(project, name);
-function worker() {
-  if (!existsSync(file("worker.pid"))) return;
-  const pid = Number(readFileSync(file("worker.pid"), "utf8"));
+function worker(tag = "") {
+  const pidFile = tag ? `worker-${tag}.pid` : "worker.pid";
+  if (!existsSync(file(pidFile))) return;
+  const pid = Number(readFileSync(file(pidFile), "utf8"));
   if (Number.isSafeInteger(pid) && pid > 1) return pid;
 }
 
@@ -191,11 +192,13 @@ afterEach(async () => {
     }
   } finally {
     try {
-      const pid = project && worker();
-      if (pid && alive(pid)) {
-        try { process.kill(pid, "SIGKILL"); }
-        catch (error) { if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error; }
-        await until("worker cleanup", () => !alive(pid), 2000);
+      for (const tag of ["", "a", "b"]) {
+        const pid = project && worker(tag);
+        if (pid && alive(pid)) {
+          try { process.kill(pid, "SIGKILL"); }
+          catch (error) { if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error; }
+          await until(`worker${tag ? `-${tag}` : ""} cleanup`, () => !alive(pid), 2000);
+        }
       }
     } finally {
       if (root) rmSync(root, { recursive: true, force: true });
@@ -216,6 +219,43 @@ describe.skipIf(process.platform === "win32")("Pi CLI managed jobs", () => {
     expect(assistants.at(-1)).toMatchObject({ message: { content: [{ text: "FINAL_ANSWER" }] } });
     expect(results).toMatchObject([{ details: { endedJobIds: [id], jobs: [{ id, outcome: "completed" }] } }]);
     expect(alive(worker()!)).toBe(false);
+  }, timeout);
+
+  // Intent: T12 — real CLI finite modes hold on job_wait([B]), record non-target A quietly without an extra turn,
+  // and wake once on B with both receipts and a real final answer.
+  it.each(["print", "json"] as const)("%s job_wait holds strictly on target B and delivers both receipts on wake", async mode => {
+    launch(mode, "wait-two");
+    await wait("holding-wait and both workers", () => existsSync(file("holding-wait")) && !!worker("a") && !!worker("b"));
+    expect(alive(worker("a")!)).toBe(true);
+    expect(alive(worker("b")!)).toBe(true);
+
+    // Release non-target A first -> exits quietly with NO third model request while CLI keeps holding on B.
+    writeFileSync(file("release-a"), "");
+    await wait("worker a exit", () => !alive(worker("a")!));
+    await delay(120);
+    expect(closed).toBe(false);
+    expect(existsSync(file("request-3"))).toBe(false);
+    expect(alive(worker("b")!)).toBe(true);
+
+    // Release target B -> wakes once into request-3 seeing both A and B, outputs FINAL_WAIT_ANSWER, exits 0.
+    writeFileSync(file("release-b"), "");
+    await exit(0, null);
+    expect(output).toContain("FINAL_WAIT_ANSWER");
+    expect(existsSync(file("request-3"))).toBe(true);
+    expect(existsSync(file("request-4"))).toBe(false);
+    expect(alive(worker("b")!)).toBe(false);
+
+    const branch = SessionManager.open(session).getBranch();
+    const starts = branch
+      .filter(e => e.type === "message" && e.message.role === "toolResult" && e.message.toolName === "shell")
+      .map(e => e.type === "message" && e.message.role === "toolResult" ? readJobStart(e.message.details)?.id : undefined)
+      .filter((id): id is string => !!id);
+    expect(starts).toHaveLength(2);
+    const resultEntries = branch.filter(e => e.type === "custom_message" && e.customType === "pi-base-job-result");
+    const endedIds = resultEntries.flatMap(e => e.type === "custom_message" ? ((e.details as { endedJobIds?: string[] })?.endedJobIds ?? []) : []);
+    expect(endedIds.sort()).toEqual([...starts].sort());
+    const assistants = branch.filter(e => e.type === "message" && e.message.role === "assistant");
+    expect(assistants.at(-1)).toMatchObject({ message: { content: [{ text: "FINAL_WAIT_ANSWER" }] } });
   }, timeout);
 
   // Intent: actual signals during hold release the CLI without another model turn.

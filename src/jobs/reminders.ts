@@ -1,7 +1,7 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { isRootSession } from "../subagent/depth.js";
 import { escapeJobXmlText, sanitizeJobText } from "../xml.js";
-import { pendingJobOutcomes } from "./delivery.js";
+import { getActiveWaitTargetCount, pendingJobOutcomes } from "./delivery.js";
 import { formatElapsedDuration } from "./duration.js";
 import { sessionRef } from "./ids.js";
 import {
@@ -76,8 +76,11 @@ function snapshotText(sessionId: string): string | undefined {
         lines.push(`- ${job.id} shell, ${job.state} ${age}: ${JSON.stringify(sanitizeJobText(job.command))}${job.outputPath ? `. Output: ${job.outputPath}` : ""}`);
       } else {
         const waiting = job.state === "running" && jobRegistry.isWaiting(job.sessionId);
+        const explicitWait = waiting ? getActiveWaitTargetCount(job.sessionId) : undefined;
         const count = waiting ? jobRegistry.owned(job.sessionId).length : 0;
-        const activity = count ? `waiting for ${count} job${count === 1 ? "" : "s"},` : waiting ? "waiting" : job.state;
+        const activity = explicitWait
+          ? `waiting for any of ${explicitWait},`
+          : count ? `waiting for ${count} job${count === 1 ? "" : "s"},` : waiting ? "waiting" : job.state;
         lines.push(`- ${job.id} ${subagentLabel(job.sessionId, job.agentType)}, ${activity} ${age}: ${JSON.stringify(sanitizeJobText(job.summary))}`);
       }
     }

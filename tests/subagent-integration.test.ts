@@ -115,7 +115,7 @@ Return SLOW_DONE.
 
     await registry.emit("session_start", { reason: "startup" }, { cwd: root });
     expect(registry.getStatuses().get("00-pi-base-agent")).toContain("agent:it-orchestrator");
-    expect(registry.getActiveTools()).toEqual(["task", "jobs"]);
+    expect(registry.getActiveTools()).toEqual(["task", "job_list", "job_cancel", "job_wait"]);
 
     const promptResult = await registry.emit(
       "before_agent_start",

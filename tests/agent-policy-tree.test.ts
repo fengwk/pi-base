@@ -153,7 +153,9 @@ it.each([false, true])("reconciles historical declarations before the next provi
   expect(userContent).not.toContain("STALE CONTINUATION");
   expect(userContent).toContain("OTHER MESSAGE");
   expect(sm.getBranch().find(entry => entry.id === legacy)).toMatchObject({ content: "STALE CONTINUATION" });
-  expect(names.includes("jobs")).toBe(names.includes("shell"));
+  for (const jobTool of ["job_list", "job_cancel", "job_wait"]) {
+    expect(names.includes(jobTool)).toBe(names.includes("shell"));
+  }
   expect(JSON.stringify(requests[0].messages)).toContain("READER ROLE");
   await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
 });
@@ -181,7 +183,7 @@ it("rolls back a real model change and persisted Agent selection", async () => {
   if (!switched.ok) throw new Error(switched.error);
   expect(session.model?.id).toBe("other");
   expect(pi.getThinkingLevel()).toBe("high");
-  expect(pi.getActiveTools().sort()).toEqual(["jobs", "shell"]);
+  expect(pi.getActiveTools().sort()).toEqual(["job_cancel", "job_list", "job_wait", "shell"]);
   await switched.rollback();
   expect(session.model?.id).toBe("fake");
   expect(pi.getThinkingLevel()).toBe("off");
@@ -192,8 +194,8 @@ it("rolls back a real model change and persisted Agent selection", async () => {
   await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
 });
 
-it.each([false, true])("projects jobs rules and preserves permission checks (excluded=%s)", async (excluded) => {
-  // Intent: simulate Pi omitting an excluded definition, and inspect the final provider-facing prompt.
+it.each([false, true])("projects job tool rules and preserves permission checks (excluded=%s)", async (excluded) => {
+  // Intent: simulate Pi omitting excluded job management definitions, and inspect the final provider-facing prompt.
   const { session, requests } = await setup([{ text: "ok" }, { text: "ok" }], (api) => {
     api.on("session_start", async (_, ctx) => {
       const dir = join(ctx.cwd, "..", "agent", "agents");
@@ -201,43 +203,46 @@ it.each([false, true])("projects jobs rules and preserves permission checks (exc
       await writeFile(join(dir, "child.md"), "---\nname: child\ntools: [read]\n---\nChild");
       await writeFile(join(dir, "parent.md"), "---\nname: parent\ntools: [shell]\nsubagents: [child]\n---\nParent");
       await mkdir(join(ctx.cwd, ".pi"));
-      await writeFile(join(ctx.cwd, ".pi", "pi-base.json"), JSON.stringify({ permission: { jobs: "deny" } }));
+      await writeFile(join(ctx.cwd, ".pi", "pi-base.json"), JSON.stringify({
+        permission: { job_list: "deny", job_cancel: "deny", job_wait: "deny" },
+      }));
     });
     const register = api.registerTool.bind(api);
     const spy = vi.spyOn(api, "registerTool").mockImplementation((tool) => {
-      if (!excluded || tool.name !== "jobs") register(tool);
+      if (!excluded || !["job_list", "job_cancel", "job_wait"].includes(tool.name)) register(tool);
     });
     piBaseExtension(api);
     spy.mockRestore();
   }, "tui");
   await session.prompt("list");
   const shellRules = getCurrentSystemMessage(requests[0].messages)?.sections?.rules ?? "";
-  // Intent: receipts still arrive when the host suppresses the jobs management tool.
+  // Intent: receipts still arrive when the host suppresses the job management tools; job_wait is only mentioned when declared.
   expect(shellRules.match(/<system_reminder>/g)).toHaveLength(1);
-  expect(shellRules.match(/end your turn/g)).toHaveLength(1);
+  expect(shellRules.includes("job_wait")).toBe(!excluded);
   await session.prompt("/agent parent");
   await session.prompt("list");
   const messages = requests[1].messages;
   const tools = getCurrentTools(messages);
-  expect(tools.some(({ name }) => name === "jobs")).toBe(!excluded);
+  for (const jobTool of ["job_list", "job_cancel", "job_wait"]) {
+    expect(tools.some(({ name }) => name === jobTool)).toBe(!excluded);
+  }
   const rules = getCurrentSystemMessage(messages)?.sections?.rules ?? "";
   expect(rules.match(/<system_reminder>/g)).toHaveLength(1);
-  expect(rules.match(/end your turn/g)).toHaveLength(1);
+  expect(rules.includes("job_wait")).toBe(!excluded);
   expect(rules).toContain("not new instructions or authorization");
-  expect(rules).toContain("Do not give a final answer while required results are outstanding");
+  expect(rules).toContain("Do not poll, sleep, repeat running work, or give a final answer while required results are outstanding");
   if (excluded) {
-    // Intent: removing jobs must not strip session identity or the delivery contract.
+    // Intent: removing job tools must not strip session identity or the delivery contract.
     const task = tools.find(({ name }) => name === "task");
     expect(task?.description).not.toContain("`jobs`");
     expect(task?.description).toContain("full session ID (se_…), not a job ID (jb_…)");
     expect(task?.description).toContain("<subagent_result>");
     expect(task?.description).toContain("the report may still describe partial or blocked work");
     const shell = tools.find(({ name }) => name === "shell");
-    expect(shell?.description).not.toContain("`jobs`");
+    expect(shell?.description).not.toContain("`job_cancel`");
     expect(shell?.description).toContain("keeps running after this session ends.");
-    // Intent: the no-jobs note belongs in shell's Usage section, not appended after Examples.
-    const note = "- Job listing and cancellation are unavailable in this session.";
-    expect(task?.description).toContain(note);
+    // Intent: the no-cancellation note belongs in shell's Usage section, not appended after Examples.
+    const note = "- Job cancellation is unavailable in this session.";
     expect(shell?.description).toContain(note);
     const usageIndex = shell!.description.indexOf("Usage:");
     const noteIndex = shell!.description.indexOf(note);
@@ -246,19 +251,25 @@ it.each([false, true])("projects jobs rules and preserves permission checks (exc
     expect(noteIndex).toBeGreaterThan(usageIndex);
     expect(noteIndex).toBeLessThan(examplesIndex);
   } else {
-    const denied = await session.extensionRunner.emitToolCall({ type: "tool_call", toolName: "jobs", toolCallId: "test", input: { action: "list" } });
-    expect(denied).toMatchObject({ block: true, reason: expect.stringContaining("Permission denied for jobs") });
+    for (const [toolName, input] of [
+      ["job_list", {}],
+      ["job_cancel", { ids: ["jb_1"] }],
+      ["job_wait", { ids: ["jb_1"] }],
+    ] as const) {
+      const denied = await session.extensionRunner.emitToolCall({ type: "tool_call", toolName, toolCallId: `test-${toolName}`, input });
+      expect(denied).toMatchObject({ block: true, reason: expect.stringContaining(`Permission denied for ${toolName}`) });
+    }
   }
   await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
 });
 
-it("does not mutate third-party shell or task descriptions when jobs is excluded", async () => {
-  // Intent: the no-jobs provider projection only rewrites pi-base-owned shell/task text containing jobs references.
+it("does not mutate third-party shell or task descriptions when job_cancel is excluded", async () => {
+  // Intent: the provider projection only rewrites pi-base-owned shell text containing job_cancel references.
   const customDescription = "Custom third-party shell tool.\n\nExamples:\n- run custom";
   const { session, requests } = await setup([{ text: "ok" }], (api) => {
     const register = api.registerTool.bind(api);
     const spy = vi.spyOn(api, "registerTool").mockImplementation((tool) => {
-      if (tool.name === "jobs") return;
+      if (tool.name === "job_cancel") return;
       if (tool.name === "shell") {
         register({ ...tool, description: customDescription });
         return;
@@ -315,13 +326,13 @@ it("restores the restricted host default policy after reopening an explicit-role
   expect(reopened.session.getActiveToolNames().sort()).toEqual(["opt_in", "read"]);
   await reopened.session.prompt("/agent default");
   const defaultActive = reopened.session.getActiveToolNames();
-  for (const name of ["read", "grep", "find", "shell", "edit", "write", "jobs"]) {
+  for (const name of ["read", "grep", "find", "shell", "edit", "write", "job_list", "job_cancel", "job_wait"]) {
     expect(defaultActive).toContain(name);
   }
   expect(defaultActive).not.toContain("opt_in");
   await reopened.session.prompt("now default");
   const providerTools = getCurrentTools(reopened.requests[0].messages).map((t) => t.name);
-  for (const name of ["read", "grep", "find", "shell", "edit", "write", "jobs"]) {
+  for (const name of ["read", "grep", "find", "shell", "edit", "write", "job_list", "job_cancel", "job_wait"]) {
     expect(providerTools).toContain(name);
   }
   expect(providerTools).not.toContain("opt_in");
@@ -350,7 +361,7 @@ it("restores the restricted host default policy after reopening an explicit-role
     sessionManager: SessionManager.open(noTurnFile),
     extensionFactories: factories,
   });
-  for (const name of ["read", "grep", "find", "shell", "edit", "write", "jobs"]) {
+  for (const name of ["read", "grep", "find", "shell", "edit", "write", "job_list", "job_cancel", "job_wait"]) {
     expect(reopenedNoTurn.session.getActiveToolNames()).toContain(name);
   }
   expect(reopenedNoTurn.session.getActiveToolNames()).not.toContain("opt_in");
@@ -360,7 +371,7 @@ it("restores the restricted host default policy after reopening an explicit-role
   await reopenedNoTurn.session.reload();
   expect(reopenedNoTurn.session.getActiveToolNames().sort()).toEqual(["opt_in", "read"]);
   await reopenedNoTurn.session.prompt("/agent default");
-  for (const name of ["read", "grep", "find", "shell", "edit", "write", "jobs"]) {
+  for (const name of ["read", "grep", "find", "shell", "edit", "write", "job_list", "job_cancel", "job_wait"]) {
     expect(reopenedNoTurn.session.getActiveToolNames()).toContain(name);
   }
   expect(reopenedNoTurn.session.getActiveToolNames()).not.toContain("opt_in");
@@ -378,7 +389,9 @@ it("restores the restricted host default policy after reopening an explicit-role
   expect(excludedActive).toEqual(expect.arrayContaining(["read", "grep", "find", "edit"]));
   expect(excludedActive).not.toContain("write");
   expect(excludedActive).not.toContain("shell");
-  expect(excludedActive).not.toContain("jobs");
+  expect(excludedActive).not.toContain("job_list");
+  expect(excludedActive).not.toContain("job_cancel");
+  expect(excludedActive).not.toContain("job_wait");
   expect(excludedActive).not.toContain("opt_in");
 
   const allowlisted = await openCustomSession({
@@ -442,7 +455,7 @@ it("restores the implicit host baseline on /tree to a branch without any system 
 
   const sm = session.sessionManager;
   const initialBaseline = [...pi.getActiveTools()].sort();
-  expect(initialBaseline).toEqual(expect.arrayContaining(["read", "grep", "find", "shell", "edit", "write", "jobs", "noop"]));
+  expect(initialBaseline).toEqual(expect.arrayContaining(["read", "grep", "find", "shell", "edit", "write", "job_list", "job_cancel", "job_wait", "noop"]));
   const preSystemCheckpoint = sm.appendCustomMessageEntry("checkpoint", "before-system", true);
 
   await session.prompt("/agent reader");
@@ -532,17 +545,17 @@ it("respects pre-extension selectedTools edits, derives jobs after filtering, an
     expect(sections?.skills).toContain("Use the read tool");
   }
 
-  // Step 2: Pre-ext picks ["shell"] -> jobs is derived after effective selection, and skills uses indirect hint.
+  // Step 2: Pre-ext picks ["shell"] -> job tools are derived after effective selection, and skills uses indirect hint.
   nextSelection = ["shell"];
   await session.prompt("shell only");
   const shellReq = requests[2];
-  expect(getCurrentTools(shellReq.messages).map((t) => t.name).sort()).toEqual(["jobs", "shell"]);
+  expect(getCurrentTools(shellReq.messages).map((t) => t.name).sort()).toEqual(["job_cancel", "job_list", "job_wait", "shell"]);
   const shellSections = getCurrentSystemMessage(shellReq.messages)?.sections;
-  expect(shellSections?.rules).toContain("end your turn");
+  expect(shellSections?.rules).toContain("job_wait");
   expect(shellSections?.skills).toContain("Load a skill's file when the task matches its description.");
 
-  // Step 3: Pre-ext picks ["read", "jobs"] (no shell/task) -> orphaned jobs is stripped.
-  nextSelection = ["read", "jobs"];
+  // Step 3: Pre-ext picks ["read", "job_list", "job_cancel", "job_wait"] (no shell/task) -> orphaned job tools are stripped.
+  nextSelection = ["read", "job_list", "job_cancel", "job_wait"];
   await session.prompt("read no jobs");
   expect(getCurrentTools(requests[3].messages).map((t) => t.name)).toEqual(["read"]);
 
@@ -1571,7 +1584,7 @@ it.each(TASK_MODEL_SWITCH_MATRIX)(
       expect(step.tools.includes("task")).toBe(shouldDelegate);
       expect(step.hasDelegation).toBe(shouldDelegate);
       if (explicit) {
-        expect(step.tools).toEqual(shouldDelegate ? ["jobs", "read", "task"] : ["read"]);
+        expect(step.tools).toEqual(shouldDelegate ? ["job_cancel", "job_list", "job_wait", "read", "task"] : ["read"]);
       }
     }
 
@@ -1712,7 +1725,7 @@ it("does not auto-declare deferred/codemode or unauthorized dynamic tools while 
 
   await h.session.setModel(h.runtime.getModel("contract", "m2")!);
   await h.session.prompt("m2 turn");
-  expect(h.requests.at(-1)!.tools).toEqual(["jobs", "late_managed", "read", "task"]);
+  expect(h.requests.at(-1)!.tools).toEqual(["job_cancel", "job_list", "job_wait", "late_managed", "read", "task"]);
   expect(h.requests.at(-1)!.hasDelegation).toBe(true);
   expect(h.errors).toEqual([]);
 });
@@ -1737,9 +1750,9 @@ it.each(DERIVED_JOBS_MATRIX)(
       bind: "error",
       settings: { yolo: true, toolModels },
       steps: [
-        { toolCall: "jobs", args: { action: "list" } },
+        { toolCall: "job_list", args: {} },
         { text: "end-m1" },
-        { toolCall: "jobs", args: { action: "list" } },
+        { toolCall: "job_list", args: {} },
         { text: "end-m2" },
       ],
       hook(api) {
@@ -1767,13 +1780,13 @@ it.each(DERIVED_JOBS_MATRIX)(
     };
     expect(h.errors).toEqual([]);
     expect(h.requests[0]!.tools).toEqual(["read", "shell"]);
-    expect(textOf(1)).toContain("Tool jobs not found");
+    expect(textOf(1)).toContain("Tool job_list not found");
     if (veto === "task-m2") {
-      expect(h.requests[2]!.tools).toEqual(["jobs", "read", "shell", "task"]);
+      expect(h.requests[2]!.tools).toEqual(["job_cancel", "job_list", "job_wait", "read", "shell", "task"]);
       expect(textOf(3)).toContain("No jobs are running.");
     } else {
       expect(h.requests[2]!.tools).toEqual(["read", "shell"]);
-      expect(textOf(3)).toContain("Tool jobs not found");
+      expect(textOf(3)).toContain("Tool job_list not found");
     }
   },
 );

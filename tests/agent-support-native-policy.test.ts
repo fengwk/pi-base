@@ -73,22 +73,26 @@ describe("native agent tool policy", () => {
     }
   });
 
-  it.each([[false, false], [false, true], [true, false], [true, true]])("derives jobs from shell=%s task=%s", async (shell, task) => {
-    // Intent: spoofed active tools cannot grant jobs or suppress a legitimate source.
+  it.each([[false, false], [false, true], [true, false], [true, true]])("derives job tools from shell=%s task=%s", async (shell, task) => {
+    // Intent: spoofed active tools cannot grant job tools or suppress a legitimate source.
     await writeAgent("worker", "tools: []");
-    await writeAgent("parent", "tools: [shell, jobs]\nsubagents: [worker]");
+    await writeAgent("parent", "tools: [shell, job_list, job_cancel, job_wait]\nsubagents: [worker]");
     let depth = 1;
     const { registry, register, start, call, handle } = harness({
-      runtimeOwnedToolNames: ["jobs"],
+      runtimeOwnedToolNames: ["job_list", "job_cancel", "job_wait"],
       subagentControls: { taskToolName: "task", getMaxDepth: () => 2, getMaxTurns: () => 5, readDepth: () => depth },
       getToolModels: () => ({ shell: shell ? ["openai/*"] : [], task: task ? ["openai/*"] : [] }),
     });
-    for (const name of ["shell", "task", "jobs"]) register(name);
+    for (const name of ["shell", "task", "job_list", "job_cancel"]) register(name);
+    register("job_wait", "model-only");
     await registry.runCommand("agent", "parent");
-    const expected = [...(shell ? ["shell"] : []), ...(task ? ["task"] : []), ...(shell || task ? ["jobs"] : [])];
+    const expected = [...(shell ? ["shell"] : []), ...(task ? ["task"] : []), ...(shell || task ? ["job_list", "job_cancel", "job_wait"] : [])];
     expect((await start()).systemPromptOptions.selectedTools).toEqual(expected);
-    registry.pi.setActiveTools(shell || task ? [] : ["shell", "task", "jobs"]);
-    expect((await call("jobs"))?.block !== true).toBe(shell || task);
+    registry.pi.setActiveTools(shell || task ? [] : ["shell", "task", "job_list", "job_cancel", "job_wait"]);
+    for (const jobTool of ["job_list", "job_cancel", "job_wait"]) {
+      expect((await call(jobTool))?.block !== true).toBe(shell || task);
+    }
+    expect((await call("job_wait", true))?.block).toBe(true);
     registry.pi.on("probe", (_: unknown, ctx: Parameters<typeof handle.canDelegate>[0]) => {
       expect(handle.canDelegate(ctx)).toBe(task && depth === 1);
     });
@@ -158,18 +162,20 @@ describe("native agent tool policy", () => {
     expect(warnings).toContainEqual(expect.stringContaining('Agent "reader" (from session entry) not found'));
   });
 
-  it("respects inactive implicit tools and diagnoses excluded jobs", async () => {
+  it("respects inactive implicit tools and diagnoses excluded job tools", async () => {
     // Intent: switching roles must not expand a manual native loadout or invent excluded tools.
     await writeAgent("reader", "tools: [read]");
-    const { registry, register, call } = harness({ runtimeOwnedToolNames: ["jobs"] });
+    const { registry, register, call } = harness({ runtimeOwnedToolNames: ["job_list", "job_cancel", "job_wait"] });
     for (const name of ["shell", "read", "inactive"]) register(name);
     registry.pi.setActiveTools(["shell"]);
     await registry.emit("session_start", { reason: "startup" });
     await registry.runCommand("agent", "reader");
     await registry.runCommand("agent", "default");
     expect(registry.getActiveTools()).toEqual(["shell"]);
-    expect(await call("jobs")).toMatchObject({ block: true });
-    expect(registry.getNotifications()).toContainEqual(expect.objectContaining({ message: expect.stringMatching(/jobs.*unavailable/i) }));
+    expect(await call("job_list")).toMatchObject({ block: true });
+    expect(await call("job_cancel")).toMatchObject({ block: true });
+    expect(await call("job_wait")).toMatchObject({ block: true });
+    expect(registry.getNotifications()).toContainEqual(expect.objectContaining({ message: expect.stringMatching(/job_list.*job_cancel.*job_wait/i) }));
   });
 
   it.each(["withdraw", "missing", "auth", "thinking", "tools", "persist"])("switch rollback: %s", async (failure) => {

@@ -9,7 +9,7 @@ Usage:
 - By default, the call waits for the command to exit and returns its output.
 - `timeout_seconds` is the longest a command may run: 120 seconds by default, or 1800 with `background: true`. At the limit, the harness requests termination of the command and its process tree. Pass a larger value for commands that may run longer, such as builds, tests, migrations, `mvn`, `gradle`, or `docker build`.
 - Set `background: true` for a command that may take minutes. The call returns at once with a job ID, and the result arrives later in a <shell_result> message, even after you end your turn.
-- Set `detach: true` for a server or watcher that should keep running. The call returns within about a second with a job ID, PID, and output file. The process has no time limit, sends no result, and keeps running after this session ends; cancel it with `jobs` when you no longer need it.
+- Set `detach: true` for a server or watcher that should keep running. The call returns within about a second with a job ID, PID, and output file. The process has no time limit, sends no result, and keeps running after this session ends; stop it with `job_cancel` when you no longer need it.
 - Before a command creates repository files or directories, confirm the target parent location with the file tools.
 - Quote file paths that contain spaces.
 - When commands are independent, prefer separate parallel tool calls. When one shell step depends on a previous step, chain them with `&&`; use `;` only when failure of earlier steps does not matter.
