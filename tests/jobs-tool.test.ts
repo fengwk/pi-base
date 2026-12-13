@@ -289,6 +289,33 @@ describe("jobs tool", () => {
     expect(result.details.endedJobIds).toEqual([]);
   });
 
+  // Intent: explicit cleanup=confirmed on a quit receipt must replay as already cancelled without falling back to legacy quit deferral.
+  it("distinguishes explicit confirmed quit cleanup from legacy deferred quit in history", async () => {
+    const root = makeRoot();
+    const branch = [
+      { type: "message", message: { role: "toolResult", toolName: "task", details: { job: subagent(root, root, "jb_pure_quit", "s1") } } },
+      { type: "custom_message", customType: JOB_RESULT_MESSAGE, details: {
+        endedJobIds: ["jb_pure_quit"],
+        reason: "session_closed",
+        cause: "quit",
+        jobs: [{ id: "jb_pure_quit", kind: "subagent", agentType: "explorer", summary: "Trace", outcome: "cancelled", cleanup: "confirmed" }],
+      } },
+      { type: "message", message: { role: "toolResult", toolName: "shell", details: { job: shell(root, root, "jb_legacy_quit") } } },
+      { type: "custom_message", customType: JOB_RESULT_MESSAGE, details: {
+        endedJobIds: ["jb_legacy_quit"],
+        reason: "session_closed",
+        cause: "quit",
+        jobs: [{ id: "jb_legacy_quit", kind: "shell", summary: "npm test", outcome: "cancelled" }],
+      } },
+    ];
+    const result = await execute({ action: "cancel", ids: ["jb_pure_quit", "jb_legacy_quit"] }, root, branch);
+    expect(result.isError).toBe(false);
+    expect(result.content[0].text).toBe([
+      "- jb_pure_quit: already cancelled. No result will follow.",
+      "- jb_legacy_quit: shutdown requested on exit; termination was not confirmed. No further result is expected.",
+    ].join("\n"));
+  });
+
   // Intent: timeout wins and a failed cleanup must not become an ordinary failure in the direct reply.
   it("joins a timed-out job whose shutdown could not be confirmed", async () => {
     const root = makeRoot(), job = shell(root, root, "jb_timeout");

@@ -7,14 +7,33 @@ export interface TimeoutResult {
 export const SHELL_TIMEOUT_SECONDS = 120;
 export const BACKGROUND_TIMEOUT_SECONDS = 1800;
 
-export const MAX_TIMEOUT_SECONDS = 2_147_483_647 / 1000;
+export const MAX_TIMEOUT_MS = 2_147_483_647;
+export const MAX_TIMEOUT_SECONDS = MAX_TIMEOUT_MS / 1000;
 
 export function createTimeoutSignal(parent: AbortSignal | undefined, timeoutSeconds: number): TimeoutResult {
   timeoutSeconds = parseTimeoutSeconds(timeoutSeconds, "timeoutSeconds", timeoutSeconds);
   const controller = new AbortController();
   let timedOut = false;
-  const forwardAbort = () => controller.abort(parent?.reason);
+  let settled = false;
+  let timeout: NodeJS.Timeout | undefined;
+
+  const cleanup = () => {
+    if (timeout !== undefined) {
+      clearTimeout(timeout);
+      timeout = undefined;
+    }
+    parent?.removeEventListener("abort", forwardAbort);
+  };
+
+  const forwardAbort = () => {
+    if (settled) return;
+    settled = true;
+    cleanup();
+    controller.abort(parent?.reason);
+  };
+
   if (parent?.aborted) {
+    settled = true;
     controller.abort(parent.reason);
     return {
       signal: controller.signal,
@@ -24,17 +43,18 @@ export function createTimeoutSignal(parent: AbortSignal | undefined, timeoutSeco
   }
   parent?.addEventListener("abort", forwardAbort, { once: true });
 
-  const timeout = setTimeout(() => {
+  timeout = setTimeout(() => {
+    if (settled) return;
+    settled = true;
+    timeout = undefined;
+    parent?.removeEventListener("abort", forwardAbort);
     timedOut = true;
     controller.abort(new Error(`Timed out after ${timeoutSeconds}s`));
   }, timeoutSeconds * 1000);
 
   return {
     signal: controller.signal,
-    cleanup: () => {
-      clearTimeout(timeout);
-      parent?.removeEventListener("abort", forwardAbort);
-    },
+    cleanup,
     didTimeout: () => timedOut,
   };
 }

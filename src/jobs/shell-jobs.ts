@@ -7,7 +7,7 @@ import { DEFAULT_MAX_BYTES, truncateTail } from "@earendil-works/pi-coding-agent
 import { resolveSignalExitCode, spawnShellCommand } from "../bash-operations.js";
 import { BACKGROUND_TIMEOUT_SECONDS } from "../timeout.js";
 import { escapeJobText } from "../xml.js";
-import { finishJobAfter, startJob } from "./control.js";
+import { finishJobAfter, isQuitIntent, startJob, type JobCleanup } from "./control.js";
 import { newJobId } from "./ids.js";
 import { jobRegistry, type JobOutcome, type ShellJob } from "./registry.js";
 import { registerProcessGroup } from "./guardian.js";
@@ -69,7 +69,7 @@ function summaryOf(command: string): string {
   return command.split(/\r?\n/, 1)[0] ?? "";
 }
 
-function shellResult(job: ShellJob, state: JobOutcome, code?: number, error?: string): string {
+function shellResult(job: ShellJob, state: JobOutcome, code?: number, error?: string, cleanup?: JobCleanup): string {
   const attributes = [`job_id="${job.id}"`, `state="${state}"`, ...(code !== undefined ? [`exit_code="${code}"`] : [])];
   const lines = [`<shell_result ${attributes.join(" ")}>`, `<command>${escapeJobText(job.command)}</command>`,
     `<output>\n${escapeJobText(readOutput(job.outputPath))}\n</output>`];
@@ -77,8 +77,8 @@ function shellResult(job: ShellJob, state: JobOutcome, code?: number, error?: st
   if (intent?.kind === "timed_out") lines.push(`Reached timeout_seconds (${(job.deadlineAt - job.startedAt) / 1000}).`);
   if (error) lines.push(`<error>${escapeJobText(error)}</error>`);
   else {
-    if (intent?.kind === "cancel" && intent.cause === "quit") lines.push("Shutdown requested on exit; process termination not yet confirmed.");
-    else if (state === "timed_out" || state === "cancelled") lines.push("Process group shutdown confirmed.");
+    if (cleanup === "deferred_on_quit") lines.push("Shutdown requested on exit; process termination not yet confirmed.");
+    else if (cleanup === "confirmed" || state === "timed_out" || state === "cancelled") lines.push("Process group shutdown confirmed.");
     lines.push(`Log: ${escapeJobText(job.outputPath)}`);
   }
   return [...lines, "</shell_result>"].join("\n");
@@ -189,7 +189,7 @@ export function startBackgroundShell(options: ShellJobOptions) {
       finishJobAfter(id, outcome, async () => {
         cleanup();
         unregister();
-        return shellResult(job, outcome, code);
+        return { block: shellResult(job, outcome, code), cleanup: "not_required" };
       });
     };
     const timer = setTimeout(() => {
@@ -197,7 +197,10 @@ export function startBackgroundShell(options: ShellJobOptions) {
       finishJobAfter(id, "timed_out", async () => {
         cleanup();
         await stopManaged(processInfo, false);
-        return shellResult(job, "timed_out", exited(child) ? exitCode(child) : undefined);
+        return {
+          block: shellResult(job, "timed_out", exited(child) ? exitCode(child) : undefined, undefined, "confirmed"),
+          cleanup: "confirmed",
+        };
       });
     }, timeoutSeconds * 1000).unref();
     child.once("exit", checkExit);
@@ -208,11 +211,17 @@ export function startBackgroundShell(options: ShellJobOptions) {
         cleanupFailureBlock: error => shellResult(job, "failed", exited(child) ? exitCode(child) : undefined, error),
         async stop(reason, cause) {
           cleanup();
-          const quitting = reason === "session_closed" && cause === "quit";
-          const stopping = stopManaged(processInfo, quitting);
-          if (quitting) void stopping.catch(() => undefined); // guardian retains the group on failure
+          const stopIntent = job.ending?.intent ?? { kind: "cancel", by: reason, cause };
+          // Only POSIX has a process-group guardian to complete cleanup after process exit.
+          const deferOnQuit = isQuitIntent(stopIntent) && process.platform !== "win32";
+          const stopping = stopManaged(processInfo, deferOnQuit);
+          if (deferOnQuit) void stopping.catch(() => undefined); // guardian retains the group on failure
           else await stopping;
-          return shellResult(job, "cancelled", exited(child) ? exitCode(child) : undefined);
+          const resultCleanup: JobCleanup = deferOnQuit ? "deferred_on_quit" : "confirmed";
+          return {
+            block: shellResult(job, "cancelled", exited(child) ? exitCode(child) : undefined, undefined, resultCleanup),
+            cleanup: resultCleanup,
+          };
         },
       });
     } catch (error) { cleanup(); throw error; }
@@ -224,13 +233,26 @@ export function startBackgroundShell(options: ShellJobOptions) {
   });
 }
 
+const detachedWatches = new Map<string, () => void>();
+
+function clearDetachedWatch(id: string): void {
+  detachedWatches.get(id)?.();
+  detachedWatches.delete(id);
+}
+
 function watchDetached(child: ChildProcess, id: string): void {
   child.unref();
   child.once("exit", () => {
     const record = jobRegistry.getDetached(id);
     if (!record) return;
-    const remove = () => jobRegistry.removeDetached(id);
-    const verify = () => releaseWhenGone(record.pid, remove);
+    const remove = () => {
+      detachedWatches.delete(id);
+      jobRegistry.removeDetached(id);
+    };
+    const verify = () => {
+      clearDetachedWatch(id);
+      detachedWatches.set(id, releaseWhenGone(record.pid, remove));
+    };
     if (record.stopping) void record.stopping.catch(verify);
     else if (record.cleanupError) verify();
     else remove();
@@ -263,6 +285,7 @@ export function stopDetached(id: string): Promise<void> {
   if (record.stopping) return record.stopping;
   delete record.cleanupError;
   record.stopping = Promise.resolve().then(() => terminateGroup(record.pid)).then(() => {
+    clearDetachedWatch(id);
     jobRegistry.removeDetached(id);
   }, error => {
     delete record.stopping;

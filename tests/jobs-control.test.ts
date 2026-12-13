@@ -2,7 +2,7 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { attachSession, detachSession } from "../src/jobs/delivery.js";
 import { finishJob, finishJobAfter, startJob, stopJobs, stopOwnedJobs, stopSelectedJobs } from "../src/jobs/control.js";
-import { JOB_RESULT_MESSAGE } from "../src/jobs/records.js";
+import { JOB_RESULT_MESSAGE, readJobResults } from "../src/jobs/records.js";
 import { jobRegistry, type ShellJob, type StopCause, type StopReason, type SubagentJob } from "../src/jobs/registry.js";
 
 let fixtureNumber = 0;
@@ -220,7 +220,11 @@ describe("job stop control", () => {
     const child = f.subagent(parent.sessionId, `${f.root}-child`);
     const leaf = f.shell(child.sessionId);
     const root = f.owner(f.root), middle = f.owner(parent.sessionId), last = f.owner(child.sessionId);
-    for (const job of [parent, child, leaf]) startJob(job, { stop: async () => job.id });
+    for (const job of [parent, child, leaf]) startJob(job, {
+      stop: async () => job.kind === "shell" && job.ending?.intent.kind === "cancel" && job.ending.intent.origin === "quit"
+        ? { block: job.id, cleanup: "deferred_on_quit" }
+        : job.id,
+    });
     if (origin === "timed_out" || origin === "failed") finishJobAfter(parent.id, origin, async () => parent.id);
     else if (origin === "jobs_panel") void stopJobs([parent.id], "user", origin);
     else if (origin === "quit") void stopJobs([parent.id], "session_closed", origin);
@@ -330,5 +334,144 @@ describe("job stop control", () => {
         id: job.id, kind: "shell", summary: job.summary, outcome: "cancelled", durationMs: expect.any(Number),
       }] }),
     }), expect.any(Object));
+  });
+
+  it("aborts running subagents immediately after sealing the tree without waiting for slow descendants or openings", async () => {
+    // Intent: locking the whole tree must interrupt active parent/child subagents right away while keeping disposal and receipts bottom-up.
+    const f = fixture();
+    const events: string[] = [];
+    const rootSend = f.owner(f.root);
+    const parentSession = `${f.root}-parent`;
+    const childSession = `${f.root}-child`;
+    const parentSend = f.owner(parentSession);
+    const childSend = f.owner(childSession);
+    const parent = f.subagent(f.root, parentSession);
+    const child = f.subagent(parentSession, childSession);
+    const leaf = f.shell(childSession);
+    let releaseLeaf!: () => void;
+    const opening = jobRegistry.reserve(parentSession, f.root, undefined, "shell");
+
+    startJob(parent, {
+      abort: () => { events.push("abort:parent"); },
+      stop: async () => { events.push("stop:parent"); return { block: "parent-done", cleanup: "confirmed" }; },
+    });
+    startJob(child, {
+      abort: () => { events.push("abort:child"); },
+      stop: async () => { events.push("stop:child"); return { block: "child-done", cleanup: "confirmed" }; },
+    });
+    startJob(leaf, {
+      stop: () => {
+        events.push("stop:leaf");
+        return new Promise<string>((resolve) => {
+          releaseLeaf = () => { events.push("done:leaf"); resolve("leaf-done"); };
+        });
+      },
+    });
+
+    const stopping = stopJobs([parent.id], "user", "jobs_panel");
+    try {
+      expect(parent.state).toBe("stopping");
+      expect(child.state).toBe("stopping");
+      expect(leaf.state).toBe("stopping");
+      expect(opening.signal.aborted).toBe(true);
+      expect(events).toEqual(["abort:child", "abort:parent", "stop:leaf"]);
+
+      await Promise.resolve();
+      expect(events).not.toContain("stop:child");
+      expect(events).not.toContain("stop:parent");
+
+      releaseLeaf();
+      await vi.waitFor(() => expect(events).toContain("stop:child"));
+      expect(events).not.toContain("stop:parent");
+      expect(childSend).toHaveBeenCalledTimes(1);
+      expect(parentSend).toHaveBeenCalledTimes(1);
+      expect(rootSend).not.toHaveBeenCalled();
+
+      opening.release();
+      await stopping;
+      expect(events).toEqual(["abort:child", "abort:parent", "stop:leaf", "done:leaf", "stop:child", "stop:parent"]);
+      expect(rootSend).toHaveBeenCalledTimes(1);
+    } finally {
+      releaseLeaf?.();
+      opening.release();
+    }
+  });
+
+  it("bounds stuck openings in parallel across a multi-level chain without stacking per-layer timeouts", async () => {
+    // Intent: cancelling a deep tree with stuck launches at each layer must wait one 5s window in parallel, not 5s per level.
+    vi.useFakeTimers();
+    const f = fixture();
+    const s1 = `${f.root}-l1`;
+    const s2 = `${f.root}-l2`;
+    const s3 = `${f.root}-l3`;
+    const j1 = f.subagent(f.root, s1);
+    const j2 = f.subagent(s1, s2);
+    const j3 = f.subagent(s2, s3);
+    for (const job of [j1, j2, j3]) startJob(job, { stop: async () => job.id });
+    const o1 = jobRegistry.reserve(s1, f.root, undefined, "shell");
+    const o2 = jobRegistry.reserve(s2, f.root, undefined, "shell");
+    const o3 = jobRegistry.reserve(s3, f.root, undefined, "shell");
+    try {
+      const stop = stopSelectedJobs([j1.id], "model");
+      await vi.advanceTimersByTimeAsync(5_050);
+      const [end] = await stop;
+      expect(end).toMatchObject({ id: j1.id, outcome: "failed", cleanup: "unconfirmed" });
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      o1.release();
+      o2.release();
+      o3.release();
+      vi.useRealTimers();
+    }
+  });
+
+  it("records factual cleanup on quit: pure subagent confirms explicitly while deferred or unconfirmed descendants propagate risk", async () => {
+    // Intent: quit cleanup is reported from actual cleanup outcomes instead of guessed from cause=quit, while legacy receipts still infer deferral.
+    const f = fixture();
+    const rootSend = f.owner(f.root);
+    const pure = f.subagent(f.root, `${f.root}-pure`);
+    const pureChild = f.subagent(pure.sessionId, `${f.root}-pure-child`);
+    const mixed = f.subagent(f.root, `${f.root}-mixed`);
+    const deferredLeaf = f.shell(mixed.sessionId);
+    const broken = f.subagent(f.root, `${f.root}-broken`);
+    const unconfirmedLeaf = f.shell(broken.sessionId);
+
+    startJob(pure, { stop: async () => ({ block: "pure", cleanup: "confirmed" }) });
+    startJob(pureChild, { stop: async () => ({ block: "pure-child", cleanup: "confirmed" }) });
+    startJob(mixed, { stop: async () => ({ block: "mixed", cleanup: "confirmed" }) });
+    startJob(deferredLeaf, { stop: async () => ({
+      block: "deferred",
+      cleanup: deferredLeaf.ending?.intent.kind === "cancel" && deferredLeaf.ending.intent.origin === "quit" ? "deferred_on_quit" : "confirmed",
+    }) });
+    startJob(broken, { stop: async () => ({ block: "broken", cleanup: "confirmed" }) });
+    startJob(unconfirmedLeaf, { stop: async () => ({ block: "failed", cleanup: "unconfirmed", error: "still alive" }) });
+
+    const results = await stopSelectedJobs([pure.id, mixed.id, broken.id], "session_closed", "quit");
+    expect(results).toMatchObject([
+      { id: pure.id, outcome: "cancelled", cleanup: "confirmed" },
+      { id: mixed.id, outcome: "cancelled", cleanup: "deferred_on_quit" },
+      { id: broken.id, outcome: "failed", cleanup: "unconfirmed" },
+    ]);
+
+    const details = rootSend.mock.calls[0][0].details;
+    expect(details.jobs).toEqual([
+      expect.objectContaining({ id: pure.id, outcome: "cancelled", cleanup: "confirmed" }),
+      expect.objectContaining({ id: mixed.id, outcome: "cancelled", cleanup: "deferred_on_quit" }),
+      expect.objectContaining({ id: broken.id, outcome: "failed", cleanup: "unconfirmed" }),
+    ]);
+
+    // Intent: readJobResults honors explicit cleanup=confirmed on new quit receipts and falls back to deferred_on_quit for legacy ones.
+    expect(readJobResults(details)).toEqual([
+      expect.objectContaining({ id: pure.id, cleanup: "confirmed" }),
+      expect.objectContaining({ id: mixed.id, cleanup: "deferred_on_quit" }),
+      expect.objectContaining({ id: broken.id, cleanup: "unconfirmed" }),
+    ]);
+    expect(readJobResults({
+      reason: "session_closed",
+      cause: "quit",
+      jobs: [{ id: "jb_legacy", kind: "shell", outcome: "cancelled", summary: "sleep 30" }],
+    })).toEqual([
+      expect.objectContaining({ id: "jb_legacy", cleanup: "deferred_on_quit" }),
+    ]);
   });
 });

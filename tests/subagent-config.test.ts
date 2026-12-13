@@ -130,4 +130,27 @@ describe("subagent config", () => {
     await writeProjectConfig(root, { subagent: { maxTurns: 0 } });
     expect(() => loadPiBaseSettings(root)).toThrowError(/subagent\.maxTurns must be a positive integer/);
   });
+
+  it("accepts idleTimeoutMs up to Node's 32-bit timer limit and rejects larger values", async () => {
+    // Intent: values above 2147483647ms overflow Node setTimeout and clamp to 1ms, so config resolution must reject them while keeping 0 disabled.
+    const root = await createTempWorkspace();
+    const original = process.env.PI_BASE_GLOBAL_SETTINGS_PATH;
+    const isolatedGlobal = join(root, "isolated-global-pi-base.json");
+    try {
+      await writeFile(isolatedGlobal, JSON.stringify({}), "utf8");
+      process.env.PI_BASE_GLOBAL_SETTINGS_PATH = isolatedGlobal;
+
+      await writeProjectConfig(root, { subagent: { idleTimeoutMs: 2_147_483_647 } });
+      expect(resolveSubagentConfig(loadPiBaseSettings(root)).idleTimeoutMs).toBe(2_147_483_647);
+
+      await writeProjectConfig(root, { subagent: { idleTimeoutMs: 2_147_483_648 } });
+      expect(() => resolveSubagentConfig(loadPiBaseSettings(root))).toThrowError(/subagent\.idleTimeoutMs must be <= 2147483647/);
+
+      await writeProjectConfig(root, { subagent: { idleTimeoutMs: 0 } });
+      expect(resolveSubagentConfig(loadPiBaseSettings(root)).idleTimeoutMs).toBeUndefined();
+    } finally {
+      if (original === undefined) delete process.env.PI_BASE_GLOBAL_SETTINGS_PATH;
+      else process.env.PI_BASE_GLOBAL_SETTINGS_PATH = original;
+    }
+  });
 });

@@ -1,4 +1,5 @@
 import { type LoadedPiBaseSettings } from "../config.js";
+import { MAX_TIMEOUT_MS } from "../timeout.js";
 
 /** Root=1 can delegate to depth 2; at depth == maxDepth the `task` tool is withheld. */
 export const DEFAULT_MAX_DEPTH = 2;
@@ -53,6 +54,10 @@ function normalizeOptionalNonNegativeInteger(value: number | undefined): number 
 }
 
 function normalizeOptionalTimeout(value: number | undefined): number | undefined {
-  if (value === undefined || !Number.isInteger(value) || value < 1) return undefined;
+  if (value === undefined || value === 0) return undefined;
+  if (typeof value === "number" && value > MAX_TIMEOUT_MS) {
+    throw new Error(`subagent.idleTimeoutMs must be <= ${MAX_TIMEOUT_MS}.`);
+  }
+  if (!Number.isInteger(value) || value < 1) return undefined;
   return value;
 }
