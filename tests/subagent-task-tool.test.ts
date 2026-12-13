@@ -122,6 +122,28 @@ describe("task tool", () => {
     expect(expanded).not.toContain("ctrl+o to expand");
   });
 
+  it.each([
+    [undefined, "First line"],
+    [" \t\n\x1b[0m\x07", "First line"],
+    [" \x1b[31mCheck\x1b[0m\t\n files\x07 ", "Check files"],
+    ["🔧".repeat(81), "🔧".repeat(80)],
+  ])("uses a safe job label without changing the child prompt: %s", async (title, summary) => {
+    // Intent: a short display label never replaces instructions passed to the child.
+    const factory = fakeFactory();
+    const prompt = vi.fn<SubagentSession["prompt"]>(async (_, enter) => { enter(); });
+    const tool = registerAndCapture(baseDeps({ factory: {
+      ...factory, spawn: async options => ({ ...await factory.spawn(options), prompt }),
+    } }));
+    const args = { subagent_type: "worker", title, prompt: "First line\r\nSecond line" };
+    const result = await tool.execute("start", args, undefined, undefined, ctx());
+    expect(result).toMatchObject({ details: { job: { summary } } });
+    expect(prompt.mock.calls[0][0]).toBe(args.prompt);
+    const collapsed = render(tool.renderCall(args, {}, {}));
+    expect(collapsed).toContain(summary);
+    expect(collapsed.includes("Second line")).toBe(summary === "First line");
+    expect(render(tool.renderCall(args, {}, { expanded: true }))).toContain("Second line");
+  });
+
   it("returns interrupted assistant text together with the terminal error", async () => {
     // Intent: provider failures after partial generation must give the parent actionable text and
     // the failure reason while keeping the child session available for inspection or resume.
@@ -511,11 +533,12 @@ describe("task tool", () => {
       factory,
     }));
 
-    const dispatched = await tool.execute("dispatch", { subagent_type: "worker", prompt: "original" }, undefined, undefined, ctx());
+    const dispatched = await tool.execute("dispatch", { subagent_type: "worker", prompt: "original", title: "Initial label" }, undefined, undefined, ctx());
     expect(text(dispatched)).toContain("Dispatched to new subagent se_steer-child");
     const job = jobRegistry.currentSubagentJob("steer-child")!;
     const queue = getSteerQueue(job.id)!;
-    const steer = tool.execute("steer", { subagent_type: "other", prompt: "new direction", session_id: "steer-child" }, undefined, undefined, ctx());
+    const args = { subagent_type: "other", prompt: "new direction", session_id: "steer-child", title: "Ignored label" };
+    const steer = tool.execute("steer", args, undefined, undefined, ctx());
     for (let i = 0; i < 20 && !queue.peek(); i++) await Promise.resolve();
     expect(queue.peek()).toBeDefined();
     releaseInitial();
@@ -534,6 +557,11 @@ describe("task tool", () => {
     expect(expanded).toContain(`Steered job ${job.id}`);
     expect(expanded).toContain("now as other");
     expect(queue.delivered).toEqual(["new direction"]);
+    // Intent: even a role switch cannot rename the job or hide the actual steer.
+    expect(job.summary).toBe("Initial label");
+    const context = { state: {} };
+    tool.renderResult(result, {}, {}, context);
+    expect(render(tool.renderCall(args, {}, context))).toContain("new direction");
   });
 
   it("withdraws a queued steer when its caller is interrupted before delivery", async () => {
@@ -896,11 +924,24 @@ describe("task tool", () => {
     try {
       const start = await tool.execute("new", { subagent_type: "worker", prompt: "first" }, undefined, undefined, ctx());
       await vi.waitFor(() => expect(scheduled).toHaveBeenCalledOnce());
-      const next = await tool.execute("next", { session_id: "se_spawned", subagent_type: "worker", prompt: "second" }, undefined, undefined, ctx());
+      const args = { session_id: "se_spawned", subagent_type: "worker", prompt: "second", title: "New label" };
+      const next = await tool.execute("next", args, undefined, undefined, ctx());
+      // Intent: only a confirmed resume has a new label; history uses the saved action.
+      expect(next).toMatchObject({ details: { job: { summary: "New label" } } });
+      const context = { state: {}, invalidate: vi.fn() };
+      expect(render(tool.renderCall(args, {}, context))).toContain("second");
+      tool.renderResult(next, {}, {}, context);
+      await Promise.resolve();
+      expect(context.invalidate).toHaveBeenCalledOnce();
+      expect(render(tool.renderCall(args, {}, context))).toContain("New label");
+      expect(render(tool.renderCall(args, {}, { ...context, expanded: true }))).toContain("second");
       expect(text(next)).toContain("Resumed");
       expect(resume).toHaveBeenCalledOnce();
       await vi.waitFor(() => expect(scheduled).toHaveBeenCalledTimes(2));
       const [firstId, secondId] = scheduled.mock.calls.map(([message]) => message.details.endedJobIds[0]);
+      expect(scheduled.mock.calls[1][0].details.jobs[0].summary).toBe("New label");
+      expect(scheduled.mock.calls[1][0].content).toContain("<task>\nsecond\n</task>");
+      expect(scheduled.mock.calls[1][0].content).not.toContain("New label");
       expect(firstId).not.toBe(secondId);
       expect(text(start)).toContain(firstId);
       expect(text(next)).toContain(secondId);

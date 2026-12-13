@@ -57,6 +57,7 @@ export interface RunSubagentArgs {
   onStarted?: (job: SubagentJob) => void;
   validateAgent?: (type: string) => void;
   prompt: string;
+  title?: string;
   sessionId?: string;
   childDepth: number;
   idleTimeoutMs?: number;
@@ -146,7 +147,8 @@ async function execute(handle: SubagentSession, args: RunSubagentArgs, reservati
   const type = handle.agentType ?? args.agentType;
   const job: SubagentJob | undefined = args.onStarted && {
     id: newJobId(), kind: "subagent", ownerSessionId: reservation.ownerSessionId, rootSessionId: reservation.rootSessionId,
-    sessionId, agentType: type!, state: "running", turns: 0, toolCount: 0, startedAt: Date.now(), summary: args.prompt.split(/\r?\n/, 1)[0],
+    sessionId, agentType: type!, state: "running", turns: 0, toolCount: 0, startedAt: Date.now(),
+    summary: args.title || args.prompt.split(/\r?\n/, 1)[0],
   };
   let started = false;
   let queue: SteerQueue | undefined;

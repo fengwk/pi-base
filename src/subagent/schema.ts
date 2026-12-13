@@ -13,6 +13,9 @@ export const taskSchema = Type.Object({
   prompt: Type.String({
     description: "Instructions for a new subagent, or the new prompt for the subagent given by session_id.",
   }),
+  title: Type.Optional(Type.String({
+    description: "Short job label (up to 80 characters), not instructions. Defaults to the first prompt line on dispatch or resume. Ignored when steering.",
+  })),
   max_turns: Type.Optional(Type.Integer({
     minimum: 1,
     description: "Soft turn budget for requesting a phase report; omit to use the configured default. A delivered steer restarts the count.",
