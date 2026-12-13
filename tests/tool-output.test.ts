@@ -397,4 +397,160 @@ describe("tool output truncation", () => {
     const result = await registry.getTool("demo").execute("1", {}, undefined, undefined, {});
     expect(String((result.content[0] as any)?.text)).toContain("output was truncated");
   });
+
+  it("saves the complete formatted match list when excerpted grep output exceeds the final 50 KiB budget", async () => {
+    // Intent: F3 — grep sets linesTruncated when long lines were excerpted, yet an oversized
+    // formatted match list (~60 KiB) must still persist a recoverable copy of that formatted list
+    // without claiming to restore already-truncated original line tails.
+    const lines = Array.from({ length: 120 }, (_, i) => `file-${i}.txt:1: ${"a".repeat(485)}…`);
+    const formatted = `${lines.join("\n")}\n\n[Some lines truncated to 500 chars]`;
+    expect(Buffer.byteLength(formatted, "utf8")).toBeGreaterThan(50 * 1024);
+
+    const truncated = await applyUnifiedOutputTruncation("grep", {
+      content: [{ type: "text", text: formatted }],
+      details: { linesTruncated: true },
+    } as any);
+
+    expect(truncated.truncated).toBe(true);
+    const preview = String((truncated.result.content[0] as any)?.text);
+    const outputPath = (truncated.result as any).details?.truncation?.outputPath;
+    expect(outputPath).toBeTruthy();
+    expect(Buffer.byteLength(preview, "utf8")).toBeLessThanOrEqual(50 * 1024);
+    expect(preview).toContain(outputPath);
+    expect(preview.toLowerCase()).toContain("formatted match list");
+    expect(preview).not.toContain("Full upstream output:");
+    expect(await readFile(outputPath, "utf8")).toBe(formatted);
+    expect((truncated.result as any).details?.linesTruncated).toBe(true);
+    expect((truncated.result as any).details?.truncation?.alreadyTruncated).toBe(true);
+  });
+
+  it("reports storage failure clearly when oversized excerpted grep output cannot be saved", async () => {
+    // Intent: F3 — when temporary storage fails on an oversized excerpted grep result, the output
+    // stays bounded and explicitly reports why the formatted list could not be saved.
+    const root = await createTempWorkspace();
+    const badTmp = join(root, "not-a-dir");
+    await writeFile(badTmp, "x", "utf8");
+    const previousTmpDir = process.env.TMPDIR;
+    process.env.TMPDIR = badTmp;
+    try {
+      const formatted = Array.from({ length: 120 }, (_, i) => `file-${i}.txt:1: ${"a".repeat(485)}…`).join("\n");
+      const truncated = await applyUnifiedOutputTruncation("grep", {
+        content: [{ type: "text", text: formatted }],
+        details: { linesTruncated: true },
+      } as any);
+
+      expect(truncated.truncated).toBe(true);
+      const preview = String((truncated.result.content[0] as any)?.text);
+      expect(Buffer.byteLength(preview, "utf8")).toBeLessThanOrEqual(50 * 1024);
+      expect(preview).toMatch(/Could not save .*formatted match list/i);
+      expect((truncated.result as any).details?.truncation?.outputPath).toBeUndefined();
+    } finally {
+      if (previousTmpDir === undefined) delete process.env.TMPDIR;
+      else process.env.TMPDIR = previousTmpDir;
+    }
+  });
+
+  it("returns a UTF-8 safe non-empty prefix preview when a single line exceeds the byte budget", async () => {
+    // Intent: F3 — a single oversized line must show a valid UTF-8 prefix preview instead of an
+    // empty body, without ever splitting multi-byte characters or UTF-16 surrogate pairs.
+    const unpairedSurrogate = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
+    for (const [label, char, repeatCount] of [["cjk", "中", 20_000], ["emoji", "🚀", 20_000], ["ascii", "x", 60_000]] as const) {
+      const singleLine = char.repeat(repeatCount);
+      const truncated = await applyUnifiedOutputTruncation(`single-${label}`, {
+        content: [{ type: "text", text: singleLine }],
+        details: undefined,
+      } as any);
+
+      expect(truncated.truncated).toBe(true);
+      const text = String((truncated.result.content[0] as any)?.text);
+      expect(Buffer.byteLength(text, "utf8")).toBeLessThanOrEqual(50 * 1024);
+      expect(text.startsWith(char.repeat(20))).toBe(true);
+      expect(text).not.toContain("\uFFFD");
+      expect(unpairedSurrogate.test(text)).toBe(false);
+    }
+  });
+
+  it("preserves upstream output paths containing spaces from structured details and text footers", async () => {
+    // Intent: F3 — upstream output paths with spaces (common on macOS/Windows/custom TMPDIR)
+    // must not be cut off at the first space, and structured fields take precedence over text.
+    const spacedPath = "/tmp/my workspace folder/pi bash output 1.log";
+    const fromFooter = await applyUnifiedOutputTruncation("shell", {
+      content: [{ type: "text", text: `line-1\n[Showing lines 1-1 of 100. Full output: ${spacedPath}]` }],
+      details: { source: "pi-builtin-bash" },
+    } as any);
+    expect((fromFooter.result as any).details?.truncation?.outputPath).toBe(spacedPath);
+
+    const savedToPath = "/tmp/dir with spaces/saved result.txt";
+    const fromSavedTo = await applyUnifiedOutputTruncation("demo", {
+      content: [{ type: "text", text: `line-1\nFull output (60000 bytes, 2001 lines) saved to: ${savedToPath}` }],
+      details: { upstreamTextTruncated: true },
+    } as any);
+    expect((fromSavedTo.result as any).details?.truncation?.outputPath).toBe(savedToPath);
+
+    const structuredPath = "/tmp/dir with spaces/exact [1].log";
+    const fromStructured = await applyUnifiedOutputTruncation("shell", {
+      content: [{ type: "text", text: `${"x".repeat(60 * 1024)}\n[Showing last 50KB of line 1. Full output: /tmp/wrong path.log]` }],
+      details: { fullOutputPath: structuredPath, truncation: { truncated: true, truncatedBy: "bytes" } },
+    } as any);
+    expect((fromStructured.result as any).details?.truncation?.outputPath).toBe(structuredPath);
+    expect(String((fromStructured.result.content[0] as any)?.text)).toContain(structuredPath);
+
+    // Standalone "Full output:" line with spaces, and omitted-path placeholder must not be treated as a real path.
+    const standalonePath = "/tmp/standalone folder/full out.log";
+    const fromStandalone = await applyUnifiedOutputTruncation("demo", {
+      content: [{ type: "text", text: `line-1\nFull output: ${standalonePath}\n` }],
+      details: { upstreamTextTruncated: true },
+    } as any);
+    expect((fromStandalone.result as any).details?.truncation?.outputPath).toBe(standalonePath);
+
+    const omittedPlaceholder = await applyUnifiedOutputTruncation("demo", {
+      content: [{ type: "text", text: "line-1\nsaved to: (path omitted; stored in details.truncation.outputPath)\n" }],
+      details: { upstreamTextTruncated: true },
+    } as any);
+    expect((omittedPlaceholder.result as any).details?.truncation?.outputPath).toBeUndefined();
+  });
+
+  it("uses honest wording for match-limited grep and generic upstream-truncated oversized previews", async () => {
+    // Intent: F3 — oversized grep output with matchLimitReached and oversized generic upstream-truncated
+    // output without a path must persist their formatted content honestly (and report save failures).
+    const grepFormatted = Array.from({ length: 120 }, (_, i) => `a.txt:${i + 1}: ${"x".repeat(480)}`).join("\n");
+    const grepRes = await applyUnifiedOutputTruncation("grep", {
+      content: [{ type: "text", text: grepFormatted }],
+      details: { matchLimitReached: 120 },
+    } as any);
+    const grepText = String((grepRes.result.content[0] as any)?.text);
+    const grepSavedPath = (grepRes.result as any).details?.truncation?.outputPath;
+    expect(grepSavedPath).toBeTruthy();
+    expect(grepText).toContain("Complete formatted match list");
+    expect(grepText).toContain("does not restore omitted or unsearched matches");
+    expect(await readFile(grepSavedPath, "utf8")).toBe(grepFormatted);
+
+    const genericOversized = `${"é".repeat(30_000)}\uD800\uDC00${"\uD800"}${"\uDC00"}`;
+    const genericRes = await applyUnifiedOutputTruncation("custom", {
+      content: [{ type: "text", text: genericOversized }],
+      details: { upstreamTextTruncated: true },
+    } as any);
+    const genericText = String((genericRes.result.content[0] as any)?.text);
+    const genericSavedPath = (genericRes.result as any).details?.truncation?.outputPath;
+    expect(genericSavedPath).toBeTruthy();
+    expect(genericText).toContain("Complete formatted preview");
+    expect(Buffer.byteLength(genericText, "utf8")).toBeLessThanOrEqual(50 * 1024);
+
+    // Generic upstream-truncated save failure when TMPDIR is invalid.
+    const root = await createTempWorkspace();
+    const badTmp = join(root, "not-a-dir");
+    await writeFile(badTmp, "x", "utf8");
+    const prevTmp = process.env.TMPDIR;
+    process.env.TMPDIR = badTmp;
+    try {
+      const failed = await applyUnifiedOutputTruncation("custom", {
+        content: [{ type: "text", text: "y".repeat(60 * 1024) }],
+        details: { upstreamTextTruncated: true },
+      } as any);
+      expect(String((failed.result.content[0] as any)?.text)).toContain("Could not save the formatted preview");
+    } finally {
+      if (prevTmp === undefined) delete process.env.TMPDIR;
+      else process.env.TMPDIR = prevTmp;
+    }
+  });
 });
