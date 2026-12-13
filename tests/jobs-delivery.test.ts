@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import { Type } from "typebox";
 import { join } from "node:path";
 import { AgentSessionRuntime, createAgentSessionFromServices, createAgentSessionServices, runPrintMode, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { setPendingInput, continueWithJobResults, detachSession, hasPendingJobWake, isJobWakePaused, registerJobDelivery, sendToSession, wakeSession } from "../src/jobs/delivery.js";
+import { setPendingInput, continueWithJobResults, detachSession, hasPendingJobWake, isJobWakePaused, pendingJobOutcomes, registerJobDelivery, sendToSession, wakeSession } from "../src/jobs/delivery.js";
 import { finishJob, startJob, stopJobs, type JobControl } from "../src/jobs/control.js";
 import { newJobId } from "../src/jobs/ids.js";
 import { registerJobSupport } from "../src/jobs/index.js";
@@ -769,4 +769,74 @@ describe("background job delivery with a real Pi session", () => {
     expect(rootStop).toHaveBeenCalledTimes(1);
     expect(childStop).not.toHaveBeenCalled();
   });
+
+  for (const mode of ["print", "json"] as const) {
+    it(`flushes quietly without launching an orphan turn when B arrives before a deferred wake fails in ${mode} mode`, async () => {
+      // Intent: after outer _emitAgentSettled rejects, b.phase is already cleared; finite modes must
+      // flush A and B quietly on wakePending release instead of launching an unawaited post-prompt turn.
+      const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+      cleanups.push(() => { errorSpy.mockRestore(); });
+      const jobA = newJobId();
+      const jobB = newJobId();
+      const injected = new Error("finite deferred wake failed");
+      let recordedStarts = false;
+      let queuedA = false;
+      let failOnce = false;
+      const h = await setup([{ text: "first answer" }, { text: "unexpected orphan turn" }], (pi) => {
+        registerDeliveryProbe(pi);
+        pi.on("turn_end", () => {
+          if (recordedStarts) return;
+          recordedStarts = true;
+          for (const id of [jobA, jobB]) {
+            h.session.sessionManager.appendMessage({
+              role: "toolResult", toolName: "shell", toolCallId: `start-${id}`, timestamp: Date.now(),
+              content: [{ type: "text", text: "started" }],
+              details: { job: { id, kind: "shell", summary: id } }, isError: false,
+            });
+          }
+        });
+        pi.on("agent_settled", (_event, ctx) => {
+          if (queuedA) return;
+          queuedA = true;
+          failOnce = true;
+          sendToSession(ctx.sessionManager.getSessionId(), {
+            customType: JOB_RESULT_MESSAGE,
+            text: "FINITE_A",
+            endedJobIds: [jobA],
+            jobs: [{ id: jobA, kind: "shell", summary: jobA, outcome: "completed" }],
+          }, { wake: true });
+        });
+      }, mode);
+      const id = sessionId(h);
+      const sessionInternal = h.session as unknown as { _checkCompaction: (...args: unknown[]) => Promise<boolean> };
+      const origCheck = sessionInternal._checkCompaction;
+      vi.spyOn(sessionInternal, "_checkCompaction").mockImplementation(async function (this: unknown, ...args: unknown[]) {
+        if (failOnce) {
+          failOnce = false;
+          sendToSession(id, {
+            customType: JOB_RESULT_MESSAGE,
+            text: "FINITE_B",
+            endedJobIds: [jobB],
+            jobs: [{ id: jobB, kind: "shell", summary: jobB, outcome: "completed" }],
+          }, { wake: true });
+          throw injected;
+        }
+        return origCheck.apply(this, args);
+      });
+
+      await expect(h.session.prompt("go")).rejects.toBe(injected);
+      await h.session.waitForIdle();
+      await new Promise((resolve) => setTimeout(resolve, 25));
+
+      expect(errorSpy).toHaveBeenCalledWith(expect.stringContaining("finite deferred wake failed"));
+      expect(h.session.isIdle).toBe(true);
+      expect(pendingJobOutcomes(id).size).toBe(0);
+      expect(hasPendingJobWake(id)).toBe(false);
+      expect(h.requests).toHaveLength(1);
+      expect(customEntries(h.session, JOB_RESULT_MESSAGE)).toEqual([
+        expect.objectContaining({ content: "FINITE_A", details: expect.objectContaining({ endedJobIds: [jobA] }) }),
+        expect.objectContaining({ content: "FINITE_B", details: expect.objectContaining({ endedJobIds: [jobB] }) }),
+      ]);
+    });
+  }
 });
