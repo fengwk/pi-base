@@ -121,7 +121,6 @@ export interface SubagentControls {
 
 export interface AgentSupportHandle {
   canDelegate: (ctx: ExtensionContext) => boolean;
-  synchronizeTools: (ctx: ExtensionContext) => void;
   /** Reload Agent definitions from disk before task-time validation and runtime resolution. */
   refreshAgentCatalog: (ctx: ExtensionContext) => void;
   /** Names the currently-active agent may delegate to (empty when it cannot delegate). */
@@ -146,11 +145,9 @@ export function registerAgentSupport(
     getStartupCliOverrides?: (ctx: ExtensionContext) => StartupCliOverrides;
     /** Filters registered tool definitions that should not be offered to agents right now. */
     isToolActivatable?: (tool: RegisteredToolInfo) => boolean;
-    /** Tools whose activation is controlled exclusively by getInjectedToolNames. */
+    /** Tools whose activation is derived from runtime capabilities, not the allowlist. */
     runtimeOwnedToolNames?: readonly string[];
     defaultToolNames?: readonly string[];
-    /** Runtime-owned tools injected after the agent's ordinary allowlist is applied. */
-    getInjectedToolNames?: (hasExplicitToolPolicy: boolean) => readonly string[];
   },
 ): AgentSupportHandle {
   let catalog = loadAgentCatalog();
@@ -263,11 +260,6 @@ export function registerAgentSupport(
     for (const name of registered.keys()) {
       if (managed(name) && !runtimeOwned.has(name)) candidates.add(name);
     }
-    // Only create_goal permits explicit opt-in. Other Goal tools follow live session state.
-    const allowCreate = selected.includes("create_goal") || (!agent.tools &&
-      (managed("create_goal") || !options.defaultToolNames) && implicitOrigin?.includes("create_goal"));
-    const inject = options.getInjectedToolNames?.(!allowCreate) ?? [];
-    for (const name of inject) candidates.add(name);
     if (subagentControls && agent.subagents?.length && subagentControls.readDepth(ctx) < subagentControls.getMaxDepth(ctx.cwd)) {
       candidates.add(subagentControls.taskToolName);
     }
@@ -791,7 +783,6 @@ export function registerAgentSupport(
   });
 
   return {
-    synchronizeTools: (ctx) => { synchronizeTools(ctx); },
     canDelegate: (ctx) => {
       const agent = resolveActiveAgent();
       return !!agent && !!subagentControls && toolPolicy(agent, ctx).callable(subagentControls.taskToolName);

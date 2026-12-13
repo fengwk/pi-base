@@ -433,8 +433,8 @@ describe("shell tool and index", () => {
     expect(shellResult.isError).toBe(true);
   });
 
-  it("enables the default base tool set and create_goal and injects the tool usage section", async () => {
-    // Intent: the default loadout exposes shell, runtime jobs, create_goal, tool guidance, and the jobs system rule.
+  it("enables the default base tool set and injects the tool usage section", async () => {
+    // Intent: the default loadout exposes shell, runtime jobs, tool guidance, and the jobs system rule.
     const registry = createToolRegistry();
     piBaseExtension(registry.pi as any);
     await registry.emit("session_start", { reason: "startup" });
@@ -449,7 +449,6 @@ describe("shell tool and index", () => {
       "lsp_workspace_symbols",
       "lsp_java_decompile",
       "jobs",
-      "create_goal",
     ]);
 
     const injected = await registry.emit("before_agent_start", {
@@ -488,8 +487,8 @@ describe("shell tool and index", () => {
     expect(registry.getActiveTools()).toEqual(["read"]);
   });
 
-  it("falls back to the default tool set and create_goal when only retired task was active", async () => {
-    // Intent: fallback loadouts restore shell and its runtime jobs tool alongside create_goal.
+  it("falls back to the default tool set when only retired task was active", async () => {
+    // Intent: fallback loadouts restore shell and its runtime jobs tool.
     const registry = createToolRegistry();
     registry.pi.setActiveTools(["task"]);
     piBaseExtension(registry.pi as any);
@@ -505,7 +504,6 @@ describe("shell tool and index", () => {
       "lsp_workspace_symbols",
       "lsp_java_decompile",
       "jobs",
-      "create_goal",
     ]);
   });
 

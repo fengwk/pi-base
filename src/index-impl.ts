@@ -29,7 +29,7 @@ import { describeToolWorkdirForDisplay, resolveToolPath, resolveToolWorkdir } fr
 import { LSP_TOOL_NAMES } from "./schemas/lsp.js";
 import { registerNotifySupport, type RegisterNotifySupportOptions } from "./notify.js";
 import { hasUnfinishedJobs } from "./jobs/control.js";
-import { hasPendingJobWake, resumeJobWake } from "./jobs/delivery.js";
+import { hasPendingJobWake } from "./jobs/delivery.js";
 import { registerJobSupport } from "./jobs/index.js";
 import { registerJobsTool } from "./jobs/jobs-tool.js";
 import { cleanJobLogsOnce } from "./jobs/shell-jobs.js";
@@ -54,16 +54,9 @@ import { mountJobsWidget } from "./jobs/ui/widget.js";
 import { registerJobMessageRenderers } from "./jobs/ui/messages.js";
 import { registerSubagentTaskTool } from "./subagent/task-tool.js";
 import { registerSubagentCommand } from "./subagent/command.js";
-import {
-  CREATE_GOAL_TOOL_NAME,
-  GOAL_TOOL_NAMES,
-  registerGoalSupport,
-  type GoalSupportHandle,
-} from "./goal/index.js";
 export { LspDiscoveryResolver, type LspDiscoveryConfig, type LspSupportInfo, type LspServerConfig, type LspServerEntry, type LspWorkspaceDataConfig, type LspWorkspaceDataMode } from "./lsp/discovery.js";
 export { loadPiBaseSettings, type PermissionAction, type PermissionConfig, type PermissionRuleEntry, type PiBaseSettings, type RenderConfig, type CollapsedToolResultLinesConfig, type CollapsedToolResultMaxCharsConfig, type NotifyConfig, type YoloMode, type CompactionModelConfig, type CompactionThinkingLevel, type ContextCompressionConfig, type SubagentConfig, type SystemPromptConfig, type ToolModelsConfig } from "./config.js";
 export type { PiBaseNotifyKind, PiBaseNotifyPayload } from "./notify.js";
-export { type GoalState, type GoalStatus } from "./goal/index.js";
 
 const BASE_TOOL_NAMES = [
   "read",
@@ -88,7 +81,7 @@ function isReplacedBuiltinTool(tool: RegisteredToolInfo): boolean {
 }
 
 export interface PiBaseExtensionOptions {
-  notify?: Omit<RegisterNotifySupportOptions, "isGoalActive" | "hasUnfinishedJobs">;
+  notify?: Omit<RegisterNotifySupportOptions, "hasUnfinishedJobs">;
   /** Optional context policy for SDK hosts whose custom resource loader does not expose one. */
   contextFilePolicy?: ContextFilePolicy;
 }
@@ -223,7 +216,6 @@ export default function piBaseExtension(pi: ExtensionAPI, options: PiBaseExtensi
     const { compactionModel, compactionThinkingLevel } = loadSettings(cwd).settings;
     return { compactionModel, compactionThinkingLevel };
   });
-  let goalToolsAvailableInSession = true;
   // This exact resolver is passed to both the permission guard and mutation call renderers.
   // A yolo-enabled tool call bypasses approval, so it must not briefly expand only to collapse
   // again when its fast execution settles.
@@ -235,7 +227,6 @@ export default function piBaseExtension(pi: ExtensionAPI, options: PiBaseExtensi
     void lspManager.syncFileIfOpen(absolutePath).catch(() => undefined);
   };
   pi.on("session_start", async (event, ctx) => {
-    goalToolsAvailableInSession = isRootSession(ctx);
     if (event.reason === "reload") {
       reloadRuntimePiBaseSettings();
       resolverFactory.clear();
@@ -285,7 +276,6 @@ export default function piBaseExtension(pi: ExtensionAPI, options: PiBaseExtensi
   });
   registerGlobalAgentsFile(pi, contextFilePolicy);
   registerSystemPromptModelControl(pi, loadSettings);
-  let goalHandle: GoalSupportHandle | undefined;
   const agentHandle = registerAgentSupport(pi, {
     baseToolGuide: renderBaseToolGuide,
     subagentControls,
@@ -297,14 +287,9 @@ export default function piBaseExtension(pi: ExtensionAPI, options: PiBaseExtensi
     getSessionAgentDir: (ctx) => contextFilePolicy(ctx)?.agentDir,
     getToolModels: (cwd) => loadSettings(cwd).settings.toolModels,
     getStartupCliOverrides,
-    defaultToolNames: [...BASE_TOOL_NAMES, "jobs", CREATE_GOAL_TOOL_NAME],
+    defaultToolNames: [...BASE_TOOL_NAMES, "jobs"],
     isToolActivatable: (tool) => !isReplacedBuiltinTool(tool) && tool.name !== "bash",
-    runtimeOwnedToolNames: [...GOAL_TOOL_NAMES, "jobs"],
-    getInjectedToolNames: (hasExplicitToolPolicy) =>
-      goalToolsAvailableInSession
-        ? (goalHandle?.getInjectedToolNames(hasExplicitToolPolicy)
-          ?? (hasExplicitToolPolicy ? [] : [CREATE_GOAL_TOOL_NAME]))
-        : [],
+    runtimeOwnedToolNames: ["jobs"],
   });
   registerJobSupport(pi);
   // Stop jobs before awaiting shared LSP shutdown; a late result must not wake the outgoing session.
@@ -313,16 +298,9 @@ export default function piBaseExtension(pi: ExtensionAPI, options: PiBaseExtensi
     if (isRootSession(ctx)) await lspManager.shutdownAll();
   });
   const hasJobWork = (sessionId: string) => hasUnfinishedJobs(sessionId) || hasPendingJobWake(sessionId);
-  goalHandle = registerGoalSupport(pi, {
-    isSessionSupported: isRootSession, hasUnfinishedJobs: hasJobWork, onUserActivation: resumeJobWake,
-    synchronizeTools: agentHandle.synchronizeTools,
-  });
-  // Register after goal support: its agent_settled handler must expose the final goal state before
-  // notify decides whether a completed run is terminal or about to continue automatically.
   const notifyHooks = registerNotifySupport(pi, {
     loadSettings,
     ...options.notify,
-    isGoalActive: () => goalHandle?.active === true,
     hasUnfinishedJobs: hasJobWork,
   });
   registerSubagentTaskTool(pi, {

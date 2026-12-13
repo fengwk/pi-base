@@ -29,9 +29,6 @@ describe("tool schemas with Pi's argument validator", () => {
     ["lsp_workspace_symbols", { path: "example.ts", query: "Example" }],
     ["lsp_java_decompile", { path: "Example.java", target: "jdt://example" }],
     ["task", { subagent_type: "coder", prompt: "Inspect the file." }],
-    ["create_goal", { objective: "Verify compatibility." }],
-    ["get_goal", {}],
-    ["update_goal", { status: "complete", reason: "Verification passed." }],
   ])("accepts the registered %s JSON Schema", (name, args) => {
     // Intent: the shell schema is validated through Pi's public host API like every registered tool.
     expect(validate(name, args)).toEqual(args);

@@ -134,44 +134,37 @@ describe("index lifecycle behavior", () => {
     }
   });
 
-  it("settles goal state before deciding whether to send completion notifications", async () => {
-    // Intent: an active goal is about to auto-continue and must stay silent, while the same
-    // lifecycle sends the ordinary completion notification once that goal is paused.
+  it("does not register the retired goal command or tools", () => {
+    // Intent: inactive tools still appear in the registry, so check registration itself.
+    const registry = createToolRegistry();
+    piBaseExtension(registry.pi as any);
+    expect(() => registry.getCommand("goal")).toThrow("Command not registered: goal");
+    for (const name of ["create_goal", "get_goal", "update_goal"]) {
+      expect(() => registry.getTool(name)).toThrow(`Tool not registered: ${name}`);
+    }
+  });
+
+  it("sends completion notifications only after the run settles", async () => {
+    // Intent: agent_end alone is not a terminal notification boundary.
     const root = await createTempWorkspace();
     await mkdir(join(root, ".pi"), { recursive: true });
-    await writeFile(
-      join(root, ".pi", "pi-base.json"),
-      JSON.stringify({ notify: { agentEnd: true } }),
-      "utf8",
-    );
+    await writeFile(join(root, ".pi", "pi-base.json"), JSON.stringify({ notify: { agentEnd: true } }));
     const payloads: PiBaseNotifyPayload[] = [];
     const registry = createToolRegistry({ hasUI: true, cwd: root });
     piBaseExtension(registry.pi as any, {
-      notify: {
-        sendNotification: async (payload) => {
-          payloads.push(payload);
-        },
-      },
+      notify: { sendNotification: async payload => { payloads.push(payload); } },
     });
     const sessionCtx = {
       cwd: root,
       hasUI: true,
       sessionManager: {
-        getSessionId: () => "goal-notify-session",
-        getSessionName: () => "Goal Notify Session",
+        getSessionId: () => "notify-session",
+        getSessionName: () => "Notify Session",
         getEntries: () => [],
         getBranch: () => [],
       },
     };
     await registry.emit("session_start", { type: "session_start", reason: "startup" }, sessionCtx);
-    await registry.runCommand("goal", "Continue until paused", sessionCtx);
-
-    await registry.emit("agent_start", { type: "agent_start" }, sessionCtx);
-    await registry.emit("agent_end", { type: "agent_end", messages: [] }, sessionCtx);
-    await registry.emit("agent_settled", { type: "agent_settled" }, sessionCtx);
-    expect(payloads).toEqual([]);
-
-    await registry.runCommand("goal", "pause", sessionCtx);
     await registry.emit("agent_start", { type: "agent_start" }, sessionCtx);
     await registry.emit("agent_end", { type: "agent_end", messages: [] }, sessionCtx);
     expect(payloads).toEqual([]);
@@ -179,7 +172,7 @@ describe("index lifecycle behavior", () => {
 
     expect(payloads).toEqual([expect.objectContaining({
       kind: "session.completed",
-      sessionID: "goal-notify-session",
+      sessionID: "notify-session",
     })]);
   });
 

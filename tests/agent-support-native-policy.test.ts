@@ -76,14 +76,14 @@ describe("native agent tool policy", () => {
   it.each([[false, false], [false, true], [true, false], [true, true]])("derives jobs from shell=%s task=%s", async (shell, task) => {
     // Intent: spoofed active tools cannot grant jobs or suppress a legitimate source.
     await writeAgent("worker", "tools: []");
-    await writeAgent("parent", "tools: [shell, jobs, get_goal]\nsubagents: [worker]");
+    await writeAgent("parent", "tools: [shell, jobs]\nsubagents: [worker]");
     let depth = 1;
     const { registry, register, start, call, handle } = harness({
-      runtimeOwnedToolNames: ["jobs", "get_goal"],
+      runtimeOwnedToolNames: ["jobs"],
       subagentControls: { taskToolName: "task", getMaxDepth: () => 2, getMaxTurns: () => 5, readDepth: () => depth },
       getToolModels: () => ({ shell: shell ? ["openai/*"] : [], task: task ? ["openai/*"] : [] }),
     });
-    for (const name of ["shell", "task", "jobs", "get_goal"]) register(name);
+    for (const name of ["shell", "task", "jobs"]) register(name);
     await registry.runCommand("agent", "parent");
     const expected = [...(shell ? ["shell"] : []), ...(task ? ["task"] : []), ...(shell || task ? ["jobs"] : [])];
     expect((await start()).systemPromptOptions.selectedTools).toEqual(expected);
@@ -204,18 +204,6 @@ describe("native agent tool policy", () => {
     expect(registry.getActiveTools()).toEqual(["read"]);
     expect(handle.getActiveAgentName()).toBe("worker");
     expect(registry.getEntries().at(-1)).toMatchObject({ customType: AGENT_STATE_ENTRY, data: { name: "worker" } });
-  });
-
-  it("keeps Goal state changes subject to the model", async () => {
-    // Intent: a Goal transition must not independently add a denied runtime tool.
-    await mkdir(join(agentDir, ".pi"));
-    await writeFile(join(agentDir, ".pi", "pi-base.json"), JSON.stringify({ toolModels: { update_goal: [] } }));
-    const registry = createToolRegistry({ cwd: agentDir });
-    piBaseExtension(registry.pi as never);
-    await registry.emit("session_start", { reason: "startup" });
-    await registry.runCommand("goal", "verify");
-    expect(registry.getActiveTools()).toContain("get_goal");
-    expect(registry.getActiveTools()).not.toContain("update_goal");
   });
 
   it("blocks real file mutation before execution even with YOLO permissions enabled", async () => {
@@ -369,38 +357,28 @@ describe("native agent tool policy", () => {
     expect(await call("unknown", true)).toMatchObject({ block: true });
   });
 
-  it.each([false, true])("enforces task subagents/maxDepth and runtime-owned goals (nested=%s)", async (nested) => {
-    // Depth and goals are runtime capabilities, recomputed at execution rather than cached active tools.
+  it.each([false, true])("enforces task subagents/maxDepth (nested=%s)", async (nested) => {
+    // Intent: delegation depth is recomputed at execution rather than cached in active tools.
     await writeAgent("parent", "tools: [read]\nsubagents: [child]");
     await writeAgent("child", "tools: [read, task]");
     let depth = 0;
-    let goalActive = false;
     const { registry, register, call, start } = harness({
       subagentControls: {
         taskToolName: "task", getMaxDepth: () => 1, getMaxTurns: () => 10, readDepth: () => depth,
       },
-      runtimeOwnedToolNames: ["create_goal", "get_goal", "update_goal"],
-      getInjectedToolNames: (explicit) => goalActive ? ["get_goal", "update_goal"] : explicit ? [] : ["create_goal"],
     });
-    for (const name of ["read", "task", "create_goal", "get_goal", "update_goal"]) register(name);
+    for (const name of ["read", "task"]) register(name);
     await registry.runCommand("agent", "parent");
     expect(registry.getActiveTools()).toEqual(["read", "task"]);
     expect(await call("task", nested)).toBeUndefined();
-    expect(await call("create_goal", nested)).toMatchObject({ block: true });
-    goalActive = true;
-    expect(await call("get_goal", nested)).toBeUndefined();
-    expect(await call("update_goal", nested)).toBeUndefined();
     depth = 1;
     expect(await call("task", nested)).toMatchObject({ block: true });
     await start();
-    expect(registry.getActiveTools()).toEqual(["read", "get_goal", "update_goal"]);
+    expect(registry.getActiveTools()).toEqual(["read"]);
     depth = 0;
     await registry.runCommand("agent", "child");
     expect(await call("task", nested)).toMatchObject({ block: true });
     await registry.runCommand("agent", "default");
-    goalActive = false;
-    expect(await call("create_goal", nested)).toBeUndefined();
-    expect(await call("get_goal", nested)).toMatchObject({ block: true });
     expect(await call("task", nested)).toMatchObject({ block: true });
   });
 
