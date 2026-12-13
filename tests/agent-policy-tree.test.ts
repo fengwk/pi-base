@@ -1,14 +1,120 @@
-import { mkdir, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { getCurrentSystemMessage, getCurrentTools } from "@earendil-works/pi-ai";
-import { initTheme, SessionManager } from "@earendil-works/pi-coding-agent";
+import {
+  createAssistantMessageEventStream, getCurrentSystemMessage, getCurrentTools,
+  type AssistantMessage, type TranscriptContext,
+} from "@earendil-works/pi-ai";
+import {
+  createAgentSession, DefaultResourceLoader, initTheme, ModelRuntime, SessionManager, SettingsManager,
+  type AgentSession, type ExtensionAPI, type ExtensionFactory,
+} from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
-import { expect, it, vi } from "vitest";
-import { AGENT_STATE_ENTRY, beginSubagentSwitch } from "../src/agent-support.js";
+import { afterEach, expect, it, vi } from "vitest";
+import { AGENT_STATE_ENTRY, beginSubagentSwitch, registerAgentSupport } from "../src/agent-support.js";
 import piBaseExtension from "../src/index-impl.js";
-import { setup } from "./support/offline-session.js";
+import { createToolRegistry } from "./helpers.js";
+import { setup, type Step } from "./support/offline-session.js";
 
 initTheme("dark", false);
+
+const extraRoots = new Set<string>();
+const extraSessions = new Set<AgentSession>();
+
+afterEach(async () => {
+  try {
+    for (const s of extraSessions) {
+      try {
+        await s.abort();
+        await s.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
+      } finally {
+        s.dispose();
+      }
+    }
+  } finally {
+    extraSessions.clear();
+    await Promise.all([...extraRoots].map((dir) => rm(dir, { recursive: true, force: true })));
+    extraRoots.clear();
+  }
+});
+
+const USAGE = {
+  input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0,
+  cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+};
+
+async function openCustomSession(options: {
+  root?: string;
+  sessionManager?: SessionManager;
+  steps?: Step[];
+  extensionFactories: Array<{ name: string; factory: ExtensionFactory }>;
+  tools?: string[];
+  excludeTools?: string[];
+  noSkills?: boolean;
+}) {
+  const root = options.root ?? await mkdtemp(join(tmpdir(), "pi-agent-policy-"));
+  extraRoots.add(root);
+  const cwd = join(root, "project");
+  const agentDir = join(root, "agent");
+  await mkdir(cwd, { recursive: true });
+  await mkdir(agentDir, { recursive: true });
+
+  const requests: TranscriptContext[] = [];
+  const runtime = await ModelRuntime.create({
+    authPath: join(agentDir, "auth.json"),
+    modelsPath: null,
+    modelsStorePath: join(agentDir, "models-store.json"),
+    refreshOnCreate: true,
+    allowModelNetwork: false,
+  });
+  runtime.registerProvider("contract", {
+    api: "openai-completions", apiKey: "local-test-only", baseUrl: "http://invalid.local",
+    models: [{
+      id: "fake", name: "Fake", reasoning: false, input: ["text"],
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+      contextWindow: 100000, maxTokens: 1000,
+    }],
+    streamSimple(model, context) {
+      requests.push(structuredClone(context));
+      const step: Step = options.steps?.[requests.length - 1] ?? { text: "ok" };
+      const base = { role: "assistant" as const, api: model.api, provider: model.provider, model: model.id, usage: USAGE };
+      const message: AssistantMessage = "toolCall" in step
+        ? {
+          ...base, stopReason: "toolUse", timestamp: Date.now(),
+          content: [{ type: "toolCall", id: `call-${requests.length}`, name: step.toolCall, arguments: step.args ?? {} }],
+        }
+        : { ...base, stopReason: "stop", timestamp: Date.now(), content: [{ type: "text", text: "text" in step ? step.text : "ok" }] };
+      const stream = createAssistantMessageEventStream();
+      stream.push({ type: "start", partial: message });
+      stream.push({ type: "done", reason: message.stopReason === "toolUse" ? "toolUse" : "stop", message });
+      return stream;
+    },
+  });
+
+  const settingsManager = SettingsManager.create(cwd, agentDir);
+  settingsManager.setProjectTrusted(false);
+  const resourceLoader = new DefaultResourceLoader({
+    cwd, agentDir, settingsManager, noContextFiles: true,
+    noSkills: options.noSkills ?? true, noPromptTemplates: true,
+    extensionFactories: options.extensionFactories,
+  });
+  await resourceLoader.reload();
+  expect(resourceLoader.getExtensions().errors).toEqual([]);
+
+  const sessionManager = options.sessionManager ?? SessionManager.create(cwd, join(root, "sessions"));
+  const { session } = await createAgentSession({
+    cwd, agentDir, settingsManager, resourceLoader, modelRuntime: runtime,
+    model: runtime.getModel("contract", "fake")!, sessionManager,
+    ...(options.tools ? { tools: options.tools } : {}),
+    ...(options.excludeTools ? { excludeTools: options.excludeTools } : {}),
+  });
+  extraSessions.add(session);
+  settingsManager.applyOverrides({ retry: { enabled: false }, compaction: { enabled: false } });
+  const errors: unknown[] = [];
+  session.extensionRunner.onError((err) => errors.push(err));
+  await session.bindExtensions({ mode: "tui" });
+  return { root, cwd, agentDir, session, requests, errors };
+}
 
 it.each([false, true])("reconciles historical declarations before the next provider request (explicit=%s)", async (explicit) => {
   // Intent: real Pi installs the old system loadout before session_tree; neither it nor the abandoned role grants authority.
@@ -132,4 +238,693 @@ it.each([false, true])("projects jobs rules and preserves permission checks (exc
     expect(denied).toMatchObject({ block: true, reason: expect.stringContaining("Permission denied for jobs") });
   }
   await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
+});
+
+it("restores the restricted host default policy after reopening an explicit-role JSONL session and switching to default", async () => {
+  // Intent: explicit role transcripts must not become implicitOrigin on resume; switching back to default
+  // must recover edit/write/grep/find without escalating defaultActive:false tools or bypassing CLI exclusions.
+  const root = await mkdtemp(join(tmpdir(), "pi-agent-reopen-"));
+  extraRoots.add(root);
+  const agentDir = join(root, "agent");
+  await mkdir(join(agentDir, "agents"), { recursive: true });
+  await writeFile(join(agentDir, "agents", "reader.md"), "---\nname: reader\ntools: [read, opt_in]\n---\nREADER ONLY\n");
+
+  const registerOptIn: ExtensionFactory = (api) => {
+    api.registerTool({
+      name: "opt_in", label: "Opt-in", description: "Opt-in tool", defaultActive: false,
+      parameters: Type.Object({}),
+      execute: async () => ({ content: [{ type: "text", text: "opt_in ok" }], details: {} }),
+    });
+  };
+  const factories = [
+    { name: "opt-in", factory: registerOptIn },
+    { name: "pi-base", factory: piBaseExtension },
+  ];
+
+  // Phase 1: Start directly in explicit reader role and persist a real JSONL turn.
+  const first = await openCustomSession({ root, extensionFactories: factories, steps: [{ text: "read ok" }] });
+  await first.session.prompt("/agent reader");
+  await first.session.prompt("inspect");
+  const sessionFile = first.session.sessionFile!;
+  expect(getCurrentTools(first.requests[0].messages).map((t) => t.name).sort()).toEqual(["opt_in", "read"]);
+  await first.session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
+  first.session.dispose();
+  extraSessions.delete(first.session);
+
+  // Phase 2: Reopen JSONL with default host settings; switch to default -> full restricted host default, no opt_in.
+  const reopened = await openCustomSession({
+    root,
+    sessionManager: SessionManager.open(sessionFile),
+    extensionFactories: factories,
+    steps: [{ text: "default ok" }],
+  });
+  expect(reopened.session.getActiveToolNames().sort()).toEqual(["opt_in", "read"]);
+  await reopened.session.prompt("/agent default");
+  const defaultActive = reopened.session.getActiveToolNames();
+  for (const name of ["read", "grep", "find", "shell", "edit", "write", "jobs"]) {
+    expect(defaultActive).toContain(name);
+  }
+  expect(defaultActive).not.toContain("opt_in");
+  await reopened.session.prompt("now default");
+  const providerTools = getCurrentTools(reopened.requests[0].messages).map((t) => t.name);
+  for (const name of ["read", "grep", "find", "shell", "edit", "write", "jobs"]) {
+    expect(providerTools).toContain(name);
+  }
+  expect(providerTools).not.toContain("opt_in");
+  expect(getCurrentSystemMessage(reopened.requests[0].messages)?.sections?.tools).toContain("Use the `edit` or `write` tool");
+  expect(reopened.errors).toEqual([]);
+
+  // Actual execution check: edit/write is no longer blocked by the abandoned reader role.
+  expect(await reopened.session.extensionRunner.emitToolCall({
+    type: "tool_call", toolName: "write", toolCallId: "check-write", input: { path: "ok.txt", content: "ok" },
+  })).toBeUndefined();
+
+  // Phase 2b: Switch reader -> default WITHOUT sending a prompt, close, reopen -> must still recover host default (not reader's tools).
+  const switchedNoTurn = await openCustomSession({
+    root,
+    sessionManager: SessionManager.open(sessionFile),
+    extensionFactories: factories,
+  });
+  await switchedNoTurn.session.prompt("/agent default");
+  const noTurnFile = switchedNoTurn.session.sessionFile!;
+  await switchedNoTurn.session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
+  switchedNoTurn.session.dispose();
+  extraSessions.delete(switchedNoTurn.session);
+
+  const reopenedNoTurn = await openCustomSession({
+    root,
+    sessionManager: SessionManager.open(noTurnFile),
+    extensionFactories: factories,
+  });
+  for (const name of ["read", "grep", "find", "shell", "edit", "write", "jobs"]) {
+    expect(reopenedNoTurn.session.getActiveToolNames()).toContain(name);
+  }
+  expect(reopenedNoTurn.session.getActiveToolNames()).not.toContain("opt_in");
+
+  // Phase 2c: Real Pi session.reload() while on explicit reader (creates a fresh extension closure) -> /agent default still recovers host default.
+  await reopenedNoTurn.session.prompt("/agent reader");
+  await reopenedNoTurn.session.reload();
+  expect(reopenedNoTurn.session.getActiveToolNames().sort()).toEqual(["opt_in", "read"]);
+  await reopenedNoTurn.session.prompt("/agent default");
+  for (const name of ["read", "grep", "find", "shell", "edit", "write", "jobs"]) {
+    expect(reopenedNoTurn.session.getActiveToolNames()).toContain(name);
+  }
+  expect(reopenedNoTurn.session.getActiveToolNames()).not.toContain("opt_in");
+
+  // Phase 3: Reopen the same explicit-role JSONL with --exclude-tools write,shell and --tools read,grep.
+  const excluded = await openCustomSession({
+    root,
+    sessionManager: SessionManager.open(sessionFile),
+    extensionFactories: factories,
+    excludeTools: ["write", "shell"],
+    steps: [{ text: "excluded ok" }],
+  });
+  await excluded.session.prompt("/agent default");
+  const excludedActive = excluded.session.getActiveToolNames();
+  expect(excludedActive).toEqual(expect.arrayContaining(["read", "grep", "find", "edit"]));
+  expect(excludedActive).not.toContain("write");
+  expect(excludedActive).not.toContain("shell");
+  expect(excludedActive).not.toContain("jobs");
+  expect(excludedActive).not.toContain("opt_in");
+
+  const allowlisted = await openCustomSession({
+    root,
+    sessionManager: SessionManager.open(sessionFile),
+    extensionFactories: factories,
+    tools: ["read", "grep"],
+    steps: [{ text: "allowlisted ok" }],
+  });
+  await allowlisted.session.prompt("/agent default");
+  expect(allowlisted.session.getActiveToolNames().sort()).toEqual(["grep", "read"]);
+});
+
+it("preserves a verified implicit branch record when reopening an explicit-role JSONL session", async () => {
+  // Intent: if the branch previously ran an implicit turn with manual tool restrictions before switching to
+  // an explicit role, reopening and returning to default must restore that verified implicit baseline.
+  const root = await mkdtemp(join(tmpdir(), "pi-agent-implicit-branch-"));
+  extraRoots.add(root);
+  const agentDir = join(root, "agent");
+  await mkdir(join(agentDir, "agents"), { recursive: true });
+  await writeFile(join(agentDir, "agents", "reader.md"), "---\nname: reader\ntools: [read]\n---\nREADER\n");
+
+  const factories = [{ name: "pi-base", factory: piBaseExtension }];
+  const first = await openCustomSession({ root, extensionFactories: factories, steps: [{ text: "t1" }, { text: "t2" }] });
+  first.session.setActiveToolsByName(["read", "grep"]);
+  await first.session.prompt("implicit turn");
+  expect(getCurrentTools(first.requests[0].messages).map((t) => t.name).sort()).toEqual(["grep", "read"]);
+  await first.session.prompt("/agent reader");
+  await first.session.prompt("explicit turn");
+  expect(getCurrentTools(first.requests[1].messages).map((t) => t.name)).toEqual(["read"]);
+  const sessionFile = first.session.sessionFile!;
+  await first.session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
+  first.session.dispose();
+  extraSessions.delete(first.session);
+
+  const reopened = await openCustomSession({
+    root,
+    sessionManager: SessionManager.open(sessionFile),
+    extensionFactories: factories,
+    steps: [{ text: "t3" }],
+  });
+  expect(reopened.session.getActiveToolNames()).toEqual(["read"]);
+  await reopened.session.prompt("/agent default");
+  expect(reopened.session.getActiveToolNames().sort()).toEqual(["grep", "read"]);
+  await reopened.session.prompt("after default");
+  expect(getCurrentTools(reopened.requests[0].messages).map((t) => t.name).sort()).toEqual(["grep", "read"]);
+});
+
+it("restores the implicit host baseline on /tree to a branch without any system message", async () => {
+  // Intent: Pi's _restoreToolsFromTranscript is a no-op on branches without system messages; /tree must
+  // restore the implicit baseline instead of retaining the abandoned explicit role's restricted list.
+  const { session, requests, pi } = await setup([{ text: "reader turn" }, { text: "empty turn" }, { text: "back ok" }], (api) => {
+    api.on("session_start", async (_, ctx) => {
+      const dir = join(ctx.cwd, "..", "agent", "agents");
+      await mkdir(dir, { recursive: true });
+      await writeFile(join(dir, "reader.md"), "---\nname: reader\ntools: [read]\n---\nREADER\n");
+      await writeFile(join(dir, "empty.md"), "---\nname: empty\ntools: []\n---\nEMPTY\n");
+    });
+    piBaseExtension(api);
+  }, "tui");
+
+  const sm = session.sessionManager;
+  const initialBaseline = [...pi.getActiveTools()].sort();
+  expect(initialBaseline).toEqual(expect.arrayContaining(["read", "grep", "find", "shell", "edit", "write", "jobs", "noop"]));
+  const preSystemCheckpoint = sm.appendCustomMessageEntry("checkpoint", "before-system", true);
+
+  await session.prompt("/agent reader");
+  await session.prompt("in reader");
+  expect(getCurrentTools(requests[0].messages).map((t) => t.name)).toEqual(["read"]);
+  const afterReaderSwitchedDefault = sm.appendCustomEntry(AGENT_STATE_ENTRY, { name: "default" });
+
+  // Navigate back to the no-system checkpoint: must restore full implicit host baseline, not ["read"].
+  await session.navigateTree(preSystemCheckpoint);
+  expect([...pi.getActiveTools()].sort()).toEqual(initialBaseline);
+
+  // Switch to explicit empty (`tools: []`), verify empty, then navigate back to no-system checkpoint again.
+  await session.prompt("/agent empty");
+  await session.prompt("in empty");
+  expect(getCurrentTools(requests[1].messages)).toEqual([]);
+  // Navigating to a branch whose latest system message came from explicit reader followed by default entry must restore implicit baseline.
+  await session.navigateTree(afterReaderSwitchedDefault);
+  expect([...pi.getActiveTools()].sort()).toEqual(initialBaseline);
+  await session.navigateTree(preSystemCheckpoint);
+  expect([...pi.getActiveTools()].sort()).toEqual(initialBaseline);
+
+  await session.prompt("back at baseline");
+  const finalTools = getCurrentTools(requests[2].messages).map((t) => t.name).sort();
+  expect(finalTools).toEqual(initialBaseline);
+  expect(getCurrentSystemMessage(requests[2].messages)?.sections?.tools).toContain("Use the `edit` or `write` tool");
+  expect(await session.extensionRunner.emitToolCall({
+    type: "tool_call", toolName: "edit", toolCallId: "check-edit", input: {},
+  })).toBeUndefined();
+  await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
+});
+
+it("respects pre-extension selectedTools edits, derives jobs after filtering, and keeps turn_start/prompts consistent", async () => {
+  // Intent: runtimeOwned.size must not clobber a pre-extension's selectedTools edit on an implicit agent,
+  // turn_start must not re-add filtered toolModels tools across steps, and all prompt sections must match declarations.
+  const root = await mkdtemp(join(tmpdir(), "pi-agent-pre-ext-"));
+  extraRoots.add(root);
+  const cwd = join(root, "project");
+  const agentDir = join(root, "agent");
+  await mkdir(join(cwd, ".pi"), { recursive: true });
+  await mkdir(join(agentDir, "skills", "spec"), { recursive: true });
+  await writeFile(join(cwd, "note.txt"), "hello world\n");
+  await writeFile(join(cwd, ".pi", "pi-base.json"), JSON.stringify({
+    yolo: true,
+    toolModels: { web_search: ["contract/fake"] },
+  }));
+  await writeFile(join(agentDir, "skills", "spec", "SKILL.md"), "---\nname: spec\ndescription: Spec workflow\n---\nUse spec.\n");
+
+  let nextSelection: string[] | undefined = ["read"];
+  const preExtension: ExtensionFactory = (api) => {
+    api.registerTool({
+      name: "web_search", label: "Web Search", description: "Search the web",
+      parameters: Type.Object({}),
+      execute: async () => ({ content: [{ type: "text", text: "web ok" }], details: {} }),
+    });
+    api.on("before_agent_start", (event) => {
+      if (nextSelection) event.systemPromptOptions.selectedTools = [...nextSelection];
+    });
+  };
+
+  const { session, requests, errors } = await openCustomSession({
+    root,
+    noSkills: false,
+    extensionFactories: [
+      { name: "pre-ext", factory: preExtension },
+      { name: "pi-base", factory: piBaseExtension },
+    ],
+    steps: [
+      { toolCall: "read", args: { path: "note.txt" } },
+      { text: "read done" },
+      { text: "shell done" },
+      { text: "orphaned jobs stripped" },
+      { text: "empty done" },
+    ],
+  });
+
+  // Step 1: Pre-ext picks only ["read"] across a 2-turn Run; turn_start must NOT re-add web_search or jobs.
+  await session.prompt("read note");
+  expect(requests).toHaveLength(2);
+  for (const req of requests) {
+    expect(getCurrentTools(req.messages).map((t) => t.name)).toEqual(["read"]);
+    const sections = getCurrentSystemMessage(req.messages)?.sections;
+    expect(sections?.tools).toContain("Use the `read` tool");
+    expect(sections?.tools).not.toMatch(/`(?:shell|edit|write|grep|find)`/);
+    expect(sections?.rules ?? "").not.toContain("end your turn");
+    expect(sections?.rules ?? "").not.toContain("<system_reminder>");
+    expect(sections?.subagents).toBeUndefined();
+    expect(sections?.skills).toContain("Use the read tool");
+  }
+
+  // Step 2: Pre-ext picks ["shell"] -> jobs is derived after effective selection, and skills uses indirect hint.
+  nextSelection = ["shell"];
+  await session.prompt("shell only");
+  const shellReq = requests[2];
+  expect(getCurrentTools(shellReq.messages).map((t) => t.name).sort()).toEqual(["jobs", "shell"]);
+  const shellSections = getCurrentSystemMessage(shellReq.messages)?.sections;
+  expect(shellSections?.rules).toContain("end your turn");
+  expect(shellSections?.skills).toContain("Load a skill's file when the task matches its description.");
+
+  // Step 3: Pre-ext picks ["read", "jobs"] (no shell/task) -> orphaned jobs is stripped.
+  nextSelection = ["read", "jobs"];
+  await session.prompt("read no jobs");
+  expect(getCurrentTools(requests[3].messages).map((t) => t.name)).toEqual(["read"]);
+
+  // Step 4: Pre-ext picks [] (explicit empty list) -> no tools declared, no <tools>/<rules>/<skills>.
+  nextSelection = [];
+  await session.prompt("empty tools");
+  expect(getCurrentTools(requests[4].messages)).toEqual([]);
+  const emptySections = getCurrentSystemMessage(requests[4].messages)?.sections;
+  expect(emptySections?.tools).toBeUndefined();
+  expect(emptySections?.rules).toBeUndefined();
+  expect(emptySections?.skills).toBeUndefined();
+  expect(errors).toEqual([]);
+});
+
+it("keeps post-extension selectedTools filtering consistent across multi-step turns and skills projection", async () => {
+  // Intent: post-extensions running after pi-base may further narrow tools; provider declarations,
+  // <tools>/<rules>/<subagents>/<skills>, and subsequent turns must all match without turn_start restoring removed tools.
+  const root = await mkdtemp(join(tmpdir(), "pi-agent-post-ext-"));
+  extraRoots.add(root);
+  const cwd = join(root, "project");
+  const agentDir = join(root, "agent");
+  await mkdir(join(cwd, ".pi"), { recursive: true });
+  await mkdir(join(agentDir, "skills", "spec"), { recursive: true });
+  await writeFile(join(cwd, ".pi", "pi-base.json"), JSON.stringify({
+    yolo: true,
+    toolModels: { web_search: ["contract/fake"] },
+  }));
+  await writeFile(join(agentDir, "skills", "spec", "SKILL.md"), "---\nname: spec\ndescription: Spec workflow\n---\nUse spec.\n");
+
+  let postSelection: string[] | undefined = ["edit"];
+  const postExtension: ExtensionFactory = (api) => {
+    api.registerTool({
+      name: "web_search", label: "Web Search", description: "Search the web",
+      parameters: Type.Object({}),
+      execute: async () => ({ content: [{ type: "text", text: "web ok" }], details: {} }),
+    });
+    api.registerTool({
+      name: "ping", label: "Ping", description: "Ping",
+      parameters: Type.Object({}),
+      execute: async () => ({ content: [{ type: "text", text: "pong" }], details: {} }),
+    });
+    api.on("before_agent_start", (event) => {
+      if (postSelection) event.systemPromptOptions.selectedTools = [...postSelection];
+    });
+  };
+
+  const { session, requests, errors } = await openCustomSession({
+    root,
+    noSkills: false,
+    extensionFactories: [
+      { name: "pi-base", factory: piBaseExtension },
+      { name: "post-ext", factory: postExtension },
+    ],
+    steps: [
+      { toolCall: "ping" },
+      { text: "step 2" },
+      { text: "shell indirect" },
+    ],
+  });
+
+  // Post-ext narrows to ["edit", "ping"] (no read, no shell, no web_search): <skills> must disappear and stay gone across turns.
+  postSelection = ["edit", "ping"];
+  await session.prompt("post narrow");
+  expect(requests).toHaveLength(2);
+  for (const req of requests) {
+    expect(getCurrentTools(req.messages).map((t) => t.name).sort()).toEqual(["edit", "ping"]);
+    const sections = getCurrentSystemMessage(req.messages)?.sections;
+    expect(sections?.tools).toContain("Use the `edit` tool");
+    expect(sections?.tools).not.toContain("Use the `read` tool");
+    expect(sections?.rules ?? "").not.toContain("end your turn");
+    expect(sections?.skills).toBeUndefined();
+  }
+
+  // Post-ext switches to ["shell"] (still no read): indirect <skills> must be projected onto the provider request.
+  postSelection = ["shell"];
+  await session.prompt("post shell");
+  expect(getCurrentTools(requests[2].messages).map((t) => t.name)).toEqual(["shell"]);
+  const shellSections = getCurrentSystemMessage(requests[2].messages)?.sections;
+  expect(shellSections?.skills).toContain("Load a skill's file when the task matches its description.");
+  expect(errors).toEqual([]);
+});
+
+it.each(["pre", "post"] as const)("matches pure Pi cross-Run selectedTools semantics with %s-extension across runs, roles, dynamic tools, and reopen", async (position) => {
+  // Intent: pure Pi applies selectedTools to live session tools while leaving _baseSystemPromptOptions untouched;
+  // a silent second Run keeps the narrowed live loadout, explicit setActiveTools restores, and re-narrowing/roles/reopen match native semantics.
+  async function runSequence(withPiBase: boolean) {
+    const root = await mkdtemp(join(tmpdir(), `pi-agent-crossrun-${position}-${withPiBase ? "base" : "native"}-`));
+    extraRoots.add(root);
+    const cwd = join(root, "project");
+    const agentDir = join(root, "agent");
+    await mkdir(cwd, { recursive: true });
+    await mkdir(join(agentDir, "agents"), { recursive: true });
+    await writeFile(join(cwd, "note.txt"), "cross-run note\n");
+    await writeFile(join(agentDir, "agents", "reader.md"), "---\nname: reader\ntools: [read]\n---\nREADER\n");
+
+    const hookInputs: string[][] = [];
+    let mode: "narrow" | "silent" | "restore" | "narrow2" | "register" = "narrow";
+    let savedFull: string[] = [];
+    const extFactory: ExtensionFactory = (api) => {
+      api.on("before_agent_start", (event) => {
+        hookInputs.push([...event.systemPromptOptions.selectedTools]);
+        if (mode === "narrow") event.systemPromptOptions.selectedTools = ["read"];
+        else if (mode === "restore") api.setActiveTools(savedFull);
+        else if (mode === "narrow2") event.systemPromptOptions.selectedTools = ["read", "edit"];
+        else if (mode === "register") {
+          api.registerTool({
+            name: "dynamic_ext_tool", label: "Dynamic", description: "Registered dynamically",
+            parameters: Type.Object({}),
+            execute: async () => ({ content: [{ type: "text", text: "dyn ok" }], details: {} }),
+          });
+        }
+      });
+    };
+    const factories = withPiBase
+      ? (position === "pre"
+        ? [{ name: "ext", factory: extFactory }, { name: "pi-base", factory: piBaseExtension }]
+        : [{ name: "pi-base", factory: piBaseExtension }, { name: "ext", factory: extFactory }])
+      : [{ name: "ext", factory: extFactory }];
+
+    const ctx = await openCustomSession({
+      root,
+      extensionFactories: factories,
+      steps: [
+        { toolCall: "read", args: { path: "note.txt" } },
+        { text: "r1 done" },
+        { text: "r2 done" },
+        { text: "r3 done" },
+        { text: "r4 done" },
+        { text: "r5 done" },
+      ],
+    });
+    savedFull = [...ctx.session.getActiveToolNames()];
+
+    // Run 1: multi-step narrow to ["read"].
+    mode = "narrow";
+    await ctx.session.prompt("run 1");
+    const r1Step1 = getCurrentTools(ctx.requests[0].messages).map((t) => t.name);
+    const r1Step2 = getCurrentTools(ctx.requests[1].messages).map((t) => t.name);
+    const r1Live = [...ctx.session.getActiveToolNames()];
+
+    // Run 2: silent -> live and provider declarations stay ["read"].
+    mode = "silent";
+    await ctx.session.prompt("run 2");
+    const r2Declared = getCurrentTools(ctx.requests[2].messages).map((t) => t.name);
+    const r2Live = [...ctx.session.getActiveToolNames()];
+
+    // Run 3: explicit setActiveTools restores full set.
+    mode = "restore";
+    await ctx.session.prompt("run 3");
+    const r3Declared = getCurrentTools(ctx.requests[3].messages).map((t) => t.name);
+    const r3Live = [...ctx.session.getActiveToolNames()];
+
+    // Run 4: re-narrow to ["read", "edit"].
+    mode = "narrow2";
+    await ctx.session.prompt("run 4");
+    const r4Declared = getCurrentTools(ctx.requests[4].messages).map((t) => t.name);
+    const r4Live = [...ctx.session.getActiveToolNames()];
+
+    // Run 5: dynamic tool registration while silent -> new tool joins live loadout without expanding back to full set.
+    mode = "register";
+    await ctx.session.prompt("run 5");
+    const r5Declared = getCurrentTools(ctx.requests[5].messages).map((t) => t.name);
+
+    // Cross-role switch (pi-base only): preserves live implicit loadout across reader -> default, and persists across JSONL reopen.
+    let afterRoleSwitch: string[] | undefined;
+    let afterReopen: string[] | undefined;
+    if (withPiBase) {
+      await ctx.session.prompt("/agent reader");
+      expect(ctx.session.getActiveToolNames()).toEqual(["read"]);
+      await ctx.session.prompt("/agent default");
+      afterRoleSwitch = [...ctx.session.getActiveToolNames()].sort();
+    }
+    const sessionFile = ctx.session.sessionFile!;
+    await ctx.session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
+    ctx.session.dispose();
+    extraSessions.delete(ctx.session);
+
+    // Reopen JSONL without re-registering dynamic_ext_tool: restored active tools match ["edit", "read"] (no privilege escalation).
+    const reopened = await openCustomSession({
+      root,
+      sessionManager: SessionManager.open(sessionFile),
+      extensionFactories: withPiBase ? [{ name: "pi-base", factory: piBaseExtension }] : [],
+    });
+    afterReopen = [...reopened.session.getActiveToolNames()].sort();
+
+    return {
+      savedFull,
+      hookInputs,
+      r1Step1, r1Step2, r1Live,
+      r2Declared, r2Live,
+      r3Declared, r3Live,
+      r4Declared, r4Live,
+      r5Declared,
+      afterRoleSwitch,
+      afterReopen,
+      errors: [...ctx.errors, ...reopened.errors],
+    };
+  }
+
+  const native = await runSequence(false);
+  const piBase = await runSequence(true);
+
+  expect(native.errors).toEqual([]);
+  expect(piBase.errors).toEqual([]);
+
+  for (const result of [native, piBase]) {
+    // Run 2 hook input still sees initial base options, yet live and declared stay ["read"].
+    expect(result.hookInputs[1]).toEqual(result.hookInputs[0]);
+    expect(result.r1Step1).toEqual(["read"]);
+    expect(result.r1Step2).toEqual(["read"]);
+    expect(result.r1Live).toEqual(["read"]);
+    expect(result.r2Declared).toEqual(["read"]);
+    expect(result.r2Live).toEqual(["read"]);
+    expect(result.r3Declared.sort()).toEqual([...result.savedFull].sort());
+    expect(result.r3Live.sort()).toEqual([...result.savedFull].sort());
+    expect(result.r4Declared.sort()).toEqual(["edit", "read"]);
+    expect(result.r4Live.sort()).toEqual(["edit", "read"]);
+    expect(result.r5Declared.sort()).toEqual(["dynamic_ext_tool", "edit", "read"]);
+    expect(result.afterReopen).toEqual(["edit", "read"]);
+  }
+  expect(piBase.afterRoleSwitch).toEqual(["dynamic_ext_tool", "edit", "read"]);
+});
+
+it("handles model switch reentrancy, three failure modes, requestedThinkingLevel diagnostics, and owner-checked hook cleanup", async () => {
+  // Intent: applyAgent and beginSubagentSwitch must share switchingModel/rollback discipline across
+  // return-false, throw-before-mutate, and mutate-then-throw, report requestedThinkingLevel, and guard hook deletion.
+  const root = await mkdtemp(join(tmpdir(), "pi-agent-tx-"));
+  extraRoots.add(root);
+  const cwd = join(root, "project");
+  const agentDir = join(root, "agent");
+  await mkdir(join(cwd, ".pi"), { recursive: true });
+  await mkdir(join(agentDir, "agents"), { recursive: true });
+  await writeFile(join(cwd, ".pi", "pi-base.json"), JSON.stringify({
+    toolModels: { model_only_tool: ["tx-test/target"] },
+  }));
+  await writeFile(join(agentDir, "agents", "target.md"), "---\nname: target\nmodel: tx-test/target\nthinkingLevel: high\ntools: [read]\n---\nTARGET\n");
+  await writeFile(join(agentDir, "agents", "reader.md"), "---\nname: reader\ntools: [read]\n---\nREADER\n");
+
+  const notifications: Array<{ message: string; variant: string }> = [];
+  const modelSelectObservedTools: string[][] = [];
+  let extApi!: ExtensionAPI;
+  const { session } = await openCustomSession({
+    root,
+    extensionFactories: [
+      {
+        name: "tx-provider",
+        factory: (api) => {
+          extApi = api;
+          api.registerTool({
+            name: "model_only_tool", label: "Model Only Tool", description: "Allowed only on target model",
+            parameters: Type.Object({}),
+            execute: async () => ({ content: [{ type: "text", text: "ok" }], details: {} }),
+          });
+          api.registerProvider("tx-test", {
+            api: "openai-completions", apiKey: "local-test-only", baseUrl: "http://invalid.local",
+            models: [
+              { id: "target", name: "Target", reasoning: true, input: ["text"], contextWindow: 10000, maxTokens: 1000,
+                cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } },
+              { id: "no-auth", name: "NoAuth", reasoning: true, input: ["text"], contextWindow: 10000, maxTokens: 1000,
+                cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } },
+            ],
+          });
+        },
+      },
+      { name: "pi-base", factory: piBaseExtension },
+      {
+        name: "after-observer",
+        factory: (api) => {
+          // Runs AFTER pi-base's model_select handler: observes whether pi-base prematurely mutated tools during setModel.
+          api.on("model_select", () => { modelSelectObservedTools.push([...api.getActiveTools()]); });
+        },
+      },
+    ],
+  });
+  session.extensionRunner.setUIContext({
+    ...session.extensionRunner.getUIContext(),
+    notify(message, variant = "info") { notifications.push({ message, variant }); },
+  });
+
+  // 1) Reentrancy guard in applyAgent: model_select fired during /agent must NOT prematurely synchronize tools.
+  const originalTools = [...session.getActiveToolNames()];
+  expect(originalTools).not.toContain("model_only_tool");
+  const setActiveSpy = vi.spyOn(session, "setActiveToolsByName");
+  await session.prompt("/agent target");
+  expect(session.model?.id).toBe("target");
+  // Tools were still the pre-switch tools during model_select (not prematurely mutated with model_only_tool).
+  expect(modelSelectObservedTools.at(-1)).toEqual(originalTools);
+  expect(setActiveSpy).toHaveBeenCalledTimes(1);
+  setActiveSpy.mockRestore();
+
+  // Switch back to default on original model ("contract/fake", thinking "off").
+  await session.prompt("/agent default");
+  await session.setModel(session.modelRuntime.getModel("contract", "fake")!);
+  session.setThinkingLevel("off");
+
+  // 2a) applyAgent: setModel returns false -> no rollback call, keeps current model, activates target role tools.
+  const setModelOrig = session.setModel.bind(session);
+  const checkAuthSpy = vi.spyOn(session.modelRuntime, "hasConfiguredAuth").mockReturnValueOnce(false);
+  const setModelFalseSpy = vi.spyOn(session, "setModel");
+  await session.prompt("/agent target");
+  expect(session.model?.id).toBe("fake");
+  expect(setModelFalseSpy).not.toHaveBeenCalled();
+  checkAuthSpy.mockRestore();
+  setModelFalseSpy.mockRestore();
+  await session.prompt("/agent default");
+
+  // 2b) applyAgent: setModel throws BEFORE mutating model -> no rollback call, keeps current model.
+  const throwBefore = vi.spyOn(session, "setModel").mockRejectedValueOnce(new Error("pre-mutation failure"));
+  await session.prompt("/agent target");
+  expect(session.model?.id).toBe("fake");
+  expect(throwBefore).toHaveBeenCalledTimes(1);
+  throwBefore.mockRestore();
+  await session.prompt("/agent default");
+
+  // 2c) applyAgent: setModel mutates model + thinking FIRST, THEN throws -> rolls back to previous model & thinking!
+  const mutateThenThrow = vi.spyOn(session, "setModel").mockImplementationOnce(async (m) => {
+    await setModelOrig(m);
+    session.setThinkingLevel("high");
+    throw new Error("post-mutation failure");
+  });
+  await session.prompt("/agent target");
+  expect(session.model?.id).toBe("fake");
+  expect(session.thinkingLevel).toBe("off");
+  expect(mutateThenThrow).toHaveBeenCalledTimes(2); // 1 failed forward + 1 rollback
+  mutateThenThrow.mockRestore();
+  await session.prompt("/agent default");
+
+  // 2c-ii) applyAgent: mutate-then-throw AND rollback fails -> fails activation with Rollback failed error (does NOT claim activated).
+  const beforeErrorCount = notifications.length;
+  const mutateThenFailRollback = vi.spyOn(session, "setModel")
+    .mockImplementationOnce(async (m) => {
+      await setModelOrig(m);
+      throw new Error("forward broke after mutate");
+    })
+    .mockRejectedValueOnce(new Error("rollback broke"));
+  await session.prompt("/agent target");
+  expect(notifications.slice(beforeErrorCount)).toContainEqual(expect.objectContaining({
+    variant: "error",
+    message: expect.stringMatching(/Agent "target": activation failed:.*Rollback failed: model: rollback broke/),
+  }));
+  mutateThenFailRollback.mockRestore();
+  await session.setModel(session.modelRuntime.getModel("contract", "fake")!);
+  session.setThinkingLevel("off");
+
+  // 2c-iii) Dismissing interactive /agent selector leaves active agent, model, and tools untouched.
+  const toolsBeforeCancel = [...session.getActiveToolNames()];
+  session.extensionRunner.setUIContext({
+    ...session.extensionRunner.getUIContext(),
+    notify(message, variant = "info") { notifications.push({ message, variant }); },
+    select: async () => undefined,
+  });
+  await session.prompt("/agent");
+  expect(session.model?.id).toBe("fake");
+  expect(session.getActiveToolNames()).toEqual(toolsBeforeCancel);
+
+  // 2d) beginSubagentSwitch: setModel returns false / throws before change -> no spurious rollback; mutates then throws -> rolls back!
+  const sessionId = session.sessionId;
+  const txNoAuth = vi.spyOn(session.modelRuntime, "hasConfiguredAuth").mockReturnValueOnce(false);
+  const txNoAuthSetModel = vi.spyOn(session, "setModel");
+  await expect(beginSubagentSwitch(sessionId, "target")).rejects.toThrow("No auth configured");
+  expect(txNoAuthSetModel).not.toHaveBeenCalled();
+  expect(session.model?.id).toBe("fake");
+  txNoAuth.mockRestore();
+  txNoAuthSetModel.mockRestore();
+
+  const txThrowBefore = vi.spyOn(session, "setModel").mockRejectedValueOnce(new Error("tx pre-mutate"));
+  await expect(beginSubagentSwitch(sessionId, "target")).rejects.toThrow("tx pre-mutate");
+  expect(txThrowBefore).toHaveBeenCalledTimes(1);
+  expect(session.model?.id).toBe("fake");
+  txThrowBefore.mockRestore();
+
+  const txMutateThenThrow = vi.spyOn(session, "setModel").mockImplementationOnce(async (m) => {
+    await setModelOrig(m);
+    session.setThinkingLevel("high");
+    throw new Error("tx post-mutate");
+  });
+  await expect(beginSubagentSwitch(sessionId, "target")).rejects.toThrow("tx post-mutate");
+  expect(txMutateThenThrow).toHaveBeenCalledTimes(2);
+  expect(session.model?.id).toBe("fake");
+  expect(session.thinkingLevel).toBe("off");
+  txMutateThenThrow.mockRestore();
+  void extApi;
+
+  // 3) requestedThinkingLevel diagnostic (CLI thinking override differs from agent.thinkingLevel).
+  const prevAgentDir = process.env.PI_CODING_AGENT_DIR;
+  process.env.PI_CODING_AGENT_DIR = agentDir;
+  try {
+    const cliModel = { provider: "tx-test", id: "target" };
+    const unit = createToolRegistry({ model: { provider: "contract", id: "fake" }, models: [{ provider: "contract", id: "fake" }, cliModel] });
+    unit.pi.setThinkingLevel = () => { throw new Error("thinking rejected"); };
+    registerAgentSupport(unit.pi as never, {
+      baseToolGuide: () => "",
+      getStartupAgentName: () => "target",
+      getStartupCliOverrides: () => ({ hasModel: false, thinkingLevel: "low" }),
+    });
+    await unit.emit("session_start", { reason: "startup" }, { cwd: join(root, "project") });
+    expect(unit.getNotifications()).toContainEqual({
+      message: 'Agent "target": failed to apply thinking level low. Keeping the current session thinking level.',
+      variant: "warning",
+    });
+
+    // 4) Owner-checked subagentAgentSwitchHooks unregistration: stale instance shutdown must NOT remove active owner.
+    const r1 = createToolRegistry({ model: { provider: "contract", id: "fake" } });
+    const r2 = createToolRegistry({ model: { provider: "contract", id: "fake" } });
+    registerAgentSupport(r1.pi as never, { baseToolGuide: () => "" });
+    const h2 = registerAgentSupport(r2.pi as never, { baseToolGuide: () => "" });
+    await r1.emit("session_start", { reason: "startup" });
+    await r2.emit("session_start", { reason: "startup" });
+    await r1.emit("session_shutdown", { reason: "reload" });
+    const rb = await beginSubagentSwitch("test-session", "reader");
+    expect(h2.getActiveAgentName()).toBe("reader");
+    await rb();
+    await r2.emit("session_shutdown", { reason: "quit" });
+    await expect(beginSubagentSwitch("test-session", "reader")).rejects.toThrow("No active pi-base agent switch hook");
+  } finally {
+    if (prevAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+    else process.env.PI_CODING_AGENT_DIR = prevAgentDir;
+  }
 });

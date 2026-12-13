@@ -1,9 +1,9 @@
 import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { join } from "node:path";
-import { getCurrentTools, type Api, type Model } from "@earendil-works/pi-ai";
+import { getCurrentTools, type Api, type Model, type SystemMessage } from "@earendil-works/pi-ai";
 import { formatSkillsForPrompt, getAgentDir, parseFrontmatter, type ExtensionAPI, type ExtensionContext, type Skill } from "@earendil-works/pi-coding-agent";
 import { reportRuntimeError, reportRuntimeWarning } from "./runtime-diagnostics.js";
-import { getStartToolGuidelines, setRequestPromptProjection } from "./pi-session.js";
+import { getStartSelectedTools, getStartToolGuidelines, setRequestPromptProjection } from "./pi-session.js";
 import { projectToolPromptSections, renderPromptGuidelines } from "./tool-prompt.js";
 import { PI_BASE_AGENT_STATUS_KEY } from "./yolo-footer.js";
 import { escapeXml } from "./xml.js";
@@ -158,7 +158,19 @@ export function registerAgentSupport(
   const runtimeOwned = new Set(options.runtimeOwnedToolNames);
   if (subagentControls) runtimeOwned.add(subagentControls.taskToolName);
   let implicitOrigin: readonly string[] | undefined;
+  let sessionHostOrigin: readonly string[] | undefined;
+  let sessionStarted = false;
   let warnedMissingJobs = false;
+  let ownedSwitchHook: { sessionId: string; hook: (agentType: string) => Promise<Rollback> } | undefined;
+
+  const unregisterSwitchHook = (sessionId?: string): void => {
+    if (!ownedSwitchHook) return;
+    if (sessionId !== undefined && ownedSwitchHook.sessionId !== sessionId) return;
+    if (subagentAgentSwitchHooks.get(ownedSwitchHook.sessionId) === ownedSwitchHook.hook) {
+      subagentAgentSwitchHooks.delete(ownedSwitchHook.sessionId);
+    }
+    ownedSwitchHook = undefined;
+  };
 
   // System-prompt section listing the subagents the active agent may delegate to (name +
   // description). Gated on `task` being active this turn — the policy already encoded
@@ -250,18 +262,39 @@ export function registerAgentSupport(
 
   const resolveAgent = (name: string): AgentDefinition | undefined => catalog.byName.get(name);
   const resolveActiveAgent = (): AgentDefinition | undefined => resolveAgent(activeAgentName);
-  const toolPolicy = (agent: AgentDefinition, ctx: ExtensionContext, model = ctx.model, origin: readonly string[] = pi.getActiveTools()) => {
+
+  interface ToolPolicyOptions {
+    /** Include toolModels-managed tools absent from an implicit origin (transitions/model changes). */
+    includeManaged?: boolean;
+    /** Inject `task` automatically for delegating implicit agents even if absent from origin. */
+    injectTask?: boolean;
+  }
+
+  const toolPolicy = (
+    agent: AgentDefinition,
+    ctx: ExtensionContext,
+    model = ctx.model,
+    origin: readonly string[] = pi.getActiveTools(),
+    policyOptions: ToolPolicyOptions = {},
+  ) => {
     const rules = options.getToolModels?.(ctx.cwd);
     const registered = new Map(availableTools().map((tool) => [tool.name, tool]));
     const eligible = (name: string) => registered.has(name) && isToolAllowedForModel(rules, name, model);
     const managed = (name: string) => rules && Object.hasOwn(rules, name);
+    const includeManaged = agent.tools !== undefined || policyOptions.includeManaged !== false;
+    const injectTask = agent.tools !== undefined || policyOptions.injectTask !== false;
     const selected = agent.tools ?? origin;
     const candidates = new Set(selected.filter((name) => !runtimeOwned.has(name)));
-    for (const name of registered.keys()) {
-      if (managed(name) && !runtimeOwned.has(name)) candidates.add(name);
+    if (includeManaged) {
+      for (const name of registered.keys()) {
+        if (managed(name) && !runtimeOwned.has(name)) candidates.add(name);
+      }
     }
-    if (subagentControls && agent.subagents?.length && subagentControls.readDepth(ctx) < subagentControls.getMaxDepth(ctx.cwd)) {
-      candidates.add(subagentControls.taskToolName);
+    const canDelegateNow = Boolean(
+      subagentControls && agent.subagents?.length && subagentControls.readDepth(ctx) < subagentControls.getMaxDepth(ctx.cwd),
+    );
+    if (canDelegateNow && (injectTask || origin.includes(subagentControls!.taskToolName))) {
+      candidates.add(subagentControls!.taskToolName);
     }
     // Native search can load deferred/codemode tools, but registration alone never declares them.
     const declarable = (name: string) => {
@@ -284,24 +317,186 @@ export function registerAgentSupport(
     return { declared, callable, rules, missingJobs: needsJobs && !declared.includes("jobs") };
   };
 
-  const synchronizeTools = (ctx: ExtensionContext, agent = resolveActiveAgent(), model = ctx.model, origin: readonly string[] = pi.getActiveTools()) => {
-    if (!agent) return [];
-    const { declared, missingJobs } = toolPolicy(agent, ctx, model, origin);
+  const warnMissingJobsIfNeeded = (ctx: ExtensionContext, missingJobs: boolean): void => {
     if (missingJobs && !warnedMissingJobs) {
       reportRuntimeWarning(ctx, "The jobs tool is unavailable. Check host tool exclusions; jobs cannot be listed or cancelled.");
       warnedMissingJobs = true;
     }
+  };
+
+  const synchronizeTools = (
+    ctx: ExtensionContext,
+    agent = resolveActiveAgent(),
+    model = ctx.model,
+    origin: readonly string[] = pi.getActiveTools(),
+    policyOptions: ToolPolicyOptions = {},
+  ) => {
+    if (!agent) return [];
+    const { declared, missingJobs } = toolPolicy(agent, ctx, model, origin, policyOptions);
+    warnMissingJobsIfNeeded(ctx, missingJobs);
     if (!sameTools(pi.getActiveTools(), declared)) pi.setActiveTools(declared);
     return declared;
   };
 
+  const registeredDeclarableNames = (): string[] => availableTools()
+    .filter(({ exposure }) => !exposure || exposure === "direct" || exposure === "model-only")
+    .map(({ name }) => name);
+
+  // Restricted host default when a resumed/navigated branch has no known or verified implicit baseline.
+  const defaultImplicitOrigin = (): readonly string[] => options.defaultToolNames ?? registeredDeclarableNames();
+
   // Remember the host's implicit selection across an explicit role, not that role's allowlist.
   const switchOrigin = (): readonly string[] => {
     const current = pi.getActiveTools();
-    if (resolveActiveAgent()?.tools === undefined && (current.length || implicitOrigin)) implicitOrigin = current;
-    return implicitOrigin ?? availableTools()
-      .filter(({ exposure }) => !exposure || exposure === "direct" || exposure === "model-only")
-      .map(({ name }) => name);
+    if (resolveActiveAgent()?.tools === undefined && (current.length || implicitOrigin !== undefined)) {
+      implicitOrigin = current;
+    }
+    if (implicitOrigin !== undefined) return implicitOrigin;
+    return sessionStarted ? defaultImplicitOrigin() : registeredDeclarableNames();
+  };
+
+  interface SwitchSnapshot {
+    catalog: AgentCatalog;
+    activeAgentName: string;
+    implicitOrigin: readonly string[] | undefined;
+    model: Model<Api> | undefined;
+    thinking: AgentThinkingLevel;
+    tools: string[];
+  }
+
+  interface RestoreSnapshotOptions {
+    restoreCatalogState?: boolean;
+    restoreModel: boolean;
+    restoreThinking: boolean;
+    restoreTools: boolean;
+    verify?: boolean;
+    persistRolledBackAgent?: boolean;
+    updateUiStatus?: boolean;
+  }
+
+  const captureSwitchSnapshot = (ctx: ExtensionContext): SwitchSnapshot => ({
+    catalog,
+    activeAgentName,
+    implicitOrigin,
+    model: ctx.model,
+    thinking: pi.getThinkingLevel(),
+    tools: [...pi.getActiveTools()],
+  });
+
+  // Pi emits model_select inside setModel. Both normal and transactional switches install their
+  // own loadout after thinking is settled, and rollback restores the exact snapshot cleanly.
+  let switchingModelDepth = 0;
+  const setSwitchModel = async (model: Model<Api>) => {
+    switchingModelDepth++;
+    try {
+      return await pi.setModel(model);
+    } finally {
+      switchingModelDepth--;
+    }
+  };
+
+  const restoreSwitchSnapshot = async (
+    ctx: ExtensionContext,
+    snapshot: SwitchSnapshot,
+    restoreOptions: RestoreSnapshotOptions,
+  ): Promise<Array<{ label: string; error: unknown }>> => {
+    const failures: Array<{ label: string; error: unknown }> = [];
+    if (restoreOptions.restoreCatalogState) {
+      catalog = snapshot.catalog;
+      activeAgentName = snapshot.activeAgentName;
+      implicitOrigin = snapshot.implicitOrigin;
+    }
+    if (restoreOptions.restoreModel) {
+      if (!snapshot.model) {
+        failures.push({ label: "model: previous model is unavailable", error: new Error("Previous model is unavailable") });
+      } else {
+        try {
+          const restored = await setSwitchModel(snapshot.model);
+          if (!restored) {
+            failures.push({ label: "model: setModel returned false", error: new Error("Unable to restore model") });
+          }
+        } catch (rollbackError) {
+          failures.push({
+            label: `model: ${rollbackError instanceof Error ? rollbackError.message : String(rollbackError)}`,
+            error: rollbackError,
+          });
+        }
+      }
+    }
+    if (restoreOptions.restoreThinking) {
+      try {
+        if (!restoreOptions.verify || pi.getThinkingLevel() !== snapshot.thinking) {
+          pi.setThinkingLevel(snapshot.thinking);
+        }
+        if (restoreOptions.verify && pi.getThinkingLevel() !== snapshot.thinking) {
+          failures.push({ label: "thinking level: Unable to restore thinking level", error: new Error("Unable to restore thinking level") });
+        }
+      } catch (rollbackError) {
+        failures.push({
+          label: `thinking level: ${rollbackError instanceof Error ? rollbackError.message : String(rollbackError)}`,
+          error: rollbackError,
+        });
+      }
+    }
+    if (restoreOptions.restoreTools) {
+      try {
+        if (!restoreOptions.verify || !sameTools(pi.getActiveTools(), snapshot.tools)) {
+          pi.setActiveTools(snapshot.tools);
+        }
+        if (restoreOptions.verify && !sameTools(pi.getActiveTools(), snapshot.tools)) {
+          failures.push({ label: "tools: Unable to restore tools", error: new Error("Unable to restore tools") });
+        }
+      } catch (rollbackError) {
+        failures.push({
+          label: `tools: ${rollbackError instanceof Error ? rollbackError.message : String(rollbackError)}`,
+          error: rollbackError,
+        });
+      }
+    }
+    if (restoreOptions.persistRolledBackAgent) {
+      try {
+        persistActiveAgent(activeAgentName);
+      } catch (rollbackError) {
+        failures.push({
+          label: `persist: ${rollbackError instanceof Error ? rollbackError.message : String(rollbackError)}`,
+          error: rollbackError,
+        });
+      }
+    }
+    if (restoreOptions.updateUiStatus) {
+      try {
+        updateStatus(ctx, activeAgentName);
+      } catch (rollbackError) {
+        failures.push({
+          label: `status: ${rollbackError instanceof Error ? rollbackError.message : String(rollbackError)}`,
+          error: rollbackError,
+        });
+      }
+    }
+    return failures;
+  };
+
+  const rollbackModelAttempt = async (
+    ctx: ExtensionContext,
+    snapshot: SwitchSnapshot,
+    modelChanged: boolean,
+    thinkingChanged: boolean,
+    failurePrefix: string,
+  ): Promise<void> => {
+    const rollbackFailures = await restoreSwitchSnapshot(ctx, snapshot, {
+      restoreModel: modelChanged,
+      restoreThinking: thinkingChanged,
+      restoreTools: false,
+    });
+    if (rollbackFailures.length === 0) return;
+    const extraFailures = await restoreSwitchSnapshot(ctx, snapshot, {
+      restoreCatalogState: true,
+      restoreModel: false,
+      restoreThinking: false,
+      restoreTools: !sameTools(pi.getActiveTools(), snapshot.tools),
+    });
+    const allLabels = [...rollbackFailures, ...extraFailures].map((item) => item.label);
+    throw new Error(`${failurePrefix}. Rollback failed: ${allLabels.join("; ")}.`);
   };
 
   const applyAgent = async (
@@ -318,12 +513,14 @@ export function registerAgentSupport(
       return false;
     }
 
-    const origin = applyOptions.notify ? switchOrigin() : implicitOrigin;
-    const previousModel = ctx.model;
-    const previousThinkingLevel = pi.getThinkingLevel();
-    const previousTools = [...pi.getActiveTools()];
+    const snapshot = captureSwitchSnapshot(ctx);
+    const liveModel = hasLiveModelProperty(ctx);
+    const implicit = applyOptions.notify
+      ? switchOrigin()
+      : (implicitOrigin ?? (sessionStarted ? defaultImplicitOrigin() : undefined));
+    const origin = agent.tools !== undefined && !applyOptions.notify ? pi.getActiveTools() : implicit;
     let modelRollbackNeeded = false;
-    let thinkingAttempted = false;
+    let thinkingRollbackNeeded = false;
     let appliedModel: Model<Api> | undefined;
     let appliedThinkingLevel: AgentThinkingLevel | undefined;
     let canApplyThinkingLevel = applyOptions.policy.applyThinking;
@@ -337,23 +534,61 @@ export function registerAgentSupport(
         );
         canApplyThinkingLevel = false;
       } else {
+        let setModelResult: { ok: true; success: boolean } | { ok: false; error: unknown };
         try {
-          modelRollbackNeeded = true;
-          const success = await pi.setModel(model);
-          if (success) {
-            appliedModel = model;
-          }
-          if (!success) {
-            modelRollbackNeeded = false;
-            reportRuntimeWarning(
-              ctx,
-              `Agent "${agent.name}": no auth configured for ${agent.model.provider}/${agent.model.modelId}. Keeping the current session model.`,
-              `Agent "${agent.name}": no auth configured for ${agent.model.provider}/${agent.model.modelId}. Agent switch will keep the current session model.`,
-            );
-            canApplyThinkingLevel = false;
-          }
+          setModelResult = { ok: true, success: await setSwitchModel(model) };
         } catch (error) {
-          const message = error instanceof Error ? error.message : String(error);
+          setModelResult = { ok: false, error };
+        }
+        if (setModelResult.ok && setModelResult.success) {
+          appliedModel = model;
+          modelRollbackNeeded = true;
+          thinkingRollbackNeeded = true;
+        } else if (setModelResult.ok) {
+          const modelChanged = liveModel && !sameModel(ctx.model, snapshot.model);
+          const thinkingChanged = pi.getThinkingLevel() !== snapshot.thinking;
+          if (modelChanged || thinkingChanged) {
+            await rollbackModelAttempt(
+              ctx,
+              snapshot,
+              modelChanged,
+              thinkingChanged,
+              `failed to restore model state after rejected switch for ${agent.model.provider}/${agent.model.modelId}`,
+            );
+          }
+          modelRollbackNeeded = false;
+          thinkingRollbackNeeded = false;
+          reportRuntimeWarning(
+            ctx,
+            `Agent "${agent.name}": no auth configured for ${agent.model.provider}/${agent.model.modelId}. Keeping the current session model.`,
+            `Agent "${agent.name}": no auth configured for ${agent.model.provider}/${agent.model.modelId}. Agent switch will keep the current session model.`,
+          );
+          canApplyThinkingLevel = false;
+        } else {
+          const message = setModelResult.error instanceof Error ? setModelResult.error.message : String(setModelResult.error);
+          const modelChanged = liveModel ? !sameModel(ctx.model, snapshot.model) : true;
+          const thinkingChanged = pi.getThinkingLevel() !== snapshot.thinking;
+          if (liveModel && (modelChanged || thinkingChanged)) {
+            await rollbackModelAttempt(
+              ctx,
+              snapshot,
+              modelChanged,
+              thinkingChanged,
+              `failed to activate model ${agent.model.provider}/${agent.model.modelId}: ${message}`,
+            );
+            modelRollbackNeeded = false;
+            thinkingRollbackNeeded = false;
+          } else {
+            if (thinkingChanged) {
+              const thinkingFailures = await restoreSwitchSnapshot(ctx, snapshot, {
+                restoreModel: false,
+                restoreThinking: true,
+                restoreTools: false,
+              });
+              thinkingRollbackNeeded = thinkingFailures.length > 0;
+            }
+            modelRollbackNeeded = !liveModel;
+          }
           reportRuntimeWarning(
             ctx,
             `Agent "${agent.name}": failed to activate model ${agent.model.provider}/${agent.model.modelId}. Keeping the current session model.`,
@@ -371,7 +606,7 @@ export function registerAgentSupport(
     if (canApplyThinkingLevel && requestedThinkingLevel !== undefined &&
       (cliThinkingLevel === undefined || appliedModel !== undefined)) {
       try {
-        thinkingAttempted = true;
+        thinkingRollbackNeeded = true;
         pi.setThinkingLevel(requestedThinkingLevel);
         const effectiveThinkingLevel = pi.getThinkingLevel();
         if (effectiveThinkingLevel === requestedThinkingLevel) {
@@ -386,8 +621,8 @@ export function registerAgentSupport(
         const message = error instanceof Error ? error.message : String(error);
         reportRuntimeWarning(
           ctx,
-          `Agent "${agent.name}": failed to apply thinking level ${agent.thinkingLevel}. Keeping the current session thinking level.`,
-          `Agent "${agent.name}": failed to apply thinking level ${agent.thinkingLevel}: ${message}`,
+          `Agent "${agent.name}": failed to apply thinking level ${requestedThinkingLevel}. Keeping the current session thinking level.`,
+          `Agent "${agent.name}": failed to apply thinking level ${requestedThinkingLevel}: ${message}`,
         );
       }
     }
@@ -396,32 +631,15 @@ export function registerAgentSupport(
       synchronizeTools(ctx, agent, appliedModel ?? ctx.model, origin);
     } catch (error) {
       const activationMessage = error instanceof Error ? error.message : String(error);
-      const rollbackFailures: string[] = [];
-      if (modelRollbackNeeded) {
-        if (!previousModel) {
-          rollbackFailures.push("model: previous model is unavailable");
-        } else {
-          try {
-            const restored = await pi.setModel(previousModel);
-            if (!restored) rollbackFailures.push("model: setModel returned false");
-          } catch (rollbackError) {
-            rollbackFailures.push(`model: ${rollbackError instanceof Error ? rollbackError.message : String(rollbackError)}`);
-          }
-        }
-      }
-      if (thinkingAttempted) {
-        try {
-          pi.setThinkingLevel(previousThinkingLevel);
-        } catch (rollbackError) {
-          rollbackFailures.push(`thinking level: ${rollbackError instanceof Error ? rollbackError.message : String(rollbackError)}`);
-        }
-      }
-      try {
-        pi.setActiveTools(previousTools);
-      } catch (rollbackError) {
-        rollbackFailures.push(`tools: ${rollbackError instanceof Error ? rollbackError.message : String(rollbackError)}`);
-      }
-      const rollbackSuffix = rollbackFailures.length > 0 ? ` Rollback failed: ${rollbackFailures.join("; ")}.` : "";
+      const rollbackFailures = await restoreSwitchSnapshot(ctx, snapshot, {
+        restoreCatalogState: true,
+        restoreModel: modelRollbackNeeded,
+        restoreThinking: thinkingRollbackNeeded,
+        restoreTools: true,
+      });
+      const rollbackSuffix = rollbackFailures.length > 0
+        ? ` Rollback failed: ${rollbackFailures.map((item) => item.label).join("; ")}.`
+        : "";
       throw new Error(`failed to apply tools: ${activationMessage}.${rollbackSuffix}`);
     }
 
@@ -531,44 +749,29 @@ export function registerAgentSupport(
     },
   });
 
-  // Pi emits model_select inside setModel. A transaction installs its own loadout after thinking
-  // is settled, and rollback restores the exact snapshot rather than reapplying either role.
-  let switchingModel = false;
-  const setSwitchModel = async (model: Model<Api>) => {
-    switchingModel = true;
-    try { return await pi.setModel(model); } finally { switchingModel = false; }
-  };
-
   const beginSwitch = async (ctx: ExtensionContext, name: string): Promise<Rollback> => {
-    const previous = {
-      catalog, activeAgentName, implicitOrigin, model: ctx.model,
-      thinking: pi.getThinkingLevel(), tools: [...pi.getActiveTools()],
-    };
-    let modelAttempted = false;
+    const previous = captureSwitchSnapshot(ctx);
+    const liveModel = hasLiveModelProperty(ctx);
+    let modelRollbackNeeded = false;
     let persisted = false;
     let restored = false;
     const rollback = async () => {
       if (restored) return;
-      catalog = previous.catalog;
-      activeAgentName = previous.activeAgentName;
-      implicitOrigin = previous.implicitOrigin;
-      const errors: unknown[] = [];
-      if (modelAttempted && previous.model) {
-        try {
-          if (!await setSwitchModel(previous.model)) throw new Error("Unable to restore model");
-        } catch (error) { errors.push(error); }
+      const failures = await restoreSwitchSnapshot(ctx, previous, {
+        restoreCatalogState: true,
+        restoreModel: modelRollbackNeeded,
+        restoreThinking: true,
+        restoreTools: true,
+        verify: true,
+        persistRolledBackAgent: persisted,
+        updateUiStatus: true,
+      });
+      if (failures.length) {
+        throw new AggregateError(
+          failures.map((item) => item.error),
+          `Rollback failed: ${failures.map((item) => item.label).join("; ")}`,
+        );
       }
-      try {
-        if (pi.getThinkingLevel() !== previous.thinking) pi.setThinkingLevel(previous.thinking);
-        if (pi.getThinkingLevel() !== previous.thinking) throw new Error("Unable to restore thinking level");
-      } catch (error) { errors.push(error); }
-      try {
-        if (!sameTools(pi.getActiveTools(), previous.tools)) pi.setActiveTools(previous.tools);
-        if (!sameTools(pi.getActiveTools(), previous.tools)) throw new Error("Unable to restore tools");
-      } catch (error) { errors.push(error); }
-      try { if (persisted) persistActiveAgent(activeAgentName); } catch (error) { errors.push(error); }
-      try { updateStatus(ctx, activeAgentName); } catch (error) { errors.push(error); }
-      if (errors.length) throw new AggregateError(errors, `Rollback failed: ${errors.join("; ")}`);
       restored = true;
     };
     try {
@@ -582,10 +785,18 @@ export function registerAgentSupport(
         const model = findModel(ctx, agent.model);
         if (!model) throw new Error(`Model ${ref} not found.`);
         if (!previous.model) throw new Error("Previous model is unavailable for rollback.");
-        modelAttempted = true;
-        if (!await setSwitchModel(model)) {
-          // Pi returns false before attempting a model change when auth is absent.
-          modelAttempted = false;
+        modelRollbackNeeded = true;
+        let ok: boolean;
+        try {
+          ok = await setSwitchModel(model);
+        } catch (error) {
+          if (liveModel && sameModel(ctx.model, previous.model)) modelRollbackNeeded = false;
+          throw error;
+        }
+        if (!ok) {
+          // Pi returns false before attempting a model change when auth is absent;
+          // still guard against hosts that mutated the model before returning false.
+          modelRollbackNeeded = liveModel && !sameModel(ctx.model, previous.model);
           throw new Error(`No auth configured for ${ref}.`);
         }
         targetModel = model;
@@ -612,16 +823,49 @@ export function registerAgentSupport(
 
   pi.on("session_start", async (event, ctx) => {
     const sessionId = ctx.sessionManager.getSessionId();
-    subagentAgentSwitchHooks.set(sessionId, (name) => beginSwitch(ctx, name));
+    unregisterSwitchHook();
+    const hook = (name: string) => beginSwitch(ctx, name);
+    ownedSwitchHook = { sessionId, hook };
+    subagentAgentSwitchHooks.set(sessionId, hook);
+
+    const previousAgent = resolveActiveAgent();
+    catalog = readCatalog(ctx);
+    const requested = pickAgentFromEntries(ctx);
+    const branch = inspectBranchToolHistory(ctx, catalog);
     const active = pi.getActiveTools();
     const available = new Set(allRegisteredToolNames());
     const usable = active.filter((name) => available.has(name));
-    if (event.reason !== "reload" || !implicitOrigin || !resolveActiveAgent()?.tools) {
-      implicitOrigin = options.defaultToolNames && (!active.length || (usable.length === 1 && usable[0] === subagentControls?.taskToolName))
-        ? options.defaultToolNames : usable;
+    const unitFallback = !branch.hasSystemMessage && options.defaultToolNames
+      && (!active.length || (usable.length === 1 && usable[0] === subagentControls?.taskToolName));
+    const targetAgent = requested.persisted ? resolveAgent(requested.name) : undefined;
+
+    if (event.reason === "reload") {
+      // On reload, Pi preserves live active tools across extensions rather than replaying the transcript.
+      // Never write an explicit role's active loadout into implicitOrigin.
+      const reloadingExplicit = previousAgent?.tools !== undefined || targetAgent?.tools !== undefined;
+      if (!reloadingExplicit) {
+        const nextImplicit = unitFallback ? options.defaultToolNames! : usable;
+        implicitOrigin = nextImplicit;
+        if (!branch.hasSystemMessage) sessionHostOrigin = nextImplicit;
+      } else if (implicitOrigin === undefined && branch.verifiedImplicitTools !== undefined) {
+        implicitOrigin = branch.verifiedImplicitTools;
+      }
+    } else if (!branch.hasSystemMessage) {
+      // Fresh branch without recorded system declarations: Pi's active list is the true host selection.
+      const hostSelection = unitFallback ? options.defaultToolNames! : usable;
+      sessionHostOrigin = hostSelection;
+      implicitOrigin = hostSelection;
+    } else if (targetAgent?.tools === undefined && branch.lastSystemVerifiedImplicit) {
+      // Resumed implicit branch whose latest system declaration was also verified implicit.
+      sessionHostOrigin = undefined;
+      implicitOrigin = usable;
+    } else {
+      // Resumed explicit/unverified branch: never use Pi's explicit-transcript restore as implicitOrigin.
+      sessionHostOrigin = undefined;
+      implicitOrigin = branch.verifiedImplicitTools;
     }
-    catalog = readCatalog(ctx);
-    const requested = pickAgentFromEntries(ctx);
+    sessionStarted = true;
+
     if (!requested.persisted) {
       const startupName = options.getStartupAgentName?.()?.trim();
       const agentName = startupName || options.getConfiguredDefaultAgentName?.(ctx.cwd)?.trim();
@@ -641,7 +885,7 @@ export function registerAgentSupport(
         }
       }
       activeAgentName = DEFAULT_AGENT_NAME;
-      synchronizeTools(ctx, resolveActiveAgent(), ctx.model, implicitOrigin);
+      synchronizeTools(ctx, resolveActiveAgent(), ctx.model, implicitOrigin ?? defaultImplicitOrigin());
       updateStatus(ctx, DEFAULT_AGENT_NAME);
       return;
     }
@@ -656,16 +900,37 @@ export function registerAgentSupport(
     catalog = readCatalog(ctx);
     activeAgentName = pickAgentFromEntries(ctx).name;
     updateStatus(ctx, activeAgentName);
-    synchronizeTools(ctx);
+    const targetAgent = resolveActiveAgent();
+    if (!targetAgent) return;
+    const branch = inspectBranchToolHistory(ctx, catalog);
+    if (targetAgent.tools !== undefined) {
+      if (sessionStarted) {
+        implicitOrigin = branch.verifiedImplicitTools ?? sessionHostOrigin;
+      }
+      synchronizeTools(ctx, targetAgent, ctx.model, branch.hasSystemMessage ? pi.getActiveTools() : []);
+      return;
+    }
+    if (!branch.hasSystemMessage) {
+      synchronizeTools(ctx, targetAgent, ctx.model, sessionHostOrigin ?? implicitOrigin ?? defaultImplicitOrigin());
+      return;
+    }
+    if (branch.lastSystemVerifiedImplicit) {
+      synchronizeTools(ctx, targetAgent, ctx.model, pi.getActiveTools());
+      return;
+    }
+    synchronizeTools(ctx, targetAgent, ctx.model, branch.verifiedImplicitTools ?? sessionHostOrigin ?? implicitOrigin ?? defaultImplicitOrigin());
   });
 
   pi.on("model_select", (event, ctx) => {
-    if (!switchingModel) synchronizeTools(ctx, resolveActiveAgent(), event.model);
+    if (switchingModelDepth === 0) synchronizeTools(ctx, resolveActiveAgent(), event.model);
   });
 
   // MCP's native startup waiter runs before this extension's before_agent_start. Re-read the
   // registry there and each turn, including discoveries that finished after the startup timeout.
-  pi.on("turn_start", (_event, ctx) => { synchronizeTools(ctx); });
+  // Never force-reintroduce filtered toolModels or task tools on an implicit agent mid-Run.
+  pi.on("turn_start", (_event, ctx) => {
+    synchronizeTools(ctx, resolveActiveAgent(), ctx.model, pi.getActiveTools(), { includeManaged: false, injectTask: false });
+  });
 
   pi.on("tool_call", (event, ctx) => {
     // These policies run independently of permission checks, even in YOLO mode or nested calls.
@@ -689,13 +954,43 @@ export function registerAgentSupport(
       ?? (configuredPrompt?.trim() ? configuredPrompt : DEFAULT_SYSTEM_PROMPT);
     promptOptions.sections.cwd = escapeXml(promptOptions.cwd.replace(/\\/g, "/"));
 
-    synchronizeTools(ctx);
-    const activeTools = pi.getActiveTools();
-    if (activeAgent) {
-      // Preserve earlier extensions' ordinary selection when no Agent or runtime policy owns it.
-      if (activeAgent.tools || runtimeOwned.size || options.getToolModels?.(ctx.cwd)) {
-        promptOptions.selectedTools = [...activeTools];
+    let effectiveTools: string[];
+    if (activeAgent?.tools !== undefined) {
+      effectiveTools = synchronizeTools(ctx, activeAgent);
+      promptOptions.selectedTools = [...effectiveTools];
+    } else if (activeAgent) {
+      const startSelectedTools = getStartSelectedTools(ctx);
+      const preHookEditedTools = startSelectedTools !== undefined
+        ? !sameOrderedTools(promptOptions.selectedTools, startSelectedTools)
+        : true;
+      if (preHookEditedTools) {
+        const policy = toolPolicy(activeAgent, ctx, ctx.model, promptOptions.selectedTools, {
+          includeManaged: false,
+          injectTask: false,
+        });
+        warnMissingJobsIfNeeded(ctx, policy.missingJobs);
+        effectiveTools = policy.declared;
+        promptOptions.selectedTools = [...effectiveTools];
+        // If derived tools match the pre-hook snapshot while live differs, sync live so Pi's
+        // unmodified-options fallback still applies the effective selection instead of stale live tools.
+        if (startSelectedTools !== undefined && sameOrderedTools(effectiveTools, startSelectedTools)
+          && !sameTools(pi.getActiveTools(), effectiveTools)) {
+          pi.setActiveTools(effectiveTools);
+        }
+      } else {
+        // Match Pi's native cross-Run semantics: when earlier hooks did not edit selectedTools,
+        // live active tools remain authoritative and promptOptions.selectedTools stays untouched
+        // so later hooks calling setActiveTools() or editing selectedTools still work natively.
+        effectiveTools = synchronizeTools(ctx, activeAgent, ctx.model, pi.getActiveTools(), {
+          includeManaged: false,
+          injectTask: false,
+        });
       }
+    } else {
+      effectiveTools = pi.getActiveTools();
+    }
+
+    if (activeAgent) {
       warnUnknownAllowlistEntries(ctx, activeAgent, "skills", promptOptions.skills.map((skill) => skill.name));
       promptOptions.skills = skillsRenderableInPrompt(filterVisibleSkills(promptOptions.skills, activeAgent.skills));
     }
@@ -719,20 +1014,43 @@ export function registerAgentSupport(
         ...promptOptions.promptGuidelines,
       ]);
     };
-    const declaredTools = promptOptions.selectedTools.filter((name) => !promptOptions.hiddenTools.includes(name));
+    const renderSkills = (declaredNames: readonly string[], activeNames: readonly string[]): string => {
+      if (promptOptions.skills.length === 0) return "";
+      const readers = ["read", "bash"] as const;
+      const declaredReader = readers.find((tool) => declaredNames.includes(tool));
+      if (declaredReader) return formatSkillsForPrompt(promptOptions.skills, declaredReader).trim();
+      if (declaredNames.includes("shell")
+        || activeNames.includes("read") || activeNames.includes("bash") || activeNames.includes("shell")) {
+        return formatSkillsForPrompt(promptOptions.skills, "indirect").trim();
+      }
+      return "";
+    };
+    const renderPiNativeSkills = (declaredNames: readonly string[], activeNames: readonly string[]): string | null => {
+      if (promptOptions.skills.length === 0) return null;
+      const readers = ["read", "bash"] as const;
+      const reader = readers.find((tool) => declaredNames.includes(tool))
+        ?? (readers.some((tool) => activeNames.includes(tool)) ? "indirect" : undefined);
+      const text = reader ? formatSkillsForPrompt(promptOptions.skills, reader).trim() : "";
+      return text ? `<skills>\n${text}\n</skills>` : null;
+    };
+
+    const declaredTools = effectiveTools.filter((name) => !promptOptions.hiddenTools.includes(name));
+    const ownsSkillsSection = promptOptions.sections.skills === undefined;
     // Pi handles declared read/bash itself, but does not recognize shell as a skill reader.
-    if (promptOptions.sections.skills === undefined
-      && declaredTools.includes("shell") && !declaredTools.includes("read") && !declaredTools.includes("bash")) {
-      promptOptions.sections.skills = formatSkillsForPrompt(promptOptions.skills, "indirect").trim();
+    const initialSkillsValue = ownsSkillsSection
+      && declaredTools.includes("shell") && !declaredTools.includes("read") && !declaredTools.includes("bash")
+      ? formatSkillsForPrompt(promptOptions.skills, "indirect").trim()
+      : undefined;
+    if (initialSkillsValue !== undefined) {
+      promptOptions.sections.skills = initialSkillsValue;
     }
-    const visibleTools = activeTools.filter((name) => !promptOptions.hiddenTools.includes(name));
     const renderSubagents = (names: readonly string[]) => activeAgent
       ? buildSubagentSection(activeAgent, names, promptOptions.cwd, ctx).trim()
       : subagentControls && subagentControls.readDepth(ctx) > 1 ? SUBAGENT_REPORT_GUIDANCE : "";
     const initialSections = {
-      tools: options.baseToolGuide(visibleTools).trim(),
+      tools: options.baseToolGuide(declaredTools).trim(),
       rules: renderRules(declaredTools),
-      subagents: renderSubagents(visibleTools),
+      subagents: renderSubagents(declaredTools),
     };
     const ownedSections = (Object.keys(initialSections) as Array<keyof typeof initialSections>)
       .filter((name) => promptOptions.sections[name] === undefined);
@@ -772,13 +1090,25 @@ export function registerAgentSupport(
           const next = wrap(updatedSections[name]);
           if (present !== next) changes[name] = next;
         }
+        if (ownsSkillsSection && promptOptions.sections.skills === initialSkillsValue) {
+          const activeNow = pi.getActiveTools();
+          const present = current?.skills ?? null;
+          const expectedPresent = initialSkillsValue !== undefined
+            ? (initialSkillsValue ? `<skills>\n${initialSkillsValue}\n</skills>` : null)
+            : renderPiNativeSkills(names, activeNow);
+          if (present === expectedPresent) {
+            const nextText = renderSkills(names, activeNow);
+            const next = nextText ? `<skills>\n${nextText}\n</skills>` : null;
+            if (present !== next) changes.skills = next;
+          }
+        }
         return changes;
       });
     });
   });
   pi.on("agent_settled", (_event, ctx) => setRequestPromptProjection(ctx));
   pi.on("session_shutdown", (_event, ctx) => {
-    subagentAgentSwitchHooks.delete(ctx.sessionManager.getSessionId());
+    unregisterSwitchHook(ctx.sessionManager.getSessionId());
     setRequestPromptProjection(ctx);
   });
 
@@ -908,9 +1238,69 @@ function isFullwidthCodePoint(codePoint: number): boolean {
   return false;
 }
 
-function sameTools(active: string[], expected: string[]): boolean {
+function sameTools(active: readonly string[], expected: readonly string[]): boolean {
   const names = new Set(active);
   return active.length === expected.length && expected.every((name) => names.has(name));
+}
+
+function sameOrderedTools(left: readonly string[], right: readonly string[]): boolean {
+  return left.length === right.length && left.every((name, index) => name === right[index]);
+}
+
+function sameModel(left: Model<Api> | undefined, right: Model<Api> | undefined): boolean {
+  if (left === right) return true;
+  return !!left && !!right && left.provider === right.provider && left.id === right.id;
+}
+
+function hasLiveModelProperty(ctx: ExtensionContext): boolean {
+  let current: object | null = ctx;
+  while (current) {
+    const descriptor = Object.getOwnPropertyDescriptor(current, "model");
+    if (descriptor) return typeof descriptor.get === "function";
+    current = Object.getPrototypeOf(current);
+  }
+  return false;
+}
+
+interface BranchToolHistory {
+  hasSystemMessage: boolean;
+  lastSystemVerifiedImplicit: boolean;
+  verifiedImplicitTools: readonly string[] | undefined;
+}
+
+function inspectBranchToolHistory(ctx: ExtensionContext, catalog: AgentCatalog): BranchToolHistory {
+  const entries = (ctx.sessionManager.getBranch?.() ?? ctx.sessionManager.getEntries()) as Array<{
+    type?: string;
+    customType?: string;
+    data?: { name?: unknown };
+    message?: { role?: string };
+  }>;
+  let branchAgentName = DEFAULT_AGENT_NAME;
+  const systemMessages: SystemMessage[] = [];
+  let lastSystemVerifiedImplicit = false;
+  let verifiedImplicitTools: string[] | undefined;
+
+  for (const entry of entries) {
+    if (entry.type === "custom" && entry.customType === AGENT_STATE_ENTRY) {
+      const requestedName = typeof entry.data?.name === "string" ? entry.data.name.trim() : "";
+      branchAgentName = requestedName || DEFAULT_AGENT_NAME;
+      continue;
+    }
+    if (entry.type === "message" && entry.message?.role === "system") {
+      systemMessages.push(entry.message as SystemMessage);
+      const agent = catalog.byName.get(branchAgentName);
+      const verifiedImplicit = agent !== undefined && agent.tools === undefined;
+      lastSystemVerifiedImplicit = verifiedImplicit;
+      if (verifiedImplicit) {
+        verifiedImplicitTools = getCurrentTools(systemMessages).map((tool) => tool.name);
+      }
+    }
+  }
+  return {
+    hasSystemMessage: systemMessages.length > 0,
+    lastSystemVerifiedImplicit,
+    verifiedImplicitTools,
+  };
 }
 
 function isToolAllowedForModel(rules: ToolModelsConfig | undefined, name: string, model: Model<Api> | undefined): boolean {
