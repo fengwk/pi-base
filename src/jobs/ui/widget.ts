@@ -2,7 +2,7 @@ import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { truncateToWidth } from "@earendil-works/pi-tui";
 import { isJobWakePaused } from "../delivery.js";
 import { jobRegistry, type DetachedProcess, type Job } from "../registry.js";
-import { duration, firstLine, jobTree } from "./format.js";
+import { duration, firstLine, jobTree, withJobSummary } from "./format.js";
 import { readLogTail } from "./tail.js";
 
 export const JOBS_WIDGET_KEY = "pi-base-jobs";
@@ -30,16 +30,20 @@ export function renderJobsWidget(
   const rows = visibleRows(jobs, detached.length);
   for (const { job, prefix, childCount } of rows) {
     const elapsed = duration(job.startedAt, now);
-    if (job.state === "stopping") {
-      lines.push(`${prefix}${job.kind === "shell" ? `$ ${firstLine(job.command)}` : job.agentType} · stopping · ${elapsed}`);
-    } else if (job.kind === "shell") {
-      const log = lastLogLine(job);
-      lines.push(`${prefix}$ ${firstLine(job.command)} · ${elapsed}${log ? ` · ${log}` : ""}`);
+    if (job.kind === "shell") {
+      const command = `${prefix}$ ${firstLine(job.command)}`;
+      const stopping = job.state === "stopping";
+      const log = stopping ? undefined : lastLogLine(job);
+      lines.push(`${command}${stopping ? " · stopping" : ""} · ${elapsed}${log ? ` · ${log}` : ""}`);
+    } else if (job.state === "stopping") {
+      lines.push(withJobSummary(`${prefix}${job.agentType} · stopping · ${elapsed}`, job.summary, width));
     } else if (isWaiting(job.sessionId)) {
-      lines.push(`${prefix}${job.agentType} · waiting for ${childCount} job${childCount === 1 ? "" : "s"} · ${elapsed}`);
+      const row = `${prefix}${job.agentType} · waiting for ${childCount} job${childCount === 1 ? "" : "s"} · ${elapsed}`;
+      lines.push(withJobSummary(row, job.summary, width));
     } else {
+      const row = `${prefix}${job.agentType} · ${elapsed} · turns ${job.turns} · tools ${job.toolCount}`;
       const activity = job.lastActivity?.replace(/\s+/g, " ").trim();
-      lines.push(`${prefix}${job.agentType} · ${elapsed} · turns ${job.turns} · tools ${job.toolCount}${activity ? ` · ${activity}` : ""}`);
+      lines.push(withJobSummary(row, job.summary, width) + (activity ? ` · ${activity}` : ""));
     }
   }
   // As in the previous widget, the overflow marker is outside the ten-line content cap.

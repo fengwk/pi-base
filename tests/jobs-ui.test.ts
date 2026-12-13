@@ -48,8 +48,8 @@ it("formats the mixed job tree and detached summary", () => {
     shell({ id: "top" }), agent(), shell({ ownerSessionId: "child", startedAt: 64_000 }),
     agent({ id: "waiter", sessionId: "waiting", agentType: "reviewer" }), shell({ id: "nested", ownerSessionId: "waiting" }),
   ], [detached], (id) => id === "waiting", (job) => job.id === "top" ? "pass" : undefined, 65_000, 120)).toEqual([
-    "⟳ 5 jobs running", "├─ $ npm test · 1m05s · pass", "├─ explorer · 1m05s · turns 2 · tools 3 · reading files",
-    "│  └─ $ npm test · 1s", "└─ reviewer · waiting for 1 job · 1m05s", "   └─ $ npm test · 1m05s",
+    "⟳ 5 jobs running", "├─ $ npm test · 1m05s · pass", "├─ explorer · 1m05s · turns 2 · tools 3 · test · reading files",
+    "│  └─ $ npm test · 1s", "└─ reviewer · waiting for 1 job · 1m05s · test", "   └─ $ npm test · 1m05s",
     "⧉ 1 detached process · /jobs to manage",
   ]);
 });
@@ -150,8 +150,39 @@ function harness(registeredHandler?: Parameters<ExtensionAPI["registerCommand"]>
     }) },
   } as unknown as ExtensionCommandContext);
   return { finished, stopJobs, stopDetached, confirm, setHidden, requestRender, mouse: (event: TuiMouseEvent) => panel.handleMouse?.(event),
-    press: (key: string) => panel.handleInput?.(key), render: () => panel.render(100).join("\n"), close: () => panel.dispose() };
+    press: (key: string) => panel.handleInput?.(key), render: (width = 100) => panel.render(width).join("\n"), close: () => panel.dispose() };
 }
+
+it("distinguishes same-role jobs without displacing live status on resize", () => {
+  // Intent: both surfaces fit safe, single-line labels around the existing identity and progress.
+  vi.useFakeTimers({ now: 5000 });
+  const jobs = [
+    agent({ summary: "\x1b[31m检查\x07\tAPI\nignored" }),
+    agent({ id: "second", sessionId: "other", summary: `Docs ${"é中🔧".repeat(40)}`, state: "stopping" }),
+  ];
+  for (const job of jobs) jobRegistry.add(job);
+  const ui = harness();
+  try {
+    for (const width of [100, 56, 40, 8, 1]) {
+      const widget = renderJobsWidget(jobs, [], () => false, () => undefined, 5000, width);
+      const panel = ui.render(width).split("\n");
+      for (const lines of [widget, panel]) {
+        expect(lines.every(line => visibleWidth(line) <= width)).toBe(true);
+        // Pi's truncator adds its own SGR resets around ellipses.
+        expect(lines.join("").replaceAll("\x1b[0m", "")).not.toMatch(/[\x00-\x1f\x7f-\x9f]|ignored|\ufffd/);
+        if (width >= 40) expect(lines[2]).toContain("stopping");
+        if (width >= 56) {
+          expect(lines[1]).toContain("检查 API");
+          expect(lines[2]).toMatch(/Docs é中🔧.*…/);
+        }
+      }
+      if (width >= 40) {
+        expect(widget[1]).toContain("explorer · 5s · turns 2 · tools 3");
+        expect(panel[1]).toContain("explorer · se_…child · running 5s");
+      }
+    }
+  } finally { ui.close(); }
+});
 
 it("registers /jobs and shares its real stop actions with bare /subagent", async () => {
   // Intent: exercise both registered entry points, the core jobs_panel receipt, and the detached stop binding.
