@@ -36,6 +36,7 @@ import { cleanJobLogsOnce } from "./jobs/shell-jobs.js";
 import { registerAgentSupport } from "./agent-support.js";
 import { getStartupCliOverrides } from "./cli-options.js";
 import { registerGlobalAgentsFile } from "./global-agents.js";
+import { registerSystemPromptModelControl } from "./system-prompt-model.js";
 import { getContextFilePolicy, observePiSessions, type ContextFilePolicy } from "./pi-session.js";
 import { TASK_TOOL_NAME } from "./subagent/constants.js";
 import { resolveSubagentConfig } from "./subagent/config.js";
@@ -60,7 +61,7 @@ import {
   type GoalSupportHandle,
 } from "./goal/index.js";
 export { LspDiscoveryResolver, type LspDiscoveryConfig, type LspSupportInfo, type LspServerConfig, type LspServerEntry, type LspWorkspaceDataConfig, type LspWorkspaceDataMode } from "./lsp/discovery.js";
-export { loadPiBaseSettings, type PermissionAction, type PermissionConfig, type PermissionRuleEntry, type PiBaseSettings, type RenderConfig, type CollapsedToolResultLinesConfig, type CollapsedToolResultMaxCharsConfig, type NotifyConfig, type YoloMode, type CompactionModelConfig, type CompactionThinkingLevel, type ContextCompressionConfig, type SubagentConfig, type ToolModelsConfig } from "./config.js";
+export { loadPiBaseSettings, type PermissionAction, type PermissionConfig, type PermissionRuleEntry, type PiBaseSettings, type RenderConfig, type CollapsedToolResultLinesConfig, type CollapsedToolResultMaxCharsConfig, type NotifyConfig, type YoloMode, type CompactionModelConfig, type CompactionThinkingLevel, type ContextCompressionConfig, type SubagentConfig, type SystemPromptConfig, type ToolModelsConfig } from "./config.js";
 export type { PiBaseNotifyKind, PiBaseNotifyPayload } from "./notify.js";
 export { type GoalState, type GoalStatus } from "./goal/index.js";
 
@@ -283,6 +284,7 @@ export default function piBaseExtension(pi: ExtensionAPI, options: PiBaseExtensi
     description: "Start in a specific pi-base agent by name (e.g. --agent reviewer). Ignored if the resumed session already has an agent.",
   });
   registerGlobalAgentsFile(pi, contextFilePolicy);
+  registerSystemPromptModelControl(pi, loadSettings);
   let goalHandle: GoalSupportHandle | undefined;
   const agentHandle = registerAgentSupport(pi, {
     baseToolGuide: renderBaseToolGuide,

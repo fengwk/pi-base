@@ -93,6 +93,7 @@ pi-base 决定普通会话的默认提示词，沿用 Pi 的结构化渲染。Ag
 - `<tools>` 放使用指南，实际工具和参数单独声明。每次请求模型前，pi-base 根据最终工具声明和扩展提供的规则，刷新自己生成的 `<tools>`、`<rules>` 和 `<subagents>`。其他扩展显式提供的段落和强制提示词不受影响。
 - `<subagents>` 包含委派说明和 `<available_subagents>`，仅当 Agent 和深度策略允许使用 `task` 时出现。
 - pi-base 用[配置的全局规则](configuration.zh-CN.md#globalagentsfile)替换 Pi 的全局上下文文件。Pi 继续查找项目规则，并渲染合并后的上下文、追加指令和过滤后的 Skills。`<cwd>` 使用规范化并经过 XML 转义的路径。
+- 当 [`systemPrompt.includeModel`](configuration.zh-CN.md#systemprompt) 设为 `false` 时，pi-base 会在 `context_with_system` 阶段剥离 Pi 自动生成的 `<model>` 段落（以及切模型产生的仅含 `model` 的中段补丁消息），同时保留其他扩展显式设置的 `sections.model` 与 `forceSystemPrompt`。
 
 其他扩展仍可在本 hook 前后提供其他段落。显式的 `forceSystemPrompt` 仍可整体替换渲染后的文字。
 
