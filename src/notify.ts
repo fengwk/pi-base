@@ -1,6 +1,7 @@
 import type { AgentEndEvent, ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { AssistantMessage } from "@earendil-works/pi-ai";
 import { spawn } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { basename, dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -22,7 +23,7 @@ export interface PiBaseNotifyPayload {
 }
 
 export interface RegisterNotifySupportOptions {
-  loadSettings?: (cwd: string) => LoadedPiBaseSettings;
+  loadSettings?: (cwd: string, ctx?: ExtensionContext) => LoadedPiBaseSettings;
   sendNotification?: (payload: PiBaseNotifyPayload, ctx: ExtensionContext) => Promise<void>;
   hasUnfinishedJobs?: (sessionId: string) => boolean;
 }
@@ -31,6 +32,8 @@ export interface NotifyPermissionAskedInput {
   ctx: ExtensionContext;
   /** Originating session id when a permission prompt is relayed from a subagent. */
   originSessionId?: string;
+  /** Unique identifier for the live subagent run instance (separates resumed runs of one session id). */
+  originInstanceId?: string;
   /** Originating turn counter when a permission prompt is relayed from a subagent. */
   originTurn?: number;
 }
@@ -43,6 +46,7 @@ export interface NotifySupportHooks {
   onPermissionAsked(input: NotifyPermissionAskedInput): Promise<void>;
   onPermissionRejected(input: NotifyPermissionRejectedInput): void;
   getTurnNumber(ctx: ExtensionContext): number;
+  getOriginInstanceId(ctx: ExtensionContext): string;
 }
 
 interface PendingAgentEndNotification {
@@ -61,25 +65,30 @@ export function registerNotifySupport(
   // Monotonic per-session turn counter (incremented on every `turn_start`, independent of
   // Pi's per-run 0-based turnIndex) so repeated runs/steers never collide on turn 0.
   const sessionTurnCounters = new Map<string, number>();
-  // Tracks the last notified turn per `(rootSessionId -> originSessionId)`.
-  // Direct asks use `rootSessionId` as the origin; relayed subagent asks use the subagent's
-  // own `originSessionId` and `originTurn`, so distinct subagents never suppress each other
-  // while repeated asks within the same originating turn collapse into one desktop alert.
+  // Unique id per live session run instance so resuming a persisted subagent sessionId does
+  // not collide with an earlier finished run's dedup entry on the root host.
+  const sessionInstanceIds = new Map<string, string>();
+  const fallbackInstanceId = randomUUID();
+  // Tracks the last notified turn per `(rootSessionId -> dedupOrigin)`.
+  // Direct asks use `rootSessionId` as the origin; relayed subagent asks include the subagent's
+  // `originSessionId`, `originInstanceId`, and `originTurn`, so distinct subagents and resumed
+  // runs of the same session never suppress each other while repeated asks within the same live
+  // instance and turn collapse into one desktop alert.
   const notifiedTurnsByRoot = new Map<string, Map<string, number>>();
 
-  function recordOriginNotified(rootSessionId: string, originSessionId: string, turn: number): boolean {
+  function recordOriginNotified(rootSessionId: string, dedupOrigin: string, turn: number): boolean {
     let origins = notifiedTurnsByRoot.get(rootSessionId);
     if (!origins) {
       origins = new Map<string, number>();
       notifiedTurnsByRoot.set(rootSessionId, origins);
     }
-    if (origins.get(originSessionId) === turn) return false;
-    if (origins.has(originSessionId)) {
-      origins.delete(originSessionId);
+    if (origins.get(dedupOrigin) === turn) return false;
+    if (origins.has(dedupOrigin)) {
+      origins.delete(dedupOrigin);
     } else if (origins.size >= MAX_TRACKED_ORIGIN_SESSIONS) {
       origins.delete(origins.keys().next().value!);
     }
-    origins.set(originSessionId, turn);
+    origins.set(dedupOrigin, turn);
     return true;
   }
 
@@ -89,6 +98,13 @@ export function registerNotifySupport(
     pending?.unsubscribeRetry?.();
     return pending?.payload;
   }
+
+  pi.on("session_start", async (_event, ctx) => {
+    const sessionID = resolveSessionId(ctx);
+    if (!sessionID) return;
+    sessionTurnCounters.delete(sessionID);
+    sessionInstanceIds.set(sessionID, randomUUID());
+  });
 
   pi.on("turn_start", async (_event, ctx) => {
     const sessionID = resolveSessionId(ctx);
@@ -101,6 +117,7 @@ export function registerNotifySupport(
     const sessionID = resolveSessionId(ctx);
     if (!sessionID) return;
     sessionTurnCounters.delete(sessionID);
+    sessionInstanceIds.delete(sessionID);
     notifiedTurnsByRoot.delete(sessionID);
     suppressCompletedUntil.delete(sessionID);
     takePendingNotification(sessionID);
@@ -111,7 +128,7 @@ export function registerNotifySupport(
     const sessionID = resolveSessionId(ctx);
     if (!sessionID) return;
     takePendingNotification(sessionID);
-    const loaded = loadSettings?.(ctx.cwd);
+    const loaded = loadSettings?.(ctx.cwd, ctx);
     if (!shouldNotifyForAgentEnd(loaded?.settings.notify, ctx)) return;
 
     const kind = resolveAgentEndNotificationKind(event);
@@ -143,13 +160,13 @@ export function registerNotifySupport(
   });
 
   return {
-    async onPermissionAsked({ ctx, originSessionId, originTurn }) {
-      if (!shouldNotifyForPermissionAsk(loadSettings?.(ctx.cwd)?.settings.notify, ctx)) return;
+    async onPermissionAsked({ ctx, originSessionId, originInstanceId, originTurn }) {
+      if (!shouldNotifyForPermissionAsk(loadSettings?.(ctx.cwd, ctx)?.settings.notify, ctx)) return;
       const payload = buildPayload("permission.requested", ctx);
-      // Collapse a single originating session's tool-call batch within the same turn into
-      // one desktop alert while keeping distinct subagents and later turns independent.
+      // Collapse a single originating run instance's tool-call batch within the same turn into
+      // one desktop alert while keeping distinct subagents, resumed runs, and later turns independent.
       if (payload.sessionID) {
-        const dedupOrigin = originSessionId?.trim() || payload.sessionID;
+        const dedupOrigin = resolveDedupOrigin(payload.sessionID, originSessionId, originInstanceId);
         const dedupTurn = typeof originTurn === "number" && Number.isFinite(originTurn)
           ? originTurn
           : (sessionTurnCounters.get(payload.sessionID) ?? 0);
@@ -158,7 +175,7 @@ export function registerNotifySupport(
       await sendNotificationBestEffort(sendNotification, payload, ctx);
     },
     onPermissionRejected({ ctx }) {
-      const notify = loadSettings?.(ctx.cwd)?.settings.notify;
+      const notify = loadSettings?.(ctx.cwd, ctx)?.settings.notify;
       if (!notify) return;
       const window = suppressCompletedWindowMs(notify);
       if (window <= 0) return;
@@ -170,7 +187,30 @@ export function registerNotifySupport(
       const sessionID = resolveSessionId(ctx);
       return sessionID ? (sessionTurnCounters.get(sessionID) ?? 0) : 0;
     },
+    getOriginInstanceId(ctx) {
+      const sessionID = resolveSessionId(ctx);
+      if (!sessionID) return fallbackInstanceId;
+      let instanceId = sessionInstanceIds.get(sessionID);
+      if (!instanceId) {
+        instanceId = randomUUID();
+        sessionInstanceIds.set(sessionID, instanceId);
+      }
+      return instanceId;
+    },
   };
+}
+
+function resolveDedupOrigin(
+  rootSessionId: string,
+  originSessionId?: string,
+  originInstanceId?: string,
+): string {
+  const session = originSessionId?.trim();
+  const instance = originInstanceId?.trim();
+  if (session && instance) return `${session}\0${instance}`;
+  if (instance) return `\0${instance}`;
+  if (session) return session;
+  return rootSessionId;
 }
 
 async function sendNotificationBestEffort(
@@ -186,10 +226,10 @@ async function sendNotificationBestEffort(
 }
 
 function createShellNotificationSender(
-  loadSettings: ((cwd: string) => LoadedPiBaseSettings) | undefined,
+  loadSettings: ((cwd: string, ctx?: ExtensionContext) => LoadedPiBaseSettings) | undefined,
 ): (payload: PiBaseNotifyPayload, ctx: ExtensionContext) => Promise<void> {
   return async (payload, ctx) => {
-    const notify = loadSettings?.(ctx.cwd)?.settings.notify;
+    const notify = loadSettings?.(ctx.cwd, ctx)?.settings.notify;
     if (!notify) return;
 
     const command = getNotifyCommand();
@@ -275,5 +315,5 @@ function buildPayload(kind: PiBaseNotifyKind, ctx: ExtensionContext): PiBaseNoti
 // Stable per-session key used both for the notification payload and for the
 // per-turn permission-dedup marker, so both derive the id the same way.
 function resolveSessionId(ctx: ExtensionContext): string {
-  return String(ctx.sessionManager.getSessionId?.() ?? basename(ctx.sessionManager.getSessionFile?.() ?? ""));
+  return String(ctx.sessionManager?.getSessionId?.() ?? basename(ctx.sessionManager?.getSessionFile?.() ?? ""));
 }

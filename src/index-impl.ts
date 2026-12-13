@@ -89,13 +89,14 @@ export interface PiBaseExtensionOptions {
 
 type CachedLspResolverFactory = LspResolverFactory & { clear: () => void };
 function createResolverFactory(loadSettings: (cwd: string) => LoadedPiBaseSettings): CachedLspResolverFactory {
-  const cache = new Map<string, LspDiscoveryResolver>();
+  const cache = new Map<string, { loaded: LoadedPiBaseSettings; resolver: LspDiscoveryResolver }>();
   const create = ((cwd: string) => {
-    const cached = cache.get(cwd);
-    if (cached) return cached;
     const loaded = loadSettings(cwd);
+    const key = JSON.stringify([loaded.globalPath, loaded.projectPath, cwd]);
+    const cached = cache.get(key);
+    if (cached && cached.loaded === loaded) return cached.resolver;
     const resolver = new LspDiscoveryResolver(loaded.settings.lsp ?? {});
-    cache.set(cwd, resolver);
+    cache.set(key, { loaded, resolver });
     return resolver;
   }) as CachedLspResolverFactory;
   create.clear = () => cache.clear();
@@ -204,22 +205,34 @@ export function registerFindTool(
 
 export default function piBaseExtension(pi: ExtensionAPI, options: PiBaseExtensionOptions = {}): void {
   observePiSessions();
-  const loadSettings = loadRuntimePiBaseSettings;
   const contextFilePolicy = (ctx: ExtensionContext) => getContextFilePolicy(ctx) ?? options.contextFilePolicy;
+  let sessionAgentDir: string | undefined = options.contextFilePolicy?.agentDir;
+  const syncSessionAgentDir = (ctx: ExtensionContext, resetWhenMissing = false): string | undefined => {
+    const agentDir = contextFilePolicy(ctx)?.agentDir;
+    if (agentDir !== undefined || resetWhenMissing) {
+      sessionAgentDir = agentDir;
+    }
+    return agentDir ?? sessionAgentDir;
+  };
+  const resolveAgentDir = (ctx?: ExtensionContext): string | undefined =>
+    ctx ? syncSessionAgentDir(ctx) : sessionAgentDir;
+  const loadSettings = (cwd: string, ctx?: ExtensionContext) =>
+    loadRuntimePiBaseSettings(cwd, resolveAgentDir(ctx));
   pi.on("message_end", (event) => {
     const message = canonicalizeAssistantToolCalls(event.message);
     // Returning a replacement lets Pi keep agent state, session persistence, and execution
     // on the same canonical tool-call arguments.
     return message === event.message ? undefined : { message };
   });
-  registerCompactionModel(pi, (cwd) => {
-    const { compactionModel, compactionThinkingLevel } = loadSettings(cwd).settings;
+  registerCompactionModel(pi, (cwd, ctx) => {
+    const { compactionModel, compactionThinkingLevel } = loadSettings(cwd, ctx).settings;
     return { compactionModel, compactionThinkingLevel };
   });
   // This exact resolver is passed to both the permission guard and mutation call renderers.
   // A yolo-enabled tool call bypasses approval, so it must not briefly expand only to collapse
   // again when its fast execution settles.
-  const isYoloEnabled = (cwd: string): boolean => loadSettings(cwd).settings.yolo === true;
+  const isYoloEnabled = (cwd: string, ctx?: ExtensionContext): boolean => loadSettings(cwd, ctx).settings.yolo === true;
+  const toggleYolo = (cwd: string, ctx?: ExtensionContext): boolean => toggleRuntimeYolo(cwd, resolveAgentDir(ctx));
   const resolverFactory = createResolverFactory(loadSettings);
   const getCollapsedResultLines = createCollapsedResultLinesResolver(loadSettings);
   const getCollapsedResultMaxChars = createCollapsedResultMaxCharsResolver(loadSettings);
@@ -227,6 +240,7 @@ export default function piBaseExtension(pi: ExtensionAPI, options: PiBaseExtensi
     void lspManager.syncFileIfOpen(absolutePath).catch(() => undefined);
   };
   pi.on("session_start", async (event, ctx) => {
+    const agentDir = syncSessionAgentDir(ctx, true);
     if (event.reason === "reload") {
       reloadRuntimePiBaseSettings();
       resolverFactory.clear();
@@ -234,8 +248,16 @@ export default function piBaseExtension(pi: ExtensionAPI, options: PiBaseExtensi
     } else {
       resolverFactory.clear();
     }
-    reportRuntimeSettingsWarnings(ctx.cwd, (message) => reportRuntimeWarning(ctx, message));
+    reportRuntimeSettingsWarnings(ctx.cwd, (message) => reportRuntimeWarning(ctx, message), agentDir);
   });
+  // Keep sessionAgentDir synchronized even on unbound SDK sessions before downstream hooks read cwd-only settings callbacks.
+  const syncFromEventContext = (_event: unknown, ctx: ExtensionContext) => {
+    syncSessionAgentDir(ctx);
+  };
+  pi.on("before_agent_start", syncFromEventContext);
+  pi.on("tool_call", syncFromEventContext);
+  pi.on("session_tree", syncFromEventContext);
+  pi.on("model_select", syncFromEventContext);
 
   registerReadTool(pi, {
     createResolver: resolverFactory,
@@ -284,7 +306,7 @@ export default function piBaseExtension(pi: ExtensionAPI, options: PiBaseExtensi
       return typeof value === "string" && value.length > 0 ? value : undefined;
     },
     getConfiguredDefaultAgentName: (cwd: string) => loadSettings(cwd).settings.defaultAgent,
-    getSessionAgentDir: (ctx) => contextFilePolicy(ctx)?.agentDir,
+    getSessionAgentDir: (ctx) => resolveAgentDir(ctx),
     getToolModels: (cwd) => loadSettings(cwd).settings.toolModels,
     getStartupCliOverrides,
     defaultToolNames: [...BASE_TOOL_NAMES, "jobs"],
@@ -331,7 +353,7 @@ export default function piBaseExtension(pi: ExtensionAPI, options: PiBaseExtensi
   });
   registerPermissionGuard(pi, {
     loadSettings,
-    toggleYolo: toggleRuntimeYolo,
+    toggleYolo,
     isYoloEnabled,
     onPermissionAsked: notifyHooks.onPermissionAsked,
     onPermissionRejected: notifyHooks.onPermissionRejected,
@@ -344,11 +366,12 @@ export default function piBaseExtension(pi: ExtensionAPI, options: PiBaseExtensi
         depth,
         rootSessionId: readRootSessionId(ctx),
         ...(originSessionId ? { originSessionId } : {}),
+        originInstanceId: notifyHooks.getOriginInstanceId(ctx),
         originTurn: notifyHooks.getTurnNumber(ctx),
       };
     },
   });
-  registerResumeAllCommand(pi, (ctx) => contextFilePolicy(ctx)?.agentDir);
+  registerResumeAllCommand(pi, (ctx) => resolveAgentDir(ctx));
   const openJobs = registerJobsCommand(pi, {
     stopJobs: (ids) => stopJobs(ids, "user", "jobs_panel"),
     stopDetached,
@@ -385,6 +408,7 @@ export default function piBaseExtension(pi: ExtensionAPI, options: PiBaseExtensi
         await notifyHooks.onPermissionAsked({
           ctx,
           originSessionId: req.originSessionId,
+          originInstanceId: req.originInstanceId,
           originTurn: req.originTurn,
         });
         if (req.signal?.aborted) throw new Error("Operation aborted");
@@ -430,7 +454,7 @@ export default function piBaseExtension(pi: ExtensionAPI, options: PiBaseExtensi
 
   pi.on("context", async (event, ctx) => {
     if (!Array.isArray(event.messages)) return undefined;
-    const compressionConfig = loadSettings(ctx.cwd).settings.contextCompression;
+    const compressionConfig = loadSettings(ctx.cwd, ctx).settings.contextCompression;
     if (!shouldApplyContextCompression(compressionConfig, ctx.model?.provider)) return undefined;
     const messages = applyContextCompressionToMessages(event.messages, ctx.cwd, compressionConfig, { systemPrompt: ctx.getSystemPrompt?.() });
     return messages === event.messages ? undefined : { messages };

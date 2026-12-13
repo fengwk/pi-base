@@ -447,6 +447,113 @@ describe("notify support", () => {
     expect(payloads.every((p) => p.kind === "permission.requested" && p.sessionID === "root-multi-sub")).toBe(true);
   });
 
+  it("does not suppress the first permission notification when resuming a subagent with the same sessionId", async () => {
+    // Intent: resuming a subagent reopens the same persisted sessionId in a fresh runtime instance
+    // whose turn counter restarts at 1; it must alert independently of the finished run while still
+    // collapsing multiple asks within the same live instance and turn (4 approvals -> 3 alerts).
+    const root = await createTempWorkspace();
+    await writeProjectSettings(root, {
+      permission: { write: "ask" },
+      notify: { permissionAsked: true, agentEnd: false },
+    });
+
+    const payloads: PiBaseNotifyPayload[] = [];
+    let selectCalls = 0;
+    const rootRegistry = createToolRegistry({
+      hasUI: true,
+      cwd: root,
+      ui: {
+        select: async () => {
+          selectCalls += 1;
+          return "Yes";
+        },
+      },
+    });
+    piBaseExtension(rootRegistry.pi as any, {
+      notify: {
+        sendNotification: async (payload) => {
+          payloads.push(payload);
+        },
+      },
+    });
+    const rootCtx = {
+      cwd: root,
+      hasUI: true,
+      sessionManager: {
+        getSessionId: () => "root-resume-dedup",
+        getSessionName: () => "Root Resume Dedup",
+        getEntries: () => [],
+        getBranch: () => [],
+      },
+    };
+    await rootRegistry.emit("session_start", { reason: "startup" }, rootCtx);
+
+    const makeSubCtx = (sessionId: string) => ({
+      cwd: root,
+      hasUI: false,
+      sessionManager: {
+        getSessionId: () => sessionId,
+        getSessionName: () => sessionId,
+        getEntries: () => [
+          { type: "custom", customType: "pi-base-subagent-depth", data: { depth: 2 } },
+          { type: "custom", customType: "pi-base-subagent-root-session", data: { rootSessionId: "root-resume-dedup" } },
+        ],
+        getBranch: () => [],
+      },
+    });
+
+    // Run #1 of subagent A: two writes in turn 1 -> 2 confirmations, 1 desktop notification.
+    const subRunA1 = createToolRegistry({ hasUI: false, cwd: root });
+    piBaseExtension(subRunA1.pi as any);
+    const subCtxA1 = makeSubCtx("sub-shared-session");
+    await subRunA1.emit("session_start", { reason: "startup" }, subCtxA1);
+    await subRunA1.emit("turn_start", { type: "turn_start", turnIndex: 0 }, subCtxA1);
+    await subRunA1.getTool("write").execute("a1", { path: "a1.txt", content: "1\n" }, undefined, undefined, subCtxA1);
+    await subRunA1.getTool("write").execute("a2", { path: "a2.txt", content: "2\n" }, undefined, undefined, subCtxA1);
+    expect(selectCalls).toBe(2);
+    expect(payloads).toHaveLength(1);
+    await subRunA1.emit("session_shutdown", { reason: "quit" }, subCtxA1);
+
+    // Distinct subagent B: turn 1 -> 3rd confirmation, 2nd desktop notification.
+    const subRunB = createToolRegistry({ hasUI: false, cwd: root });
+    piBaseExtension(subRunB.pi as any);
+    const subCtxB = makeSubCtx("sub-other-session");
+    await subRunB.emit("session_start", { reason: "startup" }, subCtxB);
+    await subRunB.emit("turn_start", { type: "turn_start", turnIndex: 0 }, subCtxB);
+    await subRunB.getTool("write").execute("b1", { path: "b1.txt", content: "3\n" }, undefined, undefined, subCtxB);
+    expect(selectCalls).toBe(3);
+    expect(payloads).toHaveLength(2);
+    await subRunB.emit("session_shutdown", { reason: "quit" }, subCtxB);
+
+    // Run #2 resumes the SAME sessionId ("sub-shared-session") in a fresh extension instance.
+    // Its turn 1 first ask must NOT be suppressed by Run #1 -> 4th confirmation, 3rd desktop notification.
+    const subRunA2 = createToolRegistry({ hasUI: false, cwd: root });
+    piBaseExtension(subRunA2.pi as any);
+    const subCtxA2 = makeSubCtx("sub-shared-session");
+    await subRunA2.emit("session_start", { reason: "resume" }, subCtxA2);
+    await subRunA2.emit("turn_start", { type: "turn_start", turnIndex: 0 }, subCtxA2);
+    await subRunA2.getTool("write").execute("a3", { path: "a3.txt", content: "4\n" }, undefined, undefined, subCtxA2);
+    expect(selectCalls).toBe(4);
+    expect(payloads).toHaveLength(3);
+
+    // A second ask in Run #2's same turn still collapses into Run #2's single alert.
+    await subRunA2.getTool("write").execute("a4", { path: "a4.txt", content: "5\n" }, undefined, undefined, subCtxA2);
+    expect(selectCalls).toBe(5);
+    expect(payloads).toHaveLength(3);
+
+    // Reusing one extension instance across session_shutdown -> session_start with the same sessionId
+    // also starts a new live run instance and notifies on its first turn ask.
+    await subRunA2.emit("session_shutdown", { reason: "quit" }, subCtxA2);
+    await subRunA2.emit("session_start", { reason: "resume" }, subCtxA2);
+    await subRunA2.emit("turn_start", { type: "turn_start", turnIndex: 0 }, subCtxA2);
+    await subRunA2.getTool("write").execute("a5", { path: "a5.txt", content: "6\n" }, undefined, undefined, subCtxA2);
+    expect(selectCalls).toBe(6);
+    expect(payloads).toHaveLength(4);
+
+    await subRunA2.emit("session_shutdown", { reason: "quit" }, subCtxA2);
+    await rootRegistry.emit("session_shutdown", { reason: "quit" }, rootCtx);
+  });
+
   it("bounds tracked relayed origin sessions for long-lived root sessions", async () => {
     // Intent: spawning many sequential subagents under one root session must not retain unbounded dedup entries.
     const root = await createTempWorkspace();
@@ -993,5 +1100,35 @@ describe("notify support", () => {
     await expect(registry.emit("agent_settled", { type: "agent_settled" }, {})).resolves.toBeUndefined();
     await expect(hooks.onPermissionAsked({ ctx: {} as any })).resolves.toBeUndefined();
     expect(() => hooks.onPermissionRejected({ ctx: {} as any })).not.toThrow();
+    expect(hooks.getOriginInstanceId({} as any)).toBeTruthy();
+  });
+
+  it("handles instance-only dedup keys and lazy originInstanceId allocation without session_start", async () => {
+    // Intent: direct callers passing only originInstanceId (without originSessionId) stay isolated from
+    // root turns and from each other, and getOriginInstanceId remains stable within a live session even
+    // before session_start fires.
+    const root = await createTempWorkspace();
+    const payloads: PiBaseNotifyPayload[] = [];
+    const registry = createToolRegistry({ hasUI: true, cwd: root });
+    const hooks = registerNotifySupport(registry.pi as any, {
+      loadSettings: () => ({ settings: { notify: { permissionAsked: true } } }) as never,
+      sendNotification: async (payload) => {
+        payloads.push(payload);
+      },
+    });
+    const ctx: any = {
+      cwd: root,
+      hasUI: true,
+      sessionManager: { getSessionId: () => "root-inst-only", getSessionName: () => "Root" },
+    };
+
+    const lazyA = hooks.getOriginInstanceId(ctx);
+    expect(hooks.getOriginInstanceId(ctx)).toBe(lazyA);
+
+    await hooks.onPermissionAsked({ ctx, originInstanceId: "inst-1", originTurn: 1 });
+    await hooks.onPermissionAsked({ ctx, originInstanceId: "inst-1", originTurn: 1 });
+    await hooks.onPermissionAsked({ ctx, originInstanceId: "inst-2", originTurn: 1 });
+    await hooks.onPermissionAsked({ ctx });
+    expect(payloads).toHaveLength(3);
   });
 });

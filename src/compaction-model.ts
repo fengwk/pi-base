@@ -31,12 +31,12 @@ function warnFallback(ctx: ExtensionContext, message: string): void {
  */
 export function registerCompactionModel(
   pi: Pick<ExtensionAPI, "on">,
-  getConfiguredSettings: (cwd: string) => CompactionModelSettings,
+  getConfiguredSettings: (cwd: string, ctx?: ExtensionContext) => CompactionModelSettings,
   runCompact: CompactRunner = compact,
   getRetrySettings: RetrySettingsResolver = getSessionRetrySettings,
 ): void {
   pi.on("session_before_compact", async (event, ctx) => {
-    const { compactionModel: configured, compactionThinkingLevel } = getConfiguredSettings(ctx.cwd);
+    const { compactionModel: configured, compactionThinkingLevel } = getConfiguredSettings(ctx.cwd, ctx);
     if (!configured || canUseNativeCompaction(ctx, configured, compactionThinkingLevel)) return undefined;
     if (event.signal.aborted) return { cancel: true };
 

@@ -290,4 +290,51 @@ describe("subagent permission relay", () => {
       reason: expect.stringContaining("no interactive UI is available"),
     });
   });
+
+  it("forwards originInstanceId from resolveSubagentInfo to the registered permission host", async () => {
+    // Intent: permission guard must pass originInstanceId untouched so the root host can separate
+    // resumed subagent runs that reuse the same originSessionId.
+    const root = await createTempWorkspace();
+    await mkdir(join(root, ".pi"), { recursive: true });
+    await writeFile(join(root, ".pi", "pi-base.json"), JSON.stringify({
+      permission: { write: "ask" },
+    }), "utf8");
+
+    const received: Array<{ originSessionId?: string; originInstanceId?: string; originTurn?: number }> = [];
+    const { setSubagentPermissionHost } = await import("../src/subagent/permission-host.js");
+    setSubagentPermissionHost("root-origin-instance", async (req) => {
+      received.push({
+        originSessionId: req.originSessionId,
+        originInstanceId: req.originInstanceId,
+        originTurn: req.originTurn,
+      });
+      return true;
+    });
+
+    const childRegistry = createToolRegistry({ hasUI: false, cwd: root });
+    registerPermissionGuard(childRegistry.pi as any, {
+      resolveSubagentInfo: () => ({
+        agentType: "worker",
+        depth: 2,
+        rootSessionId: "root-origin-instance",
+        originSessionId: "sub-1",
+        originInstanceId: "inst-run-2",
+        originTurn: 1,
+      }),
+    });
+
+    const outcome = await childRegistry.emit("tool_call", {
+      type: "tool_call",
+      toolName: "write",
+      toolCallId: "child-inst",
+      input: { path: "ok.txt", content: "hi" },
+    }, { cwd: root, hasUI: false });
+
+    expect(outcome).toBeUndefined();
+    expect(received).toEqual([{
+      originSessionId: "sub-1",
+      originInstanceId: "inst-run-2",
+      originTurn: 1,
+    }]);
+  });
 });

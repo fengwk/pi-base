@@ -562,4 +562,17 @@ describe("configured compaction model", () => {
     expect(aborted.hookResult).toEqual({ cancel: true });
     expect(aborted.warnings).toEqual([]);
   });
+
+  it("forwards ExtensionContext to getConfiguredSettings during session_before_compact", async () => {
+    // Intent: custom SDK agentDir resolution requires session_before_compact to pass ctx to the settings loader.
+    const seen: Array<{ cwd: string; ctx: unknown }> = [];
+    const registry = createToolRegistry({ cwd: "/tmp/compact-ctx", model: currentModel });
+    registerCompactionModel(registry.pi as never, (cwd, ctx) => {
+      seen.push({ cwd, ctx });
+      return {};
+    });
+
+    await registry.emit("session_before_compact", compactEvent(new AbortController().signal), { cwd: "/tmp/compact-ctx" });
+    expect(seen).toEqual([{ cwd: "/tmp/compact-ctx", ctx: expect.objectContaining({ cwd: "/tmp/compact-ctx" }) }]);
+  });
 });

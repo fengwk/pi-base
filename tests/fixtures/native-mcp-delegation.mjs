@@ -125,11 +125,14 @@ async function run() {
     extensions: [extensionPath], packages: [],
     retry: { enabled: false }, compaction: { enabled: false },
   }));
-  // Context selection follows the SDK profile; other pi-base settings still use the process profile.
-  await writeFile(join(agentDir, "pi-base.json"), JSON.stringify({ globalAgentsFile: globalRules }));
-  await writeFile(join(processAgentDir, "pi-base.json"), JSON.stringify({
-    globalAgentsFile: null, defaultAgent: "parent", yolo: false,
+  // Both context selection and pi-base runtime settings follow the SDK agentDir profile.
+  await writeFile(join(agentDir, "pi-base.json"), JSON.stringify({
+    globalAgentsFile: globalRules, defaultAgent: "parent", yolo: false,
     notify: { agentEnd: false, permissionAsked: false },
+  }));
+  await writeFile(join(processAgentDir, "pi-base.json"), JSON.stringify({
+    globalAgentsFile: null, defaultAgent: "unused", yolo: true,
+    notify: { agentEnd: true, permissionAsked: true },
   }));
   await writeFile(join(agentDir, "agents", "parent.md"),
     `---\nname: parent\ntools: ["${nativeTool}"]\nsubagents: [worker]\n---\nParent delegation policy.\n`);
