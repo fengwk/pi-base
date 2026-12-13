@@ -7,6 +7,7 @@ type RequestProjection = (messages: Messages) => Messages;
 type SessionContext = Pick<ExtensionContext, "sessionManager">;
 type Runner = AgentSession["extensionRunner"];
 type ToolGuidelines = Readonly<Record<string, readonly string[]>>;
+type StartSelectedTools = readonly string[];
 
 export interface ContextFilePolicy {
   agentDir: string;
@@ -21,11 +22,13 @@ interface SessionBinding {
 
 const BINDINGS = Symbol.for("pi-base.session-bindings");
 const START_TOOL_GUIDELINES = Symbol.for("pi-base.start-tool-guidelines");
+const START_SELECTED_TOOLS = Symbol.for("pi-base.start-selected-tools");
 
 type SessionPrototype = {
   _bindExtensionCore?: (this: AgentSession, ...args: unknown[]) => void;
   [BINDINGS]?: WeakMap<object, SessionBinding>;
   [START_TOOL_GUIDELINES]?: WeakMap<Runner, ToolGuidelines | undefined>;
+  [START_SELECTED_TOOLS]?: WeakMap<Runner, StartSelectedTools | undefined>;
 };
 
 function sessionPrototype(): SessionPrototype {
@@ -40,30 +43,35 @@ function sessionPrototype(): SessionPrototype {
 export function observePiSessions(): void {
   const prototype = sessionPrototype();
   const bind = prototype._bindExtensionCore;
-  if (prototype[START_TOOL_GUIDELINES] || typeof bind !== "function") return;
+  if (prototype[START_SELECTED_TOOLS] || typeof bind !== "function") return;
   // Older pi-base instances may already own the binding hook and its live state.
   const existingBindings = prototype[BINDINGS];
+  const existingGuidelines = prototype[START_TOOL_GUIDELINES];
   const bindings = existingBindings ?? new WeakMap<object, SessionBinding>();
-  const snapshots = new WeakMap<Runner, ToolGuidelines | undefined>();
+  const guidelines = existingGuidelines ?? new WeakMap<Runner, ToolGuidelines | undefined>();
+  const selectedTools = new WeakMap<Runner, StartSelectedTools | undefined>();
   if (!existingBindings) Object.defineProperty(prototype, BINDINGS, { value: bindings });
-  Object.defineProperty(prototype, START_TOOL_GUIDELINES, { value: snapshots });
+  if (!existingGuidelines) Object.defineProperty(prototype, START_TOOL_GUIDELINES, { value: guidelines });
+  Object.defineProperty(prototype, START_SELECTED_TOOLS, { value: selectedTools });
   prototype._bindExtensionCore = function (...args) {
     if (!existingBindings && bindings.get(this.sessionManager)?.session !== this) {
       bindings.set(this.sessionManager, { session: this });
     }
     const runner = this.extensionRunner;
-    if (typeof runner?.emitBeforeAgentStart === "function" && !snapshots.has(runner)
+    if (typeof runner?.emitBeforeAgentStart === "function" && !selectedTools.has(runner)
       && this.resourceLoader.getExtensions().extensions.some((extension) => {
         const task = extension.tools.get(TASK_TOOL_NAME)?.definition;
         return task && Object.hasOwn(task, PI_BASE_MODULE_INSTANCE_MARKER);
       })) {
       const emit = runner.emitBeforeAgentStart;
-      // Pi serializes runs and clones the options before the first hook. Keep only the guideline reference.
+      // Pi serializes runs and clones the options before the first hook. Capture pre-hook snapshots.
       runner.emitBeforeAgentStart = function (trigger, options) {
-        snapshots.set(runner, options.toolGuidelines);
+        if (!existingGuidelines) guidelines.set(runner, options.toolGuidelines);
+        selectedTools.set(runner, options.selectedTools ? [...options.selectedTools] : undefined);
         return emit.call(this, trigger, options);
       };
-      snapshots.set(runner, undefined);
+      if (!existingGuidelines) guidelines.set(runner, undefined);
+      selectedTools.set(runner, undefined);
     }
     return bind.apply(this, args);
   };
@@ -80,6 +88,11 @@ export function getSessionRunner(ctx: SessionContext): Runner | undefined {
 export function getStartToolGuidelines(ctx: SessionContext): ToolGuidelines | undefined {
   const runner = getSessionRunner(ctx);
   return runner && sessionPrototype()[START_TOOL_GUIDELINES]?.get(runner);
+}
+
+export function getStartSelectedTools(ctx: SessionContext): StartSelectedTools | undefined {
+  const runner = getSessionRunner(ctx);
+  return runner && sessionPrototype()[START_SELECTED_TOOLS]?.get(runner);
 }
 
 /** Only public SDK operations missing from ExtensionContext, scoped to its bound session. */
