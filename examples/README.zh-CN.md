@@ -36,7 +36,7 @@ Copy-Item examples/agents/*.md "$HOME/.pi/agent/agents/"
 | 字段 | 示例值 | 行为 |
 |------|--------|------|
 | `defaultAgent` | `jiji` | 全新 session 没有持久化 Agent 且未通过 `--agent` 指定时选择 `jiji` |
-| `permission` | 读取、搜索和 `jobs` 允许；文件修改询问；`shell` 默认询问 | Git 状态、diff、log 和 show 命令直接允许，其他 `shell` 命令进入权限确认 |
+| `permission` | 读取、搜索和 `job_list` / `job_cancel` / `job_wait` 允许；文件修改询问；`shell` 默认询问 | Git 状态、diff、log 和 show 命令直接允许，其他 `shell` 命令进入权限确认 |
 | `render` | 默认 10 行、`shell` 20 行、最多 4000 字符 | 控制折叠工具结果的可见范围 |
 | `subagent.maxDepth` | `3` | root session depth 为 1，最大委派深度为 3 |
 | `subagent.maxConcurrency` | `4` | 每个父 session 最多拥有 4 个运行中或等待中的直接 Subagent job |

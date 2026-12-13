@@ -23,8 +23,9 @@ Update tool calls, prompts and host tool filters too. Do **not** rename the Bash
 
 ## Check access after upgrading
 
-- `jobs` follows the final availability of `shell` or `task`. Listing `jobs` alone grants nothing. Do not exclude it at the host while enabling either source tool.
-- `toolModels.jobs` is rejected, even as `[]`. Move model restrictions to `toolModels.shell` and/or `toolModels.task` as appropriate. To restrict calls without hiding the tool, use `permission.jobs` instead.
+- `job_list`, `job_cancel`, and `job_wait` follow the final availability of `shell` or `task` independently (`job_wait` is model-only). Listing them alone grants nothing, and legacy `"jobs"` in Agent `tools:` warns and is ignored. If you previously passed `--exclude-tools jobs` on the host CLI, update it manually to `--exclude-tools job_list,job_cancel,job_wait`.
+- `permission.jobs` is rejected (no silent fallback to `allow`). Copy the rule to `permission.job_list`, `permission.job_cancel`, and `permission.job_wait`, and replace `"jobs"` in `contextCompression.tools` and `render.collapsedToolResult*`.
+- `toolModels.jobs`, `toolModels.job_list`, `toolModels.job_cancel`, and `toolModels.job_wait` are rejected, even as `[]`. Move model restrictions to `toolModels.shell` and/or `toolModels.task` as appropriate. To restrict calls without hiding the tools, use `permission.job_list`, `permission.job_cancel`, and `permission.job_wait` instead.
 - Restart Pi and check the active Agent and model. Try a harmless command such as `pwd` and verify that your expected permission decision still applies. Use `/reload` after further configuration edits.
 
 Leave session files intact. Historical `bash` calls still render and retain error handling; compression uses the `shell` policy for them. Resuming or navigating with `/tree` does not make `bash` callable again.

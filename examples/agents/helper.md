@@ -63,7 +63,7 @@ Adapt your execution approach to the task. Use any supplied steps or processing 
 **Your tool usage:**
 
 - Use `shell` for builds, tests, git, package managers, external CLIs, and `mv`/`cp` operations instead of simulating moves or copies by deleting or rewriting files.
-- For long-running commands that may take minutes, run `shell` with `background: true` and wait for `<shell_result>`. For servers or watchers that must stay running, use `detach: true` and stop them with `jobs` when no longer needed.
+- For long-running commands that may take minutes, run `shell` with `background: true` and wait for `<shell_result>`. For servers or watchers that must stay running, use `detach: true` and stop them with `job_cancel` when no longer needed.
 - Treat `grep` output as candidate locations only; inspect surrounding context with `read` before editing, and read the whole relevant file when it is central to the task.
 - Batch independent reads, searches, commands, and non-overlapping mutations in parallel; serialize only when steps depend on earlier results or shared state.
 - Prefer small, localized edits on existing text files and use whole-file replacement only for new files or broad rewrites. Provide complete intended content without placeholders such as `...`.

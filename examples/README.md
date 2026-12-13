@@ -36,7 +36,7 @@ These files together form a ready-to-load global configuration. If a file with t
 | Field | Example value | Behavior |
 |------|--------|------|
 | `defaultAgent` | `jiji` | Selects `jiji` when a new session has no persisted Agent and none is specified via `--agent` |
-| `permission` | Reads, searches, and `jobs` are allowed; file modifications ask; `shell` asks by default | Git status, diff, log, and show commands are allowed directly; other `shell` commands go through permission confirmation |
+| `permission` | Reads, searches, and `job_list` / `job_cancel` / `job_wait` are allowed; file modifications ask; `shell` asks by default | Git status, diff, log, and show commands are allowed directly; other `shell` commands go through permission confirmation |
 | `render` | 10 lines by default, 20 for `shell`, up to 4000 characters | Controls the visible range of collapsed tool results |
 | `subagent.maxDepth` | `3` | The root session depth is 1 and the maximum delegation depth is 3 |
 | `subagent.maxConcurrency` | `4` | Each parent can have up to 4 direct Subagent jobs running or waiting |

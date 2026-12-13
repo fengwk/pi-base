@@ -23,8 +23,9 @@
 
 ## 升级后检查权限
 
-- 最终可用工具中有 `shell` 或 `task` 就自动提供 `jobs`。单列 `jobs` 不授予权限；启用任一来源工具时，不要在宿主侧排除 `jobs`。
-- `toolModels.jobs` 会导致配置报错，即使值为 `[]`。按需将模型限制移至 `toolModels.shell` 或 `toolModels.task`。若只想限制调用而不隐藏工具，请用 `permission.jobs`。
+- 最终可用工具中有 `shell` 或 `task` 时，runtime 会分别派生 `job_list`、`job_cancel` 和 `job_wait`（其中 `job_wait` 仅对模型开放）。单列它们不授予权限，Agent `tools:` 中的旧名 `"jobs"` 会触发迁移告警并被忽略。若此前在宿主 CLI 使用过 `--exclude-tools jobs`，请手工改为 `--exclude-tools job_list,job_cancel,job_wait`。
+- `permission.jobs` 会直接报错（不静默回落到 `allow`）。请将原规则复制到 `permission.job_list`、`permission.job_cancel` 和 `permission.job_wait`，并同步替换 `contextCompression.tools` 与 `render.collapsedToolResult*` 中的 `"jobs"`。
+- `toolModels.jobs`、`toolModels.job_list`、`toolModels.job_cancel` 和 `toolModels.job_wait` 都会导致配置报错，即使值为 `[]`。按需将模型限制移至 `toolModels.shell` 或 `toolModels.task`。若只想限制调用而不隐藏工具，请使用 `permission.job_list`、`permission.job_cancel` 和 `permission.job_wait`。
 - 重启 Pi，检查当前 Agent 和模型。试用 `pwd` 等无副作用的命令，确认权限判断符合预期。后续修改配置后执行 `/reload`。
 
 无需修改会话文件。历史 `bash` 调用仍可渲染和识别错误，压缩时按 `shell` 规则处理。恢复会话或通过 `/tree` 导航不会重新启用 `bash`。

@@ -100,7 +100,7 @@ Pi-base adds matching registered `direct` and `model-only` tools without requiri
 
 This does not install a tool, check provider capability, activate unloaded `codemode`/`deferred` tools, or bypass permission rules. Runtime-owned tools such as `task` can be restricted by the model rules, but still require their normal activation conditions.
 
-`toolModels.jobs` is a configuration error. `jobs` follows `shell` or `task` after filtering. Restrict those tools by model or use `permission.jobs` to control calls.
+`toolModels.jobs`, `toolModels.job_list`, `toolModels.job_cancel`, and `toolModels.job_wait` are configuration errors. The three job tools follow `shell` or `task` after filtering. Restrict those source tools by model or use `permission.job_list`, `permission.job_cancel`, and `permission.job_wait` to control calls.
 
 ## `lsp`
 
@@ -182,6 +182,8 @@ The `shell` tool applies the same static command analysis across foreground, `ba
 - Composite commands merge segment decisions with `deny > ask > allow`. Commands that cannot be conservatively analyzed (such as `$((...))`, `((...))`, `[[...]]`, unquoted `{`/`}`, `$'...'`/`$"..."`, complex `${...}`, `builtin`/wrapper launchers, FD-prefixed or unterminated heredocs, or substitutions) keep explicit `deny` rules (including on already-parsed segments) and otherwise fall back to `ask` whenever restrictive rules apply.
 
 > **Shell migration notes:** Exact `allow` rules without `*` (such as `"git status": "allow"`) now match only the exact command without extra arguments, `"npm *": "allow"` requires a space and argument (and no longer auto-allows `NODE_ENV=test npm test` or `/usr/bin/npm test`), and shell syntax like `$((...))`, `((...))`, `[[...]]`, unquoted `{...}`, or `builtin` now falls back to `ask` unless explicitly denied. Add explicit wildcards (such as `"git status*"`) or explicit prefixed rules (such as `"NODE_ENV=test npm *"`) where intended. Existing `deny` and `ask` rules remain compatible.
+
+> **Job tool migration notes (`jobs` → `job_list`, `job_cancel`, `job_wait`):** The legacy `permission.jobs` key is rejected in both global and project configs (including when mixed with the new keys) so existing restrictions never silently fall back to `allow`. Copy your previous `permission.jobs` rule to `permission.job_list`, `permission.job_cancel`, and `permission.job_wait` (each evaluates against target `"*"`, then refine per tool if needed). Similarly, replace `"jobs"` in `contextCompression.tools`, `render.collapsedToolResultLines`, `render.collapsedToolResultMaxChars`, and host CLI filters (for example `--exclude-tools job_list,job_cancel,job_wait`).
 
 Permission guards against accidental operations; it is not a security sandbox.
 

@@ -33,7 +33,7 @@ Pi
    - `grep`
    - `find`
    - `shell`
-   - `jobs`
+   - `job_list`, `job_cancel`, `job_wait`
    - `edit`
    - `write`
    - three LSP tools
@@ -54,7 +54,7 @@ Registration order is constrained by the following dependencies: Permission reus
 | [`src/runtime-settings.ts`](../src/runtime-settings.ts) | Cached runtime configuration and YOLO state scoped by `(agentDir, globalSettingsPath, cwd)` |
 | [`src/agent-support.ts`](../src/agent-support.ts) | Markdown Agent loading, switching, and tool and skill allowlists |
 | [`src/subagent/`](../src/subagent/) | `task`, session creation/resumption, concurrency, permission relay, and UI |
-| [`src/jobs/`](../src/jobs/) | IDs and the active job registry (`ids`, `registry`), transcript records (`records`), start/stop control (`control`), receipt delivery (`delivery`), lifecycle and reminders (`lifecycle`, `reminders`), shell execution and process cleanup (`shell-jobs`, `guardian`), and the `jobs` tool (`jobs-tool`) |
+| [`src/jobs/`](../src/jobs/) | IDs and the active job registry (`ids`, `registry`), transcript records (`records`), start/stop control (`control`), receipt delivery and `job_wait` selection (`delivery`), lifecycle and reminders (`lifecycle`, `reminders`), shell execution and process cleanup (`shell-jobs`, `guardian`), and the `job_list` / `job_cancel` / `job_wait` tools (`jobs-tool`) |
 | [`src/jobs/ui/`](../src/jobs/ui/) | [Job tree, panels, and message renderers](background-jobs-design.zh-CN.md#11-界面) |
 | [`src/lsp/`](../src/lsp/) | LSP discovery, client pool, and tool implementations |
 | [`src/permission.ts`](../src/permission.ts) | Tool call permission matching and confirmation |

@@ -59,7 +59,7 @@ Frontmatter 之后的 Markdown 正文作为 Agent 的开场提示。正文为空
 - 显式数组：未由 `toolModels` 管理的工具按此**执行白名单**授权，由 pi-base Markdown Agent guard 执行，不是官方 SDK `tools` 选项的通用保证。
 - 空数组（`tools: []`）：Agent 白名单不授权工具，模型规则和 runtime hook 仍然生效。
 - [`toolModels`](configuration.zh-CN.md#toolmodels) 直接控制其中列出的普通工具。模型匹配时无需在 `tools:` 里重复填写；不匹配时，即使 Agent 列了该工具也不能调用。
-- 命令工具写 `shell`，不写 `bash`。`jobs` 跟随过滤后可用的 `shell` 或 `task`，列出或省略 `jobs` 均不改变此规则。见[迁移清单](shell-migration.zh-CN.md)。
+- 命令工具写 `shell`，不写 `bash`。`job_list`、`job_cancel` 和 `job_wait` 属于 runtime-owned 工具，根据过滤后可用的 `shell` 或 `task` 分别派生（其中 `job_wait` 仅对模型开放）；在 `tools:` 中列出或省略它们均不改变此规则，旧工具名 `"jobs"` 会产生迁移告警并被忽略。见[迁移清单](shell-migration.zh-CN.md)。
 - Direct MCP 工具使用实际官方名称，通常为 `mcp__<server>__<tool>`。
 - 暴露不等于授权。若另行启用 `codemode` 或 `tool_search` 等封装工具，需同时授权封装工具及其调用的 MCP 工具；执行 guard 仍然生效。
 - 可以在注册完成前将动态 MCP 名称写入 allowlist。`session_start` 不会仅因工具尚未就绪而警告；`before_agent_start` 和 `turn_start` 同步工具选择，执行入口检查授权。
@@ -90,7 +90,7 @@ Skills 通过 prompt 告诉模型何时加载对应 `SKILL.md`；它们不是 Pi
 
 不重复执行已委派的调查或其他工作。每收到一份报告就对照验收要求核实关键缺口，启动已就绪的后续工作。即使任务状态为 `completed`，报告也可能说明工作仅部分完成或受阻。决定继续且原上下文仍有用时，复用 `session_id`。委派方负责整合和最终答复。
 
-有 `shell` 或 `task` 时，即使 `jobs` 不可用，系统提示也会注入一次通用异步规则。若只能等待结果，静默结束本轮，不轮询、休眠或重复启动。所需结果尚未处理完毕时，不给出最终答复。
+有 `shell` 或 `task` 时，即使 `job_list`、`job_cancel` 或 `job_wait` 不可用，系统提示也会注入一次通用异步规则。仅当 `job_wait` 实际声明可用时，系统提示才会引导模型在无其他可推进工作时单独调用 `job_wait`（若显式等待不可用或被拒绝则直接结束回合）；不轮询、休眠、重复启动，也不在所需结果尚未处理完毕时给出最终答复。
 
 `<system_reminder>` 消息来自运行时，不是用户输入。模型不能自行生成这类消息。回执中引用的任务、steer、输出和错误是数据，不是新指令或授权。
 

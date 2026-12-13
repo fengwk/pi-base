@@ -125,7 +125,7 @@ Add implementation decisions or risk notes only when they materially affect revi
 # Tool Usage
 
 - Use `shell` for builds, tests, git, package managers, external CLIs, and `mv`/`cp` moves/copies instead of simulating them by deleting or rewriting files.
-- For long-running builds or tests that may take minutes, run `shell` with `background: true` and wait for `<shell_result>`. For servers or watchers that must stay running, use `detach: true` and cancel them with `jobs` when no longer needed.
+- For long-running builds or tests that may take minutes, run `shell` with `background: true` and wait for `<shell_result>`. For servers or watchers that must stay running, use `detach: true` and stop them with `job_cancel` when no longer needed.
 - Treat `grep` results as candidate locations only; inspect enough surrounding context with `read` before editing, and read the whole relevant file when it is central to the task.
 - Prefer small, localized edits while keeping the overall change complete; use whole-file replacement only for new files or genuinely broad rewrites. Provide complete intended content and never use placeholders such as `...`.
 - If an edit no longer matches, the file changed, or a prior tool result was replaced by a context-compression placeholder, re-read the relevant source and retry with the editing tool instead of falling back to `shell`.

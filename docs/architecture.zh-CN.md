@@ -33,7 +33,7 @@ Pi
    - `grep`
    - `find`
    - `shell`
-   - `jobs`
+   - `job_list`、`job_cancel`、`job_wait`
    - `edit`
    - `write`
    - 三个 LSP 工具
@@ -54,7 +54,7 @@ Pi
 | [`src/runtime-settings.ts`](../src/runtime-settings.ts) | 按 `(agentDir, globalSettingsPath, cwd)` 缓存运行时配置和 YOLO 状态 |
 | [`src/agent-support.ts`](../src/agent-support.ts) | Markdown Agent 加载、切换、工具与 skill allowlist |
 | [`src/subagent/`](../src/subagent/) | `task`、session 创建/恢复、并发、权限中继和 UI |
-| [`src/jobs/`](../src/jobs/) | ID 与活动任务注册中心（`ids`、`registry`）、会话记录（`records`）、启停控制（`control`）、回执送达（`delivery`）、生命周期和提醒（`lifecycle`、`reminders`）、命令执行和进程清理（`shell-jobs`、`guardian`）、`jobs` 工具（`jobs-tool`） |
+| [`src/jobs/`](../src/jobs/) | ID 与活动任务注册中心（`ids`、`registry`）、会话记录（`records`）、启停控制（`control`）、回执送达与 `job_wait` 选集（`delivery`）、生命周期和提醒（`lifecycle`、`reminders`）、命令执行和进程清理（`shell-jobs`、`guardian`）、`job_list` / `job_cancel` / `job_wait` 工具（`jobs-tool`） |
 | [`src/jobs/ui/`](../src/jobs/ui/) | [任务树、面板与消息渲染](background-jobs-design.zh-CN.md#11-界面) |
 | [`src/lsp/`](../src/lsp/) | LSP discovery、client pool 和工具实现 |
 | [`src/permission.ts`](../src/permission.ts) | 工具调用权限匹配和确认 |

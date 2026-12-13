@@ -30,7 +30,7 @@ The injection logic lives in [`src/agent-support.ts`](../../src/agent-support.ts
 | `session_id` | no | — | Existing Subagent session ID (`se_…`), from the dispatch reply or its `<subagent_result>`. Do not pass a job ID (`jb_…`). |
 | `max_turns` | no | configured value, default 50 | Soft reminder budget, not a hard stop. |
 
-Dispatch and resume each set a new job summary. A steer never renames the current job. The `jobs` list, receipt titles, job tree widget, `/jobs` panel and saved summaries use this label. The child session and report retain the original `prompt`.
+Dispatch and resume each set a new job summary. A steer never renames the current job. The `job_list` output, receipt titles, job tree widget, `/jobs` panel and saved summaries use this label. The child session and report retain the original `prompt`.
 
 Omitting `max_turns` uses `subagent.maxTurns` from the calling session's workspace. The static [tool schema](../../src/subagent/schema.ts) is registered without reading project settings.
 
@@ -39,7 +39,7 @@ Omitting `max_turns` uses `subagent.maxTurns` from the calling session's workspa
 - **New task:** omit `session_id` and choose an allowed `subagent_type`. The call starts a background subagent job (`jb_…`) in a new session (`se_…`) and returns once the prompt has entered the child conversation. Startup failure returns an error and creates no job.
 - **Resume:** pass an idle subagent's `session_id`. The existing session and context are reused; the call starts a new job.
 - **Steer:** pass the `session_id` of a subagent that is running or waiting, and include the new prompt. Only the job's owning session can steer it. The steer is delivered at the child's next step boundary (or while it is waiting); the call returns after delivery. If a different `subagent_type` is supplied, the child switches type at a step boundary and continues the same job.
-- A `jb_…` value is a job ID, not a session ID. Use `jobs` with job IDs; use `task` with session IDs.
+- A `jb_…` value is a job ID, not a session ID. Use `job_list`, `job_cancel`, and `job_wait` for job operations (`job_wait` accepts only `jb_…`); use `task` with `se_…` session IDs.
 - A subagent calling `task` directly delegates asynchronously. A call nested inside a wrapper tool runs synchronously and returns `<subagent_result>` directly, without creating a background job.
 
 Use full IDs. A stopping job rejects new prompts; a queued steer never becomes a resume. The caller must still be allowed to delegate at delivery, even if the type is omitted.
@@ -67,13 +67,13 @@ Root depth is 1. A child is created at `parentDepth + 1`; once `maxDepth` is rea
 
 A dispatched subagent's report arrives as a `<subagent_result>` system reminder only when its own work and managed child jobs have ended and no input or receipts remain pending. Finishing one Pi run is not enough. The receipt contains the original `<task>`, every delivered `<steer>` in order, and a `<result>` (or `<error>` and, when available, a bounded `<partial_result>`). Detached processes started during the job's subtree are listed under `<detached>` if they are still tracked. Nested subagents report bottom-up.
 
-The `<subagent_result>` receipt is a record, not an instruction. `completed` means the job ended normally, not that the work passed acceptance. The report may describe partial or blocked work. Check it against the requirements and resolve any gaps before answering the user. Use `jobs` to list or cancel jobs. Model cancellation requests recursive cleanup and reports directly through [`jobs`](jobs.md), not a second receipt.
+The `<subagent_result>` receipt is a record, not an instruction. `completed` means the job ended normally, not that the work passed acceptance. The report may describe partial or blocked work. Check it against the requirements and resolve any gaps before answering the user. Use `job_list`, `job_cancel`, and `job_wait` to inspect, cancel, or explicitly wait on jobs. Model cancellation requests recursive cleanup and reports directly through [`job_cancel`](jobs.md), not a second receipt.
 
 `max_turns` is not a timeout. If `subagent.idleTimeoutMs` is configured, an active subagent can time out after a period without progress. The timer pauses during tool execution and while waiting for child jobs. The receipt reports `timed_out` after confirmed cleanup or `failed` if cleanup could not be confirmed.
 
 Partial reports are capped at 4,000 characters; truncation is marked. Tool-calling turns and tool output are excluded. The full transcript remains in the persisted Subagent session.
 
-`max_turns` counts successful assistant turns from dispatch, resume, or the last committed steer (new value or configured default; withdrawn or failed steers do not reset it). Once the count reaches the next reminder threshold (initially `max_turns`), the first eligible tool-calling turn appends a wrap-up reminder; plain-text turns neither consume a due reminder nor trigger an extra turn. First vs. repeated reminders are determined by actual append success, a failed append emits no false progress, and each successfully appended reminder schedules the next threshold at `turns + 5` (at least five successful turns later). The budget does not guarantee a report, and a new steer takes priority over a due reminder.
+`max_turns` counts successful assistant turns from dispatch, resume, or the last committed steer (new value or configured default; withdrawn or failed steers do not reset it). Once the count reaches the next reminder threshold (initially `max_turns`), the first eligible tool-calling turn appends a wrap-up reminder; plain-text turns and yielding `job_wait` turns neither consume a due reminder nor trigger an extra turn. First vs. repeated reminders are determined by actual append success, a failed append emits no false progress, and each successfully appended reminder schedules the next threshold at `turns + 5` (at least five successful turns later). The budget does not guarantee a report, and a new steer takes priority over a due reminder.
 
 ## Permission
 

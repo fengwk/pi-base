@@ -4,7 +4,9 @@
     "read": "allow",
     "grep": "allow",
     "find": "allow",
-    "jobs": "allow",
+    "job_list": "allow",
+    "job_cancel": "allow",
+    "job_wait": "allow",
     "edit": "ask",
     "write": "ask",
     "shell": {

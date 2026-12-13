@@ -23,7 +23,9 @@
 
 ## Dynamic tools
 
-- [`jobs`](jobs.md)
+- [`job_list`](jobs.md)
+- [`job_cancel`](jobs.md)
+- [`job_wait`](jobs.md)
 - [`task`](task.md)
 - [Native MCP tools](mcp.md)
 
