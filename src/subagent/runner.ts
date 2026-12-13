@@ -1,5 +1,5 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { finishJob, finishJobAfter, hasUnfinishedJobs, startJob, stopOwnedJobs } from "../jobs/control.js";
+import { finishJob, finishJobAfter, hasUnfinishedJobs, startJob, stopOwnedJobs, type EndIntent, type StopOutcome } from "../jobs/control.js";
 import { continueWithJobResults, hasPendingJobWake, setPendingInput, wakeSession } from "../jobs/delivery.js";
 import { newJobId, sessionRef } from "../jobs/ids.js";
 import { shortJobLabel } from "../jobs/records.js";
@@ -175,14 +175,23 @@ async function execute(handle: SubagentSession, args: RunSubagentArgs, reservati
     return value;
   }
   let abortError: Error | undefined;
-  function abort() {
+  let abortPromise: Promise<void> | undefined;
+  function abort(): Promise<void> {
+    if (abortPromise) return abortPromise;
     const failed = (error: unknown) => { abortError = Error(describe(error)); };
-    try { return Promise.resolve(handle.abort()).catch(failed); }
-    catch (error) { failed(error); }
+    try { abortPromise = Promise.resolve(handle.abort()).catch(failed); }
+    catch (error) { failed(error); abortPromise = Promise.resolve(); }
+    return abortPromise;
+  }
+  function closeSteers(intent?: EndIntent): void {
+    const rejection = !intent || intent.kind !== "cancel" ? "failed" : intent.by === "user" ? "stopped" : "cancelled";
+    queue?.close(rejection);
   }
   function cancelLocal() {
     if (aborting || (started && job)) return;
-    aborting = stopOwnedJobs(sessionId, "owner_stopped").finally(abort).then(() => undefined);
+    const stopping = stopOwnedJobs(sessionId, "owner_stopped");
+    void abort();
+    aborting = stopping.finally(abort).then(() => undefined);
     void aborting.catch(() => undefined);
     wakeSession(sessionId);
     jobRegistry.changed();
@@ -190,13 +199,16 @@ async function execute(handle: SubagentSession, args: RunSubagentArgs, reservati
   signal.addEventListener("abort", cancelLocal, { once: true });
 
   // The control layer invokes this only after descendants have stopped. Never await job.ending here.
-  async function stop(reason?: StopReason): Promise<string> {
+  async function stop(reason?: StopReason): Promise<StopOutcome> {
     queue?.close(!reason ? "failed" : reason === "user" ? "stopped" : "cancelled");
     const cleanup = Promise.all([execution, abort()]).then(() => handle.dispose());
     jobRegistry.releaseAfter(sessionId, cleanup);
     await cleanup;
     if (abortError) throw abortError;
-    return result(reason ? { sessionId, state: "cancelled" } : { sessionId, state: "error", error: timeout ?? failure }).block!;
+    return {
+      block: result(reason ? { sessionId, state: "cancelled" } : { sessionId, state: "error", error: timeout ?? failure }).block!,
+      cleanup: "confirmed",
+    };
   }
   function fail(error: unknown) {
     if (!running()) return;
@@ -211,6 +223,10 @@ async function execute(handle: SubagentSession, args: RunSubagentArgs, reservati
       queue = new SteerQueue(job, activity.restart);
       jobRegistry.batch(() => {
         startJob(job, {
+          abort(intent) {
+            closeSteers(intent);
+            void abort();
+          },
           stop,
           // The stop may fail after the child already produced useful evidence.
           cleanupFailureBlock: error => formatRunResult({

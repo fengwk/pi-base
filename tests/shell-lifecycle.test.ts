@@ -11,7 +11,8 @@ import { registerBashRendererTool } from "../src/bash-renderer-register.js";
 import { spawnShellCommand } from "../src/bash-operations.js";
 import { cleanJobLogsOnce, startBackgroundShell, startDetachedShell, stopDetached } from "../src/jobs/shell-jobs.js";
 import { jobRegistry } from "../src/jobs/registry.js";
-import { stopSelectedJobs } from "../src/jobs/control.js";
+import { startJob, stopSelectedJobs } from "../src/jobs/control.js";
+import { releaseWhenGone, terminateGroup } from "../src/jobs/termination.js";
 import * as delivery from "../src/jobs/delivery.js";
 import { readLogTail } from "../src/jobs/ui/tail.js";
 
@@ -306,5 +307,154 @@ describe.skipIf(process.platform === "win32")("shell lifecycle", () => {
     const text = send.mock.calls[0][1].text;
     expect(text).toContain('state="completed"');
     expect(text.includes("unavailable")).toBe(removed);
+  });
+
+  it.skipIf(process.platform !== "linux")("skips vanished ENOENT/ESRCH proc entries with recheck but treats EACCES/EPERM conservatively", async () => {
+    // Intent: transient process disappearance during /proc scans may be skipped and re-verified, while unreadable entries must never count as confirmed exit.
+    vi.useFakeTimers();
+    const pid = 98765;
+    const kill = vi.spyOn(process, "kill").mockImplementation((target, _signal) => {
+      if (target === -pid) return true;
+      throw Object.assign(new Error("unexpected"), { code: "ESRCH" });
+    });
+    const readdir = vi.spyOn(promises, "readdir").mockResolvedValue(["98765", "99999"] as any);
+    try {
+      for (const code of ["ENOENT", "ESRCH"] as const) {
+        readdir.mockClear();
+        const readFileSpy = vi.spyOn(promises, "readFile").mockImplementation(async (path) => {
+          if (String(path) === "/proc/99999/stat") throw Object.assign(new Error("gone"), { code });
+          return `${pid} (sh) Z 1 ${pid} ${pid} 0 0`;
+        });
+        try {
+          await expect(terminateGroup(pid)).resolves.toBeUndefined();
+          expect(readdir.mock.calls.length).toBeGreaterThanOrEqual(2);
+        } finally {
+          readFileSpy.mockRestore();
+        }
+      }
+
+      for (const code of ["EACCES", "EPERM"] as const) {
+        const readFileSpy = vi.spyOn(promises, "readFile").mockImplementation(async (path) => {
+          if (String(path) === "/proc/99999/stat") throw Object.assign(new Error("denied"), { code });
+          return `${pid} (sh) Z 1 ${pid} ${pid} 0 0`;
+        });
+        try {
+          const stop = terminateGroup(pid);
+          const rejected = expect(stop).rejects.toThrow(/Could not confirm exit/);
+          await vi.advanceTimersByTimeAsync(5_050);
+          await rejected;
+        } finally {
+          readFileSpy.mockRestore();
+        }
+      }
+    } finally {
+      kill.mockRestore();
+      readdir.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
+  it("backs off, deduplicates, and cancels releaseWhenGone without firing signals or treating cancel as exit", async () => {
+    // Intent: passive watches after unconfirmed stops must share one backed-off unref'd probe loop per PID and never run release() on manual cancellation.
+    vi.useFakeTimers();
+    let alive = true;
+    const pid = 87654;
+    const kill = vi.spyOn(process, "kill").mockImplementation((target, signal) => {
+      expect(signal).toBe(0);
+      if (target === -pid && alive) return true;
+      throw Object.assign(new Error("gone"), { code: "ESRCH" });
+    });
+    const readdir = vi.spyOn(promises, "readdir").mockResolvedValue([] as any);
+    try {
+      const first = vi.fn();
+      const second = vi.fn();
+      const disposeFirst = releaseWhenGone(pid, first);
+      const disposeSecond = releaseWhenGone(pid, second);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(kill).toHaveBeenCalledTimes(2); // single shared probe loop (initial + !found check), not doubled
+
+      // Exponential backoff: 1000ms -> 2000ms -> 4000ms
+      await vi.advanceTimersByTimeAsync(999);
+      expect(kill).toHaveBeenCalledTimes(2);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(kill).toHaveBeenCalledTimes(4);
+
+      await vi.advanceTimersByTimeAsync(1999);
+      expect(kill).toHaveBeenCalledTimes(4);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(kill).toHaveBeenCalledTimes(6);
+
+      expect(first).not.toHaveBeenCalled();
+      expect(second).not.toHaveBeenCalled();
+
+      // Releasing only one subscriber keeps the shared watch alive for the other.
+      disposeFirst();
+      expect(first).not.toHaveBeenCalled();
+      alive = false;
+      await vi.advanceTimersByTimeAsync(3999);
+      expect(second).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(first).not.toHaveBeenCalled();
+      expect(second).toHaveBeenCalledTimes(1);
+      expect(vi.getTimerCount()).toBe(0);
+      disposeSecond(); // idempotent after watch already fired
+
+      // Releasing the sole subscriber cancels the timer without invoking release().
+      alive = true;
+      const third = vi.fn();
+      const disposeThird = releaseWhenGone(pid, third);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(vi.getTimerCount()).toBe(1);
+      disposeThird();
+      expect(vi.getTimerCount()).toBe(0);
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(third).not.toHaveBeenCalled();
+    } finally {
+      readdir.mockRestore();
+      kill.mockRestore();
+      vi.useRealTimers();
+    }
+  });
+
+  it("defers nested POSIX shell cleanup only on real root quit, not on child owner_stopped", async () => {
+    // Intent: root quit passes origin=quit so nested POSIX shells hand off to the guardian promptly and propagate deferred_on_quit; child-only owner_stopped waits for confirmation.
+    const sendRoot = vi.spyOn(delivery, "sendToSession");
+    const childSession = `${owner}-child-session`;
+    const parent = {
+      id: "jb_parent_quit_shell", kind: "subagent" as const, ownerSessionId: owner, rootSessionId: owner,
+      startedAt: Date.now(), summary: "worker", state: "running" as const, sessionId: childSession,
+      agentType: "worker", turns: 0, toolCount: 0,
+    };
+    startJob(parent, { stop: async () => ({ block: "parent-stopped", cleanup: "confirmed" }) });
+    const { details: { job } } = await startBackgroundShell({
+      ...options(), ownerSessionId: childSession, rootSessionId: owner,
+      command: "trap '' TERM; touch ready; while :; do sleep 1; done", timeoutSeconds: 30,
+    });
+    await ready("ready");
+    const shellRecord = jobRegistry.get(job.id);
+    if (shellRecord?.kind !== "shell") throw new Error("missing shell");
+    const startedAt = Date.now();
+    try {
+      const [end] = await stopSelectedJobs([parent.id], "session_closed", "quit");
+      expect(Date.now() - startedAt).toBeLessThan(1500);
+      expect(end).toMatchObject({ id: parent.id, outcome: "cancelled", cleanup: "deferred_on_quit" });
+      const childReceipt = sendRoot.mock.calls.find(([session]) => session === childSession)?.[1];
+      expect(childReceipt?.text).toContain("Shutdown requested on exit; process termination not yet confirmed.");
+      expect(childReceipt?.jobs).toMatchObject([{ id: job.id, cleanup: "deferred_on_quit" }]);
+    } finally {
+      try { process.kill(-shellRecord.pid, "SIGKILL"); } catch { /* already gone */ }
+    }
+
+    // Child-session owner_stopped without origin=quit must NOT use the quit shortcut.
+    sendRoot.mockClear();
+    const { details: { job: childOnly } } = await startBackgroundShell({
+      ...options(), ownerSessionId: childSession, rootSessionId: owner,
+      command: "touch ready2; exec sleep 30", timeoutSeconds: 30,
+    });
+    await ready("ready2");
+    const [confirmed] = await stopSelectedJobs([childOnly.id], "owner_stopped");
+    expect(confirmed).toMatchObject({ id: childOnly.id, outcome: "cancelled", cleanup: "confirmed" });
+    const childOnlyReceipt = sendRoot.mock.calls.find(([session]) => session === childSession)?.[1];
+    expect(childOnlyReceipt?.text).toContain("Process group shutdown confirmed.");
   });
 });

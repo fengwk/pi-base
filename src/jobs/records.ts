@@ -58,8 +58,8 @@ export interface JobResultSummary {
   /** Captured at publication. Old receipts lack these fields. */
   durationMs?: number;
   agentType?: string;
-  /** A failed cleanup is not an ordinary job failure, even when the original cause was a timeout. */
-  cleanup?: "unconfirmed" | "deferred_on_quit";
+  /** Explicit cleanup evidence; overrides legacy quit/reason inference on replay. */
+  cleanup?: "confirmed" | "unconfirmed" | "deferred_on_quit";
 }
 
 export type StopOrigin = StopCause | "model" | "branch_left" | Exclude<JobOutcome, "cancelled">;
@@ -157,9 +157,9 @@ export function readJobResults(details: unknown): JobResultSummary[] {
     if (typeof id !== "string" || typeof summary !== "string") return [];
     if (kind !== "shell" && kind !== "subagent") return [];
     if (typeof outcome !== "string" || !OUTCOMES.has(outcome)) return [];
-    // Old receipts have only the stop intent and outcome. Interpret them the same way in jobs and the TUI.
+    // Prefer explicit cleanup facts; fall back to legacy stop intent inference for older receipts.
     let cleanup: JobResultSummary["cleanup"];
-    if (job.cleanup === "unconfirmed" || job.cleanup === "deferred_on_quit") cleanup = job.cleanup;
+    if (job.cleanup === "confirmed" || job.cleanup === "unconfirmed" || job.cleanup === "deferred_on_quit") cleanup = job.cleanup;
     else if (outcome === "failed" && details.reason) cleanup = "unconfirmed";
     else if (outcome === "cancelled" && details.cause === "quit") cleanup = "deferred_on_quit";
     return [{ id, kind, outcome: outcome as JobOutcome, summary,

@@ -80,31 +80,39 @@ function forceTermination(child: ChildProcess, killTree: boolean) {
 export function createGracefulTerminator(child: ChildProcess, options: GracefulTerminationOptions = {}): GracefulTerminator {
   const killTree = options.killTree === true;
   const forceKillAfterMs = options.forceKillAfterMs ?? DEFAULT_FORCE_KILL_AFTER_MS;
-  let exited = false;
+  let exited = child.exitCode != null || child.signalCode != null;
   let terminating = false;
+  let cleanedUp = false;
   let forceKillTimer: NodeJS.Timeout | undefined;
   const processTreePid = killTree && typeof child.pid === "number" ? child.pid : undefined;
 
+  const removeExitListeners = () => {
+    child.removeListener("exit", markExited);
+    child.removeListener("close", markExited);
+  };
+
   const clearForceKillTimer = () => {
-    if (!forceKillTimer) return;
-    clearTimeout(forceKillTimer);
-    forceKillTimer = undefined;
+    if (forceKillTimer) {
+      clearTimeout(forceKillTimer);
+      forceKillTimer = undefined;
+    }
+    if (cleanedUp) removeExitListeners();
   };
 
   const shouldKeepTreeEscalation = () => {
     if (!killTree || !terminating || !forceKillTimer) return false;
     if (processTreePid === undefined) return false;
-    if (process.platform === "win32") return true;
+    // Windows cannot safely re-target a dead root PID without risking PID reuse;
+    // keep escalation armed across cleanup only while the root process is still alive.
+    if (process.platform === "win32") return !exited;
     return hasProcessTree(processTreePid);
   };
 
   const forceNow = () => {
     clearForceKillTimer();
-    if (!killTree) {
+    if (!killTree || processTreePid === undefined || process.platform === "win32") {
       if (exited) return;
-    } else if (processTreePid === undefined) {
-      if (exited) return;
-    } else if (process.platform !== "win32" && !hasProcessTree(processTreePid)) {
+    } else if (!hasProcessTree(processTreePid)) {
       return;
     }
     forceTermination(child, killTree);
@@ -113,6 +121,7 @@ export function createGracefulTerminator(child: ChildProcess, options: GracefulT
   const markExited = () => {
     exited = true;
     if (!shouldKeepTreeEscalation()) clearForceKillTimer();
+    else forceKillTimer?.unref?.();
   };
 
   child.once("exit", markExited);
@@ -122,13 +131,14 @@ export function createGracefulTerminator(child: ChildProcess, options: GracefulT
     terminate: () => {
       if (terminating) return;
       // POSIX groups may outlive their leader. Only re-target a group that
-      // still exists; Windows taskkill requires the original root PID.
+      // still exists; Windows taskkill requires the original live root PID.
       if (exited && (process.platform === "win32" || processTreePid === undefined || !hasProcessTree(processTreePid))) return;
       terminating = true;
       forceKillTimer = setTimeout(() => {
         forceKillTimer = undefined;
         forceNow();
       }, forceKillAfterMs);
+      forceKillTimer.unref?.();
       requestSoftTermination(child, killTree);
     },
     forceTerminate: () => {
@@ -136,9 +146,13 @@ export function createGracefulTerminator(child: ChildProcess, options: GracefulT
       forceNow();
     },
     cleanup: () => {
-      if (!shouldKeepTreeEscalation()) clearForceKillTimer();
-      child.removeListener("exit", markExited);
-      child.removeListener("close", markExited);
+      cleanedUp = true;
+      if (!shouldKeepTreeEscalation()) {
+        clearForceKillTimer();
+        removeExitListeners();
+      } else {
+        forceKillTimer?.unref?.();
+      }
     },
     isTerminating: () => terminating,
   };

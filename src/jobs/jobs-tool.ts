@@ -68,7 +68,7 @@ function historyResult(id: string, records: ReturnType<typeof readBranchJobRecor
   const pending = queued.get(id);
   const outcome = ended ? records.outcomes.get(id) : pending?.outcome;
   const cleanup = ended ? records.cleanup.get(id) : pending?.cleanup;
-  if (cleanup) {
+  if (cleanup === "unconfirmed" || cleanup === "deferred_on_quit") {
     const delivery = ended ? " No further result is expected." : " A receipt is pending.";
     return { text: endedLine(id, outcome, cleanup) + delivery, isError: cleanup === "unconfirmed" };
   }

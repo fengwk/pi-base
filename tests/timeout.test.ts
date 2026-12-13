@@ -53,4 +53,53 @@ describe("createTimeoutSignal", () => {
       vi.useRealTimers();
     }
   });
+
+  it("keeps the parent abort as the sole cause even if cleanup crosses the deadline", async () => {
+    // Intent: once the parent signal aborts first, the timeout timer must be cleared immediately so didTimeout never flips to true later.
+    vi.useFakeTimers();
+    try {
+      const parent = new AbortController();
+      const reason = new Error("user cancelled");
+      const timeout = createTimeoutSignal(parent.signal, 1);
+      expect(vi.getTimerCount()).toBe(1);
+
+      await vi.advanceTimersByTimeAsync(400);
+      parent.abort(reason);
+
+      expect(timeout.signal.aborted).toBe(true);
+      expect(timeout.signal.reason).toBe(reason);
+      expect(timeout.didTimeout()).toBe(false);
+      expect(vi.getTimerCount()).toBe(0);
+
+      await vi.advanceTimersByTimeAsync(2_000);
+      expect(timeout.didTimeout()).toBe(false);
+      expect(timeout.signal.reason).toBe(reason);
+      timeout.cleanup();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps timeout as the sole cause and detaches the parent abort listener", async () => {
+    // Intent: once the deadline fires first, a later parent abort cannot overwrite timeout state or invoke a stale listener.
+    vi.useFakeTimers();
+    try {
+      const parent = new AbortController();
+      const removeSpy = vi.spyOn(parent.signal, "removeEventListener");
+      const timeout = createTimeoutSignal(parent.signal, 1);
+
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(timeout.signal.aborted).toBe(true);
+      expect(timeout.didTimeout()).toBe(true);
+      expect(removeSpy).toHaveBeenCalledWith("abort", expect.any(Function));
+
+      parent.abort(new Error("late cancel"));
+      expect(timeout.didTimeout()).toBe(true);
+      expect(timeout.signal.reason).toBeInstanceOf(Error);
+      expect((timeout.signal.reason as Error).message).toBe("Timed out after 1s");
+      timeout.cleanup();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

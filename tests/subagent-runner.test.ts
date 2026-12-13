@@ -10,8 +10,9 @@ import {
   type SubagentSessionFactory,
 } from "../src/subagent/runner.js";
 import { ROOT_SESSION_ENTRY, rootSessionEntryData } from "../src/subagent/depth.js";
-import { jobRegistry, type SubagentJob } from "../src/jobs/registry.js";
-import { stopSelectedJobs } from "../src/jobs/control.js";
+import { jobRegistry, type ShellJob, type SubagentJob } from "../src/jobs/registry.js";
+import { startJob, stopSelectedJobs } from "../src/jobs/control.js";
+import { getSteerQueue } from "../src/subagent/steer.js";
 import { attachSession, detachSession } from "../src/jobs/delivery.js";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { createTempWorkspace } from "./helpers.js";
@@ -634,17 +635,19 @@ describe("runSubagent", () => {
     expect(child.dispose).toHaveBeenCalledTimes(1);
   });
 
-  it("claims watchdog timeout before cancellation and waits for descendant cleanup", async () => {
-    // Intent: waiting pauses B's timer. Once resumed the timeout must stop C before aborting B.
+  it("claims watchdog timeout before cancellation, aborts the tree immediately, and waits for bottom-up disposal", async () => {
+    // Intent: waiting pauses B's timer. Once resumed the timeout locks the tree, aborts both C and B immediately and idempotently, and disposes C before B.
     vi.useFakeTimers();
-    const order: string[] = [];
+    const aborted: string[] = [];
+    const disposed: string[] = [];
     let release!: () => void;
     const cleanup = new Promise<void>(resolve => { release = resolve; });
     function blocked(id: string): SubagentSessionFactory {
       let exit!: () => void;
       const child: SubagentSession = {
         ...handle(id, {}), prompt: async (_, start) => { start(); await new Promise<void>(resolve => { exit = resolve; }); },
-        abort: () => { order.push(id); exit(); }, dispose: () => id === "C" ? cleanup : undefined,
+        abort: () => { aborted.push(id); exit(); },
+        dispose: () => { disposed.push(id); return id === "C" ? cleanup : undefined; },
       };
       return { spawn: async () => child, resume: async () => child };
     }
@@ -656,19 +659,77 @@ describe("runSubagent", () => {
       const c = runSubagent(fakeCtx("B"), args, blocked("C"));
       jobRegistry.setWaiting("B", true);
       await vi.advanceTimersByTimeAsync(100);
-      expect(order).toEqual([]);
+      expect(aborted).toEqual([]);
       jobRegistry.setWaiting("B", false);
       await vi.advanceTimersByTimeAsync(30);
-      expect(order).toEqual(["C"]);
+      expect(aborted).toEqual(["C", "B"]);
+      expect(disposed).toEqual(["C"]);
       const cancel = stopSelectedJobs([job.id], "model");
       release();
       const [result] = await Promise.all([b, c]);
-      expect(order).toEqual(["C", "B"]);
+      expect(aborted).toEqual(["C", "B"]);
+      expect(disposed).toEqual(["C", "B"]);
       expect(await cancel).toMatchObject([{ outcome: "timed_out", won: false }]);
       // Intent: the receipt text must agree with the timeout shown in jobs and the UI.
       expect(result.block).toContain('state="timed_out"');
       expect(result.block).toContain("idle timeout after 30ms");
     } finally { release(); vi.useRealTimers(); }
+  });
+
+  it("aborts a running parent and rejects queued steers immediately without waiting for slow descendants, and confirms pure quit cleanup", async () => {
+    // Intent: sealing a stop tree interrupts the parent once (idempotently) and closes undelivered steers before slow child cleanup finishes, while pure subagent quit records cleanup=confirmed.
+    const sendMessage = vi.fn();
+    attachSession("parent", { sendMessage } as unknown as ExtensionAPI, "tui");
+    let releasePrompt!: () => void;
+    let releaseLeaf!: () => void;
+    const abort = vi.fn(() => releasePrompt());
+    const dispose = vi.fn();
+    const child: SubagentSession = {
+      ...handle("child-early-abort", {}),
+      prompt: async (_text, start) => { start(); await new Promise<void>(resolve => { releasePrompt = resolve; }); },
+      abort,
+      dispose,
+    };
+    const running = runSubagent(
+      fakeCtx(),
+      { agentType: "worker", prompt: "work", childDepth: 2, onStarted() {} },
+      { spawn: async () => child, resume: async () => child },
+    );
+    try {
+      await vi.waitFor(() => expect(jobRegistry.currentSubagentJob("child-early-abort")).toBeDefined());
+      const job = jobRegistry.currentSubagentJob("child-early-abort")!;
+      const leaf: ShellJob = {
+        id: "jb_slow_leaf", kind: "shell", ownerSessionId: job.sessionId, rootSessionId: "parent",
+        startedAt: Date.now(), summary: "slow", state: "running", command: "sleep 30", workdir: "/tmp",
+        pid: 999, outputPath: "/tmp/slow.log", deadlineAt: Date.now() + 60_000,
+      };
+      startJob(leaf, { stop: () => new Promise<string>(resolve => { releaseLeaf = () => resolve("leaf-stopped"); }) });
+      const steer = getSteerQueue(job.id)!.enqueue("extra", undefined, 50);
+
+      const stop = stopSelectedJobs([job.id], "session_closed", "quit");
+      // Parent is aborted and its queued steer is rejected immediately while the slow leaf is still stopping.
+      expect(abort).toHaveBeenCalledTimes(1);
+      await expect(steer).resolves.toEqual({ delivered: false, reason: "cancelled", error: undefined });
+      expect(dispose).not.toHaveBeenCalled();
+
+      releaseLeaf();
+      const [end] = await stop;
+      await running;
+      expect(abort).toHaveBeenCalledTimes(1);
+      expect(dispose).toHaveBeenCalledTimes(1);
+      expect(end).toMatchObject({ id: job.id, outcome: "cancelled", cleanup: "confirmed" });
+      expect(sendMessage).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+        details: expect.objectContaining({
+          reason: "session_closed",
+          cause: "quit",
+          jobs: [expect.objectContaining({ id: job.id, outcome: "cancelled", cleanup: "confirmed" })],
+        }),
+      }), { triggerTurn: false });
+    } finally {
+      releaseLeaf?.();
+      releasePrompt?.();
+      detachSession("parent");
+    }
   });
 
   it("keeps the task, partial report and original failure when child cleanup also fails", async () => {

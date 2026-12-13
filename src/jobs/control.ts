@@ -3,15 +3,28 @@ import { sendToSession, wakeSession } from "./delivery.js";
 import { JOB_RESULT_MESSAGE, systemReminder, type JobResultSummary, type StopOrigin } from "./records.js";
 import { jobRegistry, type Job, type JobOutcome, type Reservation, type StopCause, type StopReason } from "./registry.js";
 
+export type JobCleanup = "not_required" | "confirmed" | "deferred_on_quit" | "unconfirmed";
+export type StopOutcome = string | { block: string; cleanup?: JobCleanup; error?: string };
+
+type NaturalOutcome = Exclude<JobOutcome, "cancelled">;
+export type CancelIntent = { kind: "cancel"; by: StopReason; cause?: StopCause; origin?: StopOrigin };
+export type EndIntent = { kind: NaturalOutcome } | CancelIntent;
+
 export interface JobControl {
-  stop(reason: StopReason, cause?: StopCause): Promise<string>;
+  /** Idempotent early interrupt requested immediately after the stop tree is sealed. */
+  abort?(intent: EndIntent): void;
+  stop(reason: StopReason, cause?: StopCause): Promise<StopOutcome>;
   /** Claim a leader exit that Node has already observed, before a later cancellation. */
   checkExit?(): void;
   cleanupFailureBlock?(error: string): string;
 }
 
-type NaturalOutcome = Exclude<JobOutcome, "cancelled">;
-export type EndIntent = { kind: NaturalOutcome } | { kind: "cancel"; by: StopReason; cause?: StopCause; origin?: StopOrigin };
+export function isQuitIntent(intent: EndIntent): boolean {
+  return intent.kind === "cancel" && (
+    (intent.by === "session_closed" && intent.cause === "quit")
+    || (intent.by === "owner_stopped" && intent.origin === "quit")
+  );
+}
 
 function stopOrigin(intent: EndIntent): StopOrigin | undefined {
   if (intent.kind !== "cancel") return intent.kind;
@@ -39,7 +52,7 @@ export interface JobEnd {
   id: string;
   intent: EndIntent;
   outcome: JobOutcome;
-  cleanup: "not_required" | "confirmed" | "deferred_on_quit" | "unconfirmed";
+  cleanup: JobCleanup;
   stoppedDescendantIds: string[];
   error?: string;
 }
@@ -104,10 +117,15 @@ function publish(completed: Completion[], intent: EndIntent): void {
       const { id, kind, summary, ownerSessionId } = job;
       jobRegistry.markEnded(id, result.outcome);
       const parts = byOwner.get(ownerSessionId) ?? [];
+      const explicitCleanup =
+        result.cleanup === "unconfirmed" || result.cleanup === "deferred_on_quit"
+        || (result.cleanup === "confirmed" && isQuitIntent(intent))
+          ? result.cleanup
+          : undefined;
       parts.push({ summary: {
         id, kind, summary, outcome: result.outcome, durationMs: Math.max(0, Date.now() - job.startedAt),
         ...(job.kind === "subagent" ? { agentType: job.agentType } : {}),
-        ...(result.cleanup === "unconfirmed" || result.cleanup === "deferred_on_quit" ? { cleanup: result.cleanup } : {}),
+        ...(explicitCleanup ? { cleanup: explicitCleanup } : {}),
       }, block });
       byOwner.set(ownerSessionId, parts);
     }
@@ -135,22 +153,25 @@ export function finishJob(id: string, outcome: NaturalOutcome, block: string): b
 
 interface Claim {
   job: Job;
-  children: Promise<StopResult[]>;
+  intent: EndIntent;
+  children?: Promise<StopResult[]>;
   openings?: Promise<void>[];
+  abortError?: unknown;
   resolve(result: JobEnd): void;
 }
 
 export interface StopResult extends JobEnd { won: boolean }
 
-function claim(job: Job, intent: EndIntent, tree: Claim[]): Claim {
+function claim(job: Job, intent: EndIntent, tree: Claim[], startWork: Array<() => void>): Claim {
   let resolve!: (result: JobEnd) => void;
   const done = new Promise<JobEnd>((accept) => { resolve = accept; });
   job.ending = { intent, done };
   jobRegistry.markStopping(job.id);
-  const children = job.kind === "subagent"
-    ? stopGroup(jobRegistry.owned(job.sessionId), { kind: "cancel", by: "owner_stopped", origin: stopOrigin(intent) }, tree)
-    : Promise.resolve([]);
-  const item = { job, children, resolve };
+  const owned = job.kind === "subagent" ? jobRegistry.owned(job.sessionId) : [];
+  const children = owned.length
+    ? stopGroup(owned, { kind: "cancel", by: "owner_stopped", origin: stopOrigin(intent) }, tree, startWork)
+    : undefined;
+  const item: Claim = { job, intent, children, resolve };
   if (job.kind === "subagent") tree.push(item);
   return item;
 }
@@ -160,6 +181,11 @@ function seal(tree: Claim[]): void {
   for (const item of tree) if (item.job.kind === "subagent") {
     item.openings = jobRegistry.cancelOpenings(item.job.sessionId);
     wakeSession(item.job.sessionId);
+  }
+  for (const item of tree) {
+    if (item.intent.kind === "completed") continue;
+    try { item.job.control?.abort?.(item.intent); }
+    catch (error) { item.abortError = error; }
   }
 }
 
@@ -172,24 +198,38 @@ async function bounded<T>(operation: Promise<T>, label: string): Promise<T> {
   } finally { clearTimeout(timeout); }
 }
 
-async function clean(claim: Claim, intent: EndIntent, complete?: () => Promise<string>): Promise<Completion> {
+function normalizeStopOutcome(raw: StopOutcome, intent: EndIntent): { block: string; cleanup: JobCleanup; error?: string } {
+  const fallback: JobCleanup = intent.kind === "cancel" || intent.kind === "timed_out" ? "confirmed" : "not_required";
+  if (typeof raw === "string") return { block: raw, cleanup: fallback };
+  return { block: raw.block, cleanup: raw.cleanup ?? fallback, error: raw.error };
+}
+
+async function clean(claim: Claim, intent: EndIntent, complete?: () => Promise<StopOutcome>): Promise<Completion> {
   const { job } = claim;
-  const descendants = await claim.children;
+  const openingsWait: Promise<unknown> | undefined = claim.openings?.length
+    ? bounded(Promise.all(claim.openings), "pending child launches").then(() => undefined, (error: unknown) => error)
+    : undefined;
+  const descendants = claim.children ? await claim.children : [];
+  const openingError = openingsWait ? await openingsWait : undefined;
   const result: JobEnd = {
     id: job.id, intent, outcome: intent.kind === "cancel" ? "cancelled" : intent.kind,
-    cleanup: intent.kind === "cancel" && intent.cause === "quit" ? "deferred_on_quit"
-      : intent.kind === "cancel" || intent.kind === "timed_out" ? "confirmed" : "not_required",
+    cleanup: intent.kind === "cancel" || intent.kind === "timed_out" ? "confirmed" : "not_required",
     stoppedDescendantIds: descendants.flatMap((end) => end.won ? [...end.stoppedDescendantIds, end.id] : []),
   };
   try {
-    const openingError = claim.openings?.length
-      ? await bounded(Promise.all(claim.openings), "pending child launches").then(() => undefined, (error: unknown) => error)
-      : undefined;
     const operation = intent.kind === "cancel" ? job.control!.stop(intent.by, intent.cause) : complete!();
-    const block = job.kind === "shell" ? await operation : await bounded(operation, `subagent se_${job.sessionId}`);
+    const raw = job.kind === "shell" ? await operation : await bounded(operation, `subagent se_${job.sessionId}`);
+    const normalized = normalizeStopOutcome(raw, intent);
+    if (claim.abortError) throw claim.abortError;
     if (openingError) throw openingError;
+    if (normalized.cleanup === "unconfirmed") throw new Error(normalized.error ?? "Shutdown could not be confirmed.");
     if (descendants.some(end => end.cleanup === "unconfirmed")) throw new Error("Could not confirm shutdown of all descendant jobs.");
-    return { job, result, block };
+    if (normalized.cleanup === "deferred_on_quit" || descendants.some(end => end.cleanup === "deferred_on_quit")) {
+      result.cleanup = "deferred_on_quit";
+    } else {
+      result.cleanup = normalized.cleanup;
+    }
+    return { job, result, block: normalized.block };
   } catch (error) {
     result.cleanup = "unconfirmed";
     result.outcome = "failed";
@@ -207,7 +247,7 @@ async function clean(claim: Claim, intent: EndIntent, complete?: () => Promise<s
   }
 }
 
-function completeClaims(claims: Claim[], intent: EndIntent, complete?: () => Promise<string>): void {
+function completeClaims(claims: Claim[], intent: EndIntent, complete?: () => Promise<StopOutcome>): void {
   if (!claims.length) return;
   // Descendants have already been claimed synchronously. A sibling does not wait for another sibling.
   void Promise.all(claims.map((item) => clean(item, intent, complete))).then((completed) => {
@@ -217,28 +257,30 @@ function completeClaims(claims: Claim[], intent: EndIntent, complete?: () => Pro
 }
 
 /** Lock the outcome synchronously, before OS cleanup, abort, or reading a log. */
-export function finishJobAfter(id: string, outcome: NaturalOutcome, complete: () => Promise<string>): boolean {
+export function finishJobAfter(id: string, outcome: NaturalOutcome, complete: () => Promise<StopOutcome>): boolean {
   const job = jobRegistry.get(id);
   if (job?.state !== "running") return false;
   const intent: EndIntent = { kind: outcome };
   jobRegistry.batch(() => {
     const tree: Claim[] = [];
-    const item = claim(job, intent, tree);
+    const startWork: Array<() => void> = [];
+    const item = claim(job, intent, tree, startWork);
     seal(tree);
-    completeClaims([item], intent, complete);
+    startWork.push(() => completeClaims([item], intent, complete));
+    for (const start of startWork) start();
   });
   return true;
 }
 
-function stopGroup(jobs: Job[], intent: Extract<EndIntent, { kind: "cancel" }>, tree: Claim[]): Promise<StopResult[]> {
+function stopGroup(jobs: Job[], intent: CancelIntent, tree: Claim[], startWork: Array<() => void>): Promise<StopResult[]> {
   const claims: Claim[] = [];
   const results = jobs.map((job) => {
     if (job.state === "running") job.control?.checkExit?.();
     const won = job.state === "running" && !!job.control;
-    if (won) claims.push(claim(job, intent, tree));
+    if (won) claims.push(claim(job, intent, tree, startWork));
     return job.ending?.done.then((result) => ({ ...result, won }));
   });
-  completeClaims(claims, intent);
+  if (claims.length) startWork.push(() => completeClaims(claims, intent));
   return Promise.all(results.filter((item): item is Promise<StopResult> => !!item));
 }
 
@@ -252,8 +294,10 @@ export async function stopSelectedJobs(ids: readonly string[], reason: StopReaso
     job !== parent && jobRegistry.isWithin(job.ownerSessionId, parent.sessionId)));
   return jobRegistry.batch(() => {
     const tree: Claim[] = [];
-    const done = stopGroup(roots, { kind: "cancel", by: reason, cause }, tree);
+    const startWork: Array<() => void> = [];
+    const done = stopGroup(roots, { kind: "cancel", by: reason, cause }, tree, startWork);
     seal(tree);
+    for (const start of startWork) start();
     return done;
   });
 }
@@ -266,20 +310,24 @@ export async function stopJobs(ids: readonly string[], reason: StopReason, cause
   return results.flatMap((result) => result.won ? [...result.stoppedDescendantIds, result.id] : []);
 }
 
-export function stopOwnedJobs(sessionId: string, reason: StopReason, cause?: StopCause): Promise<string[]> {
-  const stopping = stopJobs(jobRegistry.owned(sessionId).map(({ id }) => id), reason, cause);
-  const openings = jobRegistry.cancelOpenings(sessionId);
+export async function stopOwnedJobs(sessionId: string, reason: StopReason, cause?: StopCause): Promise<string[]> {
+  stopIntro(reason, cause, 0);
+  const { stopping, openings } = jobRegistry.batch(() => ({
+    stopping: stopJobs(jobRegistry.owned(sessionId).map(({ id }) => id), reason, cause),
+    openings: jobRegistry.cancelOpenings(sessionId),
+  }));
   if (!openings.length) return stopping;
   const launched = bounded(Promise.all(openings), "pending launches");
-  return Promise.allSettled([stopping, launched]).then(([result, pending]) => {
-    if (result.status === "rejected") throw result.reason;
-    if (pending.status === "rejected") throw pending.reason;
-    return result.value;
-  });
+  const [result, pending] = await Promise.allSettled([stopping, launched]);
+  if (result.status === "rejected") throw result.reason;
+  if (pending.status === "rejected") throw pending.reason;
+  return result.value;
 }
 
 export function stopJobsOnSignal(): Promise<string[]> {
-  const stopping = stopJobs(jobRegistry.all().map(({ id }) => id), "session_closed", "quit");
-  jobRegistry.cancelOpenings();
-  return stopping;
+  return jobRegistry.batch(() => {
+    const stopping = stopJobs(jobRegistry.all().map(({ id }) => id), "session_closed", "quit");
+    jobRegistry.cancelOpenings();
+    return stopping;
+  });
 }
