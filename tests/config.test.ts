@@ -817,4 +817,91 @@ describe("pi-base config", () => {
       expect(() => loadPiBaseSettings(root)).toThrowError(/systemPrompt must be an object/);
     });
   });
+
+  it("rejects empty lsp command[0] and extensions while allowing empty command arguments", async () => {
+    // Intent: executable names and extension matchers must be non-empty, while legitimate empty CLI
+    // arguments after command[0] (e.g. ["--prefix", ""]) must remain allowed.
+    await withTempGlobalSettings(async () => {
+      const root = await createTempWorkspace();
+      const projectDir = join(root, ".pi");
+      await mkdir(projectDir, { recursive: true });
+
+      await writeFile(
+        join(projectDir, "pi-base.json"),
+        JSON.stringify({ lsp: { servers: { ts: { command: ["tsserver", "--prefix", ""], extensions: [".ts"] } } } }),
+        "utf8",
+      );
+      expect(loadPiBaseSettings(root).settings.lsp?.servers?.ts?.command).toEqual(["tsserver", "--prefix", ""]);
+
+      for (const badCommand of [[""], ["   ", "--stdio"]]) {
+        await writeFile(
+          join(projectDir, "pi-base.json"),
+          JSON.stringify({ lsp: { servers: { ts: { command: badCommand, extensions: [".ts"] } } } }),
+          "utf8",
+        );
+        expect(() => loadPiBaseSettings(root)).toThrowError(/lsp\.servers\.ts\.command\[0\] must be a non-empty string/);
+      }
+
+      for (const badExtensions of [[""], [".ts", "   "]]) {
+        await writeFile(
+          join(projectDir, "pi-base.json"),
+          JSON.stringify({ lsp: { servers: { ts: { command: ["tsserver"], extensions: badExtensions } } } }),
+          "utf8",
+        );
+        expect(() => loadPiBaseSettings(root)).toThrowError(/lsp\.servers\.ts\.extensions\[\d+\] must be a non-empty string/);
+      }
+    });
+  });
+
+  it("validates subagent.idleTimeoutMs <= 2147483647 at settings load time while keeping 0 disabled", async () => {
+    // Intent: overflow values must fail at loadPiBaseSettings() time before reaching runtime timers,
+    // while 0 remains valid to disable idle timeouts.
+    await withTempGlobalSettings(async () => {
+      const root = await createTempWorkspace();
+      const projectDir = join(root, ".pi");
+      await mkdir(projectDir, { recursive: true });
+
+      await writeFile(join(projectDir, "pi-base.json"), JSON.stringify({ subagent: { idleTimeoutMs: 0 } }), "utf8");
+      expect(loadPiBaseSettings(root).settings.subagent?.idleTimeoutMs).toBe(0);
+
+      await writeFile(join(projectDir, "pi-base.json"), JSON.stringify({ subagent: { idleTimeoutMs: 2_147_483_647 } }), "utf8");
+      expect(loadPiBaseSettings(root).settings.subagent?.idleTimeoutMs).toBe(2_147_483_647);
+
+      await writeFile(join(projectDir, "pi-base.json"), JSON.stringify({ subagent: { idleTimeoutMs: 2_147_483_648 } }), "utf8");
+      expect(() => loadPiBaseSettings(root)).toThrowError(/subagent\.idleTimeoutMs must be <= 2147483647/);
+    });
+  });
+
+  it("loads global settings from an explicit agentDir unless PI_BASE_GLOBAL_SETTINGS_PATH overrides it", async () => {
+    // Intent: SDK hosts with custom agentDir must read <agentDir>/pi-base.json, while an explicit
+    // PI_BASE_GLOBAL_SETTINGS_PATH environment variable retains priority.
+    const previousGlobal = process.env.PI_BASE_GLOBAL_SETTINGS_PATH;
+    const root = await createTempWorkspace();
+    const agentA = join(root, "agent-a");
+    const agentB = join(root, "agent-b");
+    const overridePath = join(root, "override-global.json");
+    const cwd = join(root, "project");
+    await Promise.all([mkdir(agentA, { recursive: true }), mkdir(agentB, { recursive: true }), mkdir(cwd, { recursive: true })]);
+    await writeFile(join(agentA, "pi-base.json"), JSON.stringify({ defaultAgent: "alpha" }), "utf8");
+    await writeFile(join(agentB, "pi-base.json"), JSON.stringify({ defaultAgent: "beta" }), "utf8");
+    await writeFile(overridePath, JSON.stringify({ defaultAgent: "env-override" }), "utf8");
+
+    try {
+      delete process.env.PI_BASE_GLOBAL_SETTINGS_PATH;
+      const loadedA = loadPiBaseSettings(cwd, agentA);
+      const loadedB = loadPiBaseSettings(cwd, agentB);
+      expect(loadedA.globalPath).toBe(join(agentA, "pi-base.json"));
+      expect(loadedA.settings.defaultAgent).toBe("alpha");
+      expect(loadedB.globalPath).toBe(join(agentB, "pi-base.json"));
+      expect(loadedB.settings.defaultAgent).toBe("beta");
+
+      process.env.PI_BASE_GLOBAL_SETTINGS_PATH = overridePath;
+      const overridden = loadPiBaseSettings(cwd, agentA);
+      expect(overridden.globalPath).toBe(overridePath);
+      expect(overridden.settings.defaultAgent).toBe("env-override");
+    } finally {
+      if (previousGlobal === undefined) delete process.env.PI_BASE_GLOBAL_SETTINGS_PATH;
+      else process.env.PI_BASE_GLOBAL_SETTINGS_PATH = previousGlobal;
+    }
+  });
 });

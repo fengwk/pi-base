@@ -3,6 +3,7 @@ import { dirname, isAbsolute, join, resolve } from "node:path";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import type { LspDiscoveryConfig, LspServerEntry, LspWorkspaceDataConfig, LspWorkspaceDataMode } from "./lsp/discovery.js";
 import { expandHomePath, isHomeShortcutPath } from "./path-utils.js";
+import { MAX_TIMEOUT_MS } from "./timeout.js";
 
 export type PermissionAction = "allow" | "ask" | "deny";
 
@@ -101,9 +102,10 @@ export interface LoadedPiBaseSettings {
   projectPath: string;
 }
 
-function defaultGlobalSettingsPath(agentDir?: string): string {
+export function resolveGlobalSettingsPath(agentDir?: string): string {
   if (process.env.PI_BASE_GLOBAL_SETTINGS_PATH) return resolve(expandHomePath(process.env.PI_BASE_GLOBAL_SETTINGS_PATH));
-  return resolve(agentDir ?? getAgentDir(), "pi-base.json");
+  const resolvedAgentDir = agentDir && agentDir.trim().length > 0 ? expandHomePath(agentDir) : getAgentDir();
+  return resolve(resolvedAgentDir, "pi-base.json");
 }
 
 function defaultProjectSettingsPath(cwd: string): string {
@@ -180,9 +182,19 @@ function sanitizeLspServerEntry(value: unknown, path: string): LspServerEntry {
     "workspaceData",
     "requestTimeoutMs",
   ]);
+  const command = requireNonEmptyStringArray(input.command, `${path}.command`);
+  if (command[0]!.trim().length === 0) {
+    throw new Error(`${path}.command[0] must be a non-empty string.`);
+  }
+  const extensions = requireNonEmptyStringArray(input.extensions, `${path}.extensions`);
+  for (let index = 0; index < extensions.length; index++) {
+    if (extensions[index]!.trim().length === 0) {
+      throw new Error(`${path}.extensions[${index}] must be a non-empty string.`);
+    }
+  }
   const output: LspServerEntry = {
-    command: requireNonEmptyStringArray(input.command, `${path}.command`),
-    extensions: requireNonEmptyStringArray(input.extensions, `${path}.extensions`),
+    command,
+    extensions,
   };
   if (input.rootMarkers !== undefined) output.rootMarkers = requireStringArray(input.rootMarkers, `${path}.rootMarkers`);
   if (input.firstMatchMarkers !== undefined) output.firstMatchMarkers = requireStringArray(input.firstMatchMarkers, `${path}.firstMatchMarkers`);
@@ -428,7 +440,13 @@ function sanitizeSubagentConfig(value: unknown): SubagentConfig {
   if (input.maxDepth !== undefined) output.maxDepth = sanitizePositiveInteger(input.maxDepth, "subagent.maxDepth");
   if (input.maxConcurrency !== undefined) output.maxConcurrency = sanitizePositiveInteger(input.maxConcurrency, "subagent.maxConcurrency");
   if (input.maxTotalConcurrency !== undefined) output.maxTotalConcurrency = sanitizePositiveInteger(input.maxTotalConcurrency, "subagent.maxTotalConcurrency");
-  if (input.idleTimeoutMs !== undefined) output.idleTimeoutMs = sanitizeNonNegativeInteger(input.idleTimeoutMs, "subagent.idleTimeoutMs");
+  if (input.idleTimeoutMs !== undefined) {
+    const idleTimeoutMs = sanitizeNonNegativeInteger(input.idleTimeoutMs, "subagent.idleTimeoutMs");
+    if (idleTimeoutMs > MAX_TIMEOUT_MS) {
+      throw new Error(`subagent.idleTimeoutMs must be <= ${MAX_TIMEOUT_MS}.`);
+    }
+    output.idleTimeoutMs = idleTimeoutMs;
+  }
   if (input.modelMaxRetries !== undefined) output.modelMaxRetries = sanitizeNonNegativeInteger(input.modelMaxRetries, "subagent.modelMaxRetries");
   if (input.maxTurns !== undefined) output.maxTurns = sanitizePositiveInteger(input.maxTurns, "subagent.maxTurns");
   return output;
@@ -781,20 +799,24 @@ function mergeContextCompression(
 /** Read the user-only instruction setting without touching project configuration. */
 export function loadGlobalAgentsFileSetting(agentDir: string): PiBaseSettings["globalAgentsFile"] {
   // Session startup reports ignored render options; the instruction reader must not repeat them.
-  return readSettingsFile(defaultGlobalSettingsPath(agentDir), "global", () => undefined).globalAgentsFile;
+  return readSettingsFile(resolveGlobalSettingsPath(agentDir), "global", () => undefined).globalAgentsFile;
 }
 
-export function loadPiBaseSettings(cwd: string = process.cwd()): LoadedPiBaseSettings {
-  return loadSettings(cwd);
+export function loadPiBaseSettings(cwd: string = process.cwd(), agentDir?: string): LoadedPiBaseSettings {
+  return loadSettings(cwd, undefined, agentDir);
 }
 
 /** Runtime-only fallback for invalid values of known render options. */
-export function loadPiBaseSettingsWithRenderFallback(cwd: string, warnRender: RenderWarningHandler): LoadedPiBaseSettings {
-  return loadSettings(cwd, warnRender);
+export function loadPiBaseSettingsWithRenderFallback(
+  cwd: string,
+  warnRender: RenderWarningHandler,
+  agentDir?: string,
+): LoadedPiBaseSettings {
+  return loadSettings(cwd, warnRender, agentDir);
 }
 
-function loadSettings(cwd: string, warnRender?: RenderWarningHandler): LoadedPiBaseSettings {
-  const globalPath = defaultGlobalSettingsPath();
+function loadSettings(cwd: string, warnRender?: RenderWarningHandler, agentDir?: string): LoadedPiBaseSettings {
+  const globalPath = resolveGlobalSettingsPath(agentDir);
   const projectPath = defaultProjectSettingsPath(cwd);
   const globalSettings = readSettingsFile(globalPath, "global", warnRender);
   const projectSettings = readSettingsFile(projectPath, "project", warnRender);
