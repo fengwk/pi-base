@@ -280,12 +280,15 @@ export function planMigration({ configPath, toolMapPath, references = [] }) {
   return { changes, warnings: converted.warnings, aliases: Object.keys(map).length };
 }
 
-/** Private backups and staging, with rollback on a write failure. */
+/** Private backups and staging, with per-file reverse rollback on failure. */
 export function applyMigration(plan) {
   const id = randomUUID();
   const staged = [];
   const backups = [];
   const committed = [];
+  let commitError = null;
+  const rollbackErrors = [];
+  const cleanupErrors = [];
   try {
     for (const change of plan.changes) {
       if (snapshot(change.path, true) !== change.before) fail("Input changed since planning; no migration applied.");
@@ -306,23 +309,76 @@ export function applyMigration(plan) {
       renameSync(path, change.path);
       committed.push({ ...change, mode });
     }
-    return backups;
   } catch (error) {
-    for (const change of committed.reverse()) {
-      if (change.before === null) unlinkSync(change.path);
-      else {
-        const rollback = `${change.path}.mcp-migration-${id}.rollback`;
-        writePrivate(rollback, change.before);
-        chmodSync(rollback, change.mode);
-        renameSync(rollback, change.path);
+    commitError = error;
+    for (const change of [...committed].reverse()) {
+      const rollback = `${change.path}.mcp-migration-${id}.rollback`;
+      try {
+        const current = snapshot(change.path, true);
+        if (change.before === null) {
+          if (current === null) continue;
+          if (current !== change.after) fail("Rollback skipped: target changed externally; backups preserved.");
+          unlinkSync(change.path);
+        } else {
+          if (current === change.before) continue;
+          if (current !== change.after) fail("Rollback skipped: target changed externally; backups preserved.");
+          writePrivate(rollback, change.before);
+          chmodSync(rollback, change.mode);
+          renameSync(rollback, change.path);
+        }
+      } catch (rollbackError) {
+        rollbackErrors.push(rollbackError);
+      } finally {
+        try {
+          unlinkSync(rollback);
+        } catch (cleanupError) {
+          if (cleanupError?.code !== "ENOENT") cleanupErrors.push(cleanupError);
+        }
       }
     }
-    throw error;
   } finally {
     for (const { path } of staged) {
-      try { unlinkSync(path); } catch (error) { if (error.code !== "ENOENT") throw error; }
+      try {
+        unlinkSync(path);
+      } catch (cleanupError) {
+        if (cleanupError?.code !== "ENOENT") cleanupErrors.push(cleanupError);
+      }
     }
   }
+
+  if (commitError) {
+    const extra = [...rollbackErrors, ...cleanupErrors];
+    if (extra.length === 0) throw commitError;
+    const combined = new AggregateError(
+      [commitError, ...extra],
+      `Migration failed and rollback encountered ${extra.length} additional error(s); review backups before retrying.`,
+    );
+    combined.cause = commitError;
+    combined.rollbackErrors = rollbackErrors;
+    combined.cleanupErrors = cleanupErrors;
+    throw combined;
+  }
+  if (cleanupErrors.length === 1) throw cleanupErrors[0];
+  if (cleanupErrors.length > 1) {
+    const combined = new AggregateError(cleanupErrors, "Migration applied, but staging cleanup encountered errors.");
+    combined.cleanupErrors = cleanupErrors;
+    throw combined;
+  }
+  return backups;
+}
+
+export function formatCliError(error) {
+  // Never echo filesystem errors, configuration values, URLs, or supplied secrets.
+  if (error instanceof MigrationError) return error.message;
+  if (error instanceof AggregateError) {
+    const primary = error.cause instanceof MigrationError ? error.cause.message : "Filesystem failure (details redacted).";
+    const recoveryCount = (error.rollbackErrors?.length ?? 0) + (error.cleanupErrors?.length ?? 0);
+    if (recoveryCount > 0) {
+      return `${primary} Rollback incomplete (${recoveryCount} recovery failure(s); details redacted).`;
+    }
+    return primary;
+  }
+  return "Filesystem failure (details redacted).";
 }
 
 export function main(args = process.argv.slice(2)) {
@@ -353,8 +409,7 @@ export function main(args = process.argv.slice(2)) {
 
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
   try { main(); } catch (error) {
-    // Never echo filesystem errors, configuration values, URLs, or supplied secrets.
-    console.error(`Migration failed: ${error instanceof MigrationError ? error.message : "Filesystem failure (details redacted)."} Review inputs and backups before retrying.`);
+    console.error(`Migration failed: ${formatCliError(error)} Review inputs and backups before retrying.`);
     process.exitCode = 1;
   }
 }

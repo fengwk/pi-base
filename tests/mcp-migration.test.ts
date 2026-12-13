@@ -5,7 +5,17 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { spawnSync } from "node:child_process";
 
-const fault = vi.hoisted(() => ({ failCommit: false, commits: 0, failWrite: 0 }));
+const fault = vi.hoisted(() => ({
+  failCommit: false,
+  failCommitAt: 0,
+  commits: 0,
+  failWrite: 0,
+  failRollbackRenameAt: 0,
+  rollbackRenames: 0,
+  rollbackErrorMessage: "Injected rollback rename failure",
+  onCommitFailure: null as null | (() => void),
+  rollbackAttempts: [] as string[],
+}));
 vi.mock("node:fs", async (importOriginal) => {
   const actual = await importOriginal<typeof import("node:fs")>();
   return {
@@ -18,8 +28,18 @@ vi.mock("node:fs", async (importOriginal) => {
       return actual.writeFileSync(...args);
     },
     renameSync: (from: string, to: string) => {
-      if (from.endsWith(".tmp") && fault.failCommit && ++fault.commits === 2) {
-        throw new Error("Injected commit failure");
+      if (from.endsWith(".tmp")) {
+        const targetCommit = fault.failCommitAt || (fault.failCommit ? 2 : 0);
+        if (targetCommit > 0 && ++fault.commits === targetCommit) {
+          fault.onCommitFailure?.();
+          throw new Error("Injected commit failure");
+        }
+      }
+      if (from.endsWith(".rollback")) {
+        fault.rollbackAttempts.push(to);
+        if (fault.failRollbackRenameAt > 0 && ++fault.rollbackRenames === fault.failRollbackRenameAt) {
+          throw new Error(fault.rollbackErrorMessage);
+        }
       }
       return actual.renameSync(from, to);
     },
@@ -27,7 +47,7 @@ vi.mock("node:fs", async (importOriginal) => {
 });
 // The standalone Node-builtins CLI intentionally has no TypeScript dependency/declarations.
 // @ts-expect-error JS migration script is outside the TypeScript source build.
-import { convertConfig, validateToolMap, renameConfigReferences, renameMarkdown, planMigration, applyMigration } from "../scripts/migrate-mcp.mjs";
+import { convertConfig, validateToolMap, renameConfigReferences, renameMarkdown, planMigration, applyMigration, formatCliError } from "../scripts/migrate-mcp.mjs";
 
 const script = fileURLToPath(new URL("../scripts/migrate-mcp.mjs", import.meta.url));
 const roots: string[] = [];
@@ -69,8 +89,14 @@ function cli(args: string[]) {
 
 afterEach(() => {
   fault.failCommit = false;
+  fault.failCommitAt = 0;
   fault.commits = 0;
   fault.failWrite = 0;
+  fault.failRollbackRenameAt = 0;
+  fault.rollbackRenames = 0;
+  fault.rollbackErrorMessage = "Injected rollback rename failure";
+  fault.onCommitFailure = null;
+  fault.rollbackAttempts = [];
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
 });
 
@@ -366,5 +392,114 @@ describe("one-time native MCP migration", () => {
     for (const name of readdirSync(root).filter((entry) => entry.endsWith(".bak"))) {
       expect(readFileSync(join(root, name), "utf8")).toBe(original);
     }
+  });
+
+  it("continues reverse rollback across remaining files when an earlier rollback fails, cleans .rollback temp files, preserves backups, and redacts CLI stderr", () => {
+    // Intent: a rollback failure on one committed file must not abandon earlier committed files,
+    // hide the original commit failure, leak .rollback temp files, or expose secrets in stderr.
+    const { root, configPath, toolMapPath } = fixture();
+    const nativePath = join(root, "mcp.json");
+    const agentPath = join(root, "agent.md");
+    const rulesPath = join(root, "rules.json");
+    const nativeOriginal = '{"autoEnableCodemode":false}';
+    const agentOriginal = "---\ntools: [old_read, read]\n---\nUse old_read.\n";
+    const rulesOriginal = JSON.stringify({ permission: { old_read: "deny" } });
+    writeFileSync(nativePath, nativeOriginal, { mode: 0o640 });
+    writeFileSync(agentPath, agentOriginal, { mode: 0o644 });
+    writeFileSync(rulesPath, rulesOriginal, { mode: 0o640 });
+    const nativeMode = statSync(nativePath).mode & 0o777;
+    const agentMode = statSync(agentPath).mode & 0o777;
+    const configOriginal = readFileSync(configPath, "utf8");
+
+    const plan = planMigration({ configPath, toolMapPath, references: [agentPath, rulesPath] });
+    expect(plan.changes.map((c: { path: string }) => c.path)).toEqual([nativePath, agentPath, rulesPath, configPath]);
+
+    // Commit nativePath, agentPath, rulesPath (3 commits), then fail on commit #4 (configPath),
+    // and fail the FIRST rollback attempt (rulesPath) while verifying agentPath and nativePath still roll back.
+    fault.failCommitAt = 4;
+    fault.failRollbackRenameAt = 1;
+    fault.rollbackErrorMessage = "EPERM renaming /secret/path/rules.json with literal-secret";
+
+    let caught: any;
+    try {
+      applyMigration(plan);
+    } catch (error) {
+      caught = error;
+    }
+
+    expect(caught).toBeInstanceOf(AggregateError);
+    expect(caught.cause?.message).toMatch(/Injected commit failure/);
+    expect(caught.errors.map((e: Error) => e.message)).toEqual([
+      "Injected commit failure",
+      "EPERM renaming /secret/path/rules.json with literal-secret",
+    ]);
+    // Reverse order attempted: rulesPath -> agentPath -> nativePath.
+    expect(fault.rollbackAttempts).toEqual([rulesPath, agentPath, nativePath]);
+
+    // Earlier committed files were still restored with their original contents and permissions.
+    expect(readFileSync(agentPath, "utf8")).toBe(agentOriginal);
+    expect(readFileSync(nativePath, "utf8")).toBe(nativeOriginal);
+    expect(readFileSync(configPath, "utf8")).toBe(configOriginal);
+    if (process.platform !== "win32") {
+      expect(statSync(agentPath).mode & 0o777).toBe(agentMode);
+      expect(statSync(nativePath).mode & 0o777).toBe(nativeMode);
+    }
+
+    // All .tmp and .rollback files are cleaned up, while all private .bak files are preserved.
+    const entries = readdirSync(root);
+    expect(entries.some((name) => name.endsWith(".tmp") || name.endsWith(".rollback"))).toBe(false);
+    const backups = entries.filter((name) => name.endsWith(".bak"));
+    expect(backups).toHaveLength(4);
+    for (const name of backups) {
+      if (process.platform !== "win32") {
+        expect(statSync(join(root, name)).mode & 0o777).toBe(0o600);
+      }
+    }
+
+    // CLI error formatting preserves redacted rollback failure diagnostics without leaking paths/secrets.
+    const redacted = formatCliError(caught);
+    expect(redacted).toContain("Rollback incomplete");
+    expect(redacted).not.toContain("literal-secret");
+    expect(redacted).not.toContain("/secret/path");
+    expect(redacted).not.toContain(root);
+  });
+
+  it("does not overwrite or delete targets that were externally modified before rollback", () => {
+    // Intent: rollback must verify that committed files still contain our written output before
+    // restoring or unlinking them so concurrent external edits are never clobbered.
+    const { root, configPath, toolMapPath } = fixture();
+    const nativePath = join(root, "mcp.json");
+    const agentPath = join(root, "agent.md");
+    const agentOriginal = "---\ntools: [old_read, read]\n---\nUse old_read.\n";
+    writeFileSync(agentPath, agentOriginal, { mode: 0o644 });
+    const plan = planMigration({ configPath, toolMapPath, references: [agentPath] });
+    // Order: [nativePath (newly created), agentPath (existing), configPath (existing)]
+    expect(plan.changes.map((c: { path: string }) => c.path)).toEqual([nativePath, agentPath, configPath]);
+
+    const externalNative = '{"external":"keep-new-file"}\n';
+    const externalAgent = "external edit to agent\n";
+    fault.failCommitAt = 3;
+    fault.onCommitFailure = () => {
+      writeFileSync(nativePath, externalNative);
+      writeFileSync(agentPath, externalAgent);
+    };
+
+    let caught: any;
+    try {
+      applyMigration(plan);
+    } catch (error) {
+      caught = error;
+    }
+
+    expect(caught).toBeInstanceOf(AggregateError);
+    expect(caught.cause?.message).toMatch(/Injected commit failure/);
+    expect(caught.errors).toHaveLength(3);
+    // Neither externally modified file was deleted or overwritten.
+    expect(readFileSync(nativePath, "utf8")).toBe(externalNative);
+    expect(readFileSync(agentPath, "utf8")).toBe(externalAgent);
+    // Temp staging/rollback files are cleaned up and backups are retained.
+    const entries = readdirSync(root);
+    expect(entries.some((name) => name.endsWith(".tmp") || name.endsWith(".rollback"))).toBe(false);
+    expect(entries.filter((name) => name.endsWith(".bak"))).toHaveLength(2);
   });
 });
