@@ -20,7 +20,7 @@ In Pi 0.99.1, native MCP is integrated directly into the core runtime. `pi-base`
 | **Top-level key** | `"mcp": { "servers": { ... } }` | `"mcpServers": { ... }` |
 | **Tool naming** | `<server>_<tool>` or custom `toolPrefix` | Canonical `mcp__<server>__<tool>` via `createMcpToolName` (sanitized to `[A-Za-z0-9_-]`, names >64 chars or colliding hashed to `..._<hash>`) |
 | **Tool exposure** | All tools declared directly to model | Migration sets explicit `direct`; native Pi otherwise defaults to `codemode` |
-| **Agent allowlists** | Listed custom aliases in `tools: [...]` | pi-base Markdown Agent guard checks ordinary-tool execution using official names; an empty list still permits conditional runtime injection of `task` / Goal tools. This is not a generic SDK guarantee |
+| **Agent allowlists** | Listed custom aliases in `tools: [...]` | pi-base Markdown Agent guard checks ordinary-tool execution using official names; an empty list still permits conditional runtime injection of `task`. This is not a generic SDK guarantee |
 | **Process model** | Process-wide `McpHub` shared across root and subagents via lease counters | Independent per-session connections created on `session_start` and disposed with session |
 | **SDK child sessions** | Inherited shared parent Hub | `pi-base` Subagents load MCP only (`createMcpExtension()`) using direct MCP per session; generic Pi SDK loads extra extensions explicitly |
 | **Transports** | `stdio`, `streamable-http`, `sse`, `websocket` | `stdio` and `streamable-http`. Legacy `sse` and WebSocket (`websocket`/`ws`) are **rejected** |

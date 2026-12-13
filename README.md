@@ -4,7 +4,7 @@
 
 # pi-base
 
-`pi-base` is a plugin package for [Pi](https://github.com/earendil-works/pi) that provides file read/write, code search, command execution, LSP, MCP, Agent, Subagent, and Goal capabilities. This toolset has been validated in real-world internet development production environments.
+`pi-base` is a plugin package for [Pi](https://github.com/earendil-works/pi) that provides file read/write, code search, command execution, LSP, MCP, Agent, and Subagent capabilities. This toolset has been validated in real-world internet development production environments.
 
 > **Less is More.** Pursue a simple, stable set of tools.
 
@@ -27,9 +27,6 @@ More and more people inject large numbers of rules and tools into agents, believ
 | `lsp_java_decompile` | Decompile external Java classes in the JDTLS workspace |
 | `task` | Start, resume, or steer Subagents; direct delegations run in the background |
 | `jobs` | List or cancel jobs; automatically added when `shell` or `task` is available |
-| `create_goal` | Create a persistent Goal |
-| `get_goal` | Read Goal status |
-| `update_goal` | Mark a Goal as complete or blocked |
 
 All models default to `edit` and `write` for file changes. Use `shell` to delete or move files. An Agent's `tools` list is not a hard limit: matching `toolModels` rules can also grant ordinary tools outside the list. See the [Agent tool policy](docs/agents.md).
 
@@ -69,8 +66,7 @@ Ready-to-copy global configuration and Agent examples are in [`examples`](exampl
 - Define [Markdown Agents](docs/agents.md) in `~/.pi/agent/agents/**/*.md` and use them with `pi --agent <name>` or `/agent <name>`.
 - Declare delegable Agents in an Agent's `subagents` to enable [`task`](docs/tools/task.md).
 - Configure MCP servers in `~/.pi/agent/mcp.json` or `.pi/mcp.json` to use [native MCP tools](docs/tools/mcp.md) (named `mcp__server__tool`, managed via `/mcp` or `pi mcp`; see the [MCP Migration Guide](docs/mcp-migration.md)).
-- Use `/goal <objective>` to create persistent, pausable, and resumable [Goals](docs/tools/goal-tools.md).
-- Use `/mcp` and `/goal status` to view runtime status, and `/jobs` to view and stop background jobs and detached processes in the root TUI. `/subagent` without arguments opens the same panel; `/subagent <id-or-prefix>` opens that Subagent session directly.
+- Use `/mcp` to view MCP status and `/jobs` to view and stop background jobs and detached processes in the root TUI. `/subagent` without arguments opens the same panel; `/subagent <id-or-prefix>` opens that Subagent session directly.
 
 ## Notes
 

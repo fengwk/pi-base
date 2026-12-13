@@ -82,8 +82,8 @@ Pi native MCP registration
   exact name. For direct MCP calls, list the canonical MCP names.
 - If you separately enable `codemode` or `tool_search`, authorize both the wrapper
   and the MCP tools it may invoke. Wrappers do not bypass the Agent execution guard.
-- `tools: []` is an empty **ordinary** allowlist. Existing runtime hooks may still
-  inject `task` or Goal tools when their own conditions are met.
+- `tools: []` is an empty **ordinary** allowlist. The runtime may still
+  inject `task` when its conditions are met.
 - These execution restrictions belong to pi-base's Markdown Agent guard; they
   are not a general guarantee of the official SDK's `tools` option.
 

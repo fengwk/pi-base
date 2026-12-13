@@ -13,7 +13,7 @@ This directory contains pi-base configuration, architecture, tool implementation
   - Extension startup order
   - Lifecycle events
   - Shared tool execution chain
-  - Relationships between Agent, native MCP, LSP, Goal, and Subagent
+  - Relationships between Agent, native MCP, LSP, and Subagent
 - [Background job architecture](background-jobs-design.zh-CN.md) (in Chinese)
   - Shell process management, Subagent scheduling, and the job tree
   - Receipt delivery, wake-ups, recursive stops, and branch reconciliation
@@ -39,7 +39,7 @@ This directory contains pi-base configuration, architecture, tool implementation
 - [Tool implementation index](tools/README.md)
   - Basic file tools
   - LSP tools
-  - Shell, background jobs, Subagent, Goal, and native MCP tools
+  - Shell, background jobs, Subagent, and native MCP tools
 
 ## Maintenance principles
 

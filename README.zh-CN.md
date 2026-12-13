@@ -4,7 +4,7 @@
 
 # pi-base
 
-`pi-base` 是 [Pi](https://github.com/earendil-works/pi) 的插件包，提供文件读写、代码搜索、命令执行、LSP、MCP、Agent、Subagent 和 Goal 能力。这套工具组合经过互联网研发生产环境的实际使用验证。
+`pi-base` 是 [Pi](https://github.com/earendil-works/pi) 的插件包，提供文件读写、代码搜索、命令执行、LSP、MCP、Agent 和 Subagent 能力。这套工具组合经过互联网研发生产环境的实际使用验证。
 
 > **Less is More.** 追求简单、稳定的工具组合。
 
@@ -27,9 +27,6 @@
 | `lsp_java_decompile` | 反编译 JDTLS 工作区中的外部 Java class |
 | `task` | 启动、恢复或引导 Subagent；直接委派在后台运行 |
 | `jobs` | 列出或取消任务；`shell` 或 `task` 可用时自动加入 |
-| `create_goal` | 创建持久 Goal |
-| `get_goal` | 读取 Goal 状态 |
-| `update_goal` | 将 Goal 标记为完成或阻塞 |
 
 所有模型默认使用 `edit` 和 `write` 修改文件，使用 `shell` 删除或移动文件。Agent 的 `tools` 列表不是最终权限边界：[工具策略](docs/agents.zh-CN.md)中的 `toolModels` 规则也可以授予列表外的普通工具。
 
@@ -69,8 +66,7 @@ pi install git:github.com/fengwk/pi-base -l
 - 在 `~/.pi/agent/agents/**/*.md` 中定义 [Markdown Agent](docs/agents.zh-CN.md)，通过 `pi --agent <name>` 或 `/agent <name>` 使用。
 - 在 Agent 的 `subagents` 中声明可委派的 Agent，即可启用 [`task`](docs/tools/task.zh-CN.md)。
 - 在 `~/.pi/agent/mcp.json` 或 `.pi/mcp.json` 中配置 MCP servers 后，可使用[原生 MCP 工具](docs/tools/mcp.zh-CN.md)（采用官方 `mcp__server__tool` 命名与 `/mcp` 管理；参见 [MCP 迁移指南](docs/mcp-migration.zh-CN.md)）。
-- 使用 `/goal <objective>` 创建可持久化、可暂停和可恢复的 [Goal](docs/tools/goal-tools.zh-CN.md)。
-- 使用 `/mcp` 和 `/goal status` 查看运行状态；使用 `/jobs` 在 root TUI 查看和停止后台任务与 detach 进程。`/subagent` 不带参数时打开同一面板，`/subagent <id-or-prefix>` 直接打开对应 Subagent session。
+- 使用 `/mcp` 查看 MCP 运行状态；使用 `/jobs` 在 root TUI 查看和停止后台任务与 detach 进程。`/subagent` 不带参数时打开同一面板，`/subagent <id-or-prefix>` 直接打开对应 Subagent session。
 
 ## 说明
 

@@ -14,7 +14,7 @@ Pi
   -> piBaseExtension(pi, options)
      -> 加载运行时配置
      -> 注册基础工具
-     -> 注册 Agent / 后台任务支持 / Goal / Notify
+     -> 注册 Agent / 后台任务支持 / Notify
      -> 注册 Subagent / Permission
      -> 注册生命周期钩子（与 Pi 原生 MCP 协同）
 ```
@@ -39,11 +39,11 @@ Pi
    - 三个 LSP 工具
 5. 注册 Markdown Agent 和 `--agent` flag。
 6. 注册后台任务支持（`src/jobs/index.ts`），再注册 LSP 关闭逻辑。
-7. 注册 Goal、Notify 和 Subagent（MCP 工具由 Pi 内置 MCP 扩展通过 `~/.pi/agent/mcp.json` 原生提供）。
+7. 注册 Notify 和 Subagent（MCP 工具由 Pi 内置 MCP 扩展通过 `~/.pi/agent/mcp.json` 原生提供）。
 8. 注册 Permission guard、`/yolo`、`/resume-all`、`/jobs`、`/subagent`。
 9. 注册 context compression、provider request 和统一 `tool_result` 钩子。
 
-注册顺序受以下依赖约束：Goal 的 settled handler 先于 Notify；Permission 复用 Notify 的 permission 回调；Subagent 在 Agent catalog 可提供 allowlist 后注册。
+注册顺序受以下依赖约束：Permission 复用 Notify 的 permission 回调；Subagent 在 Agent catalog 可提供 allowlist 后注册。
 
 ## 模块
 
@@ -56,7 +56,6 @@ Pi
 | [`src/subagent/`](../src/subagent/) | `task`、session 创建/恢复、并发、权限中继和 UI |
 | [`src/jobs/`](../src/jobs/) | ID 与活动任务注册中心（`ids`、`registry`）、会话记录（`records`）、启停控制（`control`）、回执送达（`delivery`）、生命周期和提醒（`lifecycle`、`reminders`）、命令执行和进程清理（`shell-jobs`、`guardian`）、`jobs` 工具（`jobs-tool`） |
 | [`src/jobs/ui/`](../src/jobs/ui/) | [任务树、面板与消息渲染](background-jobs-design.zh-CN.md#11-界面) |
-| [`src/goal/`](../src/goal/) | 持久化 Goal、预算、自动续跑和控制工具 |
 | [`src/lsp/`](../src/lsp/) | LSP discovery、client pool 和工具实现 |
 | [`src/permission.ts`](../src/permission.ts) | 工具调用权限匹配和确认 |
 | [`src/context-compression.ts`](../src/context-compression.ts) | 旧工具结果压缩与文件锚点清理 |
@@ -71,7 +70,7 @@ Pi
 
 - 加载或失效 `pi-base.json` 缓存。
 - 清理 LSP resolver cache；reload 时关闭已有 LSP client。
-- 恢复当前 Agent、Goal 和运行时状态。
+- 恢复当前 Agent 和运行时状态。
 - Pi 原生 MCP 在后台建立 per-session 连接。
 - 恢复 Agent 策略，不会仅因 MCP 工具尚未就绪而发出警告。
 - 注册根会话诊断回调。有 UI 时，根会话还负责处理子代理的权限请求并显示实时任务树。
@@ -145,7 +144,6 @@ tool result
 | 命令 | 作用 | 详细说明 |
 |------|------|----------|
 | `/agent [name]` | 选择或切换 Markdown Agent；`/agent default` 恢复内置默认 Agent | [Markdown Agent](agents.zh-CN.md) |
-| `/goal ...` | 创建、查看、暂停、恢复或结束长期 Goal | [Goal tools](tools/goal-tools.zh-CN.md) |
 | `/mcp` | 管理 Pi 原生 MCP server、查看工具、重连、OAuth 登录/退出以及切换 exposure | [MCP 动态工具](tools/mcp.zh-CN.md) |
 | `/jobs` | 在 root TUI 中查看和停止后台任务或 detach 进程 | [任务面板](background-jobs-design.zh-CN.md#112-jobs) |
 | `/subagent [id-or-prefix]` | 不带参数时打开 `/jobs`；指定 ID 或前缀时直接打开 Subagent session 视图 | [子代理会话视图](background-jobs-design.zh-CN.md#114-子代理会话视图) |
@@ -214,7 +212,7 @@ pi-base 推荐显式 `direct` 暴露，与 `codemode` 注册独立。根与子 s
 SDK 子 session 将公开的 `createMcpExtension()`、`createCodemodeExtension()` 和 `createToolSearchExtension()` factory 以 `builtin: true`、`replaceable: true` 条目提供给原生 resource loader，名称分别为 `mcp`、`codemode` 和 `tool-search`。Loader 遵循全局及可信项目 `settings.json` 的扩展启禁配置；pi-base 不强制激活这些工具，也不覆盖 `defaultTools`。`codemode` 的 `defaultActive=false`，见[原生 settings 示例](tools/mcp.zh-CN.md#原生发现配置)。
 Markdown Agent 工具选择在 `before_agent_start` / `turn_start` 同步，
 执行入口检查授权。`tools: []` 仅清空普通工具 allowlist，
-已有 `task` 与 Goal runtime 注入 hook 仍按各自条件生效。
+`task` 仍按自身条件注入。
 名称、配置及调用链见[原生 MCP 工具](tools/mcp.zh-CN.md)。
 
 ### Subagent
@@ -224,12 +222,6 @@ Markdown Agent 工具选择在 `before_agent_start` / `turn_start` 同步，
 子 session 按自身 settings 和注册状态解析原生工具，不复制父 session 的 active-tool 列表。子 Agent 的显式 allowlist 仍然生效；省略 `tools` 时保留当前默认策略。
 
 历史工具卡片的 tool definition 已不可用时，使用 SDK 默认的可展开 renderer。
-
-### Goal
-
-根 session 可获得 `create_goal`；Goal active 后按 Agent 工具策略注入 `get_goal` 和 `update_goal`。Goal 工具不注入 Subagent。
-
-Pi 1.2.0 中，用户提示和空闲时自定义消息的 `triggerTurn` 启动都会经过 `before_agent_start`，两者都执行 Agent system prompt 设置。起始消息已是 pi-base 针对当前 Goal 的有效控制消息时，不再重复添加目标指导；用户提示和无关自定义消息启动仍会收到指导。
 
 ## 进程级与 Session 级状态
 
@@ -241,7 +233,6 @@ Pi 1.2.0 中，用户提示和空闲时自定义消息的 `triggerTurn` 启动�
 | detach 进程 | 活句柄和原始归属在同一 Pi 进程内跨 reload 保留，重启后不恢复 |
 | 任务启动和结束记录、压缩快照 | Session entries |
 | Agent state | session entry |
-| Goal state | root session entry |
 | YOLO | 运行时 cwd 配置快照 |
 
 进程级配置 cache、YOLO 快照和 LSP client pool 假设每个 Node.js 进程只有一个独立活跃的 root session。支持一个 root session 及其 Subagent delegation tree；目前不支持在同一 server/SDK 进程中同时运行多个彼此无关的 root session。

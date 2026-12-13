@@ -92,7 +92,7 @@ Keys are exact names of tools registered with Pi. An omitted tool keeps its norm
 
 Pi-base adds matching registered `direct` and `model-only` tools without requiring them in Agent `tools:` lists. It hides them and blocks calls on nonmatching models even if an Agent lists them or YOLO mode is on. The policy also applies after `/model` and in subagent sessions.
 
-This does not install a tool, check provider capability, activate unloaded `codemode`/`deferred` tools, or bypass permission rules. Runtime-owned tools such as `task` and Goal tools can be restricted by the model rules, but still require their normal activation conditions.
+This does not install a tool, check provider capability, activate unloaded `codemode`/`deferred` tools, or bypass permission rules. Runtime-owned tools such as `task` can be restricted by the model rules, but still require their normal activation conditions.
 
 `toolModels.jobs` is a configuration error. `jobs` follows `shell` or `task` after filtering. Restrict those tools by model or use `permission.jobs` to control calls.
 
@@ -214,7 +214,7 @@ If a known display option has an invalid value, Pi warns and ignores the `render
 | Field | Default | Description |
 |-------|---------|-------------|
 | `permissionAsked` | `false` | Notify before a permission prompt |
-| `agentEnd` | `false` | Notify once on completion or final error, after retries finish. Cancelled runs and retry waits stay silent; active Goal continuations do not send completion notifications. |
+| `agentEnd` | `false` | Notify once on completion or final error, after retries finish. Cancelled runs and retry waits stay silent. |
 | `suppressCompletedAfterRejectionMs` | `5000` | Suppress completed notifications after a permission rejection |
 
 Desktop notifications are supported on Linux desktop and WSL. A tmux jump targets stable session, window, and pane IDs, compares the selected client’s current state in that order, and changes only the levels that differ. It stops on failure and verifies what the same client displays. Window and pane selections are shared by tmux, so other clients displaying the same session or a linked window can see those changes without being switched to another session.

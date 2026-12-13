@@ -20,7 +20,7 @@
 | **顶层字段** | `"mcp": { "servers": { ... } }` | `"mcpServers": { ... }` |
 | **工具命名** | `<server>_<tool>` 或自定义 `toolPrefix` | 经 `createMcpToolName` 生成的官方全名 `mcp__<server>__<tool>`（字符清洗为 `[A-Za-z0-9_-]`，超 64 字符或冲突哈希为 `..._<hash>`） |
 | **工具暴露** | 所有工具直接向模型声明 | 迁移显式设置 `direct`；原生 Pi 未配置时默认为 `codemode` |
-| **Agent Allowlist** | 在 `tools: [...]` 中声明旧别名 | pi-base Markdown Agent guard 按官方名称检查普通工具执行；空列表仍允许按条件注入 `task` / Goal runtime 工具。这不是通用 SDK 保证 |
+| **Agent Allowlist** | 在 `tools: [...]` 中声明旧别名 | pi-base Markdown Agent guard 按官方名称检查普通工具执行；空列表仍允许按条件注入 `task`。这不是通用 SDK 保证 |
 | **进程模型** | 跨 root 与 subagent session 共享进程级 `McpHub`，基于 Lease 计数管理生命周期 | 按 Session 独立连接（`per-session connections`），在 `session_start` 建立、Session 销毁时释放 |
 | **SDK 子 Session** | 自动继承父 session 共享的 Hub 资源 | `pi-base` Subagent 仅加载 MCP（`createMcpExtension()`），使用独立 direct 连接；通用 Pi SDK 则显式传入所需扩展 |
 | **传输协议** | `stdio`、`streamable-http`、`sse`、`websocket` | `stdio` 与 `streamable-http`。旧版 `sse` 与 WebSocket（`websocket`/`ws`）**明确拒绝** |

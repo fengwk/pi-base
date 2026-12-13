@@ -13,7 +13,7 @@
   - 扩展启动顺序
   - 生命周期事件
   - 工具公共执行链
-  - Agent、原生 MCP、LSP、Goal 与 Subagent 的关系
+  - Agent、原生 MCP、LSP 与 Subagent 的关系
 - [后台任务架构设计](background-jobs-design.zh-CN.md)
   - Shell 进程管理、Subagent 调度与任务树
   - 回执送达、自动唤醒、递归停止与分支对账
@@ -39,7 +39,7 @@
 - [工具实现索引](tools/README.zh-CN.md)
   - 基础文件工具
   - LSP 工具
-  - Shell、后台任务、Subagent、Goal 与原生 MCP 工具
+  - Shell、后台任务、Subagent 与原生 MCP 工具
 
 ## 维护原则
 

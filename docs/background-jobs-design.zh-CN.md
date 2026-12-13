@@ -75,7 +75,7 @@ A 只接收 J1 和 J2 的回执。J3 的原始输出留在 B，B 负责把相关
 
 | 模块 | 负责的决定 |
 |---|---|
-| [扩展入口](../src/index-impl.ts)、[Job 事件注册](../src/jobs/index.ts) | 绑定每个会话，安排送达、生命周期、提醒、LSP 关闭、Goal 和 Notify 的处理顺序 |
+| [扩展入口](../src/index-impl.ts)、[Job 事件注册](../src/jobs/index.ts) | 绑定每个会话，安排送达、生命周期、提醒、LSP 关闭和 Notify 的处理顺序 |
 | [Agent 策略](../src/agent-support.ts)、[权限检查](../src/permission.ts) | 哪些工具可声明、可调用，哪些操作需要用户确认 |
 | [Shell 入口](../src/bash-renderer-register.ts)、[后台命令](../src/jobs/shell-jobs.ts) | 选择执行模式，管理进程、计时器、日志和退出事件 |
 | [task 入口](../src/subagent/task-tool.ts)、[runner](../src/subagent/runner.ts) | 前者根据活动 Job 路由调用；后者决定何时续跑、等待或汇报 |
@@ -93,7 +93,7 @@ A 只接收 J1 和 J2 的回执。J3 的原始输出留在 B，B 负责把相关
 **工具声明和执行检查共用 Agent 策略。** 会话启动、切换 Agent 或模型、`/tree` 导航时重新计算工具集合。`before_agent_start` 和 `turn_start` 还会纳入刚完成注册的工具。模型能看到某个工具名，不代表调用可以跳过授权。
 
 1. 在宿主允许注册和使用的工具中，按 [Agent 白名单](agents.zh-CN.md#tool-allowlist)和原生工具的暴露方式选取候选。`toolModels` 管理的普通工具由模型匹配结果授权，匹配时可超出 Agent 的显式列表。
-2. `task` 要求当前 Agent 有可用的 `subagents`、当前深度小于 `subagent.maxDepth`，并满足 `toolModels.task`。仅把 `task` 写入 `tools` 不能授予委派能力。Goal 工具另按根会话和目标状态注入。
+2. `task` 要求当前 Agent 有可用的 `subagents`、当前深度小于 `subagent.maxDepth`，并满足 `toolModels.task`。仅把 `task` 写入 `tools` 不能授予委派能力。
 3. 最终声明包含 `shell` 或 `task` 时自动加入 `jobs`。显式列出 `jobs` 不单独授予能力，配置 `toolModels.jobs` 会报错。宿主排除 `jobs` 时，扩展告警，并在模型请求中说明无法列出或取消任务。
 4. `tool_call` 再校验执行权限，包括封装工具发起的嵌套调用。随后按 `permission.shell`、`permission.task` 或 `permission.jobs` 等规则决定允许、询问或拒绝。YOLO 只跳过这一步的操作确认与限制，不绕过 Agent 和模型授权。
 
@@ -248,7 +248,7 @@ jobs({ action: "cancel", ids: ["jb_…", "jb_…"] })
 ```text
 正常唤醒 ── 活跃根运行被中断 ──▶ 暂停唤醒，继续写入结果
    ▲                               │
-   └── 实际送达的 user 消息或成功激活 Goal ──┘
+   └──── 实际送达的 user 消息 ─────┘
 ```
 
 恢复依据是 `message_end` 的 `role: "user"`，包括 TUI/RPC 提示、`sendUserMessage()` 和实际送达的 Pi steer、follow-up。下一次用户请求通过会话上下文读取已写入的结果，不重新发送。打开面板、展开回执、被拦截的输入、清空待发队列或普通自定义消息均不恢复唤醒。`input` 早于输入校验，`before_agent_start` 也能由自定义消息触发，两者都不能证明用户消息已送达。
@@ -266,11 +266,9 @@ jobs({ action: "cancel", ids: ["jb_…", "jb_…"] })
 
 停止子代理时先处理后代并解除等待，再中止它自己的运行。只有 `print`、`json` 根会话在此处等待期间才安装 `SIGTERM`、`SIGHUP` 处理器，收到信号后禁止唤醒、请求停止受管工作并释放等待。子会话不接管根进程信号，扩展不拦截 `SIGINT`。
 
-### 7.5 Goal 和通知
+### 7.5 通知
 
-[Goal](../src/goal/index.ts) 与 [Notify](../src/notify.ts) 共用同一个工作判断：有直属 Job、启动预留或尚待处理的唤醒时，Goal 不抢先发起续跑，Notify 不发送会话完成通知。Goal 的结束处理先于 Notify，活动目标继续执行时也不发完成通知。失败通知另按最终错误与重试状态判断。
-
-普通用户消息恢复 Job 唤醒，不会恢复已暂停的 Goal。用户成功设置目标、编辑活动目标或执行 `/goal resume` 时恢复唤醒；恢复 Goal 时先允许回执唤醒，再检查是否还有工作，避免目标和回执互相等待。
+有直属 Job、启动预留或尚待处理的唤醒时，[Notify](../src/notify.ts) 不发送会话完成通知。失败通知另按最终错误与重试状态判断。
 
 ## 8. 停止与会话生命周期
 
@@ -542,7 +540,7 @@ detach 使用 Node 的 `detached` 和 `unref()`，不登记到守护进程。服
 | 预算与无活动超时 | 提醒不抢占有效输入，执行工具和等待后代不计入无活动时间 | [子代理运行器](../tests/subagent-runner.test.ts) |
 | 超时、取消、父子重叠 | 只锁定一次原因，兄弟并行、后代先停；核对直属会话收到的正文、连带来源、逐项清理结果和唤醒次数 | [控制层](../tests/jobs-control.test.ts) · [管理工具](../tests/jobs-tool.test.ts) |
 | 运行结束、压缩、导航期间到达结果 | 检查分支条目、首个请求和唤醒次数，不能跨绑定重复投递 | [送达](../tests/jobs-delivery.test.ts) · [发件箱](../tests/jobs-outbox.test.ts) · [提醒](../tests/jobs-reminders.test.ts) |
-| 会话关闭、目标与通知 | 关闭时不重启原会话，等待结果时不提前续跑或通知完成 | [生命周期](../tests/jobs-lifecycle.test.ts) · [Goal](../tests/goal-runtime-integration.test.ts) · [Notify](../tests/notify.test.ts) |
+| 会话关闭与通知 | 关闭时不重启原会话，等待结果时不提前通知完成 | [生命周期](../tests/jobs-lifecycle.test.ts) · [Notify](../tests/notify.test.ts) |
 | 进程退出、服务存活和日志 | 检查进程组、退出确认、detach 归属和实际读取字节数 | [Shell 生命周期](../tests/shell-lifecycle.test.ts) · [守护进程](../tests/jobs-guardian.test.ts) · [Windows 终止逻辑](../tests/process-termination-windows.test.ts) |
 | 主对话与子会话回执 | 窄屏和混合风险仍为一行；滚动后单击、改键切换、重建及重开时核对详情、会话条目和请求数 | [回执](../tests/jobs-ui.test.ts) · [子会话面板](../tests/subagent-session-panel.test.ts) |
 | Pi 事件、终端和 RPC | 验证步骤写入顺序、前台中断、后台继续、静默写入与恢复、有限模式退出 | [Pi 宿主契约](../tests/pi-boundary-contract.test.ts) · [CLI](../tests/jobs-cli.test.ts) · [面板](../tests/jobs-ui.test.ts) |

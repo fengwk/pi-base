@@ -14,7 +14,7 @@ Pi
   -> piBaseExtension(pi, options)
      -> Load runtime configuration
      -> Register base tools
-     -> Register Agent / job support / Goal / Notify
+     -> Register Agent / job support / Notify
      -> Register Subagent / Permission
      -> Register lifecycle hooks (integrating with Pi native MCP)
 ```
@@ -39,11 +39,11 @@ Pi
    - three LSP tools
 5. Register the Markdown Agents and the `--agent` flag.
 6. Register background-job support (`src/jobs/index.ts`), then LSP shutdown.
-7. Register Goal, Notify, and Subagent (MCP tools are provided natively by Pi via `~/.pi/agent/mcp.json`).
+7. Register Notify and Subagent (MCP tools are provided natively by Pi via `~/.pi/agent/mcp.json`).
 8. Register the Permission guard, `/yolo`, `/resume-all`, `/jobs`, and `/subagent`.
 9. Register context compression, provider request, and the unified `tool_result` hooks.
 
-Registration order is constrained by the following dependencies: Goal's settled handler is registered before Notify; Permission reuses Notify's permission callback; Subagent is registered after the Agent catalog can provide allowlists.
+Registration order is constrained by the following dependencies: Permission reuses Notify's permission callback; Subagent is registered after the Agent catalog can provide allowlists.
 
 ## Modules
 
@@ -56,7 +56,6 @@ Registration order is constrained by the following dependencies: Goal's settled 
 | [`src/subagent/`](../src/subagent/) | `task`, session creation/resumption, concurrency, permission relay, and UI |
 | [`src/jobs/`](../src/jobs/) | IDs and the active job registry (`ids`, `registry`), transcript records (`records`), start/stop control (`control`), receipt delivery (`delivery`), lifecycle and reminders (`lifecycle`, `reminders`), shell execution and process cleanup (`shell-jobs`, `guardian`), and the `jobs` tool (`jobs-tool`) |
 | [`src/jobs/ui/`](../src/jobs/ui/) | [Job tree, panels, and message renderers](background-jobs-design.zh-CN.md#11-界面) |
-| [`src/goal/`](../src/goal/) | Persistent Goals, budget, auto-resume, and control tools |
 | [`src/lsp/`](../src/lsp/) | LSP discovery, client pool, and tool implementations |
 | [`src/permission.ts`](../src/permission.ts) | Tool call permission matching and confirmation |
 | [`src/context-compression.ts`](../src/context-compression.ts) | Compression of old tool results and file anchor cleanup |
@@ -71,7 +70,7 @@ At root session startup or reload:
 
 - Load or invalidate the `pi-base.json` cache.
 - Clear the LSP resolver cache; close existing LSP clients on reload.
-- Restore the current Agent, Goal, and runtime state.
+- Restore the current Agent and runtime state.
 - Pi native MCP establishes per-session server connections in the background.
 - Restore the Agent policy without warning merely for not-yet-ready MCP tools.
 - Register the root session's diagnostic relay. A root with a UI also handles Subagent permission requests and displays the live job tree.
@@ -146,7 +145,6 @@ The implementation is in [`src/tool-result.ts`](../src/tool-result.ts), [`src/to
 | Command | Purpose | Details |
 |---------|---------|---------|
 | `/agent [name]` | Select or switch the Markdown Agent; `/agent default` restores the built-in default Agent | [Markdown Agents](agents.md) |
-| `/goal ...` | Create, view, pause, resume, or end a long-term Goal | [Goal tools](tools/goal-tools.md) |
 | `/mcp` | Manage Pi native MCP servers, inspect tools, reconnect, OAuth sign-in, and toggle exposure | [MCP tools](tools/mcp.md) |
 | `/jobs` | View and stop background jobs or detached processes in the root TUI | [Jobs panel](background-jobs-design.zh-CN.md#112-jobs) |
 | `/subagent [id-or-prefix]` | Without arguments, opens `/jobs`; with an ID or prefix, opens that Subagent session view directly | [Subagent session viewer](background-jobs-design.zh-CN.md#114-子代理会话视图) |
@@ -215,8 +213,8 @@ pi-base recommends explicit `direct` exposure, independent of `codemode` registr
 connections. SDK children supply the public `createMcpExtension()`, `createCodemodeExtension()`, and `createToolSearchExtension()` factories to the native resource loader as `builtin: true`, `replaceable: true` entries named `mcp`, `codemode`, and `tool-search`. The loader honors global and trusted-project `settings.json` extension enable/disable settings; pi-base does not force these tools active or override `defaultTools`. `codemode` has `defaultActive=false`; see the [native settings example](tools/mcp.md#native-discovery-settings).
 Markdown Agent tool
 selection is synchronized at `before_agent_start` / `turn_start`, with authorization
-checked at execution entry. `tools: []` leaves the ordinary allowlist empty; existing
-`task` and Goal runtime injection hooks retain their own conditions.
+checked at execution entry. `tools: []` leaves the ordinary allowlist empty;
+`task` is still injected only when its conditions are met.
 See [Native MCP tools](tools/mcp.md) for names, configuration, and the call chain.
 
 ### Subagent
@@ -226,12 +224,6 @@ See [Native MCP tools](tools/mcp.md) for names, configuration, and the call chai
 Child sessions resolve native tools from their own settings and registrations, not a copied parent active-tool list. The child Agent's explicit allowlist still applies; omitted `tools` preserves the current default policy.
 
 Historical tool cards whose tool definition is no longer available use the SDK's default expandable renderer.
-
-### Goal
-
-The root session can obtain `create_goal`; once a Goal is active, `get_goal` and `update_goal` are injected according to the Agent tool policy. Goal tools are not injected into Subagents.
-
-Pi 1.2.0 runs both user prompts and idle custom `triggerTurn` starts through `before_agent_start`. Agent system-prompt setup applies to both. Goal guidance is not added again when the starting message is pi-base's own valid control message for the current goal; user and unrelated custom starts still receive it.
 
 ## Process-level and session-level state
 
@@ -243,7 +235,6 @@ Pi 1.2.0 runs both user prompts and idle custom `triggerTurn` starts through `be
 | Detached processes | Live handles and original ownership survive reload in the same Pi process, not a restart |
 | Job start/end records and compaction snapshots | Session entries |
 | Agent state | session entry |
-| Goal state | root session entry |
 | YOLO | Runtime cwd configuration snapshot |
 
 The process-level configuration cache, YOLO snapshots, and LSP client pool assume one independently active root session per Node.js process. A root session and its Subagent delegation tree are supported; multiple unrelated root sessions in one server/SDK process are not currently supported.

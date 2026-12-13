@@ -36,7 +36,6 @@ src/                     TypeScript 实现
   schemas/               TypeBox 工具 schema
   lsp/                   LSP discovery/client/tools
   subagent/              task 与子 session
-  goal/                  Goal 状态与控制工具
   internal/              必要的 vendored helper
 prompts/                 注入模型的工具说明
 skills/                  随 package 提供的 skill

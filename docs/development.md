@@ -34,7 +34,6 @@ src/                     TypeScript implementation
   schemas/               TypeBox tool schemas
   lsp/                   LSP discovery/client/tools
   subagent/              task and child sessions
-  goal/                  Goal state and control tools
   internal/              necessary vendored helpers
 prompts/                 tool instructions injected into the model
 skills/                  skills shipped with the package

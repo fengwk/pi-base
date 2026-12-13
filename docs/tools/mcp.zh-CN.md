@@ -81,8 +81,7 @@ Pi 原生 MCP 注册
   direct MCP 调用应列出官方 MCP 名称。
 - 若另行启用 `codemode` 或 `tool_search`，需同时授权封装工具和允许其调用的
   MCP 工具；封装调用不能绕过 Agent 执行 guard。
-- `tools: []` 表示空的**普通工具** allowlist；已有 runtime hook 仍可在各自条件
-  满足时注入 `task` 或 Goal 工具。
+- `tools: []` 表示空的**普通工具** allowlist；runtime 仍可在满足条件时注入 `task`。
 - 上述执行限制由 pi-base Markdown Agent guard 实现；
   不应泛化为官方 SDK `tools` 选项的通用保证。
 

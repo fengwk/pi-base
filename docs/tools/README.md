@@ -25,7 +25,6 @@
 
 - [`jobs`](jobs.md)
 - [`task`](task.md)
-- [Goal tools](goal-tools.md)
 - [Native MCP tools](mcp.md)
 
 ## Shared mechanisms

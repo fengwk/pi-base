@@ -92,7 +92,7 @@ pi-base 默认在主会话和子 Agent 的 `<project_context>` 中加入 `~/.age
 
 模型匹配时，pi-base 会直接添加已注册的 `direct` 和 `model-only` 工具，无需在 Agent 的 `tools:` 里重复填写。不匹配时，工具不会显示，且即使已列在 `tools:` 或开启 YOLO 模式也不能调用。切换模型和 Subagent 会话同样适用。
 
-这项配置不会安装工具、探测服务商是否支持、自动加载 `codemode` 或 `deferred` 工具，也不绕过权限规则。`task` 和 Goal 等由 runtime 管理的工具仍有自己的启用条件，模型规则只能进一步限制它们。
+这项配置不会安装工具、探测服务商是否支持、自动加载 `codemode` 或 `deferred` 工具，也不绕过权限规则。`task` 等由 runtime 管理的工具仍有自己的启用条件，模型规则只能进一步限制它们。
 
 `toolModels.jobs` 会导致配置报错。`jobs` 跟随过滤后可用的 `shell` 或 `task`。可按模型限制这两个来源工具，或用 `permission.jobs` 控制调用。
 
@@ -214,7 +214,7 @@ Permission 用于防误操作，不是安全沙箱。
 | 字段 | 默认 | 说明 |
 |------|------|------|
 | `permissionAsked` | `false` | 权限确认前通知 |
-| `agentEnd` | `false` | 会话完成或最终失败时通知一次。等待重试和取消运行时不通知；Goal 自动续跑时不发完成通知。 |
+| `agentEnd` | `false` | 会话完成或最终失败时通知一次。等待重试和取消运行时不通知。 |
 | `suppressCompletedAfterRejectionMs` | `5000` | 拒绝权限后抑制 completed 通知 |
 
 桌面通知支持 Linux 和 WSL。tmux 跳转使用稳定 ID，按 session → window → pane 比较所选 client 的当前状态，只切换不同的层级。失败时停止，成功前核对同一个 client 实际显示的内容。tmux 的窗口和 pane 选择是共享的，同一个 session 或显示同一个链接窗口的其他 client 也可能看到变化，但不会被切换到另一个 session。
