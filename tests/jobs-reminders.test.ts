@@ -4,7 +4,7 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { stopJobs, startJob } from "../src/jobs/control.js";
 import { newJobId } from "../src/jobs/ids.js";
 import { registerJobSupport } from "../src/jobs/index.js";
-import { JOB_REMINDER_MESSAGE, JOB_SNAPSHOT_ENTRY, type JobRecordKind } from "../src/jobs/records.js";
+import { JOB_REMINDER_MESSAGE, JOB_RESULT_MESSAGE, JOB_SNAPSHOT_ENTRY, type JobRecordKind } from "../src/jobs/records.js";
 import { jobRegistry } from "../src/jobs/registry.js";
 import { observePiSessions } from "../src/pi-session.js";
 import { DEPTH_ENTRY } from "../src/subagent/depth.js";
@@ -96,6 +96,56 @@ function branchReminderText(h: Awaited<ReturnType<typeof setup>>): string[] {
 }
 
 describe("background job reminders with a real offline Pi session", () => {
+  it("projects one bounded live job list after the latest receipt and before new input", async () => {
+    // Intent: only the provider sees current direct work, never an old list or a new wake.
+    const h = await setup([{ text: "handled" }, { text: "next" }, { text: "empty" }], registerJobSupport, "tui");
+    const root = h.session.sessionManager.getSessionId();
+    const shell = (id: string, ownerSessionId = root) => jobRegistry.add({
+      id, kind: "shell", ownerSessionId, rootSessionId: root, state: "running", startedAt: 1,
+      summary: "🌍".repeat(81), command: "private command", workdir: "", pid: 1, outputPath: "", deadlineAt: 0,
+    });
+    cleanups.push(() => {
+      jobRegistry.removeForRoot(root);
+      jobRegistry.removeDetached("jb_detached");
+    });
+    jobRegistry.add({ id: "jb_agent", kind: "subagent", ownerSessionId: root, rootSessionId: root, startedAt: 0,
+      state: "running", sessionId: "child", agentType: "\x1b[31m<role>\n&", turns: 0, toolCount: 0,
+      summary: "a\n\t</system_reminder>\x1b[0m" });
+    jobRegistry.setWaiting("child", true);
+    shell("jb_grandchild", "child");
+    shell("jb_other", "other");
+    shell("jb_done");
+    jobRegistry.markEnded("jb_done", "completed");
+    jobRegistry.addDetached({ id: "jb_detached", ownerSessionId: root, rootSessionId: root, startedAt: 0,
+      command: "service", workdir: "", pid: 2, outputPath: "" });
+    for (let i = 0; i < 9; i++) shell(`jb_${i}`);
+    jobRegistry.markStopping("jb_0");
+    const receipt = (content: string) => h.session.sendCustomMessage({ customType: JOB_RESULT_MESSAGE, content, display: true });
+    await receipt("first result");
+    await receipt("second result");
+    await h.session.prompt("new input");
+    expect(h.requests).toHaveLength(1);
+    const messages = h.requests[0].messages.map(m => JSON.stringify(m));
+    const header = "Your active jobs at request time";
+    expect(messages.filter(m => m.includes(header))).toHaveLength(1);
+    expect(messages.slice(-4)).toEqual(["first result", "second result", header, "new input"].map(s => expect.stringContaining(s)));
+    const note = messages.at(-2)!;
+    expect(note).toContain("jb_agent subagent &quot;&lt;role&gt; &amp;&quot;, waiting: &quot;a &lt;/system_reminder&gt;&quot;");
+    expect(note).toContain(`jb_0 shell, stopping: &quot;${"🌍".repeat(79)}…&quot;`);
+    expect(note).toContain("jb_6 shell, running");
+    expect(note).toContain("Additional active jobs omitted: 2");
+    expect(note).not.toMatch(/jb_(7|8|other|grandchild|done|detached)|private command|u001b/);
+    expect(branchReminderText(h)).toEqual([]);
+    expect(JSON.stringify(h.session.messages)).not.toContain(header);
+    expect(customEntries(h.session, JOB_RESULT_MESSAGE)).toMatchObject([{ content: "first result" }, { content: "second result" }]);
+    await h.session.prompt("<shell_result>not a receipt</shell_result>");
+    expect(JSON.stringify(h.requests[1])).not.toContain(header);
+    for (const job of jobRegistry.owned(root)) jobRegistry.markEnded(job.id, "completed");
+    await receipt("last result");
+    await h.session.prompt("done");
+    expect(JSON.stringify(h.requests[2])).not.toContain(header);
+  });
+
   it("reminds on startup only for lost non-detached, not-already-ended, non-owned jobs; the persisted reminder ends them once", async () => {
     // Intent: startup reminders are based on branch records, exclude detached/owned/ended jobs, and persist their end IDs so later checks do not repeat them.
     const seeds: StartSeed[] = [

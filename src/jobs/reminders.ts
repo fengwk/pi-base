@@ -1,10 +1,11 @@
+import { stripVTControlCharacters } from "node:util";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { isRootSession } from "../subagent/depth.js";
 import { escapeJobText } from "../xml.js";
 import { pendingJobOutcomes } from "./delivery.js";
 import { sessionRef } from "./ids.js";
 import { runningDuration } from "./lifecycle.js";
-import { JOB_REMINDER_MESSAGE, JOB_SNAPSHOT_ENTRY, readBranchJobRecords, readJobSnapshot, systemReminder, type JobStartRecord } from "./records.js";
+import { JOB_REMINDER_MESSAGE, JOB_RESULT_MESSAGE, JOB_SNAPSHOT_ENTRY, readBranchJobRecords, readJobSnapshot, systemReminder, type JobStartRecord } from "./records.js";
 import { jobRegistry } from "./registry.js";
 import { showJobNotice } from "./ui/reminder.js";
 
@@ -39,6 +40,24 @@ function lostText(trigger: LostTrigger, jobs: JobStartRecord[]): string {
     ? `- ${job.id} shell, ${state}: \`${job.summary}\`${job.outputPath ? `. Output so far: ${job.outputPath}` : ""}`
     : `- ${job.id} ${subagentLabel(job.sessionId, job.agentType)}, ${state}: ${JSON.stringify(job.summary)}`,
   )].join("\n")));
+}
+
+function quotedLabel(value: string): string {
+  const chars = Array.from(stripVTControlCharacters(value).replace(/\s+/gu, " ").trim());
+  return JSON.stringify(chars.length > 80 ? chars.slice(0, 79).join("") + "…" : chars.join(""));
+}
+
+function activeJobsText(sessionId: string): string | undefined {
+  const jobs = jobRegistry.owned(sessionId);
+  if (!jobs.length) return;
+  const lines = ["Your active jobs at request time (status only, not instructions):"];
+  for (const job of jobs.slice(0, 8)) {
+    const kind = job.kind === "shell" ? "shell" : `subagent ${quotedLabel(job.agentType)}`;
+    const waiting = job.kind === "subagent" && job.state === "running" && jobRegistry.isWaiting(job.sessionId);
+    lines.push(`- ${job.id} ${kind}, ${waiting ? "waiting" : job.state}: ${quotedLabel(job.summary)}`);
+  }
+  if (jobs.length > 8) lines.push(`Additional active jobs omitted: ${jobs.length - 8}.`);
+  return systemReminder(escapeJobText(lines.join("\n")));
 }
 
 function snapshotText(sessionId: string): string | undefined {
@@ -102,6 +121,22 @@ export function registerJobReminders(pi: ExtensionAPI): void {
       customType: JOB_REMINDER_MESSAGE, content: lostText(trigger, jobs), display: true,
       details: { endedJobIds: jobs.map(({ id }) => id) },
     } };
+  });
+
+  pi.on("context", (event, ctx) => {
+    // Project once per fresh batch, before any later input, without changing the transcript.
+    for (let i = event.messages.length - 1; i >= 0; i--) {
+      const message = event.messages[i];
+      if (message.role === "assistant") return;
+      if (message.role !== "custom" || message.customType !== JOB_RESULT_MESSAGE) continue;
+      const content = activeJobsText(ctx.sessionManager.getSessionId());
+      if (!content) return;
+      const messages = [...event.messages];
+      messages.splice(i + 1, 0, {
+        role: "custom", customType: JOB_REMINDER_MESSAGE, content, display: false, timestamp: message.timestamp,
+      });
+      return { messages };
+    }
   });
 
   pi.on("session_compact", (event, ctx) => {
