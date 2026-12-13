@@ -97,6 +97,67 @@ describe("native agent tool policy", () => {
     await registry.emit("probe", {});
   });
 
+  it.each(["complete", "dismiss", "unknown", "failed"])("keeps the active policy until /agent succeeds (%s)", async (action) => {
+    // Intent: previewing fresh definitions must not grant a tool to the running role.
+    await writeAgent("reader", "tools: [read]");
+    const { registry, register, call, handle } = harness();
+    register("read");
+    register("shell");
+    await registry.runCommand("agent", "reader");
+    await writeAgent("reader", "tools: [shell]");
+    await writeAgent("writer", "tools: [shell]");
+    if (action === "complete") {
+      expect(registry.getCommand("agent").getArgumentCompletions("w")).toMatchObject([{ value: "writer" }]);
+    } else if (action === "dismiss") {
+      registry.setUI({ select: async () => undefined });
+      await registry.runCommand("agent");
+    } else if (action === "unknown") {
+      await registry.runCommand("agent", "missing");
+    } else {
+      vi.spyOn(registry.pi, "setActiveTools").mockImplementationOnce(() => { throw new Error("host rejected tools"); });
+      await registry.runCommand("agent", "writer");
+    }
+    expect(handle.getActiveAgentName()).toBe("reader");
+    expect(await call("shell", true)).toMatchObject({ block: true });
+    await registry.emit("turn_start", {});
+    expect(registry.getActiveTools()).toEqual(["read"]);
+    await registry.runCommand("agent", "reader");
+    expect(await call("shell")).toBeUndefined();
+    expect(registry.getActiveTools()).toEqual(["shell"]);
+  });
+
+  it("rejects delegation without dropping a missing parent's tool restrictions", async () => {
+    // Intent: an invalidated parent definition must not silently switch the live guard to default.
+    await writeAgent("worker", "tools: []");
+    await writeAgent("parent", "tools: [read]\nsubagents: [worker]");
+    const registry = createToolRegistry({ cwd: agentDir });
+    piBaseExtension(registry.pi as never);
+    await registry.emit("session_start", { reason: "startup" });
+    await registry.runCommand("agent", "parent");
+    await writeAgent("parent", "toools: [read]");
+    registry.pi.on("probe", (_: unknown, ctx: unknown) => ctx);
+    const ctx = await registry.emit("probe", {});
+    const result = await registry.getTool("task").execute("delegate", { subagent_type: "worker", prompt: "inspect" }, undefined, undefined, ctx);
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toContain('Agent "parent" is no longer available');
+    const next = await registry.getTool("write").execute("next", { path: "report.txt", content: "report" }, undefined, undefined, ctx);
+    expect(next.content[0].text).toContain('Agent "parent" is not allowed to call tool "write"');
+  });
+
+  it("reports invalid definitions and a missing branch role on /tree", async () => {
+    // Intent: a navigation that falls back to the default policy must not do so silently.
+    await writeAgent("reader", "tools: [read]");
+    const { registry, register, handle } = harness();
+    register("read");
+    await registry.runCommand("agent", "reader");
+    await writeAgent("reader", "toools: [read]");
+    await registry.emit("session_tree", {});
+    expect(handle.getActiveAgentName()).toBe("default");
+    const warnings = registry.getNotifications().filter(({ variant }) => variant === "warning").map(({ message }) => message);
+    expect(warnings).toContainEqual(expect.stringContaining("unknown frontmatter field: toools"));
+    expect(warnings).toContainEqual(expect.stringContaining('Agent "reader" (from session entry) not found'));
+  });
+
   it("respects inactive implicit tools and diagnoses excluded jobs", async () => {
     // Intent: switching roles must not expand a manual native loadout or invent excluded tools.
     await writeAgent("reader", "tools: [read]");

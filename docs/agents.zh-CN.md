@@ -18,7 +18,7 @@ Agent 示例见 [`examples/agents`](../examples/agents/)。
 ~/.pi/agent/agents/**/*.md
 ```
 
-目录会递归扫描 `.md` 文件。Agent catalog 在 session 启动、执行 `/agent`，以及每次 `task` 调用前重新加载。
+目录会递归扫描 `.md` 文件。Agent catalog 在 session 启动、`/tree` 切换分支、`/agent` 切换成功时，以及 `task` 校验委派权限前重新加载。若当前 Agent 的定义缺失或无效，`task` 会拒绝委派，并保留该 Agent 原有的工具限制。
 
 内置 `default` Agent 不来自该目录。它使用配置的提示词正文，未配置时使用 pi-base 内置正文；模型继承 Pi 的默认设置。自定义 Agent 不能使用保留名称 `default`。
 
@@ -72,7 +72,7 @@ Frontmatter 之后的 Markdown 正文作为 Agent 的开场提示。正文为空
 - 显式数组：只注入完整名称与精确条目或 `*` 通配模式匹配的 skills。`*` 匹配零个或多个字符，例如 `music-dev-*` 会匹配 `music-dev-ddb`；其他模式字符均按字面量处理。
 - 空数组：不注入 skills。
 - 标记为禁止模型调用的 skill 不会进入 system prompt。
-- `read` 不在当前工具集时，不向 system prompt 注入 skills。
+- 当前工具集包含 `read` 或 `shell` 时，才向 system prompt 注入筛选后的 skills。
 
 Skills 通过 prompt 告诉模型何时加载对应 `SKILL.md`；它们不是 Pi tools。
 
@@ -113,7 +113,7 @@ pi --agent reviewer
 /agent
 ```
 
-无参数 `/agent` 在交互式 UI 中打开选择器。恢复已有 session 时，持久化的 Agent 优先于 `--agent`；恢复 Agent 不会改变 Pi 选定的模型和 thinking level。
+无参数 `/agent` 在交互式 UI 中打开选择器。补全和选择器显示最新定义，但取消选择或切换失败不会改变当前 Agent 的工具策略。恢复已有 session 时，持久化的 Agent 优先于 `--agent`；恢复 Agent 不会改变 Pi 选定的模型和 thinking level。
 
 ## 模型与思考强度的优先级
 
@@ -127,7 +127,7 @@ pi --agent reviewer
 
 - 重复 Agent 名：保留先加载的定义，忽略后续文件。
 - Frontmatter 无效：忽略该文件并显示 warning。
-- 未知 tool：保留 allowlist 名称并警告，允许后续动态注册。
+- 未知 tool：保留 allowlist 名称，允许后续动态注册。通过 `/agent` 显式切换时，仍不可用的工具会触发警告。
 - 未知 skill，或未匹配任何可用 skill 的通配模式：保持隐藏并警告。
 - 未知 subagent：从 allowlist 移除并警告。
 - 模型不存在或无法激活：保留当前 session 模型。

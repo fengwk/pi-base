@@ -79,6 +79,13 @@ interface AgentApplyPolicy {
   cliThinkingLevel?: AgentThinkingLevel;
 }
 
+interface AgentApplyOptions {
+  persist: boolean;
+  notify: boolean;
+  policy: AgentApplyPolicy;
+  catalog?: AgentCatalog;
+}
+
 interface AgentDefinition {
   name: string;
   description?: string;
@@ -93,6 +100,7 @@ interface AgentDefinition {
 }
 
 interface AgentCatalog {
+  agentDir: string;
   agents: AgentDefinition[];
   byName: Map<string, AgentDefinition>;
   diagnostics: string[];
@@ -139,8 +147,7 @@ export function registerAgentSupport(
     getInjectedToolNames?: (hasExplicitToolPolicy: boolean) => readonly string[];
   },
 ): AgentSupportHandle {
-  let catalogAgentDir = getAgentDir();
-  let catalog = loadAgentCatalog(catalogAgentDir);
+  let catalog = loadAgentCatalog();
   let activeAgentName = DEFAULT_AGENT_NAME;
   const emittedAllowlistWarnings = new Set<string>();
   const subagentControls = options.subagentControls;
@@ -185,22 +192,17 @@ export function registerAgentSupport(
     return sections.join("\n\n");
   };
 
-  const refreshCatalog = (ctx?: ExtensionContext): AgentCatalog => {
-    if (ctx) catalogAgentDir = options.getSessionAgentDir?.(ctx) ?? getAgentDir();
-    catalog = loadAgentCatalog(catalogAgentDir);
-    return catalog;
+  // Reading definitions for a picker is not a role change. Only publish an accepted catalog.
+  const readCatalog = (ctx: ExtensionContext): AgentCatalog => {
+    const next = loadAgentCatalog(options.getSessionAgentDir?.(ctx));
+    if (next.diagnostics.length) {
+      const details = next.diagnostics.join("\n");
+      reportRuntimeWarning(ctx, `Loaded agents with ${next.diagnostics.length} warning(s):\n${details}`, details);
+    }
+    return next;
   };
 
-  const warnDiagnostics = (ctx: ExtensionContext, diagnostics: string[]): void => {
-    if (diagnostics.length === 0) return;
-    reportRuntimeWarning(
-      ctx,
-      `Loaded agents with ${diagnostics.length} warning(s):\n${diagnostics.join("\n")}`,
-      diagnostics.join("\n"),
-    );
-  };
-
-  const warnStartupAgentFallback = (ctx: ExtensionContext, message: string): void => {
+  const warnAgentFallback = (ctx: ExtensionContext, message: string): void => {
     reportRuntimeWarning(ctx, message, `pi-base agent warning: ${message}`);
   };
 
@@ -243,11 +245,8 @@ export function registerAgentSupport(
     pi.appendEntry(AGENT_STATE_ENTRY, { name: agentName });
   };
 
-  const resolveAgent = (name: string): AgentDefinition | undefined => {
-    if (name === DEFAULT_AGENT_NAME) return catalog.byName.get(DEFAULT_AGENT_NAME);
-    return catalog.byName.get(name);
-  };
-  const resolveActiveAgent = (): AgentDefinition | undefined => resolveAgent(activeAgentName) ?? catalog.byName.get(DEFAULT_AGENT_NAME);
+  const resolveAgent = (name: string): AgentDefinition | undefined => catalog.byName.get(name);
+  const resolveActiveAgent = (): AgentDefinition | undefined => resolveAgent(activeAgentName);
   const toolPolicy = (agent: AgentDefinition, ctx: ExtensionContext, model = ctx.model, origin: readonly string[] = pi.getActiveTools()) => {
     const rules = options.getToolModels?.(ctx.cwd);
     const registered = new Map(availableTools().map((tool) => [tool.name, tool]));
@@ -310,12 +309,13 @@ export function registerAgentSupport(
   const applyAgent = async (
     requestedName: string,
     ctx: ExtensionContext,
-    applyOptions: { persist: boolean; notify: boolean; policy: AgentApplyPolicy },
+    applyOptions: AgentApplyOptions,
   ): Promise<boolean> => {
-    const agent = resolveAgent(requestedName);
+    const nextCatalog = applyOptions.catalog ?? catalog;
+    const agent = nextCatalog.byName.get(requestedName);
     if (!agent) {
       if (applyOptions.notify && ctx.hasUI) {
-        ctx.ui.notify(buildUnknownAgentMessage(requestedName, catalog.agents.map((item) => item.name)), "error");
+        ctx.ui.notify(buildUnknownAgentMessage(requestedName, nextCatalog.agents.map((item) => item.name)), "error");
       }
       return false;
     }
@@ -427,6 +427,7 @@ export function registerAgentSupport(
       throw new Error(`failed to apply tools: ${activationMessage}.${rollbackSuffix}`);
     }
 
+    catalog = nextCatalog;
     activeAgentName = agent.name;
     updateStatus(ctx, agent.name);
     if (applyOptions.persist) {
@@ -446,7 +447,7 @@ export function registerAgentSupport(
     return true;
   };
 
-  const pickAgentFromEntries = (ctx: ExtensionContext): { name: string; persisted: boolean; missingRequestedName?: string } => {
+  const pickAgentFromEntries = (ctx: ExtensionContext): { name: string; persisted: boolean } => {
     const entry = (ctx.sessionManager.getBranch?.() ?? ctx.sessionManager.getEntries())
       .filter((item: { type: string; customType?: string }) => item.type === "custom" && item.customType === AGENT_STATE_ENTRY)
       .pop() as { data?: { name?: string } } | undefined;
@@ -455,17 +456,14 @@ export function registerAgentSupport(
     if (catalog.byName.has(requestedName)) {
       return { name: requestedName, persisted: true };
     }
-    return {
-      name: DEFAULT_AGENT_NAME,
-      persisted: true,
-      missingRequestedName: requestedName,
-    };
+    warnAgentFallback(ctx, `Agent "${requestedName}" (from session entry) not found; using the default agent.`);
+    return { name: DEFAULT_AGENT_NAME, persisted: true };
   };
 
-  const selectAgent = async (ctx: ExtensionContext): Promise<string | undefined> => {
+  const selectAgent = async (ctx: ExtensionContext, agents: AgentDefinition[]): Promise<string | undefined> => {
     const itemToAgentName = new Map<string, string>();
     const seenItems = new Map<string, number>();
-    const items = catalog.agents.map((agent) => {
+    const items = agents.map((agent) => {
       const baseItem = buildAgentSelectorItem(agent);
       const occurrence = (seenItems.get(baseItem) ?? 0) + 1;
       seenItems.set(baseItem, occurrence);
@@ -481,7 +479,7 @@ export function registerAgentSupport(
   const safeApplyAgent = async (
     agentName: string,
     ctx: ExtensionContext,
-    applyOptions: { persist: boolean; notify: boolean; policy: AgentApplyPolicy },
+    applyOptions: AgentApplyOptions,
   ): Promise<boolean> => {
     try {
       return await applyAgent(agentName, ctx, applyOptions);
@@ -500,7 +498,7 @@ export function registerAgentSupport(
   pi.registerCommand("agent", {
     description: "Switch agent (/agent <name>, /agent default, or /agent with selector)",
     getArgumentCompletions: (prefix) => {
-      const nextCatalog = refreshCatalog();
+      const nextCatalog = loadAgentCatalog(catalog.agentDir);
       const loweredPrefix = prefix.trim().toLowerCase();
       const matches = nextCatalog.agents.filter((agent) => agent.name.toLowerCase().startsWith(loweredPrefix));
       if (matches.length === 0) return null;
@@ -511,11 +509,9 @@ export function registerAgentSupport(
       }));
     },
     handler: async (args, ctx) => {
-      const nextCatalog = refreshCatalog(ctx);
-      warnDiagnostics(ctx, nextCatalog.diagnostics);
-
+      const nextCatalog = readCatalog(ctx);
       const requested = args.trim();
-      const agentName = requested || (ctx.hasUI ? await selectAgent(ctx) : undefined);
+      const agentName = requested || (ctx.hasUI ? await selectAgent(ctx, nextCatalog.agents) : undefined);
       if (!agentName) {
         // Interactive selector dismissed: stay quiet. Non-interactive callers get an
         // actionable hint because /agent needs an explicit name without a picker.
@@ -525,6 +521,7 @@ export function registerAgentSupport(
       }
 
       const applied = await safeApplyAgent(agentName, ctx, {
+        catalog: nextCatalog,
         persist: true,
         notify: true,
         policy: { applyModel: true, applyThinking: true },
@@ -578,7 +575,7 @@ export function registerAgentSupport(
     };
     try {
       const origin = switchOrigin();
-      const nextCatalog = loadAgentCatalog(catalogAgentDir);
+      const nextCatalog = loadAgentCatalog(catalog.agentDir);
       const agent = nextCatalog.byName.get(name);
       if (!agent) throw new Error(`Unknown agent "${name}".`);
       let targetModel = previous.model;
@@ -625,14 +622,13 @@ export function registerAgentSupport(
       implicitOrigin = options.defaultToolNames && (!active.length || (usable.length === 1 && usable[0] === subagentControls?.taskToolName))
         ? options.defaultToolNames : usable;
     }
-    const nextCatalog = refreshCatalog(ctx);
-    warnDiagnostics(ctx, nextCatalog.diagnostics);
+    catalog = readCatalog(ctx);
     const requested = pickAgentFromEntries(ctx);
     if (!requested.persisted) {
       const startupName = options.getStartupAgentName?.()?.trim();
       const agentName = startupName || options.getConfiguredDefaultAgentName?.(ctx.cwd)?.trim();
       if (agentName) {
-        if (nextCatalog.byName.has(agentName)) {
+        if (catalog.byName.has(agentName)) {
           // Restored agents, including subagents with seeded state, never reapply model/thinking.
           const cli = options.getStartupCliOverrides?.(ctx);
           const applied = await safeApplyAgent(agentName, ctx, {
@@ -643,16 +639,13 @@ export function registerAgentSupport(
           if (applied) return;
         } else {
           const source = startupName ? "--agent" : "pi-base.json defaultAgent";
-          warnStartupAgentFallback(ctx, `Agent "${agentName}" (from ${source}) not found; using the default agent.`);
+          warnAgentFallback(ctx, `Agent "${agentName}" (from ${source}) not found; using the default agent.`);
         }
       }
       activeAgentName = DEFAULT_AGENT_NAME;
       synchronizeTools(ctx, resolveActiveAgent(), ctx.model, implicitOrigin);
       updateStatus(ctx, DEFAULT_AGENT_NAME);
       return;
-    }
-    if (requested.missingRequestedName) {
-      warnStartupAgentFallback(ctx, `Agent "${requested.missingRequestedName}" (from session entry) not found; using the default agent.`);
     }
     const resumePolicy: AgentApplyPolicy = { applyModel: false, applyThinking: false };
     const applied = await safeApplyAgent(requested.name, ctx, { persist: false, notify: false, policy: resumePolicy });
@@ -662,7 +655,7 @@ export function registerAgentSupport(
   });
 
   pi.on("session_tree", (_, ctx) => {
-    refreshCatalog(ctx);
+    catalog = readCatalog(ctx);
     activeAgentName = pickAgentFromEntries(ctx).name;
     updateStatus(ctx, activeAgentName);
     synchronizeTools(ctx);
@@ -795,8 +788,11 @@ export function registerAgentSupport(
       return !!agent && !!subagentControls && toolPolicy(agent, ctx).callable(subagentControls.taskToolName);
     },
     refreshAgentCatalog: (ctx: ExtensionContext) => {
-      const nextCatalog = refreshCatalog(ctx);
-      warnDiagnostics(ctx, nextCatalog.diagnostics);
+      const nextCatalog = readCatalog(ctx);
+      if (!nextCatalog.byName.has(activeAgentName)) {
+        throw new Error(`Agent "${activeAgentName}" is no longer available. Fix its definition or switch agents before delegating.`);
+      }
+      catalog = nextCatalog;
     },
     getActiveAgentSubagents: () => resolveActiveAgent()?.subagents ?? [],
     getActiveAgentName: () => activeAgentName,
@@ -978,7 +974,7 @@ function loadAgentCatalog(agentDir = getAgentDir()): AgentCatalog {
     return left.name.localeCompare(right.name);
   });
 
-  return { agents, byName, diagnostics };
+  return { agentDir, agents, byName, diagnostics };
 }
 
 function filterUnknownSubagents(byName: Map<string, AgentDefinition>, diagnostics: string[]): void {

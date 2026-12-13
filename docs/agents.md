@@ -18,7 +18,7 @@ Default directory:
 ~/.pi/agent/agents/**/*.md
 ```
 
-The directory is scanned recursively for `.md` files. The Agent catalog is reloaded at session startup, whenever `/agent` runs, and before every `task` invocation.
+The directory is scanned recursively for `.md` files. The Agent catalog is reloaded at session startup, on `/tree` navigation, on a successful `/agent` switch, and before `task` validates delegation. If the current Agent definition is missing or invalid, `task` refuses delegation without dropping that Agent's tool restrictions.
 
 The built-in `default` Agent does not come from this directory. It uses the configured system-prompt preamble or pi-base's built-in preamble, and inherits Pi's default model settings. Custom Agents cannot use the reserved name `default`.
 
@@ -72,7 +72,7 @@ See [Native MCP tools](tools/mcp.md) for configuration, naming, and child-sessio
 - Explicit array: only skills whose full names match an exact entry or a `*` wildcard pattern are injected. `*` matches zero or more characters; for example, `music-dev-*` includes skills such as `music-dev-ddb`. All other pattern characters are literal.
 - Empty array: no skills are injected.
 - Skills marked as forbidden for model calls do not enter the system prompt.
-- When `read` is not in the current tool set, no skills are injected into the system prompt.
+- The system prompt includes the selected skills when either `read` or `shell` is available.
 
 Skills tell the model via prompt when to load the corresponding `SKILL.md`; they are not Pi tools.
 
@@ -113,7 +113,7 @@ pi --agent reviewer
 /agent
 ```
 
-`/agent` without arguments opens the selector in the interactive UI. When resuming an existing session, the persisted Agent takes precedence over `--agent`; restoring the Agent does not change the model or thinking level selected by Pi.
+`/agent` without arguments opens the selector in the interactive UI. Completions and the selector show the latest definitions, but cancelling or failing to switch leaves the active policy unchanged. When resuming an existing session, the persisted Agent takes precedence over `--agent`; restoring the Agent does not change the model or thinking level selected by Pi.
 
 ## Model and thinking precedence
 
@@ -127,7 +127,7 @@ When selecting a startup Agent, explicit CLI values take precedence over the Age
 
 - Duplicate Agent names: keep the first loaded definition and ignore subsequent files.
 - Invalid Frontmatter: ignore the file and show a warning.
-- Unknown tool: keep the allowlist name and warn, allowing later dynamic registration.
+- Unknown tool: keep the allowlist name for later dynamic registration. An explicit `/agent` switch warns about tools that are still unavailable.
 - Unknown skill or skill pattern matching no available skill: stay hidden and warn.
 - Unknown subagent: remove from the allowlist and warn.
 - Model missing or cannot be activated: keep the current session model.
