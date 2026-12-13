@@ -75,6 +75,11 @@ function readString(value: unknown): string {
   return typeof value === "string" ? value.trim() : "";
 }
 
+function taskTitle(value: unknown): string {
+  const label = plainText(displayString(value).replace(/\s+/gu, " ")).replace(/ +/g, " ").trim();
+  return Array.from(label).slice(0, 80).join("").trimEnd();
+}
+
 function displayString(value: unknown): string {
   return typeof value === "string" ? value : "";
 }
@@ -171,13 +176,13 @@ function extractRunResult(result: unknown): RunResult | undefined {
   return undefined;
 }
 
-function renderTaskCall(args: Static<typeof taskSchema>, theme: Theme, lastComponent: unknown) {
+function renderTaskCall(args: Static<typeof taskSchema>, theme: Theme, lastComponent: unknown, label: string) {
   const text = lastComponent instanceof Text ? lastComponent : new Text("", 0, 0);
   const prompt = displayString(args?.prompt);
   text.setText([
     title(theme, plainText(formatTaskCommand(args ?? {}))),
     "",
-    dimBlock(plainText(prompt), theme),
+    dimBlock(label || plainText(prompt), theme),
   ].join("\n"));
   return text;
 }
@@ -285,10 +290,17 @@ export function registerSubagentTaskTool(pi: Pick<ExtensionAPI, "registerTool">,
     parameters: taskSchema,
     executionMode: "parallel",
     renderCall(args: Static<typeof taskSchema>, theme, context) {
-      return renderTaskCall(args ?? {}, theme, context.lastComponent);
+      // A session reference may be a steer. Only the saved action confirms a resume.
+      const showTitle = !context.expanded && !context.isError && (!args?.session_id || context.state?.resumed);
+      return renderTaskCall(args ?? {}, theme, context.lastComponent, showTitle ? taskTitle(args?.title) : "");
     },
     renderResult(result, renderOptions, theme, context) {
       if (renderOptions.isPartial) return new Text("", 0, 0);
+      const action = (result.details as TaskToolDetails | undefined)?.taskAction;
+      if (action?.action === "resume" && context.state && !context.state.resumed) {
+        context.state.resumed = true;
+        queueMicrotask(() => context.invalidate?.());
+      }
       return renderFinalResult(result, renderOptions.expanded, theme, context.isError, context, deps);
     },
     async execute(
@@ -388,6 +400,7 @@ export function registerSubagentTaskTool(pi: Pick<ExtensionAPI, "registerTool">,
           validateAgent,
           onStarted: nested ? undefined : onStarted,
           prompt,
+          title: taskTitle(params.title),
           sessionId,
           childDepth,
           idleTimeoutMs: deps.getIdleTimeoutMs(ctx.cwd),
