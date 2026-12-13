@@ -195,6 +195,7 @@ Permission 用于防误操作，不是安全沙箱。
 - Object 支持精确工具名、通配符和 `*`。
 - 匹配优先级：精确名 > 通配符 > `*`。
 - 行数设为 0 会隐藏成功正文；错误仍保留有限诊断预览。
+- 这些限制作用于工具调用，不影响[后台回执](tools/jobs.zh-CN.md)和压缩快照。后两者折叠时始终只显示一行。
 
 已知展示选项的值无效时，Pi 会告警并忽略该文件的整个 `render` 段。项目会继承有效的全局展示设置；没有则使用内置默认值。同一文件中其他有效设置仍然生效。JSON 格式错误、`render` 不是对象、未知配置项和其他配置值无效仍会被拒绝。`loadPiBaseSettings` API 也仍会拒绝无效的展示选项值。
 
@@ -315,7 +316,7 @@ Agent 策略和 session 行为见[原生 MCP 工具](tools/mcp.zh-CN.md)，
 - `anchorHygiene: true`：文件被后续成功修改后，替换同一路径上更早的成功 `read` 和 `edit` 结果。失败结果和 `write` acknowledgement 不在此机制中替换。
 - `tools` 使用非空数组：对列出的工具执行 age compression。只有同时满足保留窗口之外和工具名匹配的成功结果才会替换；skill 文件的 `read` 结果保留。
 
-两项都未启用时，`contextCompression` 不生效。压缩只替换发送给模型的工具结果正文，不替换 user message、assistant message、tool call 参数或工具错误。模型需要旧结果细节时必须重新读取或重新执行工具，因此有副作用或成本较高的工具应谨慎加入 `tools`。
+两项都未启用时，`contextCompression` 不生效。压缩只替换发送给模型的工具结果正文，不替换 user message、assistant message、tool call 参数或工具错误。占位符只表示正文已省略，不重复执行操作，也不授权重试。选择要压缩的工具时需考虑副作用和成本。
 
 只在长时间、工具调用密集且已产生明确上下文压力的 session 中开启。短 session、仍需完整调试输出或不能安全重放命令的任务保持关闭。
 

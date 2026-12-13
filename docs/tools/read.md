@@ -113,7 +113,7 @@ When the model supports images, the tool delegates to Pi's image read capability
 
 - The current extension has no LSP configured.
 - Configured and the server is available.
-- Configured but the server is not installed.
+- Configured but the server command is missing or not executable.
 
 It does not automatically open an LSP document because a file was read.
 

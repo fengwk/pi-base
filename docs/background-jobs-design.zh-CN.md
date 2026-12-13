@@ -484,7 +484,7 @@ jobs({ action: "cancel", ids: ["jb_…", "jb_…"] })
 |---|---|---|
 | `shell` / `task` 的工具结果 | `details.job`：`id`、`kind`、`summary`，按类型附 `sessionId`、`agentType`、`outputPath`、`pid` | 记录启动，`kind` 为 `shell`、`subagent` 或 `detached` |
 | `task` 的操作确认 | `details.taskAction`：动作、Job ID、会话 ID、角色和可选的切换前角色 | 区分 `dispatch`、`resume`、`steer`；steer 不增加启动记录 |
-| `pi-base-job-result` 自定义消息 | `details.endedJobIds`、`details.jobs[]`，取消时可附 `reason`、`cause`；仅清理异常或退出移交时附 `cleanup`（`unconfirmed` 或 `deferred_on_quit`） | 确认回执，保存各项结果、摘要、时长和最终角色 |
+| `pi-base-job-result` 自定义消息 | `details.endedJobIds`、`details.jobs[]`，取消时可附 `reason`、`cause`，连带停止可附原始触发来源 `origin`；仅清理异常或退出移交时附 `cleanup`（`unconfirmed` 或 `deferred_on_quit`） | 确认回执，保存各项结果、摘要、时长和最终角色 |
 | `jobs cancel` 工具结果 | `details.endedJobIds`、`outcomes` | 记录本次取消取得的结束事实，结束 ID 可包含递归停止的后代 |
 | `pi-base-job-end` 内部条目 | `data.endedJobIds`、`reason: "model"`、`outcomes` | 持久化嵌套取消，不展示给模型 |
 | `pi-base-job-steer` 自定义消息 | `details.jobId`、`sequence` 和提示正文 | 标识一次已送达的追加输入 |

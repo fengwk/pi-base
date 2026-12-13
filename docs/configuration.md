@@ -195,6 +195,7 @@ Permission guards against accidental operations; it is not a security sandbox.
 - Objects support exact tool names, wildcards, and `*`.
 - Match priority: exact name > wildcard > `*`.
 - Setting a line count to 0 hides successful content; errors keep a limited diagnostic preview.
+- These limits apply to tool calls, not [background receipts](tools/jobs.md) and compaction snapshots. Those always collapse to one line.
 
 If a known display option has an invalid value, Pi warns and ignores the `render` block in that file. A project then inherits valid global display settings, or uses the built-in defaults. Other settings in the file still apply if valid. Malformed JSON, an invalid `render` object, unknown keys, and invalid non-display settings are still rejected. The `loadPiBaseSettings` API also rejects invalid display values.
 
@@ -316,7 +317,7 @@ There are two independent ways to enable it:
 - `anchorHygiene: true`: after a file is later modified successfully, earlier successful `read` and `edit` results for the same path are replaced. Failed results and `write` acknowledgements are not replaced by this mechanism.
 - `tools` with a non-empty array: age compression is applied to the listed tools. Only successful results that are both outside the retention window and match a listed tool name are replaced; `read` results for skill files are kept.
 
-When neither is enabled, `contextCompression` has no effect. Compression only replaces the content of tool results sent to the model; it does not replace user messages, assistant messages, tool call arguments, or tool errors. When the model needs details from old results, it must re-read or re-run the tool, so tools with side effects or high cost should be added to `tools` with caution.
+When neither is enabled, `contextCompression` has no effect. Compression only replaces the content of tool results sent to the model; it does not replace user messages, assistant messages, tool call arguments, or tool errors. The placeholder indicates that content was omitted. It does not repeat the operation or authorize a retry. Consider side effects and cost when choosing which tools to compress.
 
 Enable it only in long sessions with dense tool calls that show clear context pressure. Keep it off for short sessions, tasks that still need full debug output, or commands that cannot be safely replayed.
 

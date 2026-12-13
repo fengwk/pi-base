@@ -113,7 +113,7 @@ lsp: supported|unsupported
 
 - 当前后缀没有配置 LSP。
 - 已配置且 server 可用。
-- 已配置但 server 未安装。
+- 已配置但找不到 server 命令或命令不可执行。
 
 它不会因为读取文件而自动打开 LSP document。
 
