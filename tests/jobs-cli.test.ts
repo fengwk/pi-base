@@ -157,8 +157,11 @@ async function finish(mode: "rpc" | "tui", nextCall: number, interrupted = false
   writeFileSync(file("release"), "");
   await wait("worker completion", () => !alive(worker()!) && records().results.length > 0);
   naturalReceipt();
-  // Intent: both automatic and quiet delivery show the shell output before any new user input.
-  if (mode === "tui") await wait("shell output in transcript", () => output.includes("WORKER_FINISHED"));
+  // Intent: quiet delivery paints the receipt without previewing output or waking the model.
+  if (mode === "tui") {
+    await wait("shell receipt", () => output.includes("[completed ·") && output.includes(records().id.slice(-6)));
+    expect(output).not.toContain("WORKER_FINISHED");
+  }
   if (interrupted) {
     // A racing automatic wake would consume this request number without the user prompt.
     expect(existsSync(file(`request-${nextCall}`))).toBe(false);
@@ -328,18 +331,27 @@ describe.skipIf(process.platform === "win32")("Pi CLI managed jobs", () => {
     launch("tui", "tui-task");
     await wait("agent processed the report", () => output.includes("FINAL_ANSWER"));
     expect(output).toContain("dispatched worker");
-    expect(output).toContain("CHILD_REPORT");
-    expect(output).not.toContain("Dispatched to new subagent");
+    expect(output).toContain("worker · Check fixture");
+    expect(output).not.toContain("CHILD_REPORT");
+    expect(output).not.toContain("Dispatched ");
     expect(output).not.toContain("LAST_DETAIL");
+    const saved = readFileSync(session, "utf8");
     output = "";
     child.stdin.write("\x0f"); // Ctrl+O
-    await wait("expanded reply and receipt", () => output.includes("Dispatched to new subagent") && output.includes("LAST_DETAIL"));
+    await wait("expanded reply and receipt", () => output.includes("Dispatched ") && output.includes("LAST_DETAIL"));
+    expect(output).toContain("CHILD_REPORT");
     expect(output).not.toContain("<system_reminder>");
+    output = "";
+    child.stdin.write("\x0f");
+    await wait("collapsed receipt", () => output.includes("worker · Check fixture"));
+    expect(output).not.toContain("CHILD_REPORT");
+    expect(readFileSync(session, "utf8")).toBe(saved);
     child.stdin.write("\x04");
     await exit();
     // Intent: replay reads the saved messages, not the completed job's runtime state.
     launch("tui", "resume");
-    await wait("restored transcript", () => output.includes("REOPENED") && output.includes("CHILD_REPORT"));
+    await wait("restored transcript", () => output.includes("REOPENED") && output.includes("worker · Check fixture"));
+    expect(output).not.toContain("CHILD_REPORT");
     expect(output).toContain("dispatched worker");
     child.stdin.write("\x04");
     await exit();
@@ -368,7 +380,7 @@ describe.skipIf(process.platform === "win32")("Pi CLI managed jobs", () => {
     // before sending Ctrl+D, or Pi can read the two keys as one escape sequence.
     const beforeClose = output.length;
     child.stdin.write("\x1b");
-    await wait("editor restored", () => output.slice(beforeClose).includes("~/project") && output.includes("you stopped 1 job"));
+    await wait("editor restored", () => output.slice(beforeClose).includes("~/project") && output.includes("[stopped ·"));
     expect(records().assistants).toHaveLength(2);
     child.stdin.write("\x04");
     await exit();
@@ -381,7 +393,8 @@ describe.skipIf(process.platform === "win32")("Pi CLI managed jobs", () => {
     const { id } = records();
     await tuiPrompt("/compact");
     await wait("compaction and snapshot", () => output.includes("Compacted from") && output.includes("Jobs at compaction"));
-    expect(output).toContain("shell, running");
+    expect(output).toContain("[1 job]");
+    expect(output).not.toContain(`${id} shell, running`);
     expect(records().reminders).toEqual([]);
     output = "";
     child.stdin.write("\x0f");
@@ -420,7 +433,7 @@ describe.skipIf(process.platform === "win32")("Pi CLI managed jobs", () => {
     expect(records().reminders).toEqual([]);
     output = "";
     child.stdin.write("\r"); // Submit the prefilled fork prompt.
-    await wait("committed reminder", () => output.includes("not inherited") && output.includes("to expand") && existsSync(file("fork-request")));
+    await wait("committed reminder", () => output.includes("[1 not inherited]") && existsSync(file("fork-request")));
     const request = readFileSync(file("fork-request"), "utf8");
     expect(request.split(`${id} shell, not inherited`)).toHaveLength(2);
     child.stdin.write("\x04");

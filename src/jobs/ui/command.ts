@@ -1,6 +1,5 @@
 import type { ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import { isRootSession, readRootSessionId } from "../../subagent/depth.js";
-import { loadRuntimePiBaseSettings } from "../../runtime-settings.js";
 import { jobRegistry } from "../registry.js";
 import { getLiveSubagentView, getPersistedSubagentView } from "../../subagent/runner.js";
 import { SubagentSessionPanel } from "../../subagent/session-panel.js";
@@ -56,7 +55,6 @@ export function registerJobsCommand(pi: CommandHost, actions: JobsStopActions) {
               }
               return new SubagentSessionPanel({
                 tui, theme, keybindings, done: close, sessionId, source, jobRegistry, viewportKeybindings,
-                renderConfig: loadRuntimePiBaseSettings(ctx.cwd).settings.render,
               });
             },
           });

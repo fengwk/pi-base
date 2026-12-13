@@ -13,11 +13,13 @@ import {
   setKeybindings,
   type Terminal,
   type TUI,
+  type TuiMouseEvent,
   TUI_KEYBINDINGS,
   TuiAltScreen,
 } from "@earendil-works/pi-tui";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { AGENT_STATE_ENTRY } from "../src/agent-support.js";
+import { JOB_RESULT_MESSAGE } from "../src/jobs/records.js";
 import { registerJobsCommand } from "../src/jobs/ui/command.js";
 import { registerSubagentCommand } from "../src/subagent/command.js";
 import { jobRegistry } from "../src/jobs/registry.js";
@@ -123,7 +125,7 @@ function renderOverlay(
   );
 }
 
-async function createPersistedSession(cwd: string, sessionId: string, userMessageCount = 1): Promise<void> {
+async function createPersistedSession(cwd: string, sessionId: string, userMessageCount = 1, withReceipt = false): Promise<void> {
   const sessionDir = subagentSessionDir(cwd);
   await mkdir(sessionDir, { recursive: true });
   const session = SessionManager.create(cwd, sessionDir, { id: sessionId });
@@ -144,6 +146,7 @@ async function createPersistedSession(cwd: string, sessionId: string, userMessag
   } as never);
   session.appendModelChange("selected-provider", "selected-but-unused-model");
   session.appendThinkingLevelChange("max");
+  if (withReceipt) session.appendCustomMessageEntry(JOB_RESULT_MESSAGE, "command forwarded receipt", true);
 }
 
 afterEach(() => {
@@ -580,13 +583,20 @@ describe("/subagent", () => {
     const cwd = await createTempWorkspace();
     process.env.PI_CODING_AGENT_DIR = agentDir;
     try {
-      await createPersistedSession(cwd, "persisted-prefix-target");
+      await createPersistedSession(cwd, "persisted-prefix-target", 1, true);
       const custom = async (factory: OverlayFactory): Promise<void> => {
         const component = renderOverlay(factory);
         try {
           const output = component.render(120).join("\n");
           expect(output).toContain("session persisted-prefix-target");
           expect(output).toContain("finished report");
+          const titleRow = output.split("\n").findIndex(line => line.includes("Job result"));
+          expect(titleRow).toBeGreaterThan(0);
+          expect(component.handleMouse?.({
+            type: "click", button: "left", x: 5, y: titleRow, screenX: 5, screenY: titleRow,
+            width: 120, height: output.split("\n").length, shift: false, alt: false, ctrl: false,
+          } satisfies TuiMouseEvent)).toEqual({ handled: true });
+          expect(component.render(120).join("\n")).toContain("▾ Job result");
         } finally {
           component.dispose?.();
         }
