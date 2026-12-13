@@ -27,7 +27,7 @@ Pi
 
 1. 注册 compaction model 支持。
 2. 创建按工作目录加载配置的 LSP resolver factory。
-3. 注册 session reload、shutdown 与 LSP 清理逻辑。
+3. 注册 session 启动与 reload 逻辑。
 4. 注册基础工具：
    - `read`
    - `grep`
@@ -38,7 +38,7 @@ Pi
    - `write`
    - 三个 LSP 工具
 5. 注册 Markdown Agent 和 `--agent` flag。
-6. 注册后台任务支持（`src/jobs/index.ts`）：shutdown、回执送达、生命周期和提醒钩子。
+6. 注册后台任务支持（`src/jobs/index.ts`），再注册 LSP 关闭逻辑。
 7. 注册 Goal、Notify 和 Subagent（MCP 工具由 Pi 内置 MCP 扩展通过 `~/.pi/agent/mcp.json` 原生提供）。
 8. 注册 Permission guard、`/yolo`、`/resume-all`、`/jobs`、`/subagent`。
 9. 注册 context compression、provider request 和统一 `tool_result` 钩子。
@@ -80,7 +80,7 @@ Subagent session 携带自己的 depth、root session id 和 Agent state，不�
 
 ### `session_shutdown`
 
-- 根 session 关闭全部 LSP client。
+- session 先禁用自动唤醒并停止受管任务，再由根 session 关闭共享的 LSP client，避免迟到的回执在 LSP 关闭期间重新唤醒旧会话。
 - 原生 MCP per-session 连接在 session 销毁时释放。
 - 清理通知、权限 host、widget 和诊断 host。
 - Reload 与 terminal shutdown 使用不同的清理路径；reload 不释放重载后继续复用的资源。

@@ -65,7 +65,9 @@ it("dismisses a local SDK tool_call selector on session abort", async () => {
 it("stops queued and visible child asks independently and reuses the root selector", async () => {
   // Intent: a queued job must finish cancellation while the first selector is still unanswered.
   const ui = selector();
-  const root = await setup([], piBaseExtension, "tui", ui);
+  const root = await setup([{ block: true }], piBaseExtension, "tui", ui);
+  const parent = root.session.prompt("independent work");
+  await expect.poll(() => root.requests.length).toBe(1);
   const ctx = root.session.extensionRunner.createContext();
   const rootId = ctx.sessionManager.getSessionId();
   cleanups.push(() => clearSubagentPermissionHost(rootId));
@@ -97,6 +99,11 @@ it("stops queued and visible child asks independently and reuses the root select
   await ui.shown;
   expect(ui.signal).toBe(visible.signal);
   const queued = await startChild();
+  // Intent: interrupting the parent must not reject either child's independently owned permission ask.
+  await root.session.abort();
+  await parent;
+  expect(visible.signal?.aborted).toBe(false);
+  expect(queued.signal?.aborted).toBe(false);
   await expect(stopJobs([queued.id], "model")).resolves.toEqual([queued.id]);
   await expect(queued.run).resolves.toMatchObject({ state: "cancelled" });
   expect(queued.signal?.aborted).toBe(true);

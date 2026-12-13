@@ -14,6 +14,7 @@ import { AGENT_STATE_ENTRY } from "../src/agent-support.js";
 import { GOAL_STATE_ENTRY_TYPE } from "../src/goal/state.js";
 import { finishJob, startJob } from "../src/jobs/control.js";
 import { newJobId } from "../src/jobs/ids.js";
+import { lspManager } from "../src/lsp/client.js";
 import { reloadRuntimePiBaseSettings } from "../src/runtime-settings.js";
 import manifest from "../package.json";
 
@@ -230,6 +231,24 @@ describe("goal runtime compatibility with Pi starting messages", () => {
     if (seedActiveGoal) expect(completedGoalStatus()).toBe("complete");
     expect(h.starts).toHaveLength(2);
     expect(notifications).toEqual(["session.completed"]);
+  });
+
+  it("stops jobs before yielding to shared LSP shutdown", async () => {
+    // Intent: a finishing job must not restart the outgoing session while LSP clients are closing.
+    initTheme("dark", false);
+    const h = await setup({ notifications: [], completeAt: () => false });
+    const job = startBackgroundJob(h.cwd);
+    let won: boolean | undefined;
+    const shutdown = vi.spyOn(lspManager, "shutdownAll").mockImplementationOnce(async () => {
+      won = finishJob(job.id, "completed", "LATE RESULT");
+    });
+    try {
+      await session!.extensionRunner.emit({ type: "session_shutdown", reason: "reload" });
+      await session!.waitForIdle();
+      expect(won).toBe(false);
+      expect(h.requests).toEqual([]);
+      expect(h.errors).toEqual([]);
+    } finally { shutdown.mockRestore(); }
   });
 
   it("does not restart a goal if Pi aborts after the last assistant reply", async () => {

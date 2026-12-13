@@ -27,7 +27,7 @@ Pi
 
 1. Register compaction model support.
 2. Create an LSP resolver factory that loads configuration by working directory.
-3. Register session reload, shutdown, and LSP cleanup logic.
+3. Register session startup and reload handling.
 4. Register base tools:
    - `read`
    - `grep`
@@ -38,7 +38,7 @@ Pi
    - `write`
    - three LSP tools
 5. Register the Markdown Agents and the `--agent` flag.
-6. Register background-job support (`src/jobs/index.ts`): shutdown, delivery, lifecycle, and reminder hooks.
+6. Register background-job support (`src/jobs/index.ts`), then LSP shutdown.
 7. Register Goal, Notify, and Subagent (MCP tools are provided natively by Pi via `~/.pi/agent/mcp.json`).
 8. Register the Permission guard, `/yolo`, `/resume-all`, `/jobs`, and `/subagent`.
 9. Register context compression, provider request, and the unified `tool_result` hooks.
@@ -80,7 +80,7 @@ Subagent sessions carry their own depth, root session id, and Agent state, and d
 
 ### session_shutdown
 
-- The root session closes all LSP clients.
+- The session disables automatic wake and stops managed jobs before the root closes shared LSP clients. A late result cannot restart the outgoing session during LSP shutdown.
 - Native MCP per-session connections terminate upon session disposal.
 - Clean up notifications, permission hosts, widgets, and the diagnostics host.
 - Reload and terminal shutdown use different cleanup paths; reload does not release resources that continue to be reused after the reload.

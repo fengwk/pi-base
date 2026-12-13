@@ -252,12 +252,6 @@ export default function piBaseExtension(pi: ExtensionAPI, options: PiBaseExtensi
     }
     reportRuntimeSettingsWarnings(ctx.cwd, (message) => reportRuntimeWarning(ctx, message));
   });
-  pi.on("session_shutdown", async (_event, ctx) => {
-    resolverFactory.clear();
-    // The process-wide manager is owned by the single active root session; headless subagents must
-    // not shut down clients shared with that root.
-    if (isRootSession(ctx)) await lspManager.shutdownAll();
-  });
 
   registerReadTool(pi, {
     createResolver: resolverFactory,
@@ -319,6 +313,11 @@ export default function piBaseExtension(pi: ExtensionAPI, options: PiBaseExtensi
         : [],
   });
   registerJobSupport(pi);
+  // Stop jobs before awaiting shared LSP shutdown; a late result must not wake the outgoing session.
+  pi.on("session_shutdown", async (_event, ctx) => {
+    resolverFactory.clear();
+    if (isRootSession(ctx)) await lspManager.shutdownAll();
+  });
   const hasJobWork = (sessionId: string) => hasUnfinishedJobs(sessionId) || hasPendingJobWake(sessionId);
   goalHandle = registerGoalSupport(pi, {
     isSessionSupported: isRootSession, hasUnfinishedJobs: hasJobWork, onUserActivation: resumeJobWake,
