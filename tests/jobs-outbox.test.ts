@@ -1,8 +1,8 @@
 import { expect, it, vi } from "vitest";
 import { Type } from "typebox";
-import { VERSION, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { VERSION, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { finishJob, finishJobAfter, startJob, stopJobs } from "../src/jobs/control.js";
-import { continueWithJobResults, detachSession, hasPendingJobWake, sendToSession } from "../src/jobs/delivery.js";
+import { continueWithJobResults, detachSession, hasPendingJobWake, isJobWakePaused, pendingJobOutcomes, sendToSession } from "../src/jobs/delivery.js";
 import { newJobId } from "../src/jobs/ids.js";
 import { jobRegistry } from "../src/jobs/registry.js";
 import { registerJobSupport } from "../src/jobs/index.js";
@@ -14,7 +14,7 @@ import { cleanups, customEntries, gate, setup, type Step } from "./support/offli
 
 observePiSessions();
 
-async function fixture(steps: Step[], hooks?: (pi: ExtensionAPI) => void) {
+async function fixture(steps: Step[], hooks?: (pi: ExtensionAPI) => void, mode: ExtensionContext["mode"] = "tui") {
   const ids: string[] = [];
   const h = await setup([{ toolCall: "shell" }, { text: "started" }, ...steps], (pi) => {
     registerJobSupport(pi);
@@ -30,7 +30,7 @@ async function fixture(steps: Step[], hooks?: (pi: ExtensionAPI) => void) {
         return { content: [{ type: "text", text: id }], details: { job: record } };
       },
     });
-  }, "tui");
+  }, mode);
   const owner = h.session.sessionManager.getSessionId();
   cleanups.push(async () => { detachSession(owner); await stopJobs(ids, "model"); });
   await h.session.prompt("start");
@@ -639,4 +639,317 @@ it("degrades safely without duplicating when the host does not expose _emitAgent
   expect(h.results()).toHaveLength(1);
   expect(JSON.stringify(h.requests.at(-1))).toContain("DEGRADED HOST RECEIPT");
   expect(hasPendingJobWake(h.owner)).toBe(false);
+});
+
+it.each(["tui", "rpc"] as const)("reschedules a receipt arriving before a deferred agent_settled wake fails (%s)", async (mode) => {
+  // Intent: P0-3 repro — when job B finishes before job A's deferred settlement wake fails, releasing
+  // wakePending must reschedule B so A and B both commit and reach the model once with no extra turns.
+  const h = await fixture([{ toolCall: "shell" }, { text: "two" }, { text: "handled both" }], undefined, mode);
+  const error = vi.spyOn(console, "error").mockImplementation(() => {});
+  cleanups.push(() => { error.mockRestore(); });
+  const injected = new Error("deferred prepare failed with B queued");
+  let failOnce = true;
+  let settledOnce = false;
+  const sessionInternal = h.session as unknown as { _checkCompaction: (...args: unknown[]) => Promise<boolean> };
+  const originalCheck = sessionInternal._checkCompaction;
+  vi.spyOn(sessionInternal, "_checkCompaction").mockImplementation(async function (this: unknown, ...args: unknown[]) {
+    if (settledOnce && failOnce) {
+      failOnce = false;
+      expect(finishJob(h.ids[1], "completed", "SECOND BEFORE FAILURE")).toBe(true);
+      throw injected;
+    }
+    return originalCheck.apply(this, args);
+  });
+  h.pi.on("agent_settled", () => {
+    if (settledOnce || h.ids.length < 2) return;
+    settledOnce = true;
+    expect(finishJob(h.id, "completed", "FIRST DEFERRED FAIL")).toBe(true);
+  });
+
+  await expect(h.session.prompt("second")).rejects.toBe(injected);
+  await expect.poll(() => h.requests.length).toBe(5);
+  await h.session.waitForIdle();
+
+  expect(error).toHaveBeenCalledTimes(1);
+  expect(error).toHaveBeenCalledWith(expect.stringContaining("deferred prepare failed with B queued"));
+  expect(jobRegistry.owned(h.owner)).toHaveLength(0);
+  expect(h.session.isIdle).toBe(true);
+  expect(pendingJobOutcomes(h.owner).size).toBe(0);
+  expect(hasPendingJobWake(h.owner)).toBe(false);
+  expect(h.results()).toHaveLength(2);
+  const endedIds = h.results().flatMap((entry) => ((entry.details as { endedJobIds?: string[] })?.endedJobIds ?? []));
+  expect(endedIds).toEqual([h.id, h.ids[1]]);
+  const lastReq = JSON.stringify(h.requests[4]);
+  expect(lastReq).toContain("FIRST DEFERRED FAIL");
+  expect(lastReq).toContain("SECOND BEFORE FAILURE");
+  expect(h.requests).toHaveLength(5);
+});
+
+it("reschedules a receipt arriving before an earlier deferred action rejects and skips our queued wake", async () => {
+  // Intent: when an earlier deferred extension action fails after B completes, releasing wakePending
+  // for our skipped wake A must schedule B without waiting for user input.
+  const error = vi.spyOn(console, "error").mockImplementation(() => {});
+  cleanups.push(() => { error.mockRestore(); });
+  const earlierFailure = new Error("earlier deferred failure with B queued");
+  let armed = false;
+  let queued = false;
+  let failEarlier = false;
+  const h = await fixture([{ toolCall: "shell" }, { text: "two" }, { text: "recovered both" }], (pi) => {
+    pi.on("agent_settled", () => {
+      if (!armed || queued || h.ids.length < 2) return;
+      queued = true;
+      failEarlier = true;
+      void h.session.sendCustomMessage({ customType: "other-ext", content: "FAILING EXT", display: false }, { triggerTurn: true });
+      expect(finishJob(h.id, "completed", "SKIPPED WAKE A")).toBe(true);
+    });
+  });
+  const sessionInternal = h.session as unknown as { _checkCompaction: (...args: unknown[]) => Promise<boolean> };
+  const originalCheck = sessionInternal._checkCompaction;
+  vi.spyOn(sessionInternal, "_checkCompaction").mockImplementation(async function (this: unknown, ...args: unknown[]) {
+    if (failEarlier) {
+      failEarlier = false;
+      expect(finishJob(h.ids[1], "completed", "ARRIVED BEFORE EARLIER FAILURE")).toBe(true);
+      throw earlierFailure;
+    }
+    return originalCheck.apply(this, args);
+  });
+
+  armed = true;
+  await expect(h.session.prompt("second")).rejects.toBe(earlierFailure);
+  await expect.poll(() => h.requests.length).toBe(5);
+  await h.session.waitForIdle();
+
+  expect(jobRegistry.owned(h.owner)).toHaveLength(0);
+  expect(h.session.isIdle).toBe(true);
+  expect(pendingJobOutcomes(h.owner).size).toBe(0);
+  expect(hasPendingJobWake(h.owner)).toBe(false);
+  const endedIds = h.results().flatMap((entry) => ((entry.details as { endedJobIds?: string[] })?.endedJobIds ?? []));
+  expect(endedIds).toEqual([h.id, h.ids[1]]);
+  const lastReq = JSON.stringify(h.requests[4]);
+  expect(lastReq).toContain("SKIPPED WAKE A");
+  expect(lastReq).toContain("ARRIVED BEFORE EARLIER FAILURE");
+  expect(h.requests).toHaveLength(5);
+});
+
+it("reschedules a receipt arriving before a direct idle wake fails without spinning when the retry also fails", async () => {
+  // Intent: direct idle send failures must also reschedule B if B arrived while A's wake was pending,
+  // and must never spin-retry if B's wake also fails or when only a failed wake / quiet receipt remains.
+  const error = vi.spyOn(console, "error").mockImplementation(() => {});
+  cleanups.push(() => { error.mockRestore(); });
+
+  // 1. Direct idle wake failure with B arriving before A fails -> single recovery turn delivers both.
+  {
+    const h = await fixture([{ toolCall: "shell" }, { text: "two" }, { text: "direct recovered" }]);
+    await h.session.prompt("second");
+    const entered = gate();
+    const release = gate();
+    cleanups.push(release.open);
+    const sessionInternal = h.session as unknown as { _checkCompaction: (...args: unknown[]) => Promise<boolean> };
+    const originalCheck = sessionInternal._checkCompaction;
+    let failOnce = true;
+    vi.spyOn(sessionInternal, "_checkCompaction").mockImplementation(async function (this: unknown, ...args: unknown[]) {
+      if (failOnce) {
+        failOnce = false;
+        entered.open();
+        await release.wait;
+        throw new Error("direct idle prepare failed");
+      }
+      return originalCheck.apply(this, args);
+    });
+
+    expect(finishJob(h.id, "completed", "DIRECT FAIL A")).toBe(true);
+    await entered.wait;
+    expect(finishJob(h.ids[1], "completed", "DIRECT ARRIVED B")).toBe(true);
+    release.open();
+
+    await expect.poll(() => h.requests.length).toBe(5);
+    await h.session.waitForIdle();
+
+    expect(error).toHaveBeenCalledWith(expect.stringContaining("direct idle prepare failed"));
+    expect(jobRegistry.owned(h.owner)).toHaveLength(0);
+    expect(h.session.isIdle).toBe(true);
+    expect(pendingJobOutcomes(h.owner).size).toBe(0);
+    expect(hasPendingJobWake(h.owner)).toBe(false);
+    const endedIds = h.results().flatMap((entry) => ((entry.details as { endedJobIds?: string[] })?.endedJobIds ?? []));
+    expect(endedIds).toEqual([h.id, h.ids[1]]);
+    const lastReq = JSON.stringify(h.requests[4]);
+    expect(lastReq).toContain("DIRECT FAIL A");
+    expect(lastReq).toContain("DIRECT ARRIVED B");
+  }
+
+  // 2. If B's rescheduled wake also fails, stop immediately without spinning.
+  {
+    const h = await fixture([{ toolCall: "shell" }, { text: "two" }]);
+    await h.session.prompt("second");
+    const entered = gate();
+    const release = gate();
+    cleanups.push(release.open);
+    const sessionInternal = h.session as unknown as { _checkCompaction: (...args: unknown[]) => Promise<boolean> };
+    let failures = 0;
+    const checkSpy = vi.spyOn(sessionInternal, "_checkCompaction").mockImplementation(async () => {
+      failures++;
+      if (failures === 1) {
+        entered.open();
+        await release.wait;
+      }
+      throw new Error(`direct failure #${failures}`);
+    });
+
+    expect(finishJob(h.id, "completed", "SPIN CHECK A")).toBe(true);
+    await entered.wait;
+    expect(finishJob(h.ids[1], "completed", "SPIN CHECK B")).toBe(true);
+    release.open();
+
+    await expect.poll(() => failures).toBe(2);
+    await h.session.waitForIdle();
+    await new Promise((resolve) => setTimeout(resolve, 25));
+
+    // A attempted once, B attempted once (A committed quietly when B attempted); B stays pending without spinning.
+    expect(checkSpy).toHaveBeenCalledTimes(2);
+    expect(h.requests).toHaveLength(4);
+    expect(h.results()).toHaveLength(1);
+    expect(pendingJobOutcomes(h.owner).size).toBe(1);
+    expect(hasPendingJobWake(h.owner)).toBe(true);
+  }
+
+  // 3. Single failed wake with only a quiet receipt (no new wake receipt) must neither spin nor silently flush A.
+  {
+    const h = await fixture([{ toolCall: "shell" }, { text: "two" }]);
+    await h.session.prompt("second");
+    const entered = gate();
+    const release = gate();
+    cleanups.push(release.open);
+    const sessionInternal = h.session as unknown as { _checkCompaction: (...args: unknown[]) => Promise<boolean> };
+    let failOnce = true;
+    const checkSpy = vi.spyOn(sessionInternal, "_checkCompaction").mockImplementation(async () => {
+      if (failOnce) {
+        failOnce = false;
+        entered.open();
+        await release.wait;
+        throw new Error("single wake failed");
+      }
+      return false;
+    });
+
+    expect(finishJob(h.id, "completed", "QUIET COMPANION A")).toBe(true);
+    await entered.wait;
+    const stoppingB = stopJobs([h.ids[1]], "user", "jobs_panel");
+    await stoppingB;
+    release.open();
+
+    await h.session.waitForIdle();
+    await new Promise((resolve) => setTimeout(resolve, 25));
+
+    expect(checkSpy).toHaveBeenCalledTimes(1);
+    expect(h.requests).toHaveLength(4);
+    expect(h.results()).toHaveLength(0);
+    expect(hasPendingJobWake(h.owner)).toBe(true);
+  }
+});
+
+it("does not reschedule or report when closing while a wake fails with a queued new receipt", async () => {
+  // Intent: once session_shutdown marks the binding closing, onWakeFinished must not start a new run
+  // or report a failure; shutdown's final quiet flush persists both A and B once each.
+  const error = vi.spyOn(console, "error").mockImplementation(() => {});
+  cleanups.push(() => { error.mockRestore(); });
+  const holdStop = gate();
+  cleanups.push(holdStop.open);
+  const h = await fixture([{ toolCall: "shell" }, { text: "two" }, { text: "unexpected" }]);
+  await h.session.prompt("second");
+  // Add a third running job whose stop holds shutdown open until after onWakeFinished settles,
+  // guaranteeing onWakeFinished observes sessions.get(id) === b && b.closing === true.
+  const blockerId = newJobId();
+  startJob(
+    { id: blockerId, kind: "shell", state: "running", ownerSessionId: h.owner, rootSessionId: h.owner,
+      startedAt: 99, summary: "blocker", command: "hold", workdir: ".", outputPath: "test", pid: 13, deadlineAt: 0 },
+    { stop: async () => { await holdStop.wait; return "STOP blocker"; } },
+  );
+  const entered = gate();
+  const release = gate();
+  cleanups.push(release.open);
+  const sessionInternal = h.session as unknown as { _checkCompaction: (...args: unknown[]) => Promise<boolean> };
+  vi.spyOn(sessionInternal, "_checkCompaction").mockImplementationOnce(async () => {
+    entered.open();
+    await release.wait;
+    throw new Error("failed during shutdown");
+  });
+
+  expect(finishJob(h.id, "completed", "CLOSING A")).toBe(true);
+  await entered.wait;
+  expect(finishJob(h.ids[1], "completed", "CLOSING B")).toBe(true);
+
+  const shutdown = h.session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
+  release.open();
+  await h.session.waitForIdle();
+  await new Promise((resolve) => setTimeout(resolve, 25));
+
+  // While closing, onWakeFinished must neither report the failure nor reschedule B.
+  expect(error).not.toHaveBeenCalled();
+  expect(h.requests).toHaveLength(4);
+  expect(h.results()).toHaveLength(0);
+
+  holdStop.open();
+  await shutdown;
+
+  expect(error).not.toHaveBeenCalled();
+  expect(h.requests).toHaveLength(4);
+  expect(jobRegistry.owned(h.owner)).toHaveLength(0);
+  expect(pendingJobOutcomes(h.owner).size).toBe(0);
+  const endedIds = h.results().flatMap((entry) => ((entry.details as { endedJobIds?: string[] })?.endedJobIds ?? []));
+  expect(endedIds).toEqual([h.id, h.ids[1]]);
+});
+
+it("flushes quietly without waking when an earlier deferred action was aborted before wake A fails with B queued", async () => {
+  // Intent: if user abort pauses automatic wakes while A is queued and B arrives before A fails,
+  // releasing wakePending must honor wakePaused by persisting A and B quietly with zero extra turns.
+  const error = vi.spyOn(console, "error").mockImplementation(() => {});
+  cleanups.push(() => { error.mockRestore(); });
+  const injected = new Error("deferred wake failed after abort");
+  let armed = false;
+  let queued = false;
+  let failWakeA = false;
+  const h = await fixture([{ toolCall: "shell" }, { text: "two" }, { block: true }, { text: "user resumed" }], (pi) => {
+    pi.on("agent_settled", () => {
+      if (!armed || queued || h.ids.length < 2) return;
+      queued = true;
+      void h.session.sendCustomMessage({ customType: "other-ext", content: "BLOCKING EXT", display: false }, { triggerTurn: true });
+      expect(finishJob(h.id, "completed", "PAUSED WAKE A")).toBe(true);
+    });
+  });
+  const sessionInternal = h.session as unknown as { _checkCompaction: (...args: unknown[]) => Promise<boolean> };
+  const originalCheck = sessionInternal._checkCompaction;
+  vi.spyOn(sessionInternal, "_checkCompaction").mockImplementation(async function (this: unknown, ...args: unknown[]) {
+    if (failWakeA) {
+      failWakeA = false;
+      expect(finishJob(h.ids[1], "completed", "PAUSED ARRIVED B")).toBe(true);
+      throw injected;
+    }
+    return originalCheck.apply(this, args);
+  });
+
+  armed = true;
+  const run = h.session.prompt("second");
+  // Wait for the earlier deferred extension action (request #5, index 4) to block.
+  await expect.poll(() => h.requests.length).toBe(5);
+  failWakeA = true;
+  await Promise.all([
+    h.session.abort(),
+    expect(run).rejects.toBe(injected),
+  ]);
+  await h.session.waitForIdle();
+
+  expect(isJobWakePaused(h.owner)).toBe(true);
+  expect(jobRegistry.owned(h.owner)).toHaveLength(0);
+  expect(h.session.isIdle).toBe(true);
+  expect(pendingJobOutcomes(h.owner).size).toBe(0);
+  expect(hasPendingJobWake(h.owner)).toBe(false);
+  expect(h.requests).toHaveLength(5);
+  const endedIds = h.results().flatMap((entry) => ((entry.details as { endedJobIds?: string[] })?.endedJobIds ?? []));
+  expect(endedIds).toEqual([h.id, h.ids[1]]);
+
+  await h.session.prompt("resume after pause");
+  expect(isJobWakePaused(h.owner)).toBe(false);
+  const resumedReq = JSON.stringify(h.requests[5]);
+  expect(resumedReq).toContain("PAUSED WAKE A");
+  expect(resumedReq).toContain("PAUSED ARRIVED B");
 });

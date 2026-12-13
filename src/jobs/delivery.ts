@@ -258,6 +258,9 @@ function onWakeFinished(b: Binding, attempt: WakeAttempt, outcome: AgentSettleme
   if (b.wakePending !== attempt) return;
   b.wakePending = undefined;
   if (!outcome.ok && !b.closing) report(b, outcome.error);
+  if (sessions.get(b.id) === b && !b.closing && b.outbox.some(item => item.wake && item.wakeAttempts === 0)) {
+    schedule(b);
+  }
 }
 
 function send(b: Binding, item: Receipt, triggerTurn: boolean): Promise<void> {
