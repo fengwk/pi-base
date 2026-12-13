@@ -953,3 +953,170 @@ it("flushes quietly without waking when an earlier deferred action was aborted b
   expect(resumedReq).toContain("PAUSED WAKE A");
   expect(resumedReq).toContain("PAUSED ARRIVED B");
 });
+
+const LATE_WAKE_MATRIX = (["tui", "rpc"] as const).flatMap((mode) =>
+  (["idle", "deferred"] as const).flatMap((start) =>
+    (["check", "loadout", "prompt", "none"] as const).map((fault) => ({ mode, start, fault })),
+  ),
+);
+
+it.each(LATE_WAKE_MATRIX)(
+  "delivers both receipts without stranding model processing across startup failure windows ($mode / $start / $fault)",
+  async ({ mode, start, fault }) => {
+    // Intent: P0-3 Round 3 — when B arrives before A's before_agent_start and is silently flushed,
+    // a late failure in _preparePromptAndToolLoadout or agent.prompt must still trigger one recovery wake
+    // so both A and B are processed by the model once without duplicating B.
+    const h = await fixture([{ toolCall: "shell" }, { text: "two" }, { text: "handled both" }], undefined, mode);
+    const error = vi.spyOn(console, "error").mockImplementation(() => {});
+    cleanups.push(() => { error.mockRestore(); });
+    const failure = new Error(`startup failure at ${fault}`);
+    let fired = false;
+    const fire = () => {
+      if (fired || h.ids.length < 2) return;
+      fired = true;
+      const internal = h.session as unknown as {
+        _checkCompaction: (...args: unknown[]) => Promise<boolean>;
+        _preparePromptAndToolLoadout: (...args: unknown[]) => unknown;
+      };
+      if (fault === "check") vi.spyOn(internal, "_checkCompaction").mockRejectedValueOnce(failure);
+      if (fault === "loadout") vi.spyOn(internal, "_preparePromptAndToolLoadout").mockImplementationOnce(() => { throw failure; });
+      if (fault === "prompt") vi.spyOn(h.session.agent, "prompt").mockRejectedValueOnce(failure);
+      expect(finishJob(h.ids[0], "completed", "FIRST-LATE-OUTCOME")).toBe(true);
+      expect(finishJob(h.ids[1], "completed", "SECOND-LATE-OUTCOME")).toBe(true);
+    };
+    if (start === "deferred") h.pi.on("agent_settled", fire);
+
+    const run = h.session.prompt("second");
+    if (start === "deferred" && fault !== "none") await expect(run).rejects.toBe(failure);
+    else await run;
+    if (start === "idle") fire();
+
+    await expect.poll(() => h.requests.length).toBe(5);
+    await h.session.waitForIdle();
+
+    expect(jobRegistry.owned(h.owner)).toHaveLength(0);
+    expect(h.session.isIdle).toBe(true);
+    expect(pendingJobOutcomes(h.owner).size).toBe(0);
+    expect(hasPendingJobWake(h.owner)).toBe(false);
+    const endedIds = h.results().flatMap((entry) => ((entry.details as { endedJobIds?: string[] })?.endedJobIds ?? []));
+    expect([...endedIds].sort()).toEqual([h.ids[0], h.ids[1]].sort());
+    expect(endedIds).toHaveLength(2);
+    const processed = JSON.stringify(h.requests[4]);
+    expect(processed).toContain("FIRST-LATE-OUTCOME");
+    expect(processed).toContain("SECOND-LATE-OUTCOME");
+    expect(h.requests).toHaveLength(5);
+  },
+);
+
+it("guards late piggybacked-wake retries against spinning, quiet-only companions, and already-processed earlier runs", async () => {
+  // Intent: P0-3 Round 3 guards — (1) a failing retry after B piggybacked must stop without spinning,
+  // (2) a lone wake A failing at loadout without B must not self-retry, (3) a quiet-only B flushed in
+  // before_agent_start must not fund a retry, and (4) if an earlier deferred Run X entered agent_start
+  // and processed B before A later failed, A must not falsely re-wake on B's behalf.
+  const error = vi.spyOn(console, "error").mockImplementation(() => {});
+  cleanups.push(() => { error.mockRestore(); });
+
+  // 1) Retry also fails at _preparePromptAndToolLoadout -> attempts exactly twice, no spin, B written once.
+  {
+    const h = await fixture([{ toolCall: "shell" }, { text: "two" }]);
+    await h.session.prompt("second");
+    const internal = h.session as unknown as { _preparePromptAndToolLoadout: (...args: unknown[]) => unknown };
+    let attempts = 0;
+    const spy = vi.spyOn(internal, "_preparePromptAndToolLoadout").mockImplementation(() => {
+      attempts++;
+      throw new Error(`loadout always fails #${attempts}`);
+    });
+    expect(finishJob(h.ids[0], "completed", "RETRY-SPIN-A")).toBe(true);
+    expect(finishJob(h.ids[1], "completed", "RETRY-SPIN-B")).toBe(true);
+    await expect.poll(() => attempts).toBe(2);
+    await h.session.waitForIdle();
+    await new Promise((resolve) => setTimeout(resolve, 25));
+
+    expect(spy).toHaveBeenCalledTimes(2);
+    expect(h.requests).toHaveLength(4);
+    expect(h.results()).toHaveLength(1);
+    expect(h.results().flatMap((e) => (e.details as { endedJobIds?: string[] })?.endedJobIds ?? [])).toEqual([h.ids[1]]);
+    expect(pendingJobOutcomes(h.owner).size).toBe(1);
+    expect(hasPendingJobWake(h.owner)).toBe(true);
+  }
+
+  // 2) Single wake A failing at loadout with no B (and with a quiet-only B) must not self-retry.
+  {
+    const h = await fixture([{ toolCall: "shell" }, { text: "two" }]);
+    await h.session.prompt("second");
+    const internal = h.session as unknown as { _preparePromptAndToolLoadout: (...args: unknown[]) => unknown };
+    const spy = vi.spyOn(internal, "_preparePromptAndToolLoadout").mockImplementationOnce(() => {
+      throw new Error("lone loadout fail");
+    });
+    const entered = gate();
+    const release = gate();
+    cleanups.push(release.open);
+    const checkInternal = h.session as unknown as { _checkCompaction: (...args: unknown[]) => Promise<boolean> };
+    const origCheck = checkInternal._checkCompaction;
+    let paused = false;
+    vi.spyOn(checkInternal, "_checkCompaction").mockImplementation(async function (this: unknown, ...args: unknown[]) {
+      if (!paused) {
+        paused = true;
+        entered.open();
+        await release.wait;
+      }
+      return origCheck.apply(this, args);
+    });
+    expect(finishJob(h.ids[0], "completed", "QUIET-ONLY-A")).toBe(true);
+    await entered.wait;
+    await stopJobs([h.ids[1]], "user", "jobs_panel");
+    release.open();
+
+    await expect.poll(() => spy.mock.calls.length).toBe(1);
+    await h.session.waitForIdle();
+    await new Promise((resolve) => setTimeout(resolve, 25));
+
+    expect(spy).toHaveBeenCalledTimes(1);
+    expect(h.requests).toHaveLength(4);
+    expect(hasPendingJobWake(h.owner)).toBe(true);
+  }
+
+  // 3) Earlier deferred Run X consumes piggybacked B and enters agent_start, then A fails at loadout -> no false retry.
+  {
+    let armed = false;
+    let queued = false;
+    let failOnA = false;
+    const h = await fixture([{ toolCall: "shell" }, { text: "two" }, { text: "other ext handled B" }], (pi) => {
+      pi.on("agent_settled", () => {
+        if (!armed || queued || h.ids.length < 2) return;
+        queued = true;
+        void h.session.sendCustomMessage({ customType: "other-ext", content: "OTHER EXT RUN", display: false }, { triggerTurn: true });
+        expect(finishJob(h.ids[0], "completed", "DEFERRED-LATER-A")).toBe(true);
+        expect(finishJob(h.ids[1], "completed", "HANDLED-BY-OTHER-EXT-B")).toBe(true);
+      });
+    });
+    const internal = h.session as unknown as { _preparePromptAndToolLoadout: (...args: unknown[]) => unknown };
+    const origLoadout = internal._preparePromptAndToolLoadout;
+    const failure = new Error("A loadout failed after X already ran");
+    let loadoutCalls = 0;
+    vi.spyOn(internal, "_preparePromptAndToolLoadout").mockImplementation(function (this: unknown, ...args: unknown[]) {
+      if (queued) {
+        loadoutCalls++;
+        if (loadoutCalls === 2) {
+          failOnA = true;
+          throw failure;
+        }
+      }
+      return origLoadout.apply(this, args);
+    });
+
+    armed = true;
+    await expect(h.session.prompt("second")).rejects.toBe(failure);
+    await h.session.waitForIdle();
+    await new Promise((resolve) => setTimeout(resolve, 25));
+
+    expect(failOnA).toBe(true);
+    expect(loadoutCalls).toBe(2);
+    // Request #5 (index 4) was other-ext Run X, which ALREADY received B.
+    expect(h.requests).toHaveLength(5);
+    expect(JSON.stringify(h.requests[4])).toContain("HANDLED-BY-OTHER-EXT-B");
+    expect(JSON.stringify(h.requests[4])).not.toContain("DEFERRED-LATER-A");
+    expect(h.results()).toHaveLength(1);
+    expect(hasPendingJobWake(h.owner)).toBe(true);
+  }
+});

@@ -731,4 +731,145 @@ describe("runtime settings", () => {
       else process.env.PI_BASE_GLOBAL_SETTINGS_PATH = previousGlobal;
     }
   });
+
+  it.each(["default", "wrapped-without-policy", "wrapped-with-policy"] as const)(
+    "enforces documented SDK ResourceLoader agentDir boundary (%s)",
+    async (loaderKind) => {
+      // Intent: P0-2 Round 3 — DefaultResourceLoader exposes agentDir automatically; a custom
+      // delegating ResourceLoader does not expose agentDir on its public interface and falls back
+      // to process agentDir unless the host supplies options.contextFilePolicy.
+      const previousGlobal = process.env.PI_BASE_GLOBAL_SETTINGS_PATH;
+      const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
+      const root = await createTempWorkspace();
+      const processAgentDir = join(root, "process-agent");
+      const customAgentDir = join(root, "custom-agent");
+      const cwd = join(root, "project");
+      await Promise.all([
+        mkdir(processAgentDir, { recursive: true }),
+        mkdir(customAgentDir, { recursive: true }),
+        mkdir(cwd, { recursive: true }),
+      ]);
+      await writeFile(join(cwd, "sample.txt"), "boundary-sample\n", "utf8");
+      await writeFile(join(processAgentDir, "pi-base.json"), JSON.stringify({ permission: { read: "allow" } }), "utf8");
+      await writeFile(join(customAgentDir, "pi-base.json"), JSON.stringify({ permission: { read: "deny" } }), "utf8");
+
+      const USAGE = {
+        input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0,
+        cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+      };
+      const requests: TranscriptContext[] = [];
+      let stepIndex = 0;
+
+      try {
+        delete process.env.PI_BASE_GLOBAL_SETTINGS_PATH;
+        process.env.PI_CODING_AGENT_DIR = processAgentDir;
+        reloadRuntimePiBaseSettings();
+
+        const runtime = await ModelRuntime.create({
+          authPath: join(customAgentDir, "auth.json"),
+          modelsPath: null,
+          modelsStorePath: join(customAgentDir, "models-store.json"),
+          refreshOnCreate: true,
+          allowModelNetwork: false,
+        });
+        runtime.registerProvider("loader-boundary", {
+          api: "openai-completions",
+          apiKey: "local-test-only",
+          baseUrl: "http://invalid.local",
+          models: [{
+            id: "fake", name: "Fake", reasoning: false, input: ["text"],
+            cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
+            contextWindow: 100_000, maxTokens: 1_000,
+          }],
+          streamSimple(model, context) {
+            requests.push(structuredClone(context));
+            const stream = createAssistantMessageEventStream();
+            const base = { role: "assistant" as const, api: model.api, provider: model.provider, model: model.id, usage: USAGE };
+            const steps = [
+              { toolCall: "read", args: { path: "sample.txt" } },
+              { text: "done" },
+            ] as const;
+            const step = steps[stepIndex++] ?? { text: "exhausted" };
+            const msg: AssistantMessage = "toolCall" in step
+              ? {
+                ...base, stopReason: "toolUse", timestamp: Date.now(),
+                content: [{ type: "toolCall", id: `call-${stepIndex}`, name: step.toolCall, arguments: step.args }],
+              }
+              : { ...base, stopReason: "stop", timestamp: Date.now(), content: [{ type: "text", text: step.text }] };
+            stream.push({ type: "start", partial: msg });
+            stream.push({ type: "done", reason: msg.stopReason === "toolUse" ? "toolUse" : "stop", message: msg });
+            return stream;
+          },
+        });
+
+        const settingsManager = SettingsManager.create(cwd, customAgentDir);
+        settingsManager.setProjectTrusted(false);
+        const realLoader = new DefaultResourceLoader({
+          cwd,
+          agentDir: customAgentDir,
+          settingsManager,
+          noContextFiles: true,
+          noSkills: true,
+          noPromptTemplates: true,
+          extensionFactories: [{
+            name: "pi-base",
+            factory: (api) => piBaseExtension(
+              api,
+              loaderKind === "wrapped-with-policy"
+                ? { contextFilePolicy: { agentDir: customAgentDir, noContextFiles: true } }
+                : {},
+            ),
+          }],
+        });
+        await realLoader.reload();
+        expect(realLoader.getExtensions().errors).toEqual([]);
+        const resourceLoader = loaderKind === "default"
+          ? realLoader
+          : (Object.fromEntries(
+            Object.getOwnPropertyNames(DefaultResourceLoader.prototype)
+              .filter((k) => k !== "constructor" && typeof (realLoader as unknown as Record<string, unknown>)[k] === "function")
+              .map((k) => [k, ((realLoader as unknown as Record<string, (...a: unknown[]) => unknown>)[k]!).bind(realLoader)]),
+          ) as unknown as DefaultResourceLoader);
+
+        const { session } = await createAgentSession({
+          cwd,
+          agentDir: customAgentDir,
+          settingsManager,
+          resourceLoader,
+          modelRuntime: runtime,
+          model: runtime.getModel("loader-boundary", "fake")!,
+          sessionManager: SessionManager.inMemory(cwd),
+        });
+        settingsManager.applyOverrides({ retry: { enabled: false }, compaction: { enabled: false } });
+
+        try {
+          await session.bindExtensions({ mode: "print" });
+          await session.prompt("read sample");
+          const readResult = requests[1]!.messages.find(
+            (m): m is Extract<typeof m, { role: "toolResult" }> => m.role === "toolResult" && m.toolName === "read",
+          );
+          if (loaderKind === "wrapped-without-policy") {
+            expect(readResult?.isError).not.toBe(true);
+            expect(JSON.stringify(readResult?.content)).toContain("boundary-sample");
+          } else {
+            expect(readResult?.isError).toBe(true);
+            expect(JSON.stringify(readResult?.content)).toContain("Permission denied for read");
+            expect(JSON.stringify(readResult?.content)).toContain(join(customAgentDir, "pi-base.json"));
+          }
+        } finally {
+          try {
+            await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
+          } finally {
+            session.dispose();
+          }
+        }
+      } finally {
+        reloadRuntimePiBaseSettings();
+        if (previousGlobal === undefined) delete process.env.PI_BASE_GLOBAL_SETTINGS_PATH;
+        else process.env.PI_BASE_GLOBAL_SETTINGS_PATH = previousGlobal;
+        if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+        else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
+      }
+    },
+  );
 });

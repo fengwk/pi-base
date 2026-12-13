@@ -634,3 +634,150 @@ it("surfaces resume rollback write failures after disposing the session so runne
   expect(disposeSpy).toHaveBeenCalledTimes(1);
   expect((await readFile(filePath, "utf8")).startsWith(baselineText)).toBe(true);
 });
+
+it.each(["nested", "background"] as const)(
+  "reports state='error' (not 'cancelled') when first resume commit fails on root metadata write (%s)",
+  async (mode) => {
+    // Intent: P0-5 Round 3 — a known commit failure inside prepareRequest triggers internal agent.abort(),
+    // so both background (onStarted) and nested (no onStarted) calls must preserve state='error' rather than
+    // misclassifying the failure as cancelled, while rolling back cleanly for subsequent resumes.
+    const root = await mkdtemp(join(tmpdir(), `pi-resume-commit-fail-${mode}-`));
+    cleanups.push(() => rm(root, { recursive: true, force: true }));
+    const cwd = join(root, "project");
+    const agentDir = join(root, "agent");
+    await mkdir(cwd, { recursive: true });
+    await mkdir(join(agentDir, "agents"), { recursive: true });
+    await writeFile(join(agentDir, "settings.json"), JSON.stringify({
+      extensions: [], retry: { enabled: false }, compaction: { enabled: false },
+    }));
+    await writeFile(join(agentDir, "agents", "worker.md"), "---\nname: worker\nmodel: cf-test/m1\nthinkingLevel: low\ntools: [read]\n---\nWORKER");
+    await writeFile(join(agentDir, "agents", "reviewer.md"), "---\nname: reviewer\nmodel: cf-test/m2\nthinkingLevel: high\ntools: [read, grep]\n---\nREVIEWER");
+    vi.stubEnv("PI_CODING_AGENT_DIR", agentDir);
+    cleanups.push(() => { vi.unstubAllEnvs(); });
+
+    const requests: TranscriptContext[] = [];
+    const runtime = await ModelRuntime.create({
+      authPath: join(agentDir, "auth.json"), modelsPath: null, modelsStorePath: join(agentDir, "models-store.json"),
+      refreshOnCreate: true, allowModelNetwork: false,
+    });
+    runtime.registerProvider("cf-test", {
+      api: "openai-completions", apiKey: "local-test-only", baseUrl: "http://invalid.local",
+      models: [
+        { id: "m1", name: "M1", reasoning: true, input: ["text"], contextWindow: 100000, maxTokens: 1000, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } },
+        { id: "m2", name: "M2", reasoning: true, input: ["text"], contextWindow: 100000, maxTokens: 1000, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 } },
+      ],
+      streamSimple(model, context) {
+        requests.push(structuredClone(context));
+        const response: AssistantMessage = {
+          role: "assistant", api: model.api, provider: model.provider, model: model.id,
+          usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+          stopReason: "stop", content: [{ type: "text", text: `reply-${model.id}` }], timestamp: Date.now(),
+        };
+        const stream = createAssistantMessageEventStream();
+        stream.push({ type: "start", partial: response });
+        stream.push({ type: "done", reason: "stop", message: response });
+        return stream;
+      },
+    });
+
+    const origReload = DefaultResourceLoader.prototype.reload;
+    const origGetExtensions = DefaultResourceLoader.prototype.getExtensions;
+    const extraLoader = new WeakMap<DefaultResourceLoader, DefaultResourceLoader>();
+    const reloadSpy = vi.spyOn(DefaultResourceLoader.prototype, "reload").mockImplementation(async function (this: DefaultResourceLoader) {
+      if (extraLoader.has(this)) return origReload.call(this);
+      const inner = new DefaultResourceLoader({
+        cwd, agentDir, noContextFiles: true, noSkills: true, noPromptTemplates: true,
+        extensionFactories: [{ name: "pi-base", factory: piBaseExtension }],
+      });
+      extraLoader.set(inner, inner);
+      extraLoader.set(this, inner);
+      await origReload.call(inner);
+    });
+    const getExtSpy = vi.spyOn(DefaultResourceLoader.prototype, "getExtensions").mockImplementation(function (this: DefaultResourceLoader) {
+      const inner = extraLoader.get(this);
+      const res = origGetExtensions.call(inner ?? this);
+      for (const ext of res.extensions) {
+        if (ext.tools.has("task")) ext.resolvedPath = CURRENT_ENTRY;
+      }
+      return res;
+    });
+    cleanups.push(() => { reloadSpy.mockRestore(); getExtSpy.mockRestore(); });
+
+    const runtimeConfigs: Record<string, { model: { provider: string; modelId: string }; thinkingLevel: "low" | "high" }> = {
+      worker: { model: { provider: "cf-test", modelId: "m1" }, thinkingLevel: "low" },
+      reviewer: { model: { provider: "cf-test", modelId: "m2" }, thinkingLevel: "high" },
+    };
+    const factory = createRealSubagentFactory({
+      getContextFilePolicy: () => ({ agentDir, noContextFiles: true }),
+      resolveAgentRuntimeConfig: (name) => runtimeConfigs[name],
+    });
+    const makeParentCtx = (sessionId: string): ExtensionContext => ({
+      cwd,
+      isProjectTrusted: () => false,
+      model: runtime.getModel("cf-test", "m1"),
+      modelRegistry: {
+        runtime,
+        find: (p: string, id: string) => runtime.getModel(p, id),
+        hasConfiguredAuth: () => true,
+      },
+      sessionManager: { getSessionId: () => sessionId, getEntries: () => [] },
+    } as unknown as ExtensionContext);
+
+    const initial = await runSubagent(makeParentCtx("root-1"), {
+      agentType: "worker", prompt: "seed work", childDepth: 2,
+    }, factory);
+    expect(initial).toMatchObject({ state: "completed", report: "reply-m1" });
+    const filePath = findSubagentSessionPath(cwd, initial.sessionId)!;
+
+    const origAppend = SessionManager.prototype.appendCustomEntry;
+    let injected = false;
+    const faultSpy = vi.spyOn(SessionManager.prototype, "appendCustomEntry").mockImplementation(function (this: SessionManager, customType: string, data?: unknown) {
+      if (!injected && customType === "pi-base-subagent-root-session" && (data as { rootSessionId?: string })?.rootSessionId === "root-2") {
+        injected = true;
+        throw new Error("test root write failure");
+      }
+      return origAppend.call(this, customType, data);
+    });
+    let startedJobId: string | undefined;
+    const partial = await runSubagent(makeParentCtx("root-2"), {
+      sessionId: initial.sessionId,
+      agentType: "reviewer",
+      prompt: "uncommitted partial",
+      childDepth: 4,
+      ...(mode === "background" ? { onStarted(job) { startedJobId = job.id; } } : {}),
+    }, factory);
+    faultSpy.mockRestore();
+
+    expect(injected).toBe(true);
+    if (mode === "background") expect(startedJobId).toBeTruthy();
+    expect(partial.state).toBe("error");
+    expect(partial.error).toContain("test root write failure");
+
+    // Reopening recovers original role/depth/root and hides the uncommitted partial instruction.
+    const reopened = SessionManager.open(filePath);
+    expect(readPersistedAgentType(reopened.getBranch())).toBe("worker");
+    expect(readDepth({ sessionManager: reopened })).toBe(2);
+    expect(readRootSessionId({ sessionManager: reopened })).toBe("root-1");
+    expect(JSON.stringify(reopened.buildSessionContext().messages)).not.toContain("uncommitted partial");
+
+    // A genuine external abort on nested resume must still report state='cancelled'.
+    if (mode === "nested") {
+      const ac = new AbortController();
+      ac.abort();
+      const aborted = await runSubagent(makeParentCtx("root-2"), {
+        sessionId: initial.sessionId, agentType: "reviewer", prompt: "never runs", childDepth: 4, signal: ac.signal,
+      }, factory);
+      expect(aborted.state).toBe("cancelled");
+    }
+
+    // Subsequent committed resume sends only seed work + real review (never the failed commit prompt).
+    const committed = await runSubagent(makeParentCtx("root-2"), {
+      sessionId: initial.sessionId, agentType: "reviewer", prompt: "real review", childDepth: 4,
+    }, factory);
+    expect(committed).toMatchObject({ state: "completed", report: "reply-m2" });
+    const nextUsers = requests.at(-1)?.messages.filter((m) => m.role === "user");
+    expect(JSON.stringify(nextUsers)).toContain("seed work");
+    expect(JSON.stringify(nextUsers)).toContain("real review");
+    expect(JSON.stringify(nextUsers)).not.toContain("uncommitted partial");
+  },
+);

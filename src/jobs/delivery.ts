@@ -31,6 +31,7 @@ interface WakeAttempt {
   jobIds: readonly string[];
   details: Omit<SessionInput, "customType" | "text">;
   settlementToken?: symbol;
+  piggybackedWake?: boolean;
 }
 interface Binding {
   id: string;
@@ -258,7 +259,15 @@ function onWakeFinished(b: Binding, attempt: WakeAttempt, outcome: AgentSettleme
   if (b.wakePending !== attempt) return;
   b.wakePending = undefined;
   if (!outcome.ok && !b.closing) report(b, outcome.error);
-  if (sessions.get(b.id) === b && !b.closing && b.outbox.some(item => item.wake && item.wakeAttempts === 0)) {
+  if (sessions.get(b.id) !== b || b.closing) return;
+  if (attempt.piggybackedWake && active(b) && (!finite(b) || b.phase === "settling")
+    && !b.outbox.some(item => item.wake && item.wakeAttempts === 0)) {
+    // A brand-new wake receipt was silently flushed into this Run before it failed to start.
+    // Fund one recovery wake for the remaining uncommitted wake receipt without rewriting committed ones.
+    const retry = [...b.outbox].reverse().find(item => item.wake);
+    if (retry) retry.wakeAttempts = 0;
+  }
+  if (b.outbox.some(item => item.wake && item.wakeAttempts === 0)) {
     schedule(b);
   }
 }
@@ -326,6 +335,9 @@ function send(b: Binding, item: Receipt, triggerTurn: boolean): Promise<void> {
 function flush(b: Binding, allowWake: boolean): Promise<void> | undefined {
   const items = batch(b);
   if (!items.length) return undefined;
+  if (!allowWake && b.wakePending && items.some(item => item.wake && item.wakeAttempts === 0)) {
+    b.wakePending.piggybackedWake = true;
+  }
   const wake = allowWake && active(b) && items.some(item => item.wake && item.wakeAttempts === 0);
   const wakeItem = wake ? items.at(-1) : undefined;
   offer(b, items, wakeItem);
@@ -460,6 +472,7 @@ export function registerJobDelivery(pi: ExtensionAPI, stop?: () => Promise<unkno
       if (event.type === "agent_start") {
         if (b.phase !== "running") b.runAborted = false;
         b.phase = "running";
+        if (b.wakePending) b.wakePending.piggybackedWake = false;
         ensureRunAbortObserver(b);
       }
       if (event.type === "agent_settled") {

@@ -198,6 +198,7 @@ async function execute(handle: SubagentSession, args: RunSubagentArgs, reservati
   let queue: SteerQueue | undefined;
   let timeout: string | undefined;
   let failure: string | undefined;
+  let terminalFailure = false;
   let cancelledLocally = false;
   let aborting: Promise<void> | undefined;
   let exited!: () => void;
@@ -368,7 +369,10 @@ async function execute(handle: SubagentSession, args: RunSubagentArgs, reservati
     await handle.prompt(args.prompt, entered, running);
     if (running() && job && !started) throw Error("Subagent prompt did not enter the conversation.");
     while (running()) {
-      if (activity.terminal) throw Error(activity.terminal.error);
+      if (activity.terminal) {
+        terminalFailure = Boolean(activity.terminal.aborted);
+        throw Error(activity.terminal.error);
+      }
       if (queue?.next() && job) {
         const before = queue.delivered.length;
         await reenter(handle, job, queue);
@@ -438,7 +442,7 @@ async function execute(handle: SubagentSession, args: RunSubagentArgs, reservati
   if (abortPromise) await abortPromise;
   if (abortError) recordCleanupError(abortError);
   const triggerCancelled = cancelledLocally || (!timeout && failure === undefined && signal.aborted);
-  const terminalAbort = !timeout && !!activity?.terminal?.aborted && (failure === undefined || failure === activity.terminal.error);
+  const terminalAbort = !timeout && !!activity?.terminal?.aborted && (failure === undefined || terminalFailure);
   const base: RunResult = timeout
     ? { sessionId, state: "error", timedOut: true, cleanup: "confirmed", error: timeout }
     : triggerCancelled

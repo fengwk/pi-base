@@ -51,7 +51,7 @@ Registration order is constrained by the following dependencies: Permission reus
 |--------|----------------|
 | [`src/index-impl.ts`](../src/index-impl.ts) | Extension wiring, tool registration, and lifecycle orchestration |
 | [`src/config.ts`](../src/config.ts) | Configuration parsing, validation, path normalization, and merging |
-| [`src/runtime-settings.ts`](../src/runtime-settings.ts) | Per-cwd cached runtime configuration and YOLO state |
+| [`src/runtime-settings.ts`](../src/runtime-settings.ts) | Cached runtime configuration and YOLO state scoped by `(agentDir, globalSettingsPath, cwd)` |
 | [`src/agent-support.ts`](../src/agent-support.ts) | Markdown Agent loading, switching, and tool and skill allowlists |
 | [`src/subagent/`](../src/subagent/) | `task`, session creation/resumption, concurrency, permission relay, and UI |
 | [`src/jobs/`](../src/jobs/) | IDs and the active job registry (`ids`, `registry`), transcript records (`records`), start/stop control (`control`), receipt delivery (`delivery`), lifecycle and reminders (`lifecycle`, `reminders`), shell execution and process cleanup (`shell-jobs`, `guardian`), and the `jobs` tool (`jobs-tool`) |
@@ -229,13 +229,13 @@ Historical tool cards whose tool definition is no longer available use the SDK's
 
 | State | Scope |
 |-------|-------|
-| Configuration cache | In-process, per cwd |
+| Configuration cache | In-process, per `(agentDir, globalSettingsPath, cwd)` |
 | LSP manager | In-process client pool |
 | `JobRegistry` | Startup reservations and active jobs by owner and root; ended jobs leave the registry. Read history from the session branch. |
 | Detached processes | Live handles and original ownership survive reload in the same Pi process, not a restart |
 | Job start/end records and compaction snapshots | Session entries |
 | Agent state | session entry |
-| YOLO | Runtime cwd configuration snapshot |
+| YOLO | Runtime `(agentDir, globalSettingsPath, cwd)` configuration snapshot |
 
 The process-level configuration cache, YOLO snapshots, and LSP client pool assume one independently active root session per Node.js process. A root session and its Subagent delegation tree are supported; multiple unrelated root sessions in one server/SDK process are not currently supported.
 

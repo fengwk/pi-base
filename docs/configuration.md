@@ -15,9 +15,15 @@ See [`examples/pi-base.json`](../examples/pi-base.json) for a complete example.
 | Global | `pi-base.json` in Pi's configuration directory, `~/.pi/agent/pi-base.json` by default |
 | Project | Nearest `<repo>/.pi/pi-base.json` found by searching upward from cwd |
 
-The global path follows Pi's `--agent-dir` (Pi 1.7+) or `PI_CODING_AGENT_DIR`. If your custom directory previously relied on `~/.pi/agent/pi-base.json`, copy the file into that directory or set `PI_BASE_GLOBAL_SETTINGS_PATH` to keep sharing the original. For terminal session resume, prefer placing the file in the custom directory: the resume command preserves `--agent-dir` but does not replay temporary environment variables.
+The global `pi-base.json` path is resolved in the following precedence order (for all runtime settings, including permissions, YOLO, `toolModels`, notifications, compaction, subagents, and `globalAgentsFile`):
 
-Runtime configuration is cached in-process per cwd. Run `/reload` after modifying it. An SDK session's resource loader can use a different agent directory without changing the process-wide runtime settings path. The `globalAgentsFile` setting and its contents are read separately at the start of each run.
+1. Explicit `PI_BASE_GLOBAL_SETTINGS_PATH` environment variable (highest precedence, overrides all other sources);
+2. Session `agentDir/pi-base.json`: auto-detected when the session uses Pi's `DefaultResourceLoader`; for custom `ResourceLoader` implementations (Pi's public `ResourceLoader` interface does not guarantee exposing `agentDir`), pass `piBaseExtension(pi, { contextFilePolicy: { agentDir, noContextFiles } })` explicitly;
+3. Process-level fallback: when no session `agentDir` is detected or supplied, follows Pi's `--agent-dir` (Pi 1.7+) or `PI_CODING_AGENT_DIR`, defaulting to `~/.pi/agent/pi-base.json`.
+
+If your custom directory previously relied on `~/.pi/agent/pi-base.json`, copy the file into that directory or set `PI_BASE_GLOBAL_SETTINGS_PATH` to keep sharing the original. For terminal session resume, prefer placing the file in the custom directory: the resume command preserves `--agent-dir` but does not replay temporary environment variables.
+
+Runtime configuration is cached in-process per `(agentDir, globalSettingsPath, cwd)` scope. Run `/reload` after modifying it. `globalAgentsFile` follows the same path precedence and its contents are read separately at the start of each run.
 
 Project `pi-base.json` is treated as trusted runtime configuration and is not gated by Pi's project-trust state. It can define executable LSP commands, so use project configuration only in repositories you trust. (MCP servers are configured separately in `.pi/mcp.json` or `~/.pi/agent/mcp.json` under Pi's native project-trust model).
 

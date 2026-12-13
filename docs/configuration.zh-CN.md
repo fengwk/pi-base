@@ -15,9 +15,15 @@
 | 全局 | Pi 配置目录下的 `pi-base.json`，默认为 `~/.pi/agent/pi-base.json` |
 | 项目 | 从 cwd 向上查找最近的 `<repo>/.pi/pi-base.json` |
 
-全局路径跟随 Pi 的 `--agent-dir`（Pi 1.7 起）或 `PI_CODING_AGENT_DIR`。若自定义目录以前依赖 `~/.pi/agent/pi-base.json`，请将该文件复制到自定义目录，或设置 `PI_BASE_GLOBAL_SETTINGS_PATH` 显式共享原文件。使用终端自动恢复时，优先将文件放在自定义目录中：恢复命令会保留 `--agent-dir`，但不会重放临时环境变量。
+全局 `pi-base.json` 的路径优先级如下（适用于权限、YOLO、工具模型、通知、压缩、子代理与 `globalAgentsFile` 等全部运行时配置）：
 
-运行时配置按 cwd 缓存在进程内。修改后执行 `/reload`。SDK 会话的 resource loader 可以使用不同的 Agent 目录，不影响进程级运行时配置的路径。`globalAgentsFile` 设置和对应的文件内容在每轮用户请求开始时单独读取。
+1. 显式环境变量 `PI_BASE_GLOBAL_SETTINGS_PATH`（最高优先级，覆盖其他来源）；
+2. 当前会话的 `agentDir/pi-base.json`：使用 Pi 默认 `DefaultResourceLoader` 时自动识别；使用自定义 `ResourceLoader`（Pi 公共 `ResourceLoader` 接口不保证暴露 `agentDir`）时，需通过扩展选项传入 `piBaseExtension(pi, { contextFilePolicy: { agentDir, noContextFiles } })`；
+3. 进程级回退：未识别到会话 `agentDir` 时，跟随 Pi 的 `--agent-dir`（Pi 1.7 起）或 `PI_CODING_AGENT_DIR`，默认为 `~/.pi/agent/pi-base.json`。
+
+若自定义目录以前依赖 `~/.pi/agent/pi-base.json`，请将该文件复制到自定义目录，或设置 `PI_BASE_GLOBAL_SETTINGS_PATH` 显式共享原文件。使用终端自动恢复时，优先将文件放在自定义目录中：恢复命令会保留 `--agent-dir`，但不会重放临时环境变量。
+
+运行时配置按 `(agentDir, globalSettingsPath, cwd)` 作用域缓存在进程内；修改后执行 `/reload`。`globalAgentsFile` 遵循相同的路径解析优先级，并在每轮用户请求开始时单独读取其内容。
 
 项目 `pi-base.json` 被视为可信运行时配置，不受 Pi project trust 状态限制。它可以定义可执行的 LSP 命令，因此只应在可信仓库中使用项目配置。（MCP server 改在 `.pi/mcp.json` 或 `~/.pi/agent/mcp.json` 中配置，遵循 Pi 原生可信项目安全模型）。
 

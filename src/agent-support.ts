@@ -28,7 +28,15 @@ import {
   type ToolPolicyOptions,
 } from "./agent-tool-policy.js";
 import { reportRuntimeError, reportRuntimeWarning } from "./runtime-diagnostics.js";
-import { getDeliverySession, getSessionRunner, getStartSelectedTools, getStartToolGuidelines, setRequestPromptProjection } from "./pi-session.js";
+import {
+  getDeliverySession,
+  getSessionRunner,
+  getStartSelectedTools,
+  getStartToolGuidelines,
+  markSessionStartSeen,
+  setRequestPromptProjection,
+  setStartToolsClamp,
+} from "./pi-session.js";
 import { projectToolPromptSections, renderPromptGuidelines } from "./tool-prompt.js";
 import { PI_BASE_AGENT_STATUS_KEY } from "./yolo-footer.js";
 import { sanitizeSingleLineLabel, stripAnsi } from "./text-sanitize.js";
@@ -132,6 +140,7 @@ export function registerAgentSupport(
   let implicitOrigin: readonly string[] | undefined;
   let sessionHostOrigin: readonly string[] | undefined;
   let sessionStarted = false;
+  let attemptedLazyRestore = false;
   let warnedMissingJobs = false;
   let ownedSwitchHook: { sessionId: string; hook: SubagentAgentSwitchHook } | undefined;
   let knownRegisteredTools = new Set<string>();
@@ -771,7 +780,32 @@ export function registerAgentSupport(
     }
   };
 
+  const ensurePersistedRoleRestored = (ctx: ExtensionContext): void => {
+    if (sessionStarted || attemptedLazyRestore) return;
+    const entries = ctx.sessionManager.getBranch?.() ?? ctx.sessionManager.getEntries();
+    let persistedName: string | undefined;
+    for (let i = entries.length - 1; i >= 0; i--) {
+      const entry = entries[i] as { type?: string; customType?: string; data?: { name?: unknown } };
+      if (entry.type === "custom" && entry.customType === AGENT_STATE_ENTRY && typeof entry.data?.name === "string") {
+        persistedName = entry.data.name.trim();
+        break;
+      }
+    }
+    if (!persistedName || persistedName === activeAgentName) return;
+    attemptedLazyRestore = true;
+    catalog = readCatalog(ctx);
+    const requested = pickAgentFromEntries(ctx);
+    if (!requested.persisted || requested.name === activeAgentName) return;
+    const target = resolveAgent(requested.name) ?? resolveAgent(DEFAULT_AGENT_NAME);
+    if (!target) return;
+    activeAgentName = target.name;
+    clearRunToolState();
+    knownRegisteredTools = new Set(allRegisteredToolNames());
+    synchronizeTools(ctx, target, ctx.model, target.tools !== undefined ? [] : pi.getActiveTools());
+  };
+
   pi.on("session_start", async (event, ctx) => {
+    markSessionStartSeen(ctx);
     const sessionId = ctx.sessionManager.getSessionId();
     unregisterSwitchHook();
     const hook = (name: string) => beginSwitch(ctx, name);
@@ -897,22 +931,36 @@ export function registerAgentSupport(
   });
 
   pi.on("model_select", (event, ctx) => {
-    if (switchingModelDepth === 0) synchronizeTools(ctx, resolveActiveAgent(), event.model);
+    ensurePersistedRoleRestored(ctx);
+    if (switchingModelDepth === 0) {
+      synchronizeTools(ctx, resolveActiveAgent(), event.model, pi.getActiveTools(), {
+        respectOrigin: true,
+        includeManaged: true,
+        injectTask: false,
+      });
+    }
   });
 
   // MCP's native startup waiter runs before this extension's before_agent_start. Re-read the
   // registry there and at turn boundaries (including turn_end before Pi prepares the next turn's
-  // tool diff), admitting late-registered tools within policy without re-adding Run-start exclusions.
+  // tool diff), preserving live narrowing while admitting late-registered ceiling tools.
   const syncRunTurnTools = (ctx: ExtensionContext): void => {
+    ensurePersistedRoleRestored(ctx);
+    const activeAgent = resolveActiveAgent();
     const availableNow = new Set(allRegisteredToolNames());
+    const newlyRegistered = new Set([...availableNow].filter((name) => !knownRegisteredTools.has(name)));
     if (runRegisteredAtStart && runExcludedTools === undefined) {
       const activeNow = new Set(pi.getActiveTools());
       runExcludedTools = new Set([...runRegisteredAtStart].filter((name) => !activeNow.has(name)));
     }
     knownRegisteredTools = availableNow;
-    synchronizeTools(ctx, resolveActiveAgent(), ctx.model, pi.getActiveTools(), {
+    synchronizeTools(ctx, activeAgent, ctx.model, pi.getActiveTools(), {
+      respectOrigin: true,
       includeManaged: false,
       injectTask: false,
+      ...(activeAgent?.tools !== undefined && newlyRegistered.size > 0
+        ? { admitFromCeiling: newlyRegistered }
+        : {}),
       ...(runExcludedTools?.size ? { excludeFromExpansion: runExcludedTools } : {}),
     });
   };
@@ -921,6 +969,7 @@ export function registerAgentSupport(
 
   pi.on("tool_call", (event, ctx) => {
     // These policies run independently of permission checks, even in YOLO mode or nested calls.
+    ensurePersistedRoleRestored(ctx);
     const agent = resolveActiveAgent();
     const policy = agent && toolPolicy(agent, ctx);
     if (policy?.callable(event.toolName, !!event.parentToolCallId)) return;
@@ -932,6 +981,7 @@ export function registerAgentSupport(
   });
 
   pi.on("before_agent_start", async (event, ctx) => {
+    ensurePersistedRoleRestored(ctx);
     const activeAgent = resolveActiveAgent();
     const promptOptions = event.systemPromptOptions;
     // Set the preamble before loading tool policy: Pi reports hook errors but still renders
@@ -983,6 +1033,40 @@ export function registerAgentSupport(
       knownRegisteredTools = availableNow;
       runRegisteredAtStart = availableNow;
       runExcludedTools = undefined;
+      setStartToolsClamp(ctx, (finalOptions, before) => {
+        const currentAgent = resolveActiveAgent();
+        if (!currentAgent) return;
+        const edited = before !== undefined && !sameOrderedTools(finalOptions.selectedTools, before);
+        if (edited) {
+          const policy = toolPolicy(currentAgent, ctx, ctx.model, finalOptions.selectedTools, {
+            respectOrigin: true,
+            includeManaged: false,
+            injectTask: false,
+          });
+          // Clamp only removes tools outside the agent/model ceiling; never add tools a later hook omitted.
+          const allowed = new Set(policy.declared);
+          const clamped = finalOptions.selectedTools.filter((name) => allowed.has(name));
+          if (!sameOrderedTools(finalOptions.selectedTools, clamped)) {
+            finalOptions.selectedTools = clamped;
+          }
+          if (before !== undefined && sameOrderedTools(clamped, before)
+            && !sameTools(pi.getActiveTools(), clamped)) {
+            pi.setActiveTools(clamped);
+          }
+        } else {
+          const live = pi.getActiveTools();
+          const policy = toolPolicy(currentAgent, ctx, ctx.model, live, {
+            respectOrigin: true,
+            includeManaged: false,
+            injectTask: false,
+          });
+          const allowed = new Set(policy.declared);
+          const clamped = live.filter((name) => allowed.has(name));
+          if (!sameTools(live, clamped)) {
+            pi.setActiveTools(clamped);
+          }
+        }
+      });
     } else {
       effectiveTools = pi.getActiveTools();
     }
@@ -1109,11 +1193,13 @@ export function registerAgentSupport(
   });
   pi.on("agent_settled", (_event, ctx) => {
     clearRunToolState();
+    setStartToolsClamp(ctx);
     setRequestPromptProjection(ctx);
   });
   pi.on("session_shutdown", (_event, ctx) => {
     clearRunToolState();
     unregisterSwitchHook(ctx.sessionManager.getSessionId());
+    setStartToolsClamp(ctx);
     setRequestPromptProjection(ctx);
   });
 

@@ -1,4 +1,4 @@
-import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -1217,4 +1217,283 @@ it("restores verified implicit tools on reopen even when host leaves default too
     extensionFactories: baseFactories,
   });
   expect(additiveToolsReopen.session.getActiveToolNames().sort()).toEqual(["edit", "grep", "read"]);
+});
+
+async function openMultiModelPolicySession(options: {
+  root?: string;
+  base?: boolean;
+  steps?: Step[];
+  hook?: (api: ExtensionAPI) => void;
+  bind?: "mode" | "error" | "ui" | "none";
+  sessionManager?: SessionManager;
+  settings?: Record<string, unknown>;
+}) {
+  const root = options.root ?? await mkdtemp(join(tmpdir(), "pi-agent-r3-"));
+  extraRoots.add(root);
+  const cwd = join(root, "project");
+  const agentDir = join(root, "agent");
+  await mkdir(join(agentDir, "agents"), { recursive: true });
+  await mkdir(join(cwd, ".pi"), { recursive: true });
+  await writeFile(join(cwd, ".pi", "pi-base.json"), JSON.stringify(options.settings ?? { yolo: true }));
+  await writeFile(join(agentDir, "agents", "reader.md"), "---\nname: reader\ntools: [read]\n---\nREADER\n");
+  await writeFile(join(agentDir, "agents", "pair.md"), "---\nname: pair\ntools: [read, write]\n---\nPAIR\n");
+  await writeFile(join(cwd, "input.txt"), "temporary-input\n");
+
+  const requests: Array<{ model: string; tools: string[]; result: unknown }> = [];
+  const errors: unknown[] = [];
+  const runtime = await ModelRuntime.create({
+    authPath: join(agentDir, "auth.json"),
+    modelsPath: null,
+    modelsStorePath: join(agentDir, "models-store.json"),
+    refreshOnCreate: true,
+    allowModelNetwork: false,
+  });
+  const cost = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+  runtime.registerProvider("contract", {
+    api: "openai-completions",
+    apiKey: "local-test-only",
+    baseUrl: "http://invalid.local",
+    models: ["m1", "m2"].map((id) => ({
+      id, name: id, reasoning: false, input: ["text" as const], cost, contextWindow: 100000, maxTokens: 1000,
+    })),
+    streamSimple(model, ctx) {
+      const step: Step = options.steps?.[requests.length] ?? { text: "ok" };
+      const lastToolResult = ctx.messages.filter((m) => m.role === "toolResult").at(-1);
+      requests.push({
+        model: model.id,
+        tools: getCurrentTools(ctx.messages).map((t) => t.name).sort(),
+        result: lastToolResult,
+      });
+      const base = { role: "assistant" as const, api: model.api, provider: model.provider, model: model.id, usage: USAGE };
+      const message: AssistantMessage = "toolCall" in step
+        ? {
+          ...base, stopReason: "toolUse", timestamp: Date.now(),
+          content: [{ type: "toolCall", id: `call-${requests.length}`, name: step.toolCall, arguments: step.args ?? {} }],
+        }
+        : { ...base, stopReason: "stop", timestamp: Date.now(), content: [{ type: "text", text: "text" in step ? step.text : "ok" }] };
+      const stream = createAssistantMessageEventStream();
+      stream.push({ type: "start", partial: message });
+      stream.push({ type: "done", reason: message.stopReason === "toolUse" ? "toolUse" : "stop", message });
+      return stream;
+    },
+  });
+
+  const settingsManager = SettingsManager.create(cwd, agentDir);
+  settingsManager.setProjectTrusted(false);
+  const extensionFactories: Array<{ name: string; factory: ExtensionFactory }> = [];
+  if (options.base !== false) {
+    extensionFactories.push({ name: "pi-base", factory: piBaseExtension });
+  }
+  if (options.hook) {
+    extensionFactories.push({ name: "audit", factory: options.hook });
+  }
+  const resourceLoader = new DefaultResourceLoader({
+    cwd, agentDir, settingsManager, noContextFiles: true, noSkills: true, noPromptTemplates: true, extensionFactories,
+  });
+  await resourceLoader.reload();
+  expect(resourceLoader.getExtensions().errors).toEqual([]);
+
+  const sessionManager = options.sessionManager ?? SessionManager.create(cwd, join(root, "sessions"));
+  const { session } = await createAgentSession({
+    cwd, agentDir, settingsManager, resourceLoader, modelRuntime: runtime,
+    model: runtime.getModel("contract", "m1")!, sessionManager,
+  });
+  extraSessions.add(session);
+  settingsManager.applyOverrides({ retry: { enabled: false }, compaction: { enabled: false } });
+  const bind = options.bind ?? "mode";
+  if (bind !== "none") {
+    await session.bindExtensions({
+      mode: "tui",
+      ...(bind === "error" ? { onError: (e: unknown) => errors.push(e) } : {}),
+      ...(bind === "ui" ? {
+        uiContext: {
+          ...session.extensionRunner.getUIContext(),
+          setStatus() {},
+          notify() {},
+        },
+      } : {}),
+    });
+  }
+  const disk = () => readFile(join(cwd, "result.txt"), "utf8").catch(() => null);
+  return { root, cwd, agentDir, session, runtime, requests, errors, disk };
+}
+
+it.each(["native", "default", "pair"] as const)(
+  "preserves live mid-run tool narrowing from tool_execution_end across turns and blocks side effects (%s)",
+  async (role) => {
+    // Intent: P0-4 Round 3 — narrowing active tools to ['read'] during tool_execution_end must hold
+    // through turn_end into step 2 for explicit roles just like pure Pi and implicit roles, preventing write.
+    let liveAfterNarrow: string[] | undefined;
+    let activeAtTurnEnd: string[] | undefined;
+    const h = await openMultiModelPolicySession({
+      base: role !== "native",
+      steps: [
+        { toolCall: "read", args: { path: "input.txt" } },
+        { toolCall: "write", args: { path: "result.txt", content: "must-not-write" } },
+        { text: "step 3" },
+        { text: "run 2" },
+      ],
+      hook(api) {
+        api.on("tool_execution_end", (event) => {
+          if (event.toolName === "read") {
+            api.setActiveTools(["read"]);
+            liveAfterNarrow = api.getActiveTools();
+          }
+        });
+        api.on("turn_end", () => {
+          activeAtTurnEnd ??= api.getActiveTools();
+        });
+      },
+    });
+    if (role === "pair") await h.session.prompt("/agent pair");
+    else h.session.setActiveToolsByName(["read", "write"]);
+
+    await h.session.prompt("one");
+    await h.session.prompt("two");
+
+    expect(liveAfterNarrow).toEqual(["read"]);
+    expect(activeAtTurnEnd).toEqual(["read"]);
+    expect(h.requests[1]!.tools).toEqual(["read"]);
+    expect(h.requests.at(-1)!.tools).toEqual(["read"]);
+    expect(await h.disk()).toBeNull();
+    expect(h.errors).toEqual([]);
+  },
+);
+
+it.each(["native", "default", "pair", "pair-same"] as const)(
+  "preserves narrowed live tools across model_select without re-expanding unrelated explicit allowlist tools (%s)",
+  async (mode) => {
+    // Intent: P0-4 Round 3 — switching model on the same explicit Agent must not re-add write when
+    // another extension narrowed live tools to ['read'], while toolModels-managed tools still update
+    // and an explicit /agent switch still restores the role's full allowlist.
+    let narrowOnce = true;
+    const h = await openMultiModelPolicySession({
+      base: mode !== "native",
+      settings: { yolo: true, toolModels: { managed_m2: ["contract/m2"] } },
+      steps: [
+        { text: "run 1" },
+        { toolCall: "write", args: { path: "result.txt", content: "must-not-write" } },
+        { text: "after denied write" },
+      ],
+      hook(api) {
+        if (mode !== "native") {
+          api.registerTool({
+            name: "managed_m2", label: "Managed M2", description: "Model m2 tool",
+            parameters: Type.Object({}),
+            execute: async () => ({ content: [{ type: "text", text: "m2 ok" }], details: {} }),
+          });
+        }
+        api.on("before_agent_start", (event) => {
+          if (narrowOnce) {
+            narrowOnce = false;
+            event.systemPromptOptions.selectedTools = ["read"];
+          }
+        });
+      },
+    });
+    if (mode === "pair" || mode === "pair-same") await h.session.prompt("/agent pair");
+    else h.session.setActiveToolsByName(["read", "write"]);
+
+    await h.session.prompt("one");
+    expect(h.session.getActiveToolNames()).toEqual(["read"]);
+
+    if (mode !== "pair-same") {
+      await h.session.setModel(h.runtime.getModel("contract", "m2")!);
+    }
+    const expectedAfterModel = mode !== "native" && mode !== "pair-same" ? ["managed_m2", "read"] : ["read"];
+    expect(h.session.getActiveToolNames().sort()).toEqual(expectedAfterModel);
+
+    await h.session.prompt("two");
+    expect(h.requests[1]!.tools).toEqual(expectedAfterModel);
+    expect(await h.disk()).toBeNull();
+
+    if (mode === "pair") {
+      await h.session.setModel(h.runtime.getModel("contract", "m1")!);
+      expect(h.session.getActiveToolNames()).toEqual(["read"]);
+      // Explicit role switch restores full allowlist.
+      await h.session.prompt("/agent pair");
+      expect(h.session.getActiveToolNames().sort()).toEqual(["read", "write"]);
+    }
+    expect(h.errors).toEqual([]);
+  },
+);
+
+it.each(["selectedTools", "setActiveTools"] as const)(
+  "clamps post-extension attempts to expand explicit role tools on turn 1 (%s)",
+  async (mechanism) => {
+    // Intent: P0-4 Round 3 — a later extension editing selectedTools or calling setActiveTools beyond
+    // an explicit read-only role ceiling must not leak write into Turn 1 Provider declarations or write files.
+    const h = await openMultiModelPolicySession({
+      steps: [
+        { toolCall: "write", args: { path: "result.txt", content: "must-not-write" } },
+        { text: "done" },
+      ],
+      hook(api) {
+        api.on("before_agent_start", (event) => {
+          if (mechanism === "selectedTools") event.systemPromptOptions.selectedTools = ["read", "write"];
+          else api.setActiveTools(["read", "write"]);
+        });
+      },
+    });
+    await h.session.prompt("/agent reader");
+    await h.session.prompt("try write");
+
+    expect(h.requests[0]!.tools).toEqual(["read"]);
+    expect(await h.disk()).toBeNull();
+    expect(h.errors).toEqual([]);
+  },
+);
+
+it.each(["mode", "error", "ui"] as const)(
+  "keeps read-only role enforced across session.reload() for all bindExtensions shapes (%s)",
+  async (bind) => {
+    // Intent: Pi 1.2.0 compat — reload() after bindExtensions({ mode: 'tui' }) without UI/error bindings
+    // skips host session_start; pi-base must still restore the persisted read-only role immediately on reload.
+    const h = await openMultiModelPolicySession({
+      bind,
+      steps: [
+        { toolCall: "write", args: { path: "result.txt", content: "before-reload" } },
+        { text: "after first blocked" },
+        { toolCall: "write", args: { path: "result.txt", content: "after-reload" } },
+        { text: "after second blocked" },
+      ],
+    });
+    await h.session.prompt("/agent reader");
+    await h.session.prompt("one");
+    expect(h.requests[0]!.tools).toEqual(["read"]);
+    expect(await h.disk()).toBeNull();
+
+    await h.session.reload();
+    expect(h.session.getActiveToolNames()).toEqual(["read"]);
+
+    await h.session.prompt("two");
+    expect(h.requests[2]!.tools).toEqual(["read"]);
+    expect(await h.disk()).toBeNull();
+    expect(h.errors).toEqual([]);
+  },
+);
+
+it("restores a persisted read-only role in an unbound headless session without bindExtensions", async () => {
+  // Intent: Pi 1.2.0 / SDK fail-safe — if a persisted read-only session is opened and prompted without
+  // bindExtensions() (so session_start never runs), pi-base still restores the persisted role before turn 1.
+  const first = await openMultiModelPolicySession({ bind: "mode", steps: [{ text: "seed" }] });
+  await first.session.prompt("/agent reader");
+  await first.session.prompt("seed");
+  const sessionFile = first.session.sessionFile!;
+  await first.session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
+  first.session.dispose();
+  extraSessions.delete(first.session);
+
+  const reopened = await openMultiModelPolicySession({
+    root: first.root,
+    bind: "none",
+    sessionManager: SessionManager.open(sessionFile),
+    steps: [
+      { toolCall: "write", args: { path: "result.txt", content: "headless-write" } },
+      { text: "blocked" },
+    ],
+  });
+  await reopened.session.prompt("headless write attempt");
+  expect(reopened.requests[0]!.tools).toEqual(["read"]);
+  expect(await reopened.disk()).toBeNull();
 });

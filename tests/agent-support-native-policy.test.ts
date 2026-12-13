@@ -294,10 +294,30 @@ describe("native agent tool policy", () => {
 
     expect(setActiveTools).not.toHaveBeenCalled();
     expect(registry.getActiveTools()).toEqual(["grep", "read"]);
+    // Real narrowing during a run must be preserved rather than re-expanding removed tools.
     registry.pi.setActiveTools(["grep"]);
     setActiveTools.mockClear();
     await registry.emit("turn_start", {});
-    expect(setActiveTools).toHaveBeenCalledExactlyOnceWith(["read", "grep"]);
+    expect(setActiveTools).not.toHaveBeenCalled();
+    expect(registry.getActiveTools()).toEqual(["grep"]);
+
+    // Unauthorized additions are still stripped while keeping previously narrowed tools out.
+    register("write");
+    registry.pi.setActiveTools(["grep", "write"]);
+    setActiveTools.mockClear();
+    await registry.emit("turn_start", {});
+    expect(setActiveTools).toHaveBeenCalledExactlyOnceWith(["grep"]);
+    expect(registry.getActiveTools()).toEqual(["grep"]);
+
+    // Newly registered tools inside the agent's allowlist are admitted without re-adding narrowed tools.
+    await writeAgent("reader", "tools: [read, grep, find]");
+    await registry.runCommand("agent", "reader");
+    registry.pi.setActiveTools(["grep"]);
+    setActiveTools.mockClear();
+    register("find");
+    await registry.emit("turn_start", {});
+    expect(setActiveTools).toHaveBeenCalledExactlyOnceWith(["grep", "find"]);
+    expect(registry.getActiveTools()).toEqual(["grep", "find"]);
   });
 
   it.each(["codemode", "deferred"] as const)("retains allowed %s tools loaded by native tool_search, but removes denied/hidden tools", async (exposure) => {

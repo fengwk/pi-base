@@ -37,7 +37,7 @@ import { registerAgentSupport } from "./agent-support.js";
 import { getStartupCliOverrides } from "./cli-options.js";
 import { registerGlobalAgentsFile } from "./global-agents.js";
 import { registerSystemPromptModelControl } from "./system-prompt-model.js";
-import { getContextFilePolicy, observePiSessions, type ContextFilePolicy } from "./pi-session.js";
+import { getContextFilePolicy, markSessionStartSeen, observePiSessions, type ContextFilePolicy } from "./pi-session.js";
 import { TASK_TOOL_NAME } from "./subagent/constants.js";
 import { resolveSubagentConfig } from "./subagent/config.js";
 import { isRootSession, readDepth, readRootSessionId, ROOT_DEPTH } from "./subagent/depth.js";
@@ -240,6 +240,7 @@ export default function piBaseExtension(pi: ExtensionAPI, options: PiBaseExtensi
     void lspManager.syncFileIfOpen(absolutePath).catch(() => undefined);
   };
   pi.on("session_start", async (event, ctx) => {
+    markSessionStartSeen(ctx);
     const agentDir = syncSessionAgentDir(ctx, true);
     if (event.reason === "reload") {
       reloadRuntimePiBaseSettings();

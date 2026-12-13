@@ -9,6 +9,17 @@ type SessionContext = Pick<ExtensionContext, "sessionManager">;
 type Runner = AgentSession["extensionRunner"];
 type ToolGuidelines = Readonly<Record<string, readonly string[]>>;
 type StartSelectedTools = readonly string[];
+type StartToolsClamp = (options: { selectedTools: string[] }, before: readonly string[] | undefined) => void;
+
+type PiBaseExtensionRecord = {
+  tools: Map<string, { definition?: object }>;
+  handlers?: Map<string, Array<(event: unknown, ctx: ExtensionContext) => unknown>>;
+};
+
+type ReloadRunner = {
+  extensions?: readonly PiBaseExtensionRecord[];
+  createContext?: () => ExtensionContext;
+};
 
 export interface ContextFilePolicy {
   agentDir: string;
@@ -41,6 +52,9 @@ interface SessionBinding {
   projectRequest?: RequestProjection;
   projectionHandle?: ProjectionHandle;
   prepareRunCleanup?: () => void;
+  clampStartTools?: StartToolsClamp;
+  startedRunner?: Runner;
+  reloadFallbackCleanup?: () => void;
 }
 
 type PrepareRunSession = {
@@ -90,8 +104,10 @@ export function observePiSessions(): void {
         const binding: SessionBinding = { session: this, active: true };
         bindings.set(this.sessionManager, binding);
         installPrepareRunCleanup(binding);
+        installReloadSessionStartFallback(binding);
       }
     }
+    const sessionManager = this.sessionManager;
     const runner = this.extensionRunner;
     if (typeof runner?.emitBeforeAgentStart === "function" && !selectedTools.has(runner)
       && this.resourceLoader.getExtensions().extensions.some((extension) => {
@@ -99,11 +115,23 @@ export function observePiSessions(): void {
         return task && Object.hasOwn(task, PI_BASE_MODULE_INSTANCE_MARKER);
       })) {
       const emit = runner.emitBeforeAgentStart;
-      // Pi serializes runs and clones the options before the first hook. Capture pre-hook snapshots.
-      runner.emitBeforeAgentStart = function (trigger, options) {
+      // Pi serializes runs and clones the options before the first hook. Capture pre-hook snapshots
+      // and apply any post-hook tool ceiling clamp before Pi builds the request loadout.
+      runner.emitBeforeAgentStart = async function (trigger, options) {
         if (!existingGuidelines) guidelines.set(runner, options.toolGuidelines);
-        selectedTools.set(runner, options.selectedTools ? [...options.selectedTools] : undefined);
-        return emit.call(this, trigger, options);
+        const before = options.selectedTools ? [...options.selectedTools] : undefined;
+        selectedTools.set(runner, before);
+        const result = await emit.call(this, trigger, options);
+        const activeBinding = bindings.get(sessionManager);
+        if (
+          activeBinding?.active !== false
+          && activeBinding?.session.extensionRunner === runner
+          && activeBinding.clampStartTools
+          && result?.systemPromptOptions
+        ) {
+          activeBinding.clampStartTools(result.systemPromptOptions, before);
+        }
+        return result;
       };
       if (!existingGuidelines) guidelines.set(runner, undefined);
       selectedTools.set(runner, undefined);
@@ -306,6 +334,7 @@ export function getContextFilePolicy(ctx: SessionContext): ContextFilePolicy | u
 
 function clearRequestPromptProjection(binding: SessionBinding): void {
   binding.projectRequest = undefined;
+  binding.clampStartTools = undefined;
   if (binding.projectionHandle?.tryRestore()) {
     binding.projectionHandle = undefined;
   }
@@ -314,10 +343,69 @@ function clearRequestPromptProjection(binding: SessionBinding): void {
 function disposeSessionBinding(binding: SessionBinding): void {
   binding.active = false;
   binding.projectRequest = undefined;
+  binding.clampStartTools = undefined;
   binding.projectionHandle?.deactivate();
   binding.projectionHandle = undefined;
   binding.prepareRunCleanup?.();
   binding.prepareRunCleanup = undefined;
+  binding.reloadFallbackCleanup?.();
+  binding.reloadFallbackCleanup = undefined;
+}
+
+async function emitPiBaseReloadStart(session: AgentSession): Promise<void> {
+  const runner = session.extensionRunner as unknown as ReloadRunner | undefined;
+  if (!runner || !Array.isArray(runner.extensions) || typeof runner.createContext !== "function") return;
+  const ctx = runner.createContext();
+  for (const ext of runner.extensions) {
+    const task = ext.tools.get(TASK_TOOL_NAME)?.definition;
+    if (!task || !Object.hasOwn(task, PI_BASE_MODULE_INSTANCE_MARKER)) continue;
+    const handlers = ext.handlers?.get("session_start");
+    if (!handlers?.length) continue;
+    for (const handler of [...handlers]) {
+      await handler({ type: "session_start", reason: "reload" }, ctx);
+    }
+  }
+}
+
+function installReloadSessionStartFallback(binding: SessionBinding): void {
+  if (binding.reloadFallbackCleanup) return;
+  const session = binding.session;
+  if (typeof session.reload !== "function") return;
+  const hadOwn = Object.hasOwn(session, "reload");
+  const original = session.reload;
+  let active = true;
+  const wrapped: typeof original = async function (this: AgentSession, ...args) {
+    if (!active) return original.apply(this, args);
+    const hadStarted = binding.startedRunner !== undefined && binding.startedRunner === this.extensionRunner;
+    const result = await original.apply(this, args);
+    // Pi 1.2.0 skips emitting session_start on reload() when bindExtensions() only passed { mode }.
+    // Replay only pi-base's own session_start(reload) handlers if reload created a new runner without starting it.
+    if (active && binding.active !== false && hadStarted && binding.startedRunner !== this.extensionRunner) {
+      await emitPiBaseReloadStart(this);
+    }
+    return result;
+  };
+  session.reload = wrapped;
+  binding.reloadFallbackCleanup = () => {
+    if (!active) return;
+    active = false;
+    if (session.reload === wrapped) {
+      if (hadOwn) session.reload = original;
+      else delete (session as Partial<AgentSession>).reload;
+    }
+  };
+}
+
+export function markSessionStartSeen(ctx: SessionContext): void {
+  const binding = getBinding(ctx);
+  if (!binding || binding.active === false) return;
+  binding.startedRunner = binding.session.extensionRunner;
+}
+
+export function setStartToolsClamp(ctx: SessionContext, clamp?: StartToolsClamp): void {
+  const binding = getBinding(ctx);
+  if (!binding || binding.active === false) return;
+  binding.clampStartTools = clamp;
 }
 
 function installPrepareRunCleanup(binding: SessionBinding): void {

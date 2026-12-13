@@ -51,7 +51,7 @@ Pi
 |------|------|
 | [`src/index-impl.ts`](../src/index-impl.ts) | 扩展 wiring、工具注册和生命周期编排 |
 | [`src/config.ts`](../src/config.ts) | 配置解析、校验、路径规范化与合并 |
-| [`src/runtime-settings.ts`](../src/runtime-settings.ts) | 按 cwd 缓存运行时配置和 YOLO 状态 |
+| [`src/runtime-settings.ts`](../src/runtime-settings.ts) | 按 `(agentDir, globalSettingsPath, cwd)` 缓存运行时配置和 YOLO 状态 |
 | [`src/agent-support.ts`](../src/agent-support.ts) | Markdown Agent 加载、切换、工具与 skill allowlist |
 | [`src/subagent/`](../src/subagent/) | `task`、session 创建/恢复、并发、权限中继和 UI |
 | [`src/jobs/`](../src/jobs/) | ID 与活动任务注册中心（`ids`、`registry`）、会话记录（`records`）、启停控制（`control`）、回执送达（`delivery`）、生命周期和提醒（`lifecycle`、`reminders`）、命令执行和进程清理（`shell-jobs`、`guardian`）、`jobs` 工具（`jobs-tool`） |
@@ -227,13 +227,13 @@ Markdown Agent 工具选择在 `before_agent_start` / `turn_start` 同步，
 
 | 状态 | 作用域 |
 |------|--------|
-| 配置 cache | 进程内，按 cwd |
+| 配置 cache | 进程内，按 `(agentDir, globalSettingsPath, cwd)` |
 | LSP manager | 进程内 client pool |
 | `JobRegistry` | 按所属会话和根任务树跟踪启动预留和活动任务，结束即移除。历史从会话分支读取。 |
 | detach 进程 | 活句柄和原始归属在同一 Pi 进程内跨 reload 保留，重启后不恢复 |
 | 任务启动和结束记录、压缩快照 | Session entries |
 | Agent state | session entry |
-| YOLO | 运行时 cwd 配置快照 |
+| YOLO | 运行时 `(agentDir, globalSettingsPath, cwd)` 配置快照 |
 
 进程级配置 cache、YOLO 快照和 LSP client pool 假设每个 Node.js 进程只有一个独立活跃的 root session。支持一个 root session 及其 Subagent delegation tree；目前不支持在同一 server/SDK 进程中同时运行多个彼此无关的 root session。
 
