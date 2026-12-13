@@ -1,5 +1,5 @@
 import type { RetryPolicy } from "@earendil-works/pi-ai";
-import { AgentSession, DefaultResourceLoader, type ContextWithSystemEvent, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { AgentSession, DefaultResourceLoader, type ContextWithSystemEvent, type CustomMessageEntryDraft, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 
 import { PI_BASE_MODULE_INSTANCE_MARKER, TASK_TOOL_NAME } from "./subagent/constants.js";
 
@@ -67,6 +67,8 @@ interface SessionBinding {
   reloadFallbackCleanup?: () => void;
   deferredGates?: WeakMap<object, DeferredMessageGateEntry>;
   deferredGateCleanup?: () => void;
+  beforeWorkingRequest?: (signal?: AbortSignal) => boolean;
+  beforeWorkingRequestCleanup?: () => void;
 }
 
 type PrepareRunSession = {
@@ -118,6 +120,7 @@ export function observePiSessions(): void {
         installPrepareRunCleanup(binding);
         installReloadSessionStartFallback(binding);
         installDeferredCustomMessageGate(binding);
+        installBeforeWorkingRequestHook(binding);
       }
     }
     const sessionManager = this.sessionManager;
@@ -365,6 +368,93 @@ function disposeSessionBinding(binding: SessionBinding): void {
   binding.reloadFallbackCleanup = undefined;
   binding.deferredGateCleanup?.();
   binding.deferredGateCleanup = undefined;
+  binding.beforeWorkingRequest = undefined;
+  binding.beforeWorkingRequestCleanup?.();
+  binding.beforeWorkingRequestCleanup = undefined;
+}
+
+type BoundaryCommitSession = {
+  _commitBoundaryDrafts?: (drafts: readonly CustomMessageEntryDraft[]) => void;
+};
+
+/**
+ * Commit custom message drafts onto the bound session branch, refreshing finalized context and
+ * emitting entry_appended (via Pi's own boundary commit helper when present, with public fallback).
+ */
+export function commitCustomMessageDrafts(
+  ctx: SessionContext,
+  drafts: readonly CustomMessageEntryDraft[],
+): boolean {
+  if (!drafts.length) return false;
+  const session = getBinding(ctx)?.session;
+  if (!session) return false;
+  const internal = session as unknown as BoundaryCommitSession;
+  if (typeof internal._commitBoundaryDrafts === "function") {
+    internal._commitBoundaryDrafts(drafts);
+    return true;
+  }
+  for (const draft of drafts) {
+    session.sessionManager.appendCustomMessageEntry(draft.customType, draft.content, draft.display, draft.details);
+  }
+  session.refreshContext();
+  return true;
+}
+
+function installBeforeWorkingRequestHook(binding: SessionBinding): void {
+  if (binding.beforeWorkingRequestCleanup) return;
+  const session = binding.session;
+  const agent = session.agent;
+  if (!agent) return;
+  const hadOwn = Object.hasOwn(agent, "prepareRequest");
+  const original = agent.prepareRequest;
+  let active = true;
+  const wrapped: NonNullable<typeof original> = async function (this: typeof agent, request, signal) {
+    if (!active || binding.active === false || signal?.aborted) {
+      return original ? (await original.call(this, request, signal)) ?? undefined : undefined;
+    }
+    binding.beforeWorkingRequest?.(signal);
+    const result = original ? (await original.call(this, request, signal)) ?? undefined : undefined;
+    if (!active || (binding.active as boolean | undefined) === false || signal?.aborted) return result;
+    if (binding.beforeWorkingRequest?.(signal)) {
+      session.refreshContext();
+      const projection = session.sessionManager.buildSessionProjection();
+      return {
+        ...result,
+        context: {
+          ...(result?.context ?? request.context),
+          messages: projection.messages,
+        },
+      };
+    }
+    return result;
+  };
+  agent.prepareRequest = wrapped;
+  binding.beforeWorkingRequestCleanup = () => {
+    if (!active) return;
+    active = false;
+    if (agent.prepareRequest === wrapped) {
+      if (hadOwn) agent.prepareRequest = original;
+      else delete agent.prepareRequest;
+    }
+  };
+}
+
+/**
+ * Register a binding-scoped callback invoked immediately before Pi prepares a working LLM request
+ * (never for compaction or branch summaries), both before Pi's projection and after any virtual-model
+ * auto-compaction inside prepareRequest.
+ */
+export function setBeforeWorkingRequestHook(
+  ctx: SessionContext,
+  hook: (signal?: AbortSignal) => boolean,
+): () => void {
+  const binding = getBinding(ctx);
+  if (!binding || binding.active === false) return () => {};
+  installBeforeWorkingRequestHook(binding);
+  binding.beforeWorkingRequest = hook;
+  return () => {
+    if (binding.beforeWorkingRequest === hook) binding.beforeWorkingRequest = undefined;
+  };
 }
 
 function installDeferredCustomMessageGate(binding: SessionBinding): void {

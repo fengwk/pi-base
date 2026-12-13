@@ -68,7 +68,7 @@ export function adaptChild(session: AgentSession, cwd: string, agentType: string
     }
   };
   agent.finishTurn = finishTurn;
-  const guard: NonNullable<typeof prepare> = (request, signal) => {
+  const guard: NonNullable<typeof prepare> = async (request, signal) => {
     if (ending) {
       failure ??= Error("Pi continued the old role after a requested Run boundary.");
       fail?.(failure);
@@ -76,7 +76,9 @@ export function adaptChild(session: AgentSession, cwd: string, agentType: string
       throw failure;
     }
     unread = false;
-    return prepare!.call(agent, request, signal);
+    const prepared = (await prepare!.call(agent, request, signal)) ?? undefined;
+    unread = false;
+    return prepared;
   };
   agent.prepareRequest = guard;
 

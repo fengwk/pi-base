@@ -2,11 +2,13 @@ import type {
   AgentBeforeSettleEvent, CustomMessageEntryDraft, ExtensionAPI, ExtensionContext, TurnEndEvent,
 } from "@earendil-works/pi-coding-agent";
 import {
+  commitCustomMessageDrafts,
   getDeliverySession,
   observeAgentSettled,
   onCompactionInterrupt,
   onSessionAbort,
   registerDeferredWakeGate,
+  setBeforeWorkingRequestHook,
   type AgentSettlementFrame,
   type AgentSettlementObserver,
   type AgentSettlementOutcome,
@@ -415,6 +417,27 @@ export async function continueWithJobResults(id: string): Promise<boolean> {
   return true;
 }
 
+function flushBeforeWorkingRequest(b: Binding, signal?: AbortSignal): boolean {
+  if (sessions.get(b.id) !== b || !b.ctx || signal?.aborted || b.closing || b.interruptingCompact || b.sdk?.isCompacting) {
+    return false;
+  }
+  const pending = batch(b);
+  if (!pending.length) return false;
+  if (b.wakePending && pending.some(item => item.wake && item.wakeAttempts === 0)) {
+    b.wakePending.piggybackedWake = true;
+  }
+  offer(b, pending);
+  const drafts = pending.map((item): CustomMessageEntryDraft => ({ type: "custom_message", ...message(item) }));
+  try {
+    if (!commitCustomMessageDrafts(b.ctx, drafts)) return false;
+  } catch (error) {
+    report(b, error);
+    return false;
+  }
+  reconcile(b);
+  return true;
+}
+
 function boundaryResult(b: Binding, event: TurnEndEvent | AgentBeforeSettleEvent, pending: Receipt[], resume: boolean) {
   if (!pending.length) return;
   offer(b, pending);
@@ -535,9 +558,11 @@ export function registerJobDelivery(pi: ExtensionAPI, stop?: () => Promise<unkno
         }
       }
     });
+    const offBeforeRequest = setBeforeWorkingRequestHook(ctx, (signal) => flushBeforeWorkingRequest(b, signal));
     b.unsubscribe = () => {
       unsubscribe?.();
       offCompact?.();
+      offBeforeRequest();
       b.settlement?.dispose();
       b.settlement = undefined;
     };
