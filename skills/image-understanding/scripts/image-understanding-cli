@@ -89,7 +89,7 @@ def parse_args(args: list[str]) -> tuple[str | None, list[str], bool]:
 
 
 def is_url(s: str) -> bool:
-    return s.startswith("http://") or s.startswith("https://")
+    return s.lower().startswith(("http://", "https://"))
 
 
 def convert_image(path: str, tmpdir: str) -> str:

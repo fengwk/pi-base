@@ -9,12 +9,14 @@ const execFileAsync = promisify(execFile);
 const hasPython3 = spawnSync("python3", ["--version"], { stdio: "ignore" }).status === 0;
 
 describe("image-understanding CLI", () => {
-  it.skipIf(process.platform === "win32" || !hasPython3)("keeps the MiniMax API key out of child-process arguments", async () => {
+  it.skipIf(process.platform === "win32" || !hasPython3)("preserves mixed-case image URLs and keeps the MiniMax API key out of arguments", async () => {
     // Intent: credentials are inherited through the environment; passing them as --api-key would
     // expose the secret to process listings and other local process inspectors.
     const root = await createTempWorkspace();
     const capturePath = join(root, "capture.json");
     const imagePath = join(root, "image.png");
+    // Intent: scheme matching is case-insensitive, but the remote path and query are not.
+    const imageURL = "HtTpS://example.test/Image.png?Version=AbC";
     await writeFile(imagePath, Buffer.from("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=", "base64"));
     const cli = resolve("skills/image-understanding/scripts/image-understanding-cli");
     const harnessPath = join(root, "harness.py");
@@ -35,7 +37,7 @@ spec = importlib.util.spec_from_loader(
 module = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(module)
 
-sys.argv = [cli_path, "--prompt", "inspect", "--image", os.environ["PI_BASE_IMAGE"]]
+sys.argv = [cli_path, "--prompt", "inspect", "--image", os.environ["PI_BASE_IMAGE"], "--image", os.environ["PI_BASE_IMAGE_URL"]]
 
 def fake_call_api(payload, api_key):
     with open(os.environ["PI_BASE_CAPTURE"], "w", encoding="utf-8") as output:
@@ -58,6 +60,7 @@ raise SystemExit(module.main())
         MINIMAX_API_KEY: apiKey,
         PI_BASE_IMAGE_CLI: cli,
         PI_BASE_IMAGE: imagePath,
+        PI_BASE_IMAGE_URL: imageURL,
         PI_BASE_CAPTURE: capturePath,
       },
     });
@@ -72,13 +75,13 @@ raise SystemExit(module.main())
           content: Array<{
             type: string;
             text?: string;
-            source?: { type: string; media_type: string; data: string };
+            source?: { type: string; media_type?: string; data?: string; url?: string };
           }>;
         }>;
       };
     };
     expect(captured.apiKey).toBe(apiKey);
-    expect(captured.argv).toEqual(["--prompt", "inspect", "--image", imagePath]);
+    expect(captured.argv).toEqual(["--prompt", "inspect", "--image", imagePath, "--image", imageURL]);
     expect(captured.argv).not.toContain("--api-key");
     expect(captured.argv).not.toContain(apiKey);
     expect(captured.payload.model).toBe("MiniMax-M3");
@@ -94,6 +97,7 @@ raise SystemExit(module.main())
             data: expect.any(String),
           },
         },
+        { type: "image", source: { type: "url", url: imageURL } },
       ],
     }]);
     expect(captured.payload.messages[0]?.content[1]?.source?.data).not.toBe("");
