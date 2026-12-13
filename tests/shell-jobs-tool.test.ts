@@ -1,4 +1,4 @@
-// Intent: the registered shell wrapper preserves job-specific validation, foreground timeout guidance, detached early-exit output, and render markers.
+// Intent: the registered shell wrapper preserves job-specific validation, foreground timeout facts, detached early-exit output, and render markers.
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -42,10 +42,10 @@ describe("shell jobs tool wiring", () => {
   it("returns exact validation messages", async () => {
     const tool = registerShell({ createBuiltInBashTool: () => ({ execute: async () => ({ content: [{ type: "text", text: "unused" }] }) }) });
     const cases = [
-      [{ command: "echo test", background: true, detach: true }, "Use either background or detach, not both."],
+      [{ command: "echo test", background: true, detach: true }, "background and detach are mutually exclusive."],
       [{ command: "echo test", detach: true, timeout_seconds: 5 }, "timeout_seconds does not apply to detach: a detached process has no time limit."],
-      [{ command: "echo test", background: true }, "background is not available in nested tool calls such as code mode. Run the command in the foreground, or call shell directly."],
-      [{ command: "echo test", timeout_seconds: 0 }, "timeout_seconds must be a positive number. To keep a server or watcher running, use detach: true instead."],
+      [{ command: "echo test", background: true }, "background is not available in nested tool calls such as code mode."],
+      [{ command: "echo test", timeout_seconds: 0 }, "Error: timeout_seconds must be a positive number."],
     ] as const;
 
     for (const [params, expected] of cases) {
@@ -55,14 +55,15 @@ describe("shell jobs tool wiring", () => {
     }
   });
 
-  // Intent: a real foreground timeout through the registered wrapper includes its actionable timeout_seconds hint and terminates the exec'd process.
-  it.skipIf(process.platform === "win32")("adds timeout_seconds guidance to a real foreground timeout", async () => {
+  // Intent: the foreground wrapper cannot prove that every descendant exited.
+  it.skipIf(process.platform === "win32")("reports a real foreground timeout without asserting process group exit", async () => {
     const tool = registerShell();
     const result = await tool.execute("foreground-timeout", { command: "exec sleep 30", timeout_seconds: 0.1 }, undefined, undefined, context());
     const text = result.content[0].text;
     expect(result.isError).toBe(true);
     expect(text).toContain("Command timed out after 0.1 seconds");
-    expect(text).toContain("The command was killed after reaching timeout_seconds (0.1). If it needs longer, rerun it with a larger timeout_seconds, or with background: true.");
+    expect(text).toContain("Termination was requested. Exit of the entire process tree was not verified.");
+    expect(text).not.toMatch(/killed|rerun|background: true/i);
   });
 
   // Intent: a nested detached command that exits before registration returns its captured output instead of claiming it is running.

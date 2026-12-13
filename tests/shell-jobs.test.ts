@@ -13,7 +13,8 @@ import { jobRegistry } from "../src/jobs/registry.js";
 import { stopJobs } from "../src/jobs/control.js";
 import { registerJobSupport } from "../src/jobs/index.js";
 import { JOB_RESULT_MESSAGE } from "../src/jobs/records.js";
-import { detachSession } from "../src/jobs/delivery.js";
+import { attachSession, detachSession } from "../src/jobs/delivery.js";
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { cleanups, customEntries, setup } from "./support/offline-session.js";
 
 let cwd: string;
@@ -120,6 +121,7 @@ describe.skipIf(process.platform === "win32")("shell jobs on POSIX", () => {
     await writeFile(join(cwd, "go"), "");
     await waitFor(() => job.state === "ended");
     const outputPath = result.details.job.outputPath!;
+    expect(result.content).toBe(`Started background shell job ${id}. Output: ${outputPath}\nThe result will arrive automatically in <shell_result>.`);
     expect(await readFile(outputPath, "utf8")).toBe("background-output");
     expect(job.outcome).toBe("completed");
   });
@@ -158,7 +160,7 @@ describe.skipIf(process.platform === "win32")("shell jobs on POSIX", () => {
     expect(jobId).toMatch(/^jb_/);
     expect(await stat(outputPath).then(({ size }) => size)).toBeGreaterThan(100_000);
     expect(receipt?.content).toContain(`<shell_result job_id="${jobId}" state="failed" exit_code="7">\n<command>${escapeXml(command)}</command>\n<output>\n`);
-    expect(receipt?.content).toContain(`\n[Showing the end of the output. Full output: ${escapeXml(outputPath)}]\n</output>\n</shell_result>\n</system_reminder>`);
+    expect(receipt?.content).toContain(`\n[Showing the end of the output. Full output: ${escapeXml(outputPath)}]\n</output>\nLog: ${escapeXml(outputPath)}\n</shell_result>\n</system_reminder>`);
     expect(receipt?.content).toContain("&lt;/output&gt;&amp;\n[Showing");
     expect(receipt?.details).toMatchObject({
       endedJobIds: [jobId], jobs: [{ id: jobId, kind: "shell", summary: command, outcome: "failed" }],
@@ -192,8 +194,15 @@ describe.skipIf(process.platform === "win32")("shell jobs on POSIX", () => {
     if (job.kind !== "shell") throw new Error("Expected a shell job.");
     await waitFor(async () => (await readFile(job.outputPath, "utf8")).includes("ready"));
     const { stopJobs } = await import("../src/jobs/control.js");
+    const sendMessage = vi.fn();
+    attachSession(job.ownerSessionId, { sendMessage } as unknown as ExtensionAPI, "tui");
     const startedAt = Date.now();
-    await stopJobs([id], "session_closed", "quit");
+    try { await stopJobs([id], "session_closed", "quit"); }
+    finally { detachSession(job.ownerSessionId); }
+    expect(sendMessage).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      content: expect.stringContaining("<output>\nready\n</output>\nShutdown requested on exit; process termination not yet confirmed."),
+      details: expect.objectContaining({ jobs: [expect.objectContaining({ cleanup: "deferred_on_quit" })] }),
+    }), { triggerTurn: false });
     expect((await job.ending!.done).cleanup).toBe("deferred_on_quit");
     expect(Date.now() - startedAt).toBeLessThan(1000);
     expect(job.outcome).toBe("cancelled");
@@ -228,6 +237,7 @@ describe.skipIf(process.platform === "win32")("shell jobs on POSIX", () => {
     const id = details.job.id;
     liveIds.push(id);
     const record = jobRegistry.getDetached(id)!;
+    expect(result.content).toBe(`Started detached process ${id} (PID ${record.pid}). Output: ${record.outputPath}\nIt runs independently of this session, has no time limit and sends no completion result. Readiness was not checked.`);
     expect(record.pid).toBe(details.job.pid);
     expect(() => process.kill(record.pid, 0)).not.toThrow();
     await stopDetached(id);

@@ -125,7 +125,7 @@ describe("jobs tool", () => {
     const append = vi.fn();
     const commandResult = await tool(append).execute("direct", { action: "cancel", ids: [command.id] }, undefined, undefined, context(root));
     expect(append).not.toHaveBeenCalled();
-    expect(commandResult.content[0].text).toBe(`- ${command.id}: cancelled.`);
+    expect(commandResult.content[0].text).toBe(`- ${command.id}: cancelled. Shutdown confirmed. No separate result.`);
     expect(commandResult.details.endedJobIds).toEqual([command.id]);
 
     const child = `${root}-child`;
@@ -135,7 +135,7 @@ describe("jobs tool", () => {
     startJob(childShell, { stop: async () => "child stopped" });
 
     const result = await execute({ action: "cancel", ids: [agent.id] }, root);
-    expect(result.content[0].text).toBe(`- ${agent.id}: cancelled, with 1 background job its subagent started. The subagent keeps its session; resume it with task if needed.`);
+    expect(result.content[0].text).toBe(`- ${agent.id}: cancelled, with 1 background job its subagent started. Shutdown confirmed. Session: ${sessionRef(child)}. No separate result.`);
     expect(result.details.endedJobIds).toEqual(expect.arrayContaining([agent.id, childShell.id]));
     expect(agent.state).toBe("ended");
     expect(childShell.state).toBe("ended");
@@ -144,12 +144,12 @@ describe("jobs tool", () => {
     const nextAgent = subagent(root, root, "jb_next", nextChild);
     startJob(nextAgent, { stop: async () => "subagent stopped" });
     const bySession = await execute({ action: "cancel", ids: [sessionRef(nextChild)] }, root);
-    expect(bySession.content[0].text).toBe(`- ${sessionRef(nextChild)}: cancelled its running job ${nextAgent.id}. The subagent keeps its session; resume it with task if needed.`);
+    expect(bySession.content[0].text).toBe(`- ${sessionRef(nextChild)}: cancelled its running job ${nextAgent.id}. Shutdown confirmed. Session: ${sessionRef(nextChild)}. No separate result.`);
     expect(bySession.details.endedJobIds).toEqual([nextAgent.id]);
   });
 
   // Intent: detached cancellation is visible to ancestors, while history distinguishes finished and stale IDs.
-  it("cancels visible detached processes, reports finished jobs, and gives the stale-PID hint", async () => {
+  it("cancels visible detached processes, reports finished jobs, and reports the last known PID without guessing why tracking ended", async () => {
     const root = makeRoot();
     const active = detached(root, root, "jb_active-detached");
     jobRegistry.addDetached(active);
@@ -167,10 +167,10 @@ describe("jobs tool", () => {
       { type: "message", message: { role: "toolResult", toolName: "jobs", details: { endedJobIds: [endedJob.id] } } },
     ]);
     expect(result.content[0].text).toBe([
-      `- ${active.id}: cancelled.`,
+      `- ${active.id}: cancelled. Shutdown confirmed. No separate result.`,
       `- ${endedJob.id}: already cancelled. No result will follow.`,
-      "- jb_historical: already finished; its result is delivered separately.",
-      "- jb_old-detached: no longer tracked, because pi restarted or this session was forked after it started. It may still be running as PID 9876; check with `ps -p 9876` before stopping it.",
+      "- jb_historical: already completed; its result is delivered separately.",
+      "- jb_old-detached: untracked. Current state unknown. Last known PID: 9876. Log: /tmp/old.log. No result will arrive here.",
       "- jb_missing: not found among your running jobs.",
     ].join("\n"));
     expect(result.details.endedJobIds).toEqual([active.id]);
@@ -207,7 +207,7 @@ describe("jobs tool", () => {
       expect.stringContaining("jb_parent: cancelled, with 1 background job"), expect.stringContaining("jb_service: could not confirm"),
       "- jb_private: not found among your running jobs.", expect.stringContaining("jb_bad: could not confirm"),
     ]);
-    expect(result.content[0].text).toContain("Check PID 123 and /tmp/jb_bad.log");
+    expect(result.content[0].text).toContain("Last known PID: 123. Log: /tmp/jb_bad.log. No separate result.");
     expect(result.details.endedJobIds).toEqual([child.id, agent.id, bad.id]);
     expect(result.details.outcomes[bad.id]).toBe("failed");
     expect(append).toHaveBeenCalledExactlyOnceWith(JOB_END_ENTRY, { reason: "model", endedJobIds: [agent.id, bad.id], outcomes: { jb_parent: "cancelled", jb_bad: "failed" } });
@@ -258,8 +258,41 @@ describe("jobs tool", () => {
       { type: "custom_message", customType: JOB_REMINDER_MESSAGE, details: { endedJobIds: ["jb_lost"] } },
       { type: "message", message: { role: "toolResult", toolName: "jobs", details: { endedJobIds: ["jb_failed", "jb_invisible"], outcomes: { jb_failed: "failed" } } } },
     ]);
-    expect(result.content[0].text).toBe("- jb_lost: already ended. No further result is expected.\n- jb_failed: already ended. No further result is expected.\n- jb_invisible: not found among your running jobs.");
+    expect(result.content[0].text).toBe("- jb_lost: untracked. No result will arrive here.\n- jb_failed: stop unconfirmed. No further result is expected.\n- jb_invisible: not found among your running jobs.");
     expect(stopDetached).not.toHaveBeenCalled();
+  });
+
+  // Intent: historical cancellation cannot turn a quit request or a failed stop into proof of exit.
+  it("distinguishes legacy quit, failed stop and unconfirmed timeout in history", async () => {
+    const root = makeRoot();
+    const ids = ["jb_quit", "jb_cancel", "jb_timeout"];
+    const branch = ids.flatMap(id => [
+      { type: "message", message: { role: "toolResult", toolName: "shell", details: { job: shell(root, root, id) } } },
+      { type: "custom_message", customType: JOB_RESULT_MESSAGE, details: {
+        endedJobIds: [id],
+        ...(id === "jb_quit" ? { reason: "session_closed", cause: "quit" } : id === "jb_cancel" ? { reason: "user", cause: "jobs_panel" } : {}),
+        jobs: [{ id, kind: "shell", summary: "test", outcome: id === "jb_quit" ? "cancelled" : "failed",
+          ...(id === "jb_timeout" ? { cleanup: "unconfirmed" } : {}) }],
+      } },
+    ]);
+    const result = await execute({ action: "cancel", ids }, root, branch);
+    expect(result.content[0].text).toBe([
+      "- jb_quit: shutdown requested on exit; termination was not confirmed. No further result is expected.",
+      "- jb_cancel: stop unconfirmed. No further result is expected.",
+      "- jb_timeout: stop unconfirmed. No further result is expected.",
+    ].join("\n"));
+    expect(result.details.endedJobIds).toEqual([]);
+  });
+
+  // Intent: timeout wins and a failed cleanup must not become an ordinary failure in the direct reply.
+  it("joins a timed-out job whose shutdown could not be confirmed", async () => {
+    const root = makeRoot(), job = shell(root, root, "jb_timeout");
+    startJob(job, { stop: async () => "unused" });
+    finishJobAfter(job.id, "timed_out", async () => { throw Error("denied"); });
+    const result = await execute({ action: "cancel", ids: [job.id] }, root);
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).toBe("- jb_timeout: could not confirm that the process group stopped. It may still be running. Last known PID: 123. Log: /tmp/jb_timeout.log. It timed out before cancellation. Its result is delivered separately.");
+    expect(result.details.endedJobIds).toEqual([]);
   });
 
   // Intent: a second detached cancel joins the first stop without claiming another end.

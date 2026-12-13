@@ -69,12 +69,19 @@ function summaryOf(command: string): string {
   return command.split(/\r?\n/, 1)[0] ?? "";
 }
 
-function shellResult(job: ShellJob, state: JobOutcome, output: string, code?: number, timeoutSeconds?: number): string {
-  const attributes = [`job_id="${job.id}"`, `state="${state}"`, ...(code ? [`exit_code="${code}"`] : [])];
-  const timeoutText = state === "timed_out"
-    ? `\nKilled after reaching timeout_seconds (${timeoutSeconds}). If it needs longer, rerun it with a larger timeout_seconds.`
-    : "";
-  return `<shell_result ${attributes.join(" ")}>\n<command>${escapeJobText(job.command)}</command>\n<output>\n${escapeJobText(output)}\n</output>${timeoutText}\n</shell_result>`;
+function shellResult(job: ShellJob, state: JobOutcome, code?: number, error?: string): string {
+  const attributes = [`job_id="${job.id}"`, `state="${state}"`, ...(code !== undefined ? [`exit_code="${code}"`] : [])];
+  const lines = [`<shell_result ${attributes.join(" ")}>`, `<command>${escapeJobText(job.command)}</command>`,
+    `<output>\n${escapeJobText(readOutput(job.outputPath))}\n</output>`];
+  const intent = job.ending?.intent;
+  if (intent?.kind === "timed_out") lines.push(`Reached timeout_seconds (${(job.deadlineAt - job.startedAt) / 1000}).`);
+  if (error) lines.push(`<error>${escapeJobText(error)}</error>`);
+  else {
+    if (intent?.kind === "cancel" && intent.cause === "quit") lines.push("Shutdown requested on exit; process termination not yet confirmed.");
+    else if (state === "timed_out" || state === "cancelled") lines.push("Process group shutdown confirmed.");
+    lines.push(`Log: ${escapeJobText(job.outputPath)}`);
+  }
+  return [...lines, "</shell_result>"].join("\n");
 }
 
 function exitCode(child: ChildProcess): number {
@@ -182,7 +189,7 @@ export function startBackgroundShell(options: ShellJobOptions) {
       finishJobAfter(id, outcome, async () => {
         cleanup();
         unregister();
-        return shellResult(job, outcome, readOutput(outputPath), code);
+        return shellResult(job, outcome, code);
       });
     };
     const timer = setTimeout(() => {
@@ -190,24 +197,28 @@ export function startBackgroundShell(options: ShellJobOptions) {
       finishJobAfter(id, "timed_out", async () => {
         cleanup();
         await stopManaged(processInfo, false);
-        return shellResult(job, "timed_out", readOutput(outputPath), exited(child) ? exitCode(child) : undefined, timeoutSeconds);
+        return shellResult(job, "timed_out", exited(child) ? exitCode(child) : undefined);
       });
     }, timeoutSeconds * 1000).unref();
     child.once("exit", checkExit);
     child.once("close", checkExit);
     try {
-      startJob(job, { checkExit, async stop(reason, cause) {
-        cleanup();
-        const quitting = reason === "session_closed" && cause === "quit";
-        const stopping = stopManaged(processInfo, quitting);
-        if (quitting) void stopping.catch(() => undefined); // guardian retains the group on failure
-        else await stopping;
-        return shellResult(job, "cancelled", quitting ? "" : readOutput(outputPath));
-      } });
+      startJob(job, {
+        checkExit,
+        cleanupFailureBlock: error => shellResult(job, "failed", exited(child) ? exitCode(child) : undefined, error),
+        async stop(reason, cause) {
+          cleanup();
+          const quitting = reason === "session_closed" && cause === "quit";
+          const stopping = stopManaged(processInfo, quitting);
+          if (quitting) void stopping.catch(() => undefined); // guardian retains the group on failure
+          else await stopping;
+          return shellResult(job, "cancelled", exited(child) ? exitCode(child) : undefined);
+        },
+      });
     } catch (error) { cleanup(); throw error; }
     checkExit();
     return {
-      content: `Started background job ${id}. Output: ${outputPath}\nIts result arrives in a <shell_result> message, even after you end your turn. Meanwhile, continue with work that does not depend on it, or end your turn; do not poll, sleep, or rerun it.`,
+      content: `Started background shell job ${id}. Output: ${outputPath}\nThe result will arrive automatically in <shell_result>.`,
       details: { job: { id, kind: "shell" as const, summary: job.summary, outputPath } },
     };
   });
@@ -240,7 +251,7 @@ export function startDetachedShell(options: DetachedShellOptions) {
     }, owners);
     watchDetached(child, id);
     return {
-      content: `Started detached process ${id} (PID ${pid}). Output: ${outputPath}\nIt has no time limit, sends no result, and keeps running after this session ends. Cancel it with jobs when you no longer need it.`,
+      content: `Started detached process ${id} (PID ${pid}). Output: ${outputPath}\nIt runs independently of this session, has no time limit and sends no completion result. Readiness was not checked.`,
       details: { job: { id, kind: "detached" as const, summary: summaryOf(options.command), outputPath, pid } },
     };
   });
@@ -255,7 +266,7 @@ export function stopDetached(id: string): Promise<void> {
     jobRegistry.removeDetached(id);
   }, error => {
     delete record.stopping;
-    record.cleanupError = `Could not confirm shutdown of ${id} (PID ${record.pid}). Check ${record.outputPath} before restarting: ${error}`;
+    record.cleanupError = `Could not confirm shutdown of ${id} (PID ${record.pid}). It may still be running. Log: ${record.outputPath}. ${error}`;
     jobRegistry.changed();
     throw new Error(record.cleanupError);
   });

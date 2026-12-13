@@ -4,8 +4,8 @@ import type {
 import { getDeliverySession, onCompactionInterrupt } from "../pi-session.js";
 import { isRootSession } from "../subagent/depth.js";
 import { hasUnfinishedJobs } from "./control.js";
-import { readBranchJobRecords, type JobResultDetails } from "./records.js";
-import { jobRegistry, type JobOutcome } from "./registry.js";
+import { readBranchJobRecords, type JobResultDetails, type JobResultSummary } from "./records.js";
+import { jobRegistry } from "./registry.js";
 
 type SessionInput = { customType: string; text: string; endedJobIds: string[] }
   & Partial<Omit<JobResultDetails, "endedJobIds">>;
@@ -128,11 +128,11 @@ export function hasPendingJobWake(id: string): boolean {
 }
 
 /** The active registry no longer owns these IDs, but the transcript may not contain them yet. */
-export function pendingJobOutcomes(id: string): ReadonlyMap<string, JobOutcome | undefined> {
-  const outcomes = new Map<string, JobOutcome | undefined>();
+export function pendingJobOutcomes(id: string): ReadonlyMap<string, JobResultSummary | undefined> {
+  const outcomes = new Map<string, JobResultSummary | undefined>();
   for (const { input } of sessions.get(id)?.outbox ?? []) {
     for (const jobId of input.endedJobIds) outcomes.set(jobId, undefined);
-    for (const job of input.jobs ?? []) outcomes.set(job.id, job.outcome);
+    for (const job of input.jobs ?? []) outcomes.set(job.id, job);
   }
   return outcomes;
 }

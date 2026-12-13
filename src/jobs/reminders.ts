@@ -32,10 +32,10 @@ function subagentLabel(sessionId?: string, agentType?: string): string {
 function lostText(trigger: LostTrigger, jobs: JobStartRecord[]): string {
   const intro = lostIntro[trigger];
   const state = trigger === "fork" ? "not inherited" : "untracked";
-  const tip = trigger === "fork"
-    ? "Tip: Jobs started before the fork stay with that session and will not report here. Rerun or resume only what you still need."
-    : "Tip: Untracked jobs will not report here. Check for surviving processes before rerunning commands. Resume only what you still need.";
-  return systemReminder(escapeJobText([intro, tip, "Jobs:", ...jobs.map((job) => job.kind === "shell"
+  const delivery = trigger === "fork"
+    ? "Jobs started before the fork stay with that session and will not report here."
+    : "Untracked jobs will not report here. Their current state is unknown.";
+  return systemReminder(escapeJobText([intro, delivery, "Jobs:", ...jobs.map((job) => job.kind === "shell"
     ? `- ${job.id} shell, ${state}: \`${job.summary}\`${job.outputPath ? `. Output so far: ${job.outputPath}` : ""}`
     : `- ${job.id} ${subagentLabel(job.sessionId, job.agentType)}, ${state}: ${JSON.stringify(job.summary)}`,
   )].join("\n")));
@@ -48,7 +48,7 @@ function snapshotText(sessionId: string): string | undefined {
   const now = Date.now();
   const lines = ["The conversation was just compacted."];
   if (jobs.length) {
-    lines.push("Tip: These jobs were active at compaction. Check later receipts and reminders before acting. Do not rerun or poll them.", "Jobs:");
+    lines.push("These jobs were active at compaction.", "Jobs:");
     for (const job of jobs) {
       const age = runningDuration(job.startedAt, now);
       if (job.kind === "shell") {
@@ -61,7 +61,7 @@ function snapshotText(sessionId: string): string | undefined {
       }
     }
   } else {
-    lines.push("Tip: These detached processes were tracked at compaction. They send no result; use jobs to manage them while tracked.");
+    lines.push("These detached processes were tracked at compaction.");
   }
   if (detached.length) {
     lines.push("Detached processes (no result):");
