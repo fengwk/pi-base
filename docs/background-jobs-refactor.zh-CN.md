@@ -1,6 +1,6 @@
 # 后台任务重构与修复方案（评审稿）
 
-**状态：已按评审稿实施，发布验收未完成。** 原评审稿为 `1abee91`。§1–§11 保留原评审要求，§12 记录 `dae8fe0` 的验收结果。**中断语义已另行获批变更：以 §13 为准，替代 §1.1 D、§4–§5 中的中断即停止、§9.2 的中断停止文案和 T28 原停止要求。**评审对象为 pi-base `worktree/bg-jobs@968e209`，对照[技术方案](background-jobs-design.zh-CN.md)和原稿 `c0074d9`。宿主验证基线：Pi 1.9.1、Node 22.23.5、Linux。下文的“原 §”指原技术方案；源码行号按 `968e209` 和该版本 Pi 的 `dist` 计。
+**状态：已实施。0.2.0 发布检查和未验收项见 §14。** 原评审稿为 `1abee91`。§1–§11 保留原评审要求，§12 记录 `dae8fe0` 的验收结果。**中断语义已另行获批变更：以 §13 为准，替代 §1.1 D、§4–§5 中的中断即停止、§9.2 的中断停止文案和 T28 原停止要求。**评审对象为 pi-base `worktree/bg-jobs@968e209`，对照[技术方案](background-jobs-design.zh-CN.md)和原稿 `c0074d9`。宿主验证基线：Pi 1.9.1、Node 22.23.5、Linux。下文的“原 §”指原技术方案；源码行号按 `968e209` 和该版本 Pi 的 `dist` 计。
 
 ## 1. 先看结论
 
@@ -501,4 +501,11 @@ toolModels.jobs: jobs follows shell and task automatically. Configure toolModels
 | 压缩和持久化 | `jobs-outbox.test.ts`、`jobs-cli.test.ts` 验证活跃、空闲和模型流正在响应中断时的压缩。`compact()` 自己触发的中断不改变唤醒策略；压缩前排队及中断收尾时到达的回执在压缩结束后重查。中断后的静默追加失败时只重试一次。 |
 | 关闭、界面与版本 | `jobs-lifecycle.test.ts` 验证退出不误记为用户取消；Pi 1.2.0 可在活跃运行结束前发出 quit，扩展须在解绑前等它结束。`jobs-ui.test.ts` 验证中断后的提示、恢复和停止选择；`jobs-cli.test.ts` 验证真实面板的选中停止与焦点恢复。 |
 
-**验证范围。** 沿用 §12 的临时副本方式，四个核心包使用 Pi 1.2.0，8 个定向文件共 103 项通过，包括原 5 个文件和 `jobs-delivery.test.ts`、`jobs-lifecycle.test.ts`、`subagent-role-boundary.test.ts`。Pi 仍不提供通用的 abort 来源，第三方直接中断活跃运行也会暂停回执唤醒。T30 的真实模型、完整手工 TUI 验收以及 Windows 真机验证仍未完成。
+**验证范围。** 沿用 §12 的临时副本方式，四个核心包使用 Pi 1.2.0，8 个定向文件共 103 项通过，包括原 5 个文件和 `jobs-delivery.test.ts`、`jobs-lifecycle.test.ts`、`subagent-role-boundary.test.ts`。Pi 仍不提供通用的 abort 来源，第三方直接中断活跃运行也会暂停回执唤醒。此轮复验未完成 T30 的真实模型、完整手工 TUI 验收以及 Windows 真机验证。
+
+## 14. 0.2.0 发布检查
+
+- **关闭与日志。** 复现了旧会话在 LSP 关闭期间仍能完成任务的竞态。现在先停止任务，再关闭共享 LSP。`goal-runtime-integration.test.ts` 验证没有新模型请求。`shell-lifecycle.test.ts` 和 `shell-jobs.test.ts` 验证日志目录安全和清理边界：拒绝链接、拒绝其他用户可写的 POSIX 目录，保留当前进程仍在跟踪的日志。重启后仍无法识别先前的 detach 进程。
+- **Linux 终端。** 按原 §17.4 逐项操作 Pi 1.9.1 的真实 TUI（tmux、临时用户目录、离线 provider、仅安装生产依赖的扩展）。以 detach 启动本地 HTTP 服务，后台端到端请求成功。核对任务树、子代理和命令详情、前台和活跃根会话的 Esc、静默回执与下一条消息、`X` 保留服务和 `x` 停止服务。另检查 `/reload`、`/compact`、Goal 暂停与恢复、正常退出重开、`/tree` 离开及返回、fork、强制结束 Pi 后的守护进程清理和重开提醒。
+- **最低版本。** 在独立目录重新安装四个 Pi 1.2.0 核心包和对应依赖，生产代码类型检查及 §13 所列 8 个文件的 104 项定向测试通过。这不是整个测试套件在旧宿主上的认证。
+- **未验收。** 未使用真实模型或账号额度，原 §17.3 的模型自主选择偏好未验证。Windows 进程树仍只做模拟验证，未在 Windows 真机上执行。
