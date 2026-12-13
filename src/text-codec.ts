@@ -71,7 +71,7 @@ const LEADING_BOM_CHAR = "\uFEFF";
 /** Whole-file decode safety limit shared by read, edit, and decoded grep branches. */
 export const MAX_TEXT_FILE_BYTES = 64 * 1024 * 1024;
 /** Git's binary rule: a NUL byte in this prefix marks the content as binary. */
-export const BINARY_PROBE_BYTES = 8000;
+const BINARY_PROBE_BYTES = 8000;
 /** Enough bytes to cover a 4-byte BOM plus the 8000-byte binary and 4096-byte declaration probes. */
 export const TEXT_FILE_PROBE_BYTES = BINARY_PROBE_BYTES + 4;
 /** HTML meta and JSP page directives are only honored inside this prefix. */
@@ -651,7 +651,7 @@ export function formatTextFileError(error: unknown, displayPath: string, _action
   return `${displayPath}: ${(error as Error).message}`;
 }
 
-export function bomKindForEncoding(encoding: TextEncoding): TextBomKind {
+function bomKindForEncoding(encoding: TextEncoding): TextBomKind {
   return BOM_SPECS.find((spec) => spec.encoding.name === encoding.name)?.bom ?? "none";
 }
 

@@ -39,11 +39,6 @@ export interface JobStartRecord {
   pid?: number;
 }
 
-/** `details` of a direct reply that started a job: the job's start record. */
-export interface JobStartDetails {
-  job: JobStartRecord;
-}
-
 /** `details` of a receipt, a `jobs cancel` reply, or a lost-job reminder: the jobs it ends. */
 export interface JobEndDetails {
   endedJobIds: string[];

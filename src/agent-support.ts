@@ -217,7 +217,7 @@ export function registerAgentSupport(
     if (!ctx.hasUI) return;
     ctx.ui.setStatus(
       PI_BASE_AGENT_STATUS_KEY,
-      ctx.ui.theme.fg("accent", `agent:${agentName === DEFAULT_AGENT_NAME ? DEFAULT_AGENT_NAME : agentName}`),
+      ctx.ui.theme.fg("accent", `agent:${agentName}`),
     );
   };
 

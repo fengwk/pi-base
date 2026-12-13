@@ -1,6 +1,6 @@
 import { createBashTool, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { createGracefulBashOperations, spawnShellCommand } from "./bash-operations.js";
-import { renderStreamingCallText, renderRawResult } from "./render.js";
+import { renderStreamingCallText } from "./render.js";
 import { shellSchema } from "./schemas/shell.js";
 import {
   buildBashRenderText,
@@ -173,11 +173,7 @@ export function registerBashRendererTool(
         }
       }
 
-      try {
-        return built.text;
-      } catch {
-        return renderRawResult(result, { ...renderOptions, collapsedLines: built.collapsedLines, maxCollapsedChars: built.maxCollapsedChars }, theme, context);
-      }
+      return built.text;
     },
     async execute(toolCallId: string, params: any, signal?: AbortSignal, onUpdate?: any, ctx: any = {}) {
       let timeoutSeconds: number | undefined;

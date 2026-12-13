@@ -16,7 +16,7 @@ import {
   resolveDeclaredEncodingForBytes,
 } from "./text-codec.js";
 
-export function formatWriteSuccess(rawPath: string, existed: boolean): string {
+function formatWriteSuccess(rawPath: string, existed: boolean): string {
   const action = existed ? "Overwrote" : "Created";
   return `${action} ${rawPath} successfully.`;
 }
