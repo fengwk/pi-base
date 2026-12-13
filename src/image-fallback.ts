@@ -1,11 +1,11 @@
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-export const IMAGE_UNDERSTANDING_SKILL_NAME = "image-understanding";
+const IMAGE_UNDERSTANDING_SKILL_NAME = "image-understanding";
 
 const packageRoot = dirname(fileURLToPath(import.meta.url));
 export const IMAGE_UNDERSTANDING_SKILL_DIR = join(packageRoot, "..", "skills", IMAGE_UNDERSTANDING_SKILL_NAME);
-export const IMAGE_UNDERSTANDING_SKILL_DOC = join(IMAGE_UNDERSTANDING_SKILL_DIR, "SKILL.md");
+const IMAGE_UNDERSTANDING_SKILL_DOC = join(IMAGE_UNDERSTANDING_SKILL_DIR, "SKILL.md");
 
 /** Pi model registry uses `input: ("text" | "image")[]`. Missing `input` is treated as text-only for read fallback. */
 export function modelSupportsImages(model: { input?: readonly string[] } | undefined | null): boolean {

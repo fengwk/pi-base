@@ -63,10 +63,6 @@ export function startJob(job: Job, control: JobControl, reservation?: Reservatio
   jobRegistry.add(job, reservation);
 }
 
-export function hasUnfinishedJobs(sessionId: string): boolean {
-  return jobRegistry.owned(sessionId).length > 0 || jobRegistry.hasOpening(sessionId);
-}
-
 function stopIntro(reason: StopReason, cause: StopCause | undefined, count: number): string | undefined {
   switch (reason) {
     case "model":

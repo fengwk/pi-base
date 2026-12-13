@@ -21,7 +21,7 @@ export function loadToolPromptSnippet(name: string, replacements?: Record<string
   return description.split("\n").find((line) => line.trim().length > 0)?.trim() ?? name;
 }
 
-export function normalizePromptGuidelines(guidelines: readonly string[] = []): string[] {
+function normalizePromptGuidelines(guidelines: readonly string[] = []): string[] {
   return [...new Set(guidelines.map((guideline) => guideline.trim()).filter(Boolean))];
 }
 

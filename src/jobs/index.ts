@@ -4,8 +4,8 @@ import { registerJobDelivery } from "./delivery.js";
 import { registerJobLifecycle } from "./lifecycle.js";
 import { registerJobReminders } from "./reminders.js";
 
-export function registerJobSupport(pi: ExtensionAPI): void {
-  registerJobDelivery(pi, stopJobsOnSignal); // Flush pending input without waking an aborted run.
+export function registerJobSupport(pi: ExtensionAPI, stopOnSignal: () => Promise<unknown> = stopJobsOnSignal): void {
+  registerJobDelivery(pi, stopOnSignal); // Flush pending input without waking an aborted run.
   registerJobLifecycle(pi);
   registerJobReminders(pi);
 }

@@ -32,11 +32,11 @@ export function formatBashCall(args: any, theme: any, cwd?: string): string {
   return `${styleToolTitle(theme, `$ ${command}`)}${timeoutSuffix}${workdir}`;
 }
 
-export function formatDuration(ms: number): string {
+function formatDuration(ms: number): string {
   return `${(ms / 1000).toFixed(1)}s`;
 }
 
-export function extractBashText(result: any): string {
+function extractBashText(result: any): string {
   if (!Array.isArray(result?.content)) return "";
   return result.content
     .filter((item: any) => item?.type === "text")
@@ -50,7 +50,7 @@ function formatFullOutputStatus(details: any): string | undefined {
   return undefined;
 }
 
-export function stripStructuredTruncationFooter(output: string, result: any, options: any): string {
+function stripStructuredTruncationFooter(output: string, result: any, options: any): string {
   if (options?.isPartial || !result?.details?.truncation?.truncated) return output;
   const fullOutputStatus = formatFullOutputStatus(result.details);
   if (!fullOutputStatus) return output;
@@ -80,7 +80,7 @@ export function formatBashWarnings(result: any): string[] {
   return warnings;
 }
 
-export function formatBashResultText(result: any, options: any, theme: any, context: any, collapsedLines: number, maxCollapsedChars: number | undefined): string {
+function formatBashResultText(result: any, options: any, theme: any, context: any, collapsedLines: number, maxCollapsedChars: number | undefined): string {
   const state = context?.state ?? {};
   let output = extractBashText(result).trim();
   output = stripStructuredTruncationFooter(output, result, options);
@@ -197,10 +197,6 @@ export function buildHostShellOptionsFor(options: { platform: RuntimePlatform; s
 
 export function buildHostShellOptions(): BashToolOptions | undefined {
   return buildHostShellOptionsFor({ platform: process.platform, shellPath: process.env.SHELL });
-}
-
-export function resolveBashToolCwd(rawWorkdir: string, parentCwd: string): string {
-  return resolveToCwd(rawWorkdir, parentCwd);
 }
 
 export class BashRenderText extends Text {

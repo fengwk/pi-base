@@ -1,9 +1,8 @@
 import { matchesKey, wrapTextWithAnsi, type Component } from "@earendil-works/pi-tui";
-import type { SubagentViewportKeybindings } from "../../subagent/session-panel.js";
 import { shortId } from "../ids.js";
 import { jobRegistry, type ShellJob } from "../registry.js";
 import { detachedState, duration, frame, plainText, type DetachedEntry } from "./format.js";
-import { viewportDelta } from "./overlay.js";
+import { viewportDelta, type ViewportKeybindings } from "./overlay.js";
 import { readLogTail } from "./tail.js";
 
 export function createCommandPanel(
@@ -12,7 +11,7 @@ export function createCommandPanel(
   stop: () => void,
   close: () => void,
   height: () => number,
-  viewportKeybindings?: SubagentViewportKeybindings,
+  viewportKeybindings?: ViewportKeybindings,
 ): Component & { dispose(): void } {
   let tail = readLogTail(job.outputPath, 12);
   let scroll = 0;

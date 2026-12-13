@@ -1,10 +1,10 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { SubagentSwitchResult, SubagentSwitchRollback } from "../agent-support.js";
-import { finishJob, finishJobAfter, hasUnfinishedJobs, startJob, stopOwnedJobs, type EndIntent, type StopOutcome } from "../jobs/control.js";
+import { finishJob, finishJobAfter, startJob, stopOwnedJobs, type EndIntent, type StopOutcome } from "../jobs/control.js";
 import { continueWithJobResults, hasPendingJobWake, setPendingInput, wakeSession } from "../jobs/delivery.js";
 import { newJobId, sessionRef } from "../jobs/ids.js";
 import { shortJobLabel } from "../jobs/records.js";
-import { jobRegistry, type Reservation, type StopReason, type SubagentJob } from "../jobs/registry.js";
+import { hasUnfinishedJobs, jobRegistry, type Reservation, type StopReason, type SubagentJob } from "../jobs/registry.js";
 import { formatRunResult } from "./receipt.js";
 import { readRootSessionId } from "./depth.js";
 import { monitor } from "./monitor.js";

@@ -136,6 +136,30 @@ function requireNonEmptyStringArray(value: unknown, path: string): string[] {
   return output;
 }
 
+function requirePlainObject(
+  value: unknown,
+  message: string,
+  ErrorClass: new (message: string) => Error = Error,
+): Record<string, unknown> {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    throw new ErrorClass(message);
+  }
+  return value as Record<string, unknown>;
+}
+
+function sanitizeBoundedInteger(
+  value: unknown,
+  path: string,
+  min: number,
+  label: string,
+  ErrorClass: new (message: string) => Error = Error,
+): number {
+  if (typeof value !== "number" || !Number.isInteger(value) || value < min) {
+    throw new ErrorClass(`${path} must be a ${label}.`);
+  }
+  return value;
+}
+
 function assertNoUnknownKeys(
   input: Record<string, unknown>,
   path: string,
@@ -270,100 +294,57 @@ function sanitizePermissionConfig(value: unknown): PermissionConfig | undefined 
 class InvalidRenderValueError extends Error {}
 
 type RenderWarningHandler = (message: string) => void;
+type NonNegativeIntOrToolMap = number | Record<string, number>;
 
-function sanitizeCollapsedToolResultLinesConfig(value: unknown, path: string): CollapsedToolResultLinesConfig {
+function sanitizeCollapsedToolResultConfig(value: unknown, path: string): NonNegativeIntOrToolMap {
   if (typeof value === "number") {
-    if (!Number.isInteger(value) || value < 0) {
-      throw new InvalidRenderValueError(`${path} must be a non-negative integer.`);
-    }
-    return value;
+    return sanitizeBoundedInteger(value, path, 0, "non-negative integer", InvalidRenderValueError);
   }
-  if (!value || typeof value !== "object" || Array.isArray(value)) {
-    throw new InvalidRenderValueError(`${path} must be a non-negative integer or an object keyed by tool name.`);
-  }
+  const input = requirePlainObject(
+    value,
+    `${path} must be a non-negative integer or an object keyed by tool name.`,
+    InvalidRenderValueError,
+  );
   const output: Record<string, number> = {};
-  for (const [toolName, lineCount] of Object.entries(value as Record<string, unknown>)) {
-    if (toolName === "bash") throw new InvalidRenderValueError(`${path}.bash: the bash tool was renamed to shell; use ${path}.shell.`);
-    if (!Number.isInteger(lineCount) || Number(lineCount) < 0) {
-      throw new InvalidRenderValueError(`${path}.${toolName} must be a non-negative integer.`);
+  for (const [toolName, count] of Object.entries(input)) {
+    if (toolName === "bash") {
+      throw new InvalidRenderValueError(`${path}.bash: the bash tool was renamed to shell; use ${path}.shell.`);
     }
-    output[toolName] = Number(lineCount);
+    output[toolName] = sanitizeBoundedInteger(count, `${path}.${toolName}`, 0, "non-negative integer", InvalidRenderValueError);
   }
   return output;
 }
 
-function cloneCollapsedToolResultLinesConfig(value: CollapsedToolResultLinesConfig | undefined): CollapsedToolResultLinesConfig | undefined {
+function cloneCollapsedToolResultConfig(value: NonNegativeIntOrToolMap | undefined): NonNegativeIntOrToolMap | undefined {
   if (value === undefined) return undefined;
   return typeof value === "number" ? value : { ...value };
 }
 
-function mergeCollapsedToolResultLinesConfig(
-  base: CollapsedToolResultLinesConfig | undefined,
-  override: CollapsedToolResultLinesConfig | undefined,
-): CollapsedToolResultLinesConfig | undefined {
-  if (override === undefined) return cloneCollapsedToolResultLinesConfig(base);
-  if (base === undefined) return cloneCollapsedToolResultLinesConfig(override);
-  if (typeof override === "number") return override;
-  const baseMap = typeof base === "number" ? { "*": base } : { ...base };
-  return { ...baseMap, ...override };
-}
-function sanitizeCollapsedToolResultMaxCharsConfig(value: unknown, path: string): CollapsedToolResultMaxCharsConfig {
-  if (typeof value === "number") {
-    if (!Number.isInteger(value) || Number(value) < 0) {
-      throw new InvalidRenderValueError(`${path} must be a non-negative integer.`);
-    }
-    return Number(value);
-  }
-  if (!value || typeof value !== "object" || Array.isArray(value)) {
-    throw new InvalidRenderValueError(`${path} must be a non-negative integer or an object keyed by tool name.`);
-  }
-  const output: Record<string, number> = {};
-  for (const [toolName, charCount] of Object.entries(value as Record<string, unknown>)) {
-    if (toolName === "bash") throw new InvalidRenderValueError(`${path}.bash: the bash tool was renamed to shell; use ${path}.shell.`);
-    if (!Number.isInteger(charCount) || Number(charCount) < 0) {
-      throw new InvalidRenderValueError(`${path}.${toolName} must be a non-negative integer.`);
-    }
-    output[toolName] = Number(charCount);
-  }
-  return output;
-}
-
-function cloneCollapsedToolResultMaxCharsConfig(value: CollapsedToolResultMaxCharsConfig | undefined): CollapsedToolResultMaxCharsConfig | undefined {
-  if (value === undefined) return undefined;
-  return typeof value === "number" ? value : { ...value };
-}
-
-function mergeCollapsedToolResultMaxCharsConfig(
-  base: CollapsedToolResultMaxCharsConfig | undefined,
-  override: CollapsedToolResultMaxCharsConfig | undefined,
-): CollapsedToolResultMaxCharsConfig | undefined {
-  if (override === undefined) return cloneCollapsedToolResultMaxCharsConfig(base);
-  if (base === undefined) return cloneCollapsedToolResultMaxCharsConfig(override);
+function mergeCollapsedToolResultConfig(
+  base: NonNegativeIntOrToolMap | undefined,
+  override: NonNegativeIntOrToolMap | undefined,
+): NonNegativeIntOrToolMap | undefined {
+  if (override === undefined) return cloneCollapsedToolResultConfig(base);
+  if (base === undefined) return cloneCollapsedToolResultConfig(override);
   if (typeof override === "number") return override;
   const baseMap = typeof base === "number" ? { "*": base } : { ...base };
   return { ...baseMap, ...override };
 }
 
 function sanitizeRenderConfig(value: unknown): RenderConfig | undefined {
-  if (!value || typeof value !== "object" || Array.isArray(value)) {
-    throw new Error("render must be an object.");
-  }
-  const input = value as Record<string, unknown>;
+  const input = requirePlainObject(value, "render must be an object.");
   assertNoUnknownKeys(input, "render", ["collapsedToolResultLines", "collapsedToolResultMaxChars"]);
   const output: RenderConfig = {};
   if (input.collapsedToolResultLines !== undefined) {
-    output.collapsedToolResultLines = sanitizeCollapsedToolResultLinesConfig(input.collapsedToolResultLines, "render.collapsedToolResultLines");
+    output.collapsedToolResultLines = sanitizeCollapsedToolResultConfig(input.collapsedToolResultLines, "render.collapsedToolResultLines");
   }
   if (input.collapsedToolResultMaxChars !== undefined) {
-    output.collapsedToolResultMaxChars = sanitizeCollapsedToolResultMaxCharsConfig(input.collapsedToolResultMaxChars, "render.collapsedToolResultMaxChars");
+    output.collapsedToolResultMaxChars = sanitizeCollapsedToolResultConfig(input.collapsedToolResultMaxChars, "render.collapsedToolResultMaxChars");
   }
   return Object.keys(output).length > 0 ? output : undefined;
 }
 function sanitizeNotifyConfig(value: unknown): NotifyConfig | undefined {
-  if (!value || typeof value !== "object" || Array.isArray(value)) {
-    throw new Error("notify must be an object.");
-  }
-  const input = value as Record<string, unknown>;
+  const input = requirePlainObject(value, "notify must be an object.");
   assertNoUnknownKeys(input, "notify", ["permissionAsked", "agentEnd", "suppressCompletedAfterRejectionMs"]);
   const output: NotifyConfig = {};
   if (input.permissionAsked !== undefined) output.permissionAsked = sanitizeOptionalBoolean(input.permissionAsked, "notify.permissionAsked");
@@ -378,17 +359,11 @@ function sanitizeNotifyConfig(value: unknown): NotifyConfig | undefined {
 }
 
 function sanitizeNonNegativeInteger(value: unknown, path: string): number {
-  if (!Number.isInteger(value) || Number(value) < 0) {
-    throw new Error(`${path} must be a non-negative integer.`);
-  }
-  return Number(value);
+  return sanitizeBoundedInteger(value, path, 0, "non-negative integer");
 }
 
 function sanitizePositiveInteger(value: unknown, path: string): number {
-  if (!Number.isInteger(value) || Number(value) < 1) {
-    throw new Error(`${path} must be a positive integer.`);
-  }
-  return Number(value);
+  return sanitizeBoundedInteger(value, path, 1, "positive integer");
 }
 
 function sanitizeNonEmptyString(value: unknown, path: string): string {
@@ -697,10 +672,26 @@ function mergePermission(base: PermissionConfig | undefined, override: Permissio
   return Object.keys(output).length > 0 ? output : undefined;
 }
 
+function mergeDefinedFields<T extends object>(base: T | undefined, override: T | undefined): T | undefined {
+  if (!base && !override) return undefined;
+  const output: Record<string, unknown> = {};
+  for (const source of [base, override]) {
+    if (!source) continue;
+    for (const [key, value] of Object.entries(source)) {
+      if (value !== undefined) output[key] = value;
+    }
+  }
+  return Object.keys(output).length > 0 ? (output as T) : undefined;
+}
+
+function cloneStringArray(value: string[] | undefined): string[] | undefined {
+  return value === undefined ? undefined : [...value];
+}
+
 function mergeRender(base: RenderConfig | undefined, override: RenderConfig | undefined): RenderConfig | undefined {
   if (!base && !override) return undefined;
-  const collapsedToolResultLines = mergeCollapsedToolResultLinesConfig(base?.collapsedToolResultLines, override?.collapsedToolResultLines);
-  const collapsedToolResultMaxChars = mergeCollapsedToolResultMaxCharsConfig(base?.collapsedToolResultMaxChars, override?.collapsedToolResultMaxChars);
+  const collapsedToolResultLines = mergeCollapsedToolResultConfig(base?.collapsedToolResultLines, override?.collapsedToolResultLines);
+  const collapsedToolResultMaxChars = mergeCollapsedToolResultConfig(base?.collapsedToolResultMaxChars, override?.collapsedToolResultMaxChars);
   if (collapsedToolResultLines === undefined && collapsedToolResultMaxChars === undefined) return undefined;
   return {
     ...(collapsedToolResultLines !== undefined ? { collapsedToolResultLines } : {}),
@@ -708,11 +699,7 @@ function mergeRender(base: RenderConfig | undefined, override: RenderConfig | un
   };
 }
 function mergeNotify(base: NotifyConfig | undefined, override: NotifyConfig | undefined): NotifyConfig | undefined {
-  if (!base && !override) return undefined;
-  return {
-    ...(base ?? {}),
-    ...(override ?? {}),
-  };
+  return mergeDefinedFields(base, override);
 }
 
 function mergeYolo(base: YoloMode | undefined, override: YoloMode | undefined): YoloMode | undefined {
@@ -732,68 +719,32 @@ function mergeCompactionThinkingLevel(
   return override ?? base;
 }
 function mergeSubagent(base: SubagentConfig | undefined, override: SubagentConfig | undefined): SubagentConfig | undefined {
-  if (!base && !override) return undefined;
-  const output: SubagentConfig = {
-    ...(base?.maxDepth !== undefined || override?.maxDepth !== undefined ? { maxDepth: override?.maxDepth ?? base?.maxDepth } : {}),
-    ...(base?.maxConcurrency !== undefined || override?.maxConcurrency !== undefined ? { maxConcurrency: override?.maxConcurrency ?? base?.maxConcurrency } : {}),
-    ...(base?.maxTotalConcurrency !== undefined || override?.maxTotalConcurrency !== undefined
-      ? { maxTotalConcurrency: override?.maxTotalConcurrency ?? base?.maxTotalConcurrency }
-      : {}),
-    ...(base?.idleTimeoutMs !== undefined || override?.idleTimeoutMs !== undefined
-      ? { idleTimeoutMs: override?.idleTimeoutMs ?? base?.idleTimeoutMs }
-      : {}),
-    ...(base?.modelMaxRetries !== undefined || override?.modelMaxRetries !== undefined
-      ? { modelMaxRetries: override?.modelMaxRetries ?? base?.modelMaxRetries }
-      : {}),
-    ...(base?.maxTurns !== undefined || override?.maxTurns !== undefined ? { maxTurns: override?.maxTurns ?? base?.maxTurns } : {}),
-  };
-  return Object.keys(output).length > 0 ? output : undefined;
+  return mergeDefinedFields(base, override);
 }
 
 function mergeSystemPrompt(
   base: SystemPromptConfig | undefined,
   override: SystemPromptConfig | undefined,
 ): SystemPromptConfig | undefined {
-  return base || override ? { ...base, ...override } : undefined;
+  return mergeDefinedFields(base, override);
 }
 
 function mergeDefaultAgent(base: string | undefined, override: string | undefined): string | undefined {
   return override ?? base;
 }
 
-function cloneContextCompressionTools(value: string[] | undefined): string[] | undefined {
-  return value === undefined ? undefined : [...value];
-}
-
-function cloneContextCompressionProviders(value: string[] | undefined): string[] | undefined {
-  return value === undefined ? undefined : [...value];
-}
-
 function mergeContextCompression(
   base: ContextCompressionConfig | undefined,
   override: ContextCompressionConfig | undefined,
 ): ContextCompressionConfig | undefined {
-  if (!base && !override) return undefined;
-  const tools = override?.tools !== undefined ? cloneContextCompressionTools(override.tools) : cloneContextCompressionTools(base?.tools);
-  const enabledProviders = override?.enabledProviders !== undefined
-    ? cloneContextCompressionProviders(override.enabledProviders)
-    : cloneContextCompressionProviders(base?.enabledProviders);
-  const disabledProviders = override?.disabledProviders !== undefined
-    ? cloneContextCompressionProviders(override.disabledProviders)
-    : cloneContextCompressionProviders(base?.disabledProviders);
-  const output: ContextCompressionConfig = {
-    ...(base?.anchorHygiene !== undefined || override?.anchorHygiene !== undefined ? { anchorHygiene: override?.anchorHygiene ?? base?.anchorHygiene } : {}),
-    ...(base?.retainedUserMessageRounds !== undefined || override?.retainedUserMessageRounds !== undefined
-      ? { retainedUserMessageRounds: override?.retainedUserMessageRounds ?? base?.retainedUserMessageRounds }
-      : {}),
-    ...(base?.retainedAssistantTurns !== undefined || override?.retainedAssistantTurns !== undefined
-      ? { retainedAssistantTurns: override?.retainedAssistantTurns ?? base?.retainedAssistantTurns }
-      : {}),
-    ...(tools !== undefined ? { tools } : {}),
-    ...(enabledProviders !== undefined ? { enabledProviders } : {}),
-    ...(disabledProviders !== undefined ? { disabledProviders } : {}),
+  const merged = mergeDefinedFields(base, override);
+  if (!merged) return undefined;
+  return {
+    ...merged,
+    ...(merged.tools !== undefined ? { tools: cloneStringArray(merged.tools) } : {}),
+    ...(merged.enabledProviders !== undefined ? { enabledProviders: cloneStringArray(merged.enabledProviders) } : {}),
+    ...(merged.disabledProviders !== undefined ? { disabledProviders: cloneStringArray(merged.disabledProviders) } : {}),
   };
-  return Object.keys(output).length > 0 ? output : undefined;
 }
 
 /** Read the user-only instruction setting without touching project configuration. */

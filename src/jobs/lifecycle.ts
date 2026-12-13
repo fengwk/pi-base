@@ -3,15 +3,13 @@ import { getDeliverySession } from "../pi-session.js";
 import { isRootSession, readRootSessionId } from "../subagent/depth.js";
 import { stopJobs, stopOwnedJobs } from "./control.js";
 import { beginJobShutdown } from "./delivery.js";
+import { formatElapsedDuration } from "./duration.js";
 import { readBranchJobRecords } from "./records.js";
 import { firstLine, plainText } from "./ui/format.js";
 import { jobRegistry, type Job } from "./registry.js";
 
 export function runningDuration(startedAt: number, now: number): string {
-  const seconds = Math.max(0, Math.floor((now - startedAt) / 1000));
-  if (seconds >= 3600) return `${Math.floor(seconds / 3600)}h`;
-  if (seconds >= 60) return `${Math.floor(seconds / 60)}m`;
-  return `${seconds}s`;
+  return formatElapsedDuration(startedAt, now, "coarse-seconds");
 }
 
 function leavingJobs(ctx: ExtensionContext, targetId?: string): Job[] {

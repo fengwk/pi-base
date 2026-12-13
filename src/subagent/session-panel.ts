@@ -23,6 +23,7 @@ import { Type } from "typebox";
 import type { JobRegistry } from "../jobs/registry.js";
 import { firstLine } from "../jobs/ui/format.js";
 import { createJobMessageComponent, JobReceipt } from "../jobs/ui/messages.js";
+import type { ViewportKeybindings } from "../jobs/ui/overlay.js";
 import type {
   SubagentActiveTool,
   SubagentAssistantMessage,
@@ -47,16 +48,7 @@ function historicalToolDefinition(name: string): ToolDefinition {
   };
 }
 
-export interface SubagentViewportKeybindings {
-  pageUp: readonly KeyId[];
-  pageDown: readonly KeyId[];
-  halfPageUp: readonly KeyId[];
-  halfPageDown: readonly KeyId[];
-  lineUp: readonly KeyId[];
-  lineDown: readonly KeyId[];
-  top: readonly KeyId[];
-  bottom: readonly KeyId[];
-}
+export type SubagentViewportKeybindings = ViewportKeybindings;
 
 const EMPTY_VIEWPORT_KEYBINDINGS: SubagentViewportKeybindings = {
   pageUp: [],

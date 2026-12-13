@@ -1,8 +1,8 @@
-import { stripVTControlCharacters } from "node:util";
+import { sanitizeXmlText } from "./text-sanitize.js";
 
 /** Preserve line breaks and tabs while stripping VT escape sequences and other control bytes. */
 export function sanitizeJobText(text: string): string {
-  return stripVTControlCharacters(text).replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/g, "");
+  return sanitizeXmlText(text);
 }
 
 /** Escape a string for safe insertion into an XML text node without quote entity noise. */

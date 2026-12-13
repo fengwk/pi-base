@@ -34,17 +34,17 @@ const SYMBOL_KIND_NAMES: Record<number, string> = {
   26: "TypeParameter",
 };
 
-export function resolveFromCwd(filePath: string, cwd: string): string {
+function resolveFromCwd(filePath: string, cwd: string): string {
   if (filePath.startsWith("jdt://")) return filePath;
   return resolveLspToolPath(filePath, cwd).absolutePath;
 }
 
-export function extractJdtUri(target: string): string | null {
+function extractJdtUri(target: string): string | null {
   const idx = target.indexOf("jdt://");
   return idx === -1 ? null : target.slice(idx);
 }
 
-export function formatLocations(result: any): string {
+function formatLocations(result: any): string {
   const list = Array.isArray(result) ? result : result ? [result] : [];
   if (list.length === 0) return "No results found";
   return list
@@ -60,7 +60,7 @@ export function formatLocations(result: any): string {
     .join("\n");
 }
 
-export function formatWorkspaceSymbols(result: any, limit: number): string {
+function formatWorkspaceSymbols(result: any, limit: number): string {
   const list = Array.isArray(result) ? result.slice(0, limit) : [];
   if (list.length === 0) return "No symbols found";
   return list
@@ -68,12 +68,12 @@ export function formatWorkspaceSymbols(result: any, limit: number): string {
     .join("\n");
 }
 
-export function requirePositiveInteger(value: unknown, name: string): number {
+function requirePositiveInteger(value: unknown, name: string): number {
   if (!Number.isInteger(value) || Number(value) < 1) throw new Error(`${name} must be a positive integer.`);
   return Number(value);
 }
 
-export function requireNonNegativeInteger(value: unknown, name: string, defaultValue: number): number {
+function requireNonNegativeInteger(value: unknown, name: string, defaultValue: number): number {
   if (value === undefined) return defaultValue;
   if (!Number.isInteger(value) || Number(value) < 0) throw new Error(`${name} must be a non-negative integer.`);
   return Number(value);
@@ -141,18 +141,18 @@ export function formatLspJavaDecompileCall(args: any, theme: any, cwd?: string):
   return `${styleToolTitle(theme, "lsp_java_decompile")} ${styleAccent(theme, path)}${formatWorkdirSuffix(args, theme, cwd)} ${styleOutput(theme, target)}`;
 }
 
-export function fileUrlForTarget(target: string, cwd: string): string {
+function fileUrlForTarget(target: string, cwd: string): string {
   if (target.startsWith("jdt://") || target.startsWith("file://")) return target;
   return pathToFileURL(resolveFromCwd(target, cwd)).href;
 }
 
 export type LspResolverFactory = (cwd: string) => LspDiscoveryResolver;
 
-export function getToolCwd(params: any, ctx: any): string {
+function getToolCwd(params: any, ctx: any): string {
   return resolveToolWorkdir(params.workdir, ctx.cwd ?? process.cwd()).cwd;
 }
 
-export function getResolverForPath(toolPath: string, cwd: string, resolverFactory?: LspResolverFactory): LspDiscoveryResolver {
+function getResolverForPath(toolPath: string, cwd: string, resolverFactory?: LspResolverFactory): LspDiscoveryResolver {
   if (resolverFactory) return resolverFactory(dirname(resolveFromCwd(toolPath, cwd)));
   return new LspDiscoveryResolver({});
 }

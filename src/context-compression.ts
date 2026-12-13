@@ -39,7 +39,7 @@ interface UserWindow {
   assistantTurns: number;
 }
 
-export const DEFAULT_CONTEXT_COMPRESSION_TOOL_OPTIONS: ToolCompressionOptions = {
+const DEFAULT_CONTEXT_COMPRESSION_TOOL_OPTIONS: ToolCompressionOptions = {
   retainedUserMessageRounds: 2,
   retainedAssistantTurns: 4,
 };

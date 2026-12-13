@@ -157,6 +157,14 @@ export class JobRegistry {
     return [...this.openings].some((item) => item.ownerSessionId === owner);
   }
 
+  /** Managed direct children or pending launches; detached services do not hold an owner. */
+  hasUnfinished(owner: string): boolean {
+    for (const job of this.jobs.values()) {
+      if (job.ownerSessionId === owner) return true;
+    }
+    return this.hasOpening(owner);
+  }
+
   cancelOpenings(owner?: string): Promise<void>[] {
     const pending = [...this.openings].filter(item => !owner || item.ownerSessionId === owner);
     for (const item of pending) item.cancel();
@@ -301,3 +309,7 @@ function byStart(a: { startedAt: number }, b: { startedAt: number }): number { r
 const key = Symbol.for(`pi-base.detached.v1:${process.env.PI_CODING_AGENT_DIR ?? "default"}:${new URL(".", import.meta.url).pathname}`);
 const domain = globalThis as typeof globalThis & { [key]?: ProcessStore };
 export const jobRegistry = new JobRegistry(domain[key] ??= createStore());
+
+export function hasUnfinishedJobs(sessionId: string): boolean {
+  return jobRegistry.hasUnfinished(sessionId);
+}

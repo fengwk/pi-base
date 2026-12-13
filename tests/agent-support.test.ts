@@ -5,6 +5,7 @@ import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Skill } from "@earendil-works/pi-coding-agent";
 import { formatSkillsForPrompt } from "@earendil-works/pi-coding-agent";
+import { visibleWidth } from "@earendil-works/pi-tui";
 import piBaseExtension from "../index.js";
 import { AGENT_STATE_ENTRY, registerAgentSupport } from "../src/agent-support.js";
 import { DEPTH_ENTRY, ROOT_SESSION_ENTRY, rootSessionEntryData } from "../src/subagent/depth.js";
@@ -1014,6 +1015,91 @@ Verbose prompt.
       expect(verboseItem).toMatch(/…$/);
       expect(duplicateItem).not.toContain(longDescription);
       expect(duplicateItem).not.toContain("CRITICAL:");
+    } finally {
+      if (previousAgentDir === undefined) {
+        delete process.env.PI_CODING_AGENT_DIR;
+      } else {
+        process.env.PI_CODING_AGENT_DIR = previousAgentDir;
+      }
+    }
+  });
+
+  it("measures and truncates Chinese, emoji, and combining-mark summaries by terminal grapheme width", async () => {
+    // Intent: /agent selector items and completions must rely on pi-tui visibleWidth/truncateToWidth so
+    // CJK, wide/ZWJ emoji, and combining marks stay within column budgets without splitting grapheme clusters or leaking ANSI escapes.
+    const root = await createTempWorkspace();
+    const agentDir = await createTempWorkspace();
+    const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
+    const combiningShort = "e\u0301".repeat(50);
+    const combiningLong = "e\u0301".repeat(110);
+    const rocketLong = "🚀".repeat(55);
+    const familyLong = "👨‍👩‍👧‍👦".repeat(55);
+    const chineseLong = "中文测试".repeat(30);
+    const selectedItems: string[][] = [];
+
+    process.env.PI_CODING_AGENT_DIR = agentDir;
+    try {
+      await Promise.all([
+        writeAgentFile(agentDir, "comb-short.md", `---\nname: comb-short\ndescription: "${combiningShort}"\n---\nPrompt.\n`),
+        writeAgentFile(agentDir, "comb-long.md", `---\nname: comb-long\ndescription: "${combiningLong}"\n---\nPrompt.\n`),
+        writeAgentFile(agentDir, "emoji-rocket.md", `---\nname: emoji-rocket\ndescription: "${rocketLong}"\n---\nPrompt.\n`),
+        writeAgentFile(agentDir, "emoji-family.md", `---\nname: emoji-family\ndescription: "${familyLong}"\n---\nPrompt.\n`),
+        writeAgentFile(agentDir, "cjk-wide.md", `---\nname: cjk-wide\ndescription: "${chineseLong}"\n---\nPrompt.\n`),
+      ]);
+
+      const registry = createToolRegistry({
+        ui: {
+          select: async (_title: string, items: string[]) => {
+            selectedItems.push(items);
+            return items[0];
+          },
+        },
+      });
+      piBaseExtension(registry.pi as any);
+
+      const completions = registry.getCommand("agent").getArgumentCompletions("") as Array<{ value: string; description: string }>;
+      const byName = new Map<string, string>(completions.map((item) => [item.value, item.description]));
+
+      // 50 combining-mark graphemes occupy 50 columns (<= 96), so they must not be truncated.
+      expect(byName.get("comb-short")).toBe(combiningShort);
+
+      // 110 combining-mark graphemes exceed 96 columns and must truncate on a grapheme boundary.
+      const combLongDesc = byName.get("comb-long")!;
+      expect(combLongDesc).toMatch(/…$/);
+      expect(combLongDesc).not.toContain("\x1b");
+      expect(visibleWidth(combLongDesc)).toBeLessThanOrEqual(96);
+      expect(combLongDesc.slice(0, -1).endsWith("e\u0301")).toBe(true);
+
+      // 55 rockets occupy 110 columns (> 96), so completion description must truncate to <= 96 columns.
+      const rocketDesc = byName.get("emoji-rocket")!;
+      expect(rocketDesc).toMatch(/…$/);
+      expect(rocketDesc).not.toContain("\x1b");
+      expect(visibleWidth(rocketDesc)).toBeLessThanOrEqual(96);
+
+      // ZWJ family emoji must not be split across ZWJ code points.
+      const familyDesc = byName.get("emoji-family")!;
+      expect(familyDesc).toMatch(/…$/);
+      expect(familyDesc).not.toContain("\x1b");
+      expect(visibleWidth(familyDesc)).toBeLessThanOrEqual(96);
+      expect(familyDesc.slice(0, -1).replaceAll("👨‍👩‍👧‍👦", "")).toBe("");
+
+      // Chinese text must stay within 96 columns and emit plain text without ANSI resets.
+      const cjkDesc = byName.get("cjk-wide")!;
+      expect(cjkDesc).toMatch(/…$/);
+      expect(cjkDesc).not.toContain("\x1b");
+      expect(visibleWidth(cjkDesc)).toBeLessThanOrEqual(96);
+
+      await registry.runCommand("agent", "", { cwd: root });
+      const items = selectedItems[0] ?? [];
+      for (const name of ["comb-short", "comb-long", "emoji-rocket", "emoji-family", "cjk-wide"]) {
+        const item = items.find((entry) => entry.startsWith(`${name} - `));
+        expect(item, name).toBeDefined();
+        expect(item, name).not.toContain("\x1b");
+        expect(visibleWidth(item!), name).toBeLessThanOrEqual(120);
+      }
+      const familyItem = items.find((entry) => entry.startsWith("emoji-family - "))!;
+      expect(familyItem).toMatch(/…$/);
+      expect(familyItem.slice("emoji-family - ".length, -1).replaceAll("👨‍👩‍👧‍👦", "")).toBe("");
     } finally {
       if (previousAgentDir === undefined) {
         delete process.env.PI_CODING_AGENT_DIR;

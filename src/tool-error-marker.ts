@@ -22,7 +22,7 @@ export function hasPiBaseToolErrorMarker(details: unknown): boolean {
     && (details[PI_BASE_TOOL_RESULT_MARKER] as PiBaseToolResultMarker).isError === true;
 }
 
-export function markPiBaseToolErrorResult<T extends { details?: unknown; isError?: boolean }>(result: T): T {
+function markPiBaseToolErrorResult<T extends { details?: unknown; isError?: boolean }>(result: T): T {
   if (result?.isError !== true) return result;
   return {
     ...result,

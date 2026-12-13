@@ -28,7 +28,7 @@ import { withPiBaseErrorMarker } from "./tool-error-marker.js";
 import { describeToolWorkdirForDisplay, resolveToolPath, resolveToolWorkdir } from "./path-utils.js";
 import { LSP_TOOL_NAMES } from "./schemas/lsp.js";
 import { registerNotifySupport, type RegisterNotifySupportOptions } from "./notify.js";
-import { hasUnfinishedJobs } from "./jobs/control.js";
+import { hasUnfinishedJobs } from "./jobs/registry.js";
 import { hasPendingJobWake } from "./jobs/delivery.js";
 import { registerJobSupport } from "./jobs/index.js";
 import { registerJobsTool } from "./jobs/jobs-tool.js";

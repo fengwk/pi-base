@@ -1,8 +1,8 @@
 // Session records the background-jobs design relies on (docs/background-jobs-design.zh-CN.md §9.1, §12).
 // Reminders find lost jobs by matching these records on the current branch, so their shape is a contract.
 
-import { stripVTControlCharacters } from "node:util";
 import type { SessionEntry } from "@earendil-works/pi-coding-agent";
+import { sanitizeSingleLineLabel } from "../text-sanitize.js";
 import type { JobOutcome, StopCause, StopReason } from "./registry.js";
 
 /** Custom message carrying a receipt: `<shell_result>` or `<subagent_result>` blocks (§10.6). */
@@ -37,11 +37,6 @@ export interface JobStartRecord {
   outputPath?: string;
   /** Process ID of a detached process, for the hint once it is no longer tracked. */
   pid?: number;
-}
-
-/** `details` of a direct reply that started a job: the job's start record. */
-export interface JobStartDetails {
-  job: JobStartRecord;
 }
 
 /** `details` of a receipt, a `jobs cancel` reply, or a lost-job reminder: the jobs it ends. */
@@ -172,7 +167,7 @@ export function readJobResults(details: unknown): JobResultSummary[] {
 
 /** Keep labels on one line, independently of the original command or task body. */
 export function shortJobLabel(text: string): string {
-  const label = stripVTControlCharacters(text).replace(/[\x00-\x08\x0e-\x1f\x7f-\x9f]/g, "").replace(/\s+/gu, " ").trim();
+  const label = sanitizeSingleLineLabel(text);
   const chars = Array.from(label);
   return chars.length > 80 ? chars.slice(0, 79).join("").trimEnd() + "…" : label;
 }
