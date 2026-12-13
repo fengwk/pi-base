@@ -1,5 +1,6 @@
 import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
-import { stripVTControlCharacters } from "node:util";
+import { sanitizeTerminalText } from "../../text-sanitize.js";
+import { formatElapsedDuration } from "../duration.js";
 import type { DetachedProcess, Job } from "../registry.js";
 
 export type DetachedEntry = DetachedProcess & { kind?: never };
@@ -10,7 +11,7 @@ export function detachedState(entry: DetachedProcess): string {
 }
 
 export function plainText(text: string): string {
-  return stripVTControlCharacters(text).replace(/\t/g, "    ").replace(/[\x00-\x09\x0b-\x1f\x7f-\x9f]/g, "");
+  return sanitizeTerminalText(text);
 }
 
 export const firstLine = (text: string): string => plainText(text.split("\n", 1)[0]);
@@ -23,12 +24,7 @@ export function expandHint(context?: object, prefix = " · "): string {
 }
 
 export function duration(start: number, now: number): string {
-  const seconds = Math.max(0, Math.floor((now - start) / 1000));
-  const minutes = Math.floor(seconds / 60);
-  const hours = Math.floor(minutes / 60);
-  if (hours) return `${hours}h${minutes % 60 ? `${minutes % 60}m` : ""}`;
-  if (minutes) return `${minutes}m${String(seconds % 60).padStart(2, "0")}s`;
-  return `${seconds}s`;
+  return formatElapsedDuration(start, now, "detailed");
 }
 
 export function withJobSummary(row: string, summary: string, width: number): string {

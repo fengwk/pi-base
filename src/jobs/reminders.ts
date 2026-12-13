@@ -2,8 +2,8 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { isRootSession } from "../subagent/depth.js";
 import { escapeJobXmlText, sanitizeJobText } from "../xml.js";
 import { pendingJobOutcomes } from "./delivery.js";
+import { formatElapsedDuration } from "./duration.js";
 import { sessionRef } from "./ids.js";
-import { runningDuration } from "./lifecycle.js";
 import {
   JOB_REMINDER_MESSAGE, JOB_RESULT_MESSAGE, JOB_SNAPSHOT_ENTRY, readBranchJobRecords, readJobSnapshot,
   shortJobLabel, systemReminder, type JobStartRecord,
@@ -71,7 +71,7 @@ function snapshotText(sessionId: string): string | undefined {
   if (jobs.length) {
     lines.push("These jobs were active at compaction.", "Jobs:");
     for (const job of jobs) {
-      const age = runningDuration(job.startedAt, now);
+      const age = formatElapsedDuration(job.startedAt, now, "coarse-seconds");
       if (job.kind === "shell") {
         lines.push(`- ${job.id} shell, ${job.state} ${age}: ${JSON.stringify(sanitizeJobText(job.command))}${job.outputPath ? `. Output: ${job.outputPath}` : ""}`);
       } else {
@@ -88,7 +88,7 @@ function snapshotText(sessionId: string): string | undefined {
     lines.push("Detached processes (no result):");
     for (const process of detached) {
       const state = process.stopping ? "stopping" : process.cleanupError ? "stop unconfirmed" : "running";
-      lines.push(`- ${process.id} detached PID ${process.pid}, ${state} ${runningDuration(process.startedAt, now)}: ${JSON.stringify(sanitizeJobText(process.command))}${process.outputPath ? `. Output: ${process.outputPath}` : ""}`);
+      lines.push(`- ${process.id} detached PID ${process.pid}, ${state} ${formatElapsedDuration(process.startedAt, now, "coarse-seconds")}: ${JSON.stringify(sanitizeJobText(process.command))}${process.outputPath ? `. Output: ${process.outputPath}` : ""}`);
     }
   }
   return systemReminder(escapeJobXmlText(lines.join("\n")));

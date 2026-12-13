@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import { getCurrentTools, type Api, type Model } from "@earendil-works/pi-ai";
 import { formatSkillsForPrompt, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import {
   DEFAULT_AGENT_NAME,
   loadAgentCatalog,
@@ -29,6 +30,7 @@ import { reportRuntimeError, reportRuntimeWarning } from "./runtime-diagnostics.
 import { getStartSelectedTools, getStartToolGuidelines, setRequestPromptProjection } from "./pi-session.js";
 import { projectToolPromptSections, renderPromptGuidelines } from "./tool-prompt.js";
 import { PI_BASE_AGENT_STATUS_KEY } from "./yolo-footer.js";
+import { sanitizeSingleLineLabel, stripAnsi } from "./text-sanitize.js";
 import { escapeXml } from "./xml.js";
 import type { StartupCliOverrides } from "./cli-options.js";
 import type { ToolModelsConfig } from "./config.js";
@@ -1112,76 +1114,27 @@ function buildAgentSummary(agent: AgentDefinition): string {
 
 function toSingleLine(value: string | undefined): string | undefined {
   if (!value) return undefined;
-  const firstLine = value.split(/\r?\n/, 1)[0]?.trim();
-  if (!firstLine) return undefined;
-  return firstLine.replace(/\s+/g, " ");
+  const firstLine = sanitizeSingleLineLabel(value.split(/\r?\n/, 1)[0] ?? "");
+  return firstLine || undefined;
 }
 
 function buildAgentSelectorItem(agent: AgentDefinition): string {
   const summary = buildAgentSummary(agent);
   if (!summary) return agent.name;
   const prefix = `${agent.name} - `;
-  return `${prefix}${truncateDisplayWidth(summary, Math.max(0, AGENT_SELECTOR_ITEM_MAX_COLUMNS - stringDisplayWidth(prefix)))}`;
+  return `${prefix}${truncateDisplayWidth(summary, Math.max(0, AGENT_SELECTOR_ITEM_MAX_COLUMNS - visibleWidth(prefix)))}`;
 }
 
 function appendSelectorSuffix(value: string, suffix: string): string {
-  const suffixWidth = stringDisplayWidth(suffix);
+  const suffixWidth = visibleWidth(suffix);
   const base = truncateDisplayWidth(value, Math.max(0, AGENT_SELECTOR_ITEM_MAX_COLUMNS - suffixWidth));
   return `${base}${suffix}`;
 }
 
 function truncateDisplayWidth(value: string, maxColumns: number): string {
-  if (stringDisplayWidth(value) <= maxColumns) return value;
-  if (maxColumns <= 1) return "…";
-
-  let output = "";
-  let usedColumns = 0;
-  for (const char of value) {
-    const charColumns = charDisplayWidth(char);
-    if (usedColumns + charColumns > maxColumns - 1) break;
-    output += char;
-    usedColumns += charColumns;
-  }
-  return `${output}…`;
-}
-
-function stringDisplayWidth(value: string): number {
-  let width = 0;
-  for (const char of value) {
-    width += charDisplayWidth(char);
-  }
-  return width;
-}
-
-function charDisplayWidth(char: string): number {
-  const codePoint = char.codePointAt(0);
-  if (codePoint === undefined) return 0;
-  if (isFullwidthCodePoint(codePoint)) return 2;
-  return 1;
-}
-
-function isFullwidthCodePoint(codePoint: number): boolean {
-  if (codePoint >= 0x1100 && (
-    codePoint <= 0x115f ||
-    codePoint === 0x2329 ||
-    codePoint === 0x232a ||
-    (codePoint >= 0x2e80 && codePoint <= 0x3247 && codePoint !== 0x303f) ||
-    (codePoint >= 0x3250 && codePoint <= 0x4dbf) ||
-    (codePoint >= 0x4e00 && codePoint <= 0xa4c6) ||
-    (codePoint >= 0xa960 && codePoint <= 0xa97c) ||
-    (codePoint >= 0xac00 && codePoint <= 0xd7a3) ||
-    (codePoint >= 0xf900 && codePoint <= 0xfaff) ||
-    (codePoint >= 0xfe10 && codePoint <= 0xfe19) ||
-    (codePoint >= 0xfe30 && codePoint <= 0xfe6b) ||
-    (codePoint >= 0xff01 && codePoint <= 0xff60) ||
-    (codePoint >= 0xffe0 && codePoint <= 0xffe6) ||
-    (codePoint >= 0x1b000 && codePoint <= 0x1b001) ||
-    (codePoint >= 0x1f200 && codePoint <= 0x1f251) ||
-    (codePoint >= 0x20000 && codePoint <= 0x3fffd)
-  )) {
-    return true;
-  }
-  return false;
+  if (maxColumns <= 0) return "";
+  if (visibleWidth(value) <= maxColumns) return value;
+  return stripAnsi(truncateToWidth(value, maxColumns, "…"));
 }
 
 function sameModel(left: Model<Api> | undefined, right: Model<Api> | undefined): boolean {

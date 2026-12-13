@@ -904,4 +904,83 @@ describe("pi-base config", () => {
       else process.env.PI_BASE_GLOBAL_SETTINGS_PATH = previousGlobal;
     }
   });
+
+  it("preserves defaults, empty objects, zero values, and override order for numeric/map settings", async () => {
+    // Intent: consolidating repeated numeric and tool-map parsing helpers in src/config.ts must keep
+    // exact semantics for omitted sections, empty objects, explicit zeros, and scalar/map override order.
+    await withTempGlobalSettings(async (globalPath) => {
+      const root = await createTempWorkspace();
+      const projectDir = join(root, ".pi");
+      await mkdir(projectDir, { recursive: true });
+      const projectPath = join(projectDir, "pi-base.json");
+
+      // Empty objects collapse to undefined for container sections while preserving explicit empty tool maps.
+      await writeFile(globalPath, JSON.stringify({
+        render: {},
+        notify: {},
+        subagent: {},
+        contextCompression: {},
+        toolModels: {},
+      }), "utf8");
+      await writeFile(projectPath, JSON.stringify({}), "utf8");
+      const emptyLoaded = loadPiBaseSettings(root).settings;
+      expect(emptyLoaded.render).toBeUndefined();
+      expect(emptyLoaded.notify).toBeUndefined();
+      expect(emptyLoaded.subagent).toBeUndefined();
+      expect(emptyLoaded.contextCompression).toBeUndefined();
+      expect(emptyLoaded.toolModels).toBeUndefined();
+
+      // Scalar global + empty project map produces wildcard map; project scalar 0 overrides global map;
+      // project 0 overrides global positive integers in subagent and notify.
+      await writeFile(globalPath, JSON.stringify({
+        render: {
+          collapsedToolResultLines: 12,
+          collapsedToolResultMaxChars: { "*": 500, read: 200 },
+        },
+        notify: { suppressCompletedAfterRejectionMs: 5000 },
+        subagent: { idleTimeoutMs: 60000, modelMaxRetries: 3 },
+      }), "utf8");
+      await writeFile(projectPath, JSON.stringify({
+        render: {
+          collapsedToolResultLines: {},
+          collapsedToolResultMaxChars: 0,
+        },
+        notify: { suppressCompletedAfterRejectionMs: 0 },
+        subagent: { idleTimeoutMs: 0, modelMaxRetries: 0 },
+      }), "utf8");
+      const merged = loadPiBaseSettings(root).settings;
+      expect(merged.render).toEqual({
+        collapsedToolResultLines: { "*": 12 },
+        collapsedToolResultMaxChars: 0,
+      });
+      expect(merged.notify).toEqual({ suppressCompletedAfterRejectionMs: 0 });
+      expect(merged.subagent).toEqual({ idleTimeoutMs: 0, modelMaxRetries: 0 });
+
+      // Map + map merges with project winning on conflicting keys including explicit 0.
+      await writeFile(globalPath, JSON.stringify({
+        render: {
+          collapsedToolResultLines: { "*": 8, read: 4 },
+          collapsedToolResultMaxChars: { "*": 400, grep: 300 },
+        },
+      }), "utf8");
+      await writeFile(projectPath, JSON.stringify({
+        render: {
+          collapsedToolResultLines: { read: 0, grep: 2 },
+          collapsedToolResultMaxChars: { grep: 0, read: 100 },
+        },
+      }), "utf8");
+      expect(loadPiBaseSettings(root).settings.render).toEqual({
+        collapsedToolResultLines: { "*": 8, read: 0, grep: 2 },
+        collapsedToolResultMaxChars: { "*": 400, grep: 0, read: 100 },
+      });
+
+      // Legacy bash key is rejected with the exact path for both render maps.
+      for (const field of ["collapsedToolResultLines", "collapsedToolResultMaxChars"] as const) {
+        await writeFile(projectPath, JSON.stringify({ render: { [field]: { bash: 5 } } }), "utf8");
+        expect(() => loadPiBaseSettings(root)).toThrowError(
+          new RegExp(`render\\.${field}\\.bash: the bash tool was renamed to shell; use render\\.${field}\\.shell\\.`),
+        );
+      }
+    });
+  });
 });

@@ -4,14 +4,13 @@ import { jobsSchema } from "../schemas/jobs.js";
 import { isNestedCall, sessionRef } from "./ids.js";
 import { sendsReceipt, stopSelectedJobs } from "./control.js";
 import { pendingJobOutcomes } from "./delivery.js";
+import { formatElapsedDuration } from "./duration.js";
 import { JOB_END_ENTRY, readBranchJobRecords, type JobResultSummary } from "./records.js";
 import { jobRegistry, type DetachedProcess, type Job, type JobOutcome, type ShellJob } from "./registry.js";
 import { stopDetached } from "./shell-jobs.js";
 
 function age(startedAt: number, now: number): string {
-  const minutes = Math.max(0, Math.floor((now - startedAt) / 60_000));
-  if (minutes < 60) return `${minutes}m`;
-  return `${Math.floor(minutes / 60)}h`;
+  return formatElapsedDuration(startedAt, now, "coarse-minutes");
 }
 
 function listJobs(sessionId: string): string {
