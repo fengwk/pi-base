@@ -305,7 +305,7 @@ Agent 策略和 session 行为见[原生 MCP 工具](tools/mcp.zh-CN.md)，
 | `maxTotalConcurrency` | 未启用 | 整棵 root delegation tree 中 Subagent 启动预留与未结束 job 的总数上限 |
 | `idleTimeoutMs` | 未启用 | 无 session 活动时的超时；执行工具、等待子任务和停止期间暂停计时 |
 | `modelMaxRetries` | 继承 Pi `retry.maxRetries` | 每个 delegated session 的模型调用自动重试上限；设为 `0` 可禁用 |
-| `maxTurns` | `50` | 默认 soft-stop turn 预算 |
+| `maxTurns` | `50` | 提醒子代理提交阶段报告的默认回合预算，不强制停止。steer 送达后重新计数。 |
 
 ## `contextCompression`
 

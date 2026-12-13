@@ -306,7 +306,7 @@ the [migration guide](mcp-migration.md) for the one-time CLI and safety rules.
 | `maxTotalConcurrency` | Not enabled | Limit on Subagent startup reservations and unfinished Subagent jobs across the root delegation tree |
 | `idleTimeoutMs` | Not enabled | Timeout when there is no session activity; pauses during tool execution, waits for child jobs and shutdown |
 | `modelMaxRetries` | Inherit Pi `retry.maxRetries` | Automatic model-call retries for each delegated session; `0` disables them |
-| `maxTurns` | `50` | Default soft-stop turn budget |
+| `maxTurns` | `50` | Default turn budget for requesting a phase report, not a hard stop. A delivered steer restarts the count. |
 
 ## `contextCompression`
 
