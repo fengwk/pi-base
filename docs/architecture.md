@@ -93,6 +93,7 @@ pi-base owns the default conversation prompt and uses Pi's structured renderer. 
 - `<tools>` contains usage guidance, not the tool declarations. Before each model request, pi-base refreshes its `<tools>`, `<rules>`, and `<subagents>` sections from the final tool declarations and contributed guidelines. Explicit sections and forced prompts from other extensions are left intact.
 - `<subagents>` contains delegation instructions and `<available_subagents>` when `task` is available under the Agent and depth policies.
 - pi-base replaces Pi's global context file with the [configured global instructions](configuration.md#globalagentsfile). Pi still discovers project context files and renders the combined context, appended instructions, and filtered skills. `<cwd>` contains the normalized, XML-escaped path.
+- When [`systemPrompt.includeModel`](configuration.md#systemprompt) is `false`, pi-base strips Pi's generated `<model>` section (and model-only mid-conversation patches) during `context_with_system` before provider requests, while preserving explicit `sections.model` overrides and `forceSystemPrompt`.
 
 Extensions can still contribute other sections before or after this hook. An explicit `forceSystemPrompt` continues to override the rendered text.
 

@@ -787,4 +787,33 @@ describe("pi-base config", () => {
       expect(() => loadPiBaseSettings(root)).toThrowError(expected);
     });
   });
+
+  it("merges and validates systemPrompt settings across global and project scopes", async () => {
+    // Intent: project systemPrompt settings shallow-override global settings, while invalid shapes and keys fail loudly.
+    await withTempGlobalSettings(async (globalPath) => {
+      const root = await createTempWorkspace();
+      const projectDir = join(root, ".pi");
+      await mkdir(projectDir, { recursive: true });
+
+      await writeFile(globalPath, JSON.stringify({ systemPrompt: {} }), "utf8");
+      expect(loadPiBaseSettings(root).settings.systemPrompt).toBeUndefined();
+
+      await writeFile(globalPath, JSON.stringify({ systemPrompt: { includeModel: false } }), "utf8");
+      expect(loadPiBaseSettings(root).settings.systemPrompt).toEqual({ includeModel: false });
+      await writeFile(join(projectDir, "pi-base.json"), JSON.stringify({ systemPrompt: {} }), "utf8");
+      expect(loadPiBaseSettings(root).settings.systemPrompt).toEqual({ includeModel: false });
+
+      await writeFile(join(projectDir, "pi-base.json"), JSON.stringify({ systemPrompt: { includeModel: true } }), "utf8");
+      expect(loadPiBaseSettings(root).settings.systemPrompt).toEqual({ includeModel: true });
+
+      await writeFile(join(projectDir, "pi-base.json"), JSON.stringify({ systemPrompt: { includeModel: "no" } }), "utf8");
+      expect(() => loadPiBaseSettings(root)).toThrowError(/systemPrompt\.includeModel must be a boolean/);
+
+      await writeFile(join(projectDir, "pi-base.json"), JSON.stringify({ systemPrompt: { unknown: true } }), "utf8");
+      expect(() => loadPiBaseSettings(root)).toThrowError(/systemPrompt\.unknown is not recognized/);
+
+      await writeFile(join(projectDir, "pi-base.json"), JSON.stringify({ systemPrompt: false }), "utf8");
+      expect(() => loadPiBaseSettings(root)).toThrowError(/systemPrompt must be an object/);
+    });
+  });
 });

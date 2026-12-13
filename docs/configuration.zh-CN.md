@@ -35,6 +35,7 @@
 - `compactionThinkingLevel`
 - `contextCompression`
 - `subagent`
+- `systemPrompt`
 - `defaultAgent`
 - `globalAgentsFile`（仅全局）
 
@@ -56,6 +57,7 @@
 | `compactionThinkingLevel` | 项目值覆盖 |
 | `contextCompression` | 标量逐项覆盖，数组整体替换 |
 | `subagent` | 各字段逐项覆盖 |
+| `systemPrompt` | 浅合并，项目字段覆盖全局字段 |
 | `defaultAgent` | 项目值覆盖 |
 | `globalAgentsFile` | 仅全局可设置，写入项目配置会报错 |
 
@@ -377,3 +379,21 @@ Session 启动时的 Agent 选择优先级：
 ```
 
 第一项只在恢复或继承了 Agent state 的 session 中存在；全新 session 从 `--agent` 开始判断。
+
+## `systemPrompt`
+
+```json
+{
+  "systemPrompt": {
+    "includeModel": false
+  }
+}
+```
+
+| 字段 | 默认 | 说明 |
+|------|------|------|
+| `includeModel` | `true` | 控制是否在发给模型的请求中保留 Pi 自动生成的 `<model>` 身份段落 |
+
+设为 `false` 时，主会话和子代理发给模型的请求不再包含 Pi 自动生成的 `<model>` 身份说明。切换模型后，仅更新这段说明的空消息会被省略。Pi 没有自动生成该段落时，此设置不增加任何内容。
+
+这只影响请求，不改会话记录、模型选择、工具声明或其他扩展显式设置的 `sections.model` 和 `forceSystemPrompt`。旧记录没有段落来源，按 Pi 的标准身份文本格式识别；不扫描用户消息或其他提示正文。修改后使用 `/reload` 生效。

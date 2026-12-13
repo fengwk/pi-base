@@ -70,6 +70,11 @@ export interface SubagentConfig {
   maxTurns?: number;
 }
 
+export interface SystemPromptConfig {
+  /** Include Pi's generated `<model>` identity section in requests. Defaults to true. */
+  includeModel?: boolean;
+}
+
 export interface PiBaseSettings {
   lsp?: LspDiscoveryConfig;
   permission?: PermissionConfig;
@@ -83,6 +88,7 @@ export interface PiBaseSettings {
   compactionThinkingLevel?: CompactionThinkingLevel;
   contextCompression?: ContextCompressionConfig;
   subagent?: SubagentConfig;
+  systemPrompt?: SystemPromptConfig;
   /** Fresh sessions start in this named agent when no agent was persisted and no `--agent` flag is provided. */
   defaultAgent?: string;
   /** User-level context file. Omit for ~/.agents/AGENTS.md; null disables global context. */
@@ -433,6 +439,16 @@ function sanitizeOptionalBoolean(value: unknown, path: string): boolean {
   return value;
 }
 
+function sanitizeSystemPromptConfig(value: unknown): SystemPromptConfig | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    throw new Error("systemPrompt must be an object.");
+  }
+  const input = value as Record<string, unknown>;
+  assertNoUnknownKeys(input, "systemPrompt", ["includeModel"]);
+  return input.includeModel === undefined ? undefined
+    : { includeModel: sanitizeOptionalBoolean(input.includeModel, "systemPrompt.includeModel") };
+}
+
 function sanitizeContextCompressionToolsConfig(value: unknown): string[] {
   const tools = requireStringArray(value, "contextCompression.tools");
   const output: string[] = [];
@@ -532,6 +548,7 @@ function sanitizeSettings(value: unknown, scope: "global" | "project", warnRende
       "compactionThinkingLevel",
       "contextCompression",
       "subagent",
+      "systemPrompt",
       "defaultAgent",
       "globalAgentsFile",
     ],
@@ -564,6 +581,7 @@ function sanitizeSettings(value: unknown, scope: "global" | "project", warnRende
       : sanitizeCompactionThinkingLevel(input.compactionThinkingLevel),
     contextCompression: input.contextCompression === undefined ? undefined : sanitizeContextCompressionConfig(input.contextCompression),
     subagent: input.subagent === undefined ? undefined : sanitizeSubagentConfig(input.subagent),
+    systemPrompt: input.systemPrompt === undefined ? undefined : sanitizeSystemPromptConfig(input.systemPrompt),
     defaultAgent: input.defaultAgent === undefined ? undefined : sanitizeNonEmptyString(input.defaultAgent, "defaultAgent"),
     globalAgentsFile: input.globalAgentsFile == null
       ? input.globalAgentsFile
@@ -620,6 +638,7 @@ function normalizeSettingsPaths(settings: PiBaseSettings): PiBaseSettings {
     ...(settings.compactionThinkingLevel ? { compactionThinkingLevel: settings.compactionThinkingLevel } : {}),
     ...(settings.contextCompression ? { contextCompression: settings.contextCompression } : {}),
     ...(settings.subagent ? { subagent: settings.subagent } : {}),
+    ...(settings.systemPrompt ? { systemPrompt: settings.systemPrompt } : {}),
     ...(settings.defaultAgent !== undefined ? { defaultAgent: settings.defaultAgent } : {}),
     ...(settings.globalAgentsFile !== undefined ? {
       globalAgentsFile: settings.globalAgentsFile === null ? null : normalizeAbsolutePath(settings.globalAgentsFile, "globalAgentsFile"),
@@ -713,6 +732,13 @@ function mergeSubagent(base: SubagentConfig | undefined, override: SubagentConfi
   return Object.keys(output).length > 0 ? output : undefined;
 }
 
+function mergeSystemPrompt(
+  base: SystemPromptConfig | undefined,
+  override: SystemPromptConfig | undefined,
+): SystemPromptConfig | undefined {
+  return base || override ? { ...base, ...override } : undefined;
+}
+
 function mergeDefaultAgent(base: string | undefined, override: string | undefined): string | undefined {
   return override ?? base;
 }
@@ -790,6 +816,7 @@ function loadSettings(cwd: string, warnRender?: RenderWarningHandler): LoadedPiB
       ),
       contextCompression: mergeContextCompression(globalSettings.contextCompression, projectSettings.contextCompression),
       subagent: mergeSubagent(globalSettings.subagent, projectSettings.subagent),
+      systemPrompt: mergeSystemPrompt(globalSettings.systemPrompt, projectSettings.systemPrompt),
       defaultAgent: mergeDefaultAgent(globalSettings.defaultAgent, projectSettings.defaultAgent),
       globalAgentsFile: globalSettings.globalAgentsFile,
     },

@@ -35,6 +35,7 @@ Configuration must be a JSON object. Only the following top-level keys are allow
 - `compactionThinkingLevel`
 - `contextCompression`
 - `subagent`
+- `systemPrompt`
 - `defaultAgent`
 - `globalAgentsFile` (global only)
 
@@ -56,6 +57,7 @@ Project configuration and global configuration are merged field by field:
 | `compactionThinkingLevel` | Project value overrides |
 | `contextCompression` | Scalars override item by item; arrays are replaced as a whole |
 | `subagent` | Each field overrides item by item |
+| `systemPrompt` | Shallow merge; project fields override global fields |
 | `defaultAgent` | Project value overrides |
 | `globalAgentsFile` | Global only; setting it at project scope is an error |
 
@@ -378,3 +380,21 @@ Agent persisted in the current session
 ```
 
 The first item exists only in sessions that restored or inherited agent state; fresh sessions start evaluating from `--agent`.
+
+## `systemPrompt`
+
+```json
+{
+  "systemPrompt": {
+    "includeModel": false
+  }
+}
+```
+
+| Field | Default | Description |
+|-------|---------|-------------|
+| `includeModel` | `true` | Controls whether Pi's generated `<model>` identity section is sent in model requests |
+
+Set `false` to omit Pi's generated `<model>` identity from requests in both root sessions and subagents. A model switch no longer leaves an empty system message when only this section changes. On hosts that do not generate an identity, this setting adds nothing.
+
+Only the outgoing request changes. The saved transcript, model selection, tool declarations, explicit `sections.model` overrides and `forceSystemPrompt` are unaffected. Historical sections have no provenance, so pi-base recognizes Pi's standard identity format; it does not scan user messages or other prompt text. Use `/reload` after editing.

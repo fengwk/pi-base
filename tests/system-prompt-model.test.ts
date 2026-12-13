@@ -1,0 +1,103 @@
+import { mkdir, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { getCurrentSystemMessage, getSystemMessageText, type SystemMessage } from "@earendil-works/pi-ai";
+import { SessionManager } from "@earendil-works/pi-coding-agent";
+import { afterEach, expect, it } from "vitest";
+import piBaseExtension from "../index.js";
+import { reloadRuntimePiBaseSettings } from "../src/runtime-settings.js";
+import { stripModelSystemPromptSection } from "../src/system-prompt-model.js";
+import { setup } from "./support/offline-session.js";
+
+const generated = "<model>\nYou are powered by the model Fake (id: fake, provider: contract).\n</model>";
+const custom = "<model>\nExplicit custom model note\n</model>";
+const patch = (model: string | null): SystemMessage => ({ role: "system", content: "", sections: { model }, timestamp: 1 });
+
+it("removes only generated identity patches, retaining the leading system slot, instructions and tool deltas", () => {
+  // Intent: suppressing an identity must not move the base prompt or drop another extension's payload.
+  const leading = patch(generated);
+  const user = { role: "user" as const, content: generated, timestamp: 2 };
+  const messages = [
+    leading, user, patch(generated), patch(null),
+    { ...patch(generated), sections: { model: generated, rules: "keep" } },
+    { ...patch(generated), toolsRemoved: [{ name: "example" }] },
+    { ...patch(generated), toolsAdded: [{ name: "example", description: "Example", parameters: {} }] },
+    { ...patch(generated), content: "Extra system note" },
+  ];
+  const projected = stripModelSystemPromptSection(messages);
+  expect(projected).toEqual([
+    { role: "system", content: "", timestamp: 1 }, user,
+    { role: "system", content: "", sections: { rules: "keep" }, timestamp: 1 },
+    { role: "system", content: "", toolsRemoved: [{ name: "example" }], timestamp: 1 },
+    { role: "system", content: "", toolsAdded: [{ name: "example", description: "Example", parameters: {} }], timestamp: 1 },
+    { role: "system", content: "Extra system note", timestamp: 1 },
+  ]);
+  expect(leading.sections?.model).toBe(generated);
+  expect(stripModelSystemPromptSection(projected)).toBe(projected);
+});
+
+it("preserves historical custom identities and their removal across turns", () => {
+  // Intent: neither erase earlier overrides nor leave a stale one active when Pi restores its default.
+  const customNote = "<model>\nYou are powered by the model of your choice (account: active, provider: user-selected).\n</model>";
+  const messages = [patch(custom), patch(customNote), patch(null)];
+  expect(stripModelSystemPromptSection(messages)).toBe(messages);
+  const restored = stripModelSystemPromptSection([patch(custom), patch(generated), patch(generated)]);
+  expect(restored).toEqual([patch(custom), patch(null)]);
+  const explicit = [patch(generated)];
+  expect(stripModelSystemPromptSection(explicit, generated)).toBe(explicit);
+});
+
+afterEach(() => reloadRuntimePiBaseSettings());
+
+it("respects project configuration after Pi reload and leaves the saved model switch intact", async () => {
+  // Intent: inspect actual outbound messages, not the unfiltered prompt exposed by ctx.getSystemPrompt().
+  const { session, requests } = await setup(Array.from({ length: 4 }, () => ({ text: "ok" })), piBaseExtension, "print", { persistedSession: true });
+  const cwd = session.sessionManager.getCwd();
+  const configure = async (includeModel: boolean) => {
+    await mkdir(join(cwd, ".pi"), { recursive: true });
+    await writeFile(join(cwd, ".pi/pi-base.json"), JSON.stringify({ systemPrompt: { includeModel } }));
+    await session.reload();
+  };
+  await session.prompt("default");
+  expect(getCurrentSystemMessage(requests[0].messages)?.sections?.model).toBe(generated);
+  await configure(false);
+  await session.prompt("hidden");
+  await session.setModel({ ...session.model!, id: "second", name: "second" });
+  await session.prompt("switched");
+  for (const request of requests.slice(1, 3)) {
+    const systems = request.messages.filter(message => message.role === "system");
+    expect(systems).toHaveLength(1);
+    expect(getSystemMessageText(systems[0])).toContain("<cwd>");
+    expect(systems[0].sections?.model).toBeUndefined();
+  }
+  const saved = SessionManager.open(session.sessionManager.getSessionFile()!).buildSessionContext();
+  const original = getCurrentSystemMessage(saved.messages);
+  expect(original?.sections?.model).toContain("second (provider: contract)");
+  await configure(true);
+  await session.prompt("restored");
+  expect(getCurrentSystemMessage(requests[3].messages)?.sections?.model).toBe(original?.sections?.model);
+});
+
+it("keeps a later extension's custom section, its removal and a forced prompt", async () => {
+  // Intent: Pi shares before_agent_start options and folds patches in order for some providers.
+  const { session, requests } = await setup([{ text: "ok" }, { text: "ok" }, { text: "ok" }], pi => {
+    piBaseExtension(pi);
+    pi.on("before_agent_start", event => {
+      if (event.messageType !== "user") return;
+      if (event.prompt === "custom") event.systemPromptOptions.sections.model = "Explicit custom model note";
+      if (event.prompt === "forced") return { systemPrompt: "FORCED SYSTEM PROMPT" };
+    });
+  }, "print");
+  const cwd = session.sessionManager.getCwd();
+  await mkdir(join(cwd, ".pi"), { recursive: true });
+  await writeFile(join(cwd, ".pi/pi-base.json"), JSON.stringify({ systemPrompt: { includeModel: false } }));
+  reloadRuntimePiBaseSettings(cwd);
+  await session.prompt("custom");
+  await session.prompt("default");
+  await session.prompt("forced");
+  expect(getCurrentSystemMessage(requests[0].messages)?.sections?.model).toBe(custom);
+  expect(requests[1].messages[0]).toMatchObject({ sections: { model: custom } });
+  expect(getCurrentSystemMessage(requests[1].messages)?.sections?.model).toBeUndefined();
+  const forced = requests[2].messages.filter(message => message.role === "system");
+  expect(forced).toHaveLength(1);
+  expect(getSystemMessageText(forced[0])).toBe("FORCED SYSTEM PROMPT");
+});
