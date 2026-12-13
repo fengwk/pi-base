@@ -177,6 +177,16 @@ describe("one-time native MCP migration", () => {
     expect(renameMarkdown(updated, aliasMap)).toBe(updated);
   });
 
+  it("keeps aliases in unrelated Agent metadata and comments intact", () => {
+    // Intent: even a tool named 'tools' must not rename a YAML field or an Agent with the same name.
+    const header = "\uFEFF---\r\nname: old_read\r\nskills: [old_read]\r\ntools:\r\n  # old_read\r\n";
+    const input = `${header}  - 'old_read'\r\n---\r\nUse old_read.\n`;
+    const map = { ...aliasMap, tools: "mcp__files__tools" };
+    expect(renameMarkdown(input, map)).toBe(`${header}  - 'mcp__files__read'\r\n---\r\nUse mcp__files__read.\n`);
+    expect(renameMarkdown("---\nname: tools\ntools: [tools]\n---\n", map))
+      .toBe("---\nname: tools\ntools: [mcp__files__tools]\n---\n");
+  });
+
   it("rejects ambiguous agent allowlists and unsupported YAML", () => {
     // Intent: an explicit allowlist must not gain or collapse capabilities accidentally.
     expect(() => renameMarkdown("---\ntools: [old_read, mcp__files__read]\n---\n", aliasMap)).toThrow(/collision/);
@@ -269,6 +279,19 @@ describe("one-time native MCP migration", () => {
     expect(result.stderr).toContain("Migration failed");
     expect(result.stdout + result.stderr).not.toContain("literal-secret");
     expect(new Map(readdirSync(root).map((name) => [name, readFileSync(join(root, name), "utf8")]))).toEqual(before);
+  });
+
+  it("refuses non-UTF-8 references before creating lossy backups", () => {
+    // Intent: decoding invalid bytes as U+FFFD would corrupt both the original and its backup.
+    const { root, configPath, toolMapPath } = fixture();
+    const path = join(root, "agent.md");
+    const original = Buffer.concat([Buffer.from("Use old_read.\n"), Buffer.from([0xff])]);
+    writeFileSync(path, original);
+    const result = cli(["--config", configPath, "--tool-map", toolMapPath, "--references", path, "--apply"]);
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain("UTF-8");
+    expect(readFileSync(path)).toEqual(original);
+    expect(readdirSync(root).sort()).toEqual(["agent.md", "map.json", "pi-base.json"]);
   });
 
   it("rejects duplicate JSON keys including escaped spellings before writes", () => {

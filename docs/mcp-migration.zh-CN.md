@@ -47,11 +47,13 @@ node scripts/migrate-mcp.mjs --config <pi-base.json> [--tool-map <input.json>] [
 - `--tool-map <path>`（可选）：由用户提供的**输入** JSON 映射文件路径（格式为 `{ "<old_alias>": "mcp__<server>__<tool>" }`）。脚本**绝不会自动生成或写入该文件**。由于旧版的别名或自定义/空 `toolPrefix` 在离线状态下无法自动探测，用户必须在脚本外部（根据文档或实际运行 server）核对并准备好别名映射文件，再通过 `--tool-map` 传入。
 - `--references <path>`（可选，可重复传参）：引用了工具名称的下游文件路径。每次传参仅指定一个文件路径，可重复多次（如 `--references file1.json --references file2.md`）。**仅支持常规非软链的 `.json` 和 `.md` 文件**：
   - 在 `.json` 文件中：对 `permission` 和 `render`（`collapsedToolResultLines`、`collapsedToolResultMaxChars`）块中的工具名做精确 key 重命名。除全局 `*` 外的通配符工具规则会被拒绝，需人工迁移。
-  - 在 `.md` 文件中：仅支持 Agent frontmatter 中的简单 YAML 工具列表（行内 `tools: [a, b]` 或块状 `tools:\n  - a`）以及显式 token 单词替换。不支持复杂的 YAML 语法或模糊匹配，遇歧义直接报错拒绝。
+  - 在 `.md` 文件中：仅更新 frontmatter 中的简单 YAML `tools` 列表（行内 `tools: [a, b]` 或块状 `tools:\n  - a`）和 Markdown 正文中完整匹配的工具名。保留 Agent 名、skill 名等其他元数据。工具列表语法不受支持或匹配有歧义时，脚本会报错退出。
 
 ### 安全与处理规则
 
-1. **私有权限备份**：指定 `--apply` 时，脚本在修改任何目标文件前，都会在同级目录下创建命名为 `<target>.mcp-migration-<UUID>.bak`、文件权限为 `0600` 的私有备份文件，并在迁移完成后予以保留。
+所有输入都必须是 UTF-8 普通文件。脚本会拒绝符号链接和有多个硬链接的文件。
+
+1. **备份和目标文件权限**：`--apply` 替换已有文件前，会在同级目录创建并保留 `<target>.mcp-migration-<UUID>.bak` 备份。在 POSIX 系统上，备份和所有新建或替换的文件均使用 `0600` 权限，包括引用工具名的 Markdown 文件。
 2. **同级生成 `mcp.json`**：脚本在 `--config` 所在同级目录下写入或合并 `mcp.json`。
 3. **全部转换服务赋予 `exposure: "direct"`**：脚本转换出的每个 server 条目均显式配置 `"exposure": "direct"`，以保证依赖模型直接调用的旧 Agent 继续可用。
 4. **字面量保留请求头**：请求头（`headers`）和环境变量定义按原样字面量完整复制，不做额外修改。
@@ -60,7 +62,7 @@ node scripts/migrate-mcp.mjs --config <pi-base.json> [--tool-map <input.json>] [
 7. **密钥处理与核对提醒**：脚本按字面量原样复制配置，不执行自动的环境变量猜测或探测。由于旧版 pi-base 与原生 Pi MCP 的 `$VAR` / `${VAR}` 语法和展开时机可能存在差异，原生环境变量展开不保证与旧逻辑完全兼容，连接前必须人工核对环境变量和请求头配置。
 8. **原配置安全移除**：在 `--apply` 模式下，仅当全部迁移计划执行成功后，才会从源 `pi-base.json` 中移除 `mcp` 块。
 9. **冲突与回滚策略**：保留原生配置中的其他字段和 server；同名 server 内容不同、映射碰撞或引用歧义均在规划阶段报错，不写入任何文件。普通写入失败会恢复已提交文件并清理暂存文件，保留私有备份。应用时请停止活跃 Pi session：此操作不是跨文件的崩溃原子事务；若被中断，应先检查并恢复备份再重试。
-10. **显式覆盖范围**：仅更新传入的引用路径和映射项。执行 `--apply` 前必须核对映射完整性，遗漏别名不会被自动推测。脚本不发现或迁移 history、session、auth、model 文件，传入已知受保护文件名及 history/session 目录中的引用会被拒绝。
+10. **显式覆盖范围**：仅更新传入的引用路径和映射项。执行 `--apply` 前必须核对映射完整性，遗漏别名不会被自动推测。若 `toolModels` 或 `contextCompression.tools` 中也引用了旧名称，需手动更新。脚本不发现或迁移 history、session、auth、model 文件，传入已知受保护文件名及 history/session 目录中的引用会被拒绝。
 
 ## 手动迁移示例
 

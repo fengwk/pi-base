@@ -5,6 +5,7 @@ import { basename, dirname, resolve, extname, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
 import { randomUUID } from "node:crypto";
+import { isUtf8 } from "node:buffer";
 
 const own = (value, key) => Object.hasOwn(value, key);
 class MigrationError extends Error {}
@@ -143,10 +144,13 @@ function yamlTool(token) {
 export function renameMarkdown(text, toolMap) {
   const map = validateToolMap(toolMap);
   if (!Object.keys(map).length) return text;
-  const frontmatter = text.match(/^(?:\uFEFF)?---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/);
+  const rename = (token) => own(map, token) ? map[token] : token;
+  const renameTokens = (value) => value.replace(/[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*/g, rename);
+  const frontmatter = text.match(/^(?:\uFEFF)?---\r?\n[\s\S]*?\r?\n---(?:\r?\n|$)/);
   if (/^(?:\uFEFF)?---\r?\n/.test(text) && !frontmatter) fail("Unsupported or incomplete YAML frontmatter.");
   if (frontmatter) {
-    const lines = frontmatter[1].split(/\r?\n/);
+    // Keep delimiters and line endings. Only validated tools values are tool references here.
+    const lines = frontmatter[0].split(/(?<=\n)/);
     if (lines.some((line) => /^\s*["']tools["']\s*:|^\s+tools\s*:/.test(line))) {
       fail("Unsupported YAML tools syntax.");
     }
@@ -154,18 +158,23 @@ export function renameMarkdown(text, toolMap) {
     if (declarations.length > 1) fail("Duplicate YAML tools declarations.");
     for (let i = 0; i < lines.length; i++) {
       if (!/^tools\s*:/.test(lines[i])) continue;
-      const tail = lines[i].slice(lines[i].indexOf(":") + 1).trim();
+      const start = lines[i].indexOf(":") + 1;
+      const tail = lines[i].slice(start).trim();
       let tools;
       if (tail) {
         if (!tail.startsWith("[") || !tail.endsWith("]")) fail("Unsupported YAML tools syntax.");
         tools = tail.slice(1, -1).trim() ? tail.slice(1, -1).split(",").map(yamlTool) : [];
+        lines[i] = lines[i].slice(0, start) + renameTokens(lines[i].slice(start));
       } else {
         tools = [];
         while (i + 1 < lines.length) {
           const next = lines[i + 1];
           if (!next.trim() || /^\s*#/.test(next)) { i++; continue; }
-          if (/^\s+-\s+/.test(next)) {
-            tools.push(yamlTool(lines[++i].replace(/^\s+-\s+/, "")));
+          const prefix = next.match(/^\s+-\s+/)?.[0];
+          if (prefix) {
+            const value = next.slice(prefix.length);
+            tools.push(yamlTool(value));
+            lines[++i] = prefix + renameTokens(value);
           } else {
             if (/^\s/.test(next)) fail("Unsupported YAML tools syntax.");
             break;
@@ -173,19 +182,20 @@ export function renameMarkdown(text, toolMap) {
         }
         if (!tools.length) fail("Unsupported YAML tools syntax.");
       }
-      const renamed = tools.map((tool) => own(map, tool) ? map[tool] : tool);
-      if (new Set(renamed).size !== renamed.length) fail("YAML tools collision.");
+      if (new Set(tools.map(rename)).size !== tools.length) fail("YAML tools collision.");
     }
+    return lines.join("") + renameTokens(text.slice(frontmatter[0].length));
   }
-  // A simultaneous replacement prevents chained substitutions and partial-name edits.
-  return text.replace(/[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*/g, (token) => own(map, token) ? map[token] : token);
+  return renameTokens(text);
 }
 
 function snapshot(path, optional = false) {
   try {
     const stat = lstatSync(path);
     if (!stat.isFile() || stat.isSymbolicLink() || stat.nlink !== 1) fail("Migration targets must be regular, non-linked files.");
-    return readFileSync(path, "utf8");
+    const bytes = readFileSync(path);
+    if (!isUtf8(bytes)) fail("Migration inputs must be valid UTF-8; no lossy conversion is performed.");
+    return bytes.toString("utf8");
   } catch (error) {
     if (optional && error.code === "ENOENT") return null;
     throw error;

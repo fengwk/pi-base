@@ -47,11 +47,13 @@ node scripts/migrate-mcp.mjs --config <pi-base.json> [--tool-map <input.json>] [
 - `--tool-map <path>` (optional): Path to a user-supplied **input** JSON file containing an explicit mapping of legacy aliases to official names (`{ "<old_alias>": "mcp__<server>__<tool>" }`). The script **never generates or writes this file**. Because legacy aliases or custom/empty `toolPrefix` cannot be automatically discovered offline, the user must discover tool names outside the script (e.g. via server documentation or running the server) and supply this input map.
 - `--references <path>` (optional, repeatable): Path to a dependent file referencing tool names. Each occurrence accepts exactly one path and can be repeated (`--references file1.json --references file2.md`). **Accepts only regular, non-symlink `.json` and `.md` files**:
   - In `.json` files: Performs exact key renames in `permission` and `render` (`collapsedToolResultLines`, `collapsedToolResultMaxChars`) blocks. Wildcard tool patterns in rules (other than global `*`) are rejected and require manual migration.
-  - In `.md` files: Only simple YAML tools lists in frontmatter (inline `tools: [a, b]` or block `tools:\n  - a`) and explicit word tokens are updated. Unsupported YAML syntax or ambiguous matches are rejected with an error.
+  - In `.md` files: Only simple YAML `tools` lists in frontmatter (inline `tools: [a, b]` or block `tools:\n  - a`) and exact tokens in the Markdown body are updated. Other metadata, including Agent and skill names, is preserved. Unsupported tools syntax or ambiguous matches are rejected.
 
 ### Safety and Processing Rules
 
-1. **Private backups**: When `--apply` is specified, the script creates backup files named `<target>.mcp-migration-<UUID>.bak` with mode `0600` beside each affected file before making any changes. These backups are retained upon completion.
+All input files must be regular UTF-8 files. The script rejects symbolic links and files with multiple hard links.
+
+1. **Private backups and targets**: Before replacing existing files, `--apply` saves a copy of each beside the original as `<target>.mcp-migration-<UUID>.bak`. These backups are retained. On POSIX, backups and all newly created or replaced files use mode `0600`, including Markdown references.
 2. **Sibling `mcp.json`**: The script generates or merges with `mcp.json` in the same directory as `--config`.
 3. **Automatic `exposure: "direct"`**: Every converted server entry is given `"exposure": "direct"` by the script to ensure existing agents expecting directly declared tools retain access.
 4. **Preservation of literal headers**: Literal headers and environment variable definitions are copied exactly as-is without modification.
@@ -60,7 +62,7 @@ node scripts/migrate-mcp.mjs --config <pi-base.json> [--tool-map <input.json>] [
 7. **Secret handling and review warning**: Migration copies literal values verbatim without automatic secret guessing or discovery. Because `$VAR` vs `${VAR}` syntax or semantics may differ between old pi-base and native Pi MCP, native environment expansion is not guaranteed to be 1:1 compatible; manual review of environment variables and headers is required before connecting.
 8. **Configuration removal**: Removal of the `mcp` block from `pi-base.json` occurs **only** after the entire migration plan has successfully executed under `--apply`.
 9. **Conflict and rollback policy**: Existing unrelated native fields and servers are preserved. A differing same-name server, mapping collision, or reference ambiguity aborts planning before any writes. Ordinary write failures restore committed files and remove staging files, retaining private backups. Stop active Pi sessions while applying: this is not a crash-atomic multi-file transaction; after interruption, inspect and restore backups before retrying.
-10. **Explicit coverage**: Only supplied reference paths and map entries are updated. Check map completeness before `--apply`; omitted aliases are not guessed. History, session, auth, and model files are not discovered or migrated; known protected filenames and history/session directories are rejected as references.
+10. **Explicit coverage**: Only supplied reference paths and map entries are updated. Check map completeness before `--apply`; omitted aliases are not guessed. If present, update `toolModels` and `contextCompression.tools` manually. History, session, auth, and model files are not discovered or migrated; known protected filenames and history/session directories are rejected as references.
 
 ## Manual Migration Example
 
