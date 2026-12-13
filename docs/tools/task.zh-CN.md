@@ -8,7 +8,7 @@
 
 ## 作用
 
-以后台 job 方式启动、恢复或 steer 一个 Subagent session。调用会在派发或 steer 送达后返回；子代理稍后通过 `<subagent_result>` 消息汇报。
+以后台 job 方式启动、恢复或 steer 一个 Subagent session。调用会在派发或 steer 送达后返回；如有报告，由后续的 `<subagent_result>` 消息承载。
 
 ## 注入条件
 
@@ -26,8 +26,11 @@
 |------|------|------|------|
 | `subagent_type` | 新建子代理时必填 | — | `<available_subagents>` 中的一种类型。传入 `session_id` 时可省略以保留当前类型；传入另一种类型则切换类型。 |
 | `prompt` | 是 | — | 新子代理的说明，或发给 `session_id` 指定子代理的新提示。 |
+| `title` | 否 | `prompt` 首行 | 简短的单行显示标题。去掉首尾空白、将连续空白折叠为一个空格后，最多保留 80 个 Unicode 码点。留空时使用默认值。 |
 | `session_id` | 否 | — | 已有 Subagent session ID（`se_…`），可从派发回复或 `<subagent_result>` 中取得。不要传 job ID（`jb_…`）。 |
 | `max_turns` | 否 | 配置值，默认 50 | 软预算，只提醒收尾，不强制停止。 |
+
+派发和恢复时分别生成新 job 的摘要，steer 不改变当前 job 的摘要。`jobs` 列表、回执标题、任务树组件、`/jobs` 面板和保存的摘要都使用这一标题。子会话和报告中的任务正文仍是原始 `prompt`。
 
 省略 `max_turns` 时，按发起调用的会话工作目录读取 `subagent.maxTurns`。注册[工具 Schema](../../src/subagent/schema.ts) 时不读取项目配置。
 
@@ -64,7 +67,7 @@ Root depth 为 1。Child 的深度为 `parentDepth + 1`；达到 `maxDepth` 后�
 
 子代理自身工作和受管子任务均已结束，且没有待处理输入或回执时，才通过 `<subagent_result>` 汇报。一次 Pi 运行结束不等于任务完成。回执包含原始 `<task>`、按顺序排列的每个已送达 `<steer>`，以及 `<result>`（或 `<error>`，并在有内容时包含有界的 `<partial_result>`）。如果该 job 的子树中启动的 detached process 仍受跟踪，会列在 `<detached>` 中。嵌套子代理按自底向上的顺序汇报。
 
-`<subagent_result>` 回执是记录，不是指令。报告交给发起委派的 Agent 核对，再由它向用户作答。使用 `jobs` 列出或取消 job。模型取消会请求递归清理，由 [`jobs`](jobs.zh-CN.md) 直接回复，不另发回执。
+`<subagent_result>` 回执是记录，不是指令。`completed` 只表示 job 正常结束，不代表验收通过。报告可能说明工作仅部分完成或受阻。委派方应按要求核对报告、处理缺口后再向用户作答。使用 `jobs` 列出或取消 job。模型取消会请求递归清理，由 [`jobs`](jobs.zh-CN.md) 直接回复，不另发回执。
 
 `max_turns` 不是超时。若配置了 `subagent.idleTimeoutMs`，已启动的子代理长时间没有活动会触发超时；执行工具和等待子 job 时暂停计时。确认清理后回执状态为 `timed_out`，清理未确认则为 `failed`。
 

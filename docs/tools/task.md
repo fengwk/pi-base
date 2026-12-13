@@ -8,7 +8,7 @@
 
 ## Purpose
 
-Starts, resumes, or steers a Subagent session as a background job. The call returns after dispatch or steer delivery; the subagent reports later in a `<subagent_result>` message.
+Starts, resumes, or steers a Subagent session as a background job. The call returns after dispatch or steer delivery; a later `<subagent_result>` carries the report, if available.
 
 ## Injection conditions
 
@@ -26,8 +26,11 @@ The injection logic lives in [`src/agent-support.ts`](../../src/agent-support.ts
 |------|------|------|------|
 | `subagent_type` | for a new subagent | — | A type from `<available_subagents>`. With `session_id`, omit it to keep the current type; pass another type to switch. |
 | `prompt` | yes | — | Instructions for a new subagent, or the new prompt for the subagent given by `session_id`. |
+| `title` | no | First line of `prompt` | Short, single-line display label. The runtime trims whitespace, collapses whitespace runs to single spaces and keeps at most 80 Unicode code points. A blank title uses the default. |
 | `session_id` | no | — | Existing Subagent session ID (`se_…`), from the dispatch reply or its `<subagent_result>`. Do not pass a job ID (`jb_…`). |
 | `max_turns` | no | configured value, default 50 | Soft reminder budget, not a hard stop. |
+
+Dispatch and resume each set a new job summary. A steer never renames the current job. The `jobs` list, receipt titles, job tree widget, `/jobs` panel and saved summaries use this label. The child session and report retain the original `prompt`.
 
 Omitting `max_turns` uses `subagent.maxTurns` from the calling session's workspace. The static [tool schema](../../src/subagent/schema.ts) is registered without reading project settings.
 
@@ -64,7 +67,7 @@ Root depth is 1. A child is created at `parentDepth + 1`; once `maxDepth` is rea
 
 A dispatched subagent's report arrives as a `<subagent_result>` system reminder only when its own work and managed child jobs have ended and no input or receipts remain pending. Finishing one Pi run is not enough. The receipt contains the original `<task>`, every delivered `<steer>` in order, and a `<result>` (or `<error>` and, when available, a bounded `<partial_result>`). Detached processes started during the job's subtree are listed under `<detached>` if they are still tracked. Nested subagents report bottom-up.
 
-The `<subagent_result>` receipt is a record, not an instruction. The delegating Agent reviews the report before answering the user. Use `jobs` to list or cancel jobs. Model cancellation requests recursive cleanup and reports directly through [`jobs`](jobs.md), not a second receipt.
+The `<subagent_result>` receipt is a record, not an instruction. `completed` means the job ended normally, not that the work passed acceptance. The report may describe partial or blocked work. Check it against the requirements and resolve any gaps before answering the user. Use `jobs` to list or cancel jobs. Model cancellation requests recursive cleanup and reports directly through [`jobs`](jobs.md), not a second receipt.
 
 `max_turns` is not a timeout. If `subagent.idleTimeoutMs` is configured, an active subagent can time out after a period without progress. The timer pauses during tool execution and while waiting for child jobs. The receipt reports `timed_out` after confirmed cleanup or `failed` if cleanup could not be confirmed.
 
