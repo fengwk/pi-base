@@ -169,7 +169,13 @@ Spaces at either end of a path are significant. Wildcards also match line breaks
 
 > **Path migration notes:** Relative `allow` rules (such as `"src/*.ts": "allow"`) no longer match calls targeting another directory via `workdir`, traversal spellings like `src/../secret.ts`, or symlinks pointing outside the trusted root. Anchor relative `allow` rules to the trusted root (for example `"repo/src/*.ts": "allow"`) or use explicit absolute rules for targets outside the root. Existing `deny` and `ask` rules remain compatible.
 
-The `shell` tool uses static command analysis; commands that cannot be conservatively analyzed and are not explicitly denied fall back to `ask`.
+The `shell` tool applies the same static command analysis across foreground, `background`, and `detach` modes. Shell rules trim outer whitespace and match case-sensitively without path slash replacement or `HOME` expansion:
+
+- **`allow` rules** match only the complete normalized command segment. Extra arguments require an explicit wildcard (for example `"git status*"` or `"git *"` rather than bare `"git status"`), and candidates obtained by stripping environment assignments, executable paths/quoting, or trailing arguments do not grant extra `allow`.
+- **Restrictive (`deny` / `ask`) rules** still match both the complete segment and stripped/normalized compatibility candidates (such as environment-prefixed, quoted, escaped, or absolute-path invocations and bare command prefixes) so legacy restrictions are never downgraded.
+- Composite commands merge segment decisions with `deny > ask > allow`. Commands that cannot be conservatively analyzed (such as `$((...))`, `((...))`, `[[...]]`, unquoted `{`/`}`, `$'...'`/`$"..."`, complex `${...}`, `builtin`/wrapper launchers, FD-prefixed or unterminated heredocs, or substitutions) keep explicit `deny` rules (including on already-parsed segments) and otherwise fall back to `ask` whenever restrictive rules apply.
+
+> **Shell migration notes:** Exact `allow` rules without `*` (such as `"git status": "allow"`) now match only the exact command without extra arguments, `"npm *": "allow"` requires a space and argument (and no longer auto-allows `NODE_ENV=test npm test` or `/usr/bin/npm test`), and shell syntax like `$((...))`, `((...))`, `[[...]]`, unquoted `{...}`, or `builtin` now falls back to `ask` unless explicitly denied. Add explicit wildcards (such as `"git status*"`) or explicit prefixed rules (such as `"NODE_ENV=test npm *"`) where intended. Existing `deny` and `ask` rules remain compatible.
 
 Permission guards against accidental operations; it is not a security sandbox.
 

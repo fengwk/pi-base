@@ -1,6 +1,7 @@
 // Intent: permission rules and command authorization attach to the shell tool, not the host executable.
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { chmod, mkdir, readFile, readdir, realpath, symlink, writeFile } from "node:fs/promises";
+import { homedir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import piBaseExtension from "../index.js";
@@ -799,14 +800,17 @@ describe("permission guard", () => {
     expect(prompts).toHaveLength(0);
   });
 
-  it("matches bash executable candidates after environment assignment prefixes", async () => {
-    // Intent: shell authorization recognizes an executable following environment assignments.
+  it("does not allow environment assignment prefixes to satisfy bare command allow rules while keeping deny rules effective", async () => {
+    // Intent: stripping leading environment assignments (e.g. LD_PRELOAD, PATH, NODE_ENV) must not
+    // grant extra `allow` under `"npm *"`, while explicit env-prefixed allow rules and restrictive
+    // `deny` rules continue to match.
     const root = await createTempWorkspace();
     await writeProjectSettings(root, {
       permission: {
         shell: {
           "*": "ask",
           "npm *": "allow",
+          "rm *": "deny",
         },
       },
     });
@@ -825,16 +829,26 @@ describe("permission guard", () => {
     });
     await registry.emit("session_start", { reason: "startup" }, { cwd: root });
 
-    const result = await registry.getTool("shell").execute(
+    const asked = await registry.getTool("shell").execute(
       "1",
       { command: "NODE_ENV=test DEBUG=pi-base npm test", workdir: "." },
       undefined,
       undefined,
       { cwd: root },
     );
+    expect(asked.isError).not.toBe(true);
+    expect(prompts).toHaveLength(1);
 
-    expect(result.isError).not.toBe(true);
-    expect(prompts).toHaveLength(0);
+    const denied = await registry.getTool("shell").execute(
+      "2",
+      { command: "NODE_ENV=test rm -rf tmp", workdir: "." },
+      undefined,
+      undefined,
+      { cwd: root },
+    );
+    expect(denied.isError).toBe(true);
+    expect(getText(denied)).toContain("Permission denied for shell");
+    expect(prompts).toHaveLength(1);
   });
   it("applies shell permission rules to commands after background separators", async () => {
     // Intent: commands after a background separator remain subject to shell permission rules.
@@ -1663,5 +1677,241 @@ describe("permission guard", () => {
       block: true,
       reason: expect.stringContaining("no interactive UI is available"),
     });
+  });
+
+  it("does not apply path slash normalization or HOME expansion to shell permission rules", async () => {
+    // Intent: shell rules match literal command text (trimmed) without rewriting backslashes or expanding HOME.
+    const root = await createTempWorkspace();
+    const home = homedir();
+    await writeProjectSettings(root, {
+      permission: {
+        shell: {
+          "*": "ask",
+          "echo a/b": "allow",
+          "~/bin/tool": "allow",
+          "$HOME/bin/tool": "allow",
+          "echo literal\\slash": "deny",
+        },
+      },
+    });
+
+    const registry = createToolRegistry({ hasUI: false });
+    piBaseExtension(registry.pi as any);
+    await registry.emit("session_start", { reason: "startup" }, { cwd: root });
+
+    const check = (command: string) => registry.emit("tool_call", {
+      type: "tool_call", toolName: "shell", toolCallId: command, input: { command },
+    }, { cwd: root, hasUI: false });
+
+    // Exact slash command allowed; backslash variant must NOT match slash allow rule.
+    expect(await check("echo a/b")).toBeUndefined();
+    expect(await check("echo a\\b")).toMatchObject({ block: true, reason: expect.stringContaining("no interactive UI is available") });
+
+    // Backslash deny rule denies backslash command, not slash command.
+    expect(await check("echo literal\\slash")).toMatchObject({ block: true, reason: expect.stringContaining("denied for shell by policy") });
+    expect(await check("echo literal/slash")).toMatchObject({ block: true, reason: expect.stringContaining("no interactive UI is available") });
+
+    // HOME shortcut in shell rule must NOT expand to homedir() to authorize an absolute executable path.
+    expect(await check(`${home}/bin/tool`)).toMatchObject({ block: true, reason: expect.stringContaining("no interactive UI is available") });
+  });
+
+  it("requires exact match or explicit wildcard for shell allow while keeping stripped restrictive matches", async () => {
+    // Intent: exact shell allow matches only the complete segment; stripping env prefixes, paths,
+    // quoting, or trailing args must never grant extra allow, while deny/ask rules keep matching them.
+    const root = await createTempWorkspace();
+    await writeProjectSettings(root, {
+      permission: {
+        shell: {
+          "*": "ask",
+          "git status": "allow",
+          "git diff*": "allow",
+          "npm *": "allow",
+          "NODE_ENV=test npm *": "allow",
+          "rm": "deny",
+          "curl *": "deny",
+        },
+      },
+    });
+
+    const registry = createToolRegistry({ hasUI: false });
+    piBaseExtension(registry.pi as any);
+    await registry.emit("session_start", { reason: "startup" }, { cwd: root });
+
+    const check = (command: string) => registry.emit("tool_call", {
+      type: "tool_call", toolName: "shell", toolCallId: command, input: { command },
+    }, { cwd: root, hasUI: false });
+
+    // Exact allow matches only the exact segment; extra args require explicit wildcard.
+    expect(await check("git status")).toBeUndefined();
+    expect(await check("git status --short")).toMatchObject({ block: true, reason: expect.stringContaining("no interactive UI is available") });
+    expect(await check("git diff")).toBeUndefined();
+    expect(await check("git diff --stat")).toBeUndefined();
+
+    // Stripping env prefix, executable path, quoting, or bare command for "npm *" must NOT grant allow.
+    expect(await check("npm test")).toBeUndefined();
+    expect(await check("NODE_ENV=test npm test")).toBeUndefined();
+    expect(await check("npm")).toMatchObject({ block: true, reason: expect.stringContaining("no interactive UI is available") });
+    expect(await check("LD_PRELOAD=/tmp/evil.so npm test")).toMatchObject({ block: true, reason: expect.stringContaining("no interactive UI is available") });
+    expect(await check("/tmp/fake/npm test")).toMatchObject({ block: true, reason: expect.stringContaining("no interactive UI is available") });
+    expect(await check("n'p'm test")).toMatchObject({ block: true, reason: expect.stringContaining("no interactive UI is available") });
+
+    // Legacy restrictive deny rules (bare command, env prefix, path, quoting, line continuation) stay denied.
+    for (const denied of [
+      "rm -rf tmp",
+      "FOO=1 rm -rf tmp",
+      "/bin/rm -rf tmp",
+      "r'm' -rf tmp",
+      "r\\\nm -rf tmp",
+      "FOO=1 /usr/bin/curl https://example.com",
+    ]) {
+      expect(await check(denied), denied).toMatchObject({
+        block: true,
+        reason: expect.stringContaining("denied for shell by policy"),
+      });
+    }
+  });
+
+  it("merges multi-segment shell decisions as deny > ask > allow and preserves explicit deny on unsupported syntax across all shell modes", async () => {
+    // Intent: foreground, background, and detach share identical shell policy decisions, deny always
+    // dominates ask/allow across segments, and unsupported syntax cannot downgrade explicit deny.
+    const root = await createTempWorkspace();
+    await writeProjectSettings(root, {
+      permission: {
+        shell: {
+          "*": "ask",
+          "git status": "allow",
+          "echo *": "allow",
+          "cat *": "allow",
+          "builtin *": "allow",
+          "ba *": "allow",
+          "bash *": "allow",
+          "rm *": "deny",
+        },
+      },
+    });
+
+    const registry = createToolRegistry({ hasUI: false });
+    piBaseExtension(registry.pi as any);
+    await registry.emit("session_start", { reason: "startup" }, { cwd: root });
+
+    const modes = [{}, { background: true }, { detach: true }] as const;
+    for (const mode of modes) {
+      const check = (command: string) => registry.emit("tool_call", {
+        type: "tool_call", toolName: "shell", toolCallId: `${JSON.stringify(mode)}:${command}`, input: { command, ...mode },
+      }, { cwd: root, hasUI: false });
+
+      expect(await check("git status")).toBeUndefined();
+      expect(await check("rm -rf tmp && npm test")).toMatchObject({ block: true, reason: expect.stringContaining("denied for shell by policy") });
+      expect(await check("echo ok && rm -rf tmp && echo $(date)")).toMatchObject({ block: true, reason: expect.stringContaining("denied for shell by policy") });
+      expect(await check("echo { && rm -rf tmp && echo }")).toMatchObject({ block: true, reason: expect.stringContaining("denied for shell by policy") });
+      expect(await check("echo [[ && rm -rf tmp && echo ]]")).toMatchObject({ block: true, reason: expect.stringContaining("denied for shell by policy") });
+      expect(await check("git status # comment \\\nrm -rf tmp")).toMatchObject({ block: true, reason: expect.stringContaining("denied for shell by policy") });
+
+      for (const askCommand of [
+        "ba\\\nsh -c 'echo hi'",
+        "cat 0<<'EOF'\n'\nEOF\nrm -rf tmp # '",
+        "cat <<EOF",
+        "builtin eval 'echo hi'",
+        "echo $((1 + 2))",
+        "(( x = 1 ))",
+        "echo $'\\'' && echo hi #'",
+      ]) {
+        expect(await check(askCommand), `${JSON.stringify(mode)} ${askCommand}`).toMatchObject({
+          block: true,
+          reason: expect.stringContaining("no interactive UI is available"),
+        });
+      }
+    }
+
+    // Catch-all deny must not be downgraded to ask by a later allow rule when syntax is unsupported.
+    const denyAllRoot = await createTempWorkspace();
+    await writeProjectSettings(denyAllRoot, {
+      permission: { shell: { "*": "deny", "bash *": "allow" } },
+    });
+    const denyAllRegistry = createToolRegistry({ hasUI: false });
+    piBaseExtension(denyAllRegistry.pi as any);
+    await denyAllRegistry.emit("session_start", { reason: "startup" }, { cwd: denyAllRoot });
+    expect(await denyAllRegistry.emit("tool_call", {
+      type: "tool_call", toolName: "shell", toolCallId: "deny-not-downgraded", input: { command: 'bash -c "$CMD"' },
+    }, { cwd: denyAllRoot, hasUI: false })).toMatchObject({
+      block: true,
+      reason: expect.stringContaining("denied for shell by policy"),
+    });
+  });
+
+  it("verifies the old-to-new permission tightening matrix without downgrading any legacy deny or ask rule", async () => {
+    // Intent: document and lock every intentional old->new tightening (A1 path + A2 shell) and
+    // verify that previously denied/asked cases never silently become allow.
+    const root = await createTempWorkspace();
+    const outside = await createTempWorkspace();
+    await mkdir(join(root, "src"), { recursive: true });
+    await writeFile(join(outside, "target.ts"), "outside\n", "utf8");
+    await symlink(join(outside, "target.ts"), join(root, "src", "sym.ts"));
+    await symlink(join(outside, "missing.ts"), join(root, "src", "broken.ts"));
+
+    await writeProjectSettings(root, {
+      permission: {
+        write: {
+          "*": "ask",
+          "src/*.ts": "allow",
+          "legacy-blocked.ts": "deny",
+          "legacy-confirm.ts": "ask",
+        },
+        shell: {
+          "*": "ask",
+          "git status": "allow",
+          "npm *": "allow",
+          "echo *": "allow",
+          "printf a/b": "allow",
+          "rm": "deny",
+          "curl *": "ask",
+        },
+      },
+    });
+
+    const registry = createToolRegistry({ hasUI: false });
+    piBaseExtension(registry.pi as any);
+    await registry.emit("session_start", { reason: "startup" }, { cwd: root });
+
+    type MatrixDecision = "allow" | "ask" | "deny";
+    const evaluate = async (toolName: string, input: Record<string, unknown>): Promise<MatrixDecision> => {
+      const result = await registry.emit("tool_call", {
+        type: "tool_call", toolName, toolCallId: `${toolName}:${JSON.stringify(input)}`, input,
+      }, { cwd: root, hasUI: false });
+      if (!result?.block) return "allow";
+      if (result.reason?.includes("denied for")) return "deny";
+      return "ask";
+    };
+
+    const matrix: Array<{ label: string; toolName: string; input: Record<string, unknown>; expected: MatrixDecision }> = [
+      // Tightened (old: allow -> new: ask)
+      { label: "outside workdir spoofing relative allow", toolName: "write", input: { workdir: outside, path: "src/x.ts", content: "" }, expected: "ask" },
+      { label: "nested workdir spoofing relative allow", toolName: "write", input: { workdir: "sub", path: "src/x.ts", content: "" }, expected: "ask" },
+      { label: "dotdot traversal alias spoofing relative allow", toolName: "write", input: { path: "src/../out.ts", content: "" }, expected: "ask" },
+      { label: "symlink escaping trusted root", toolName: "write", input: { path: "src/sym.ts", content: "" }, expected: "ask" },
+      { label: "broken symlink in allowlisted dir", toolName: "write", input: { path: "src/broken.ts", content: "" }, expected: "ask" },
+      { label: "exact shell allow with extra args", toolName: "shell", input: { command: "git status --short" }, expected: "ask" },
+      { label: "wildcard shell allow without trailing arg", toolName: "shell", input: { command: "npm" }, expected: "ask" },
+      { label: "env-prefixed shell allow", toolName: "shell", input: { command: "NODE_ENV=test npm test" }, expected: "ask" },
+      { label: "absolute-path shell allow", toolName: "shell", input: { command: "/usr/bin/npm test" }, expected: "ask" },
+      { label: "backslash command against slash shell allow", toolName: "shell", input: { command: "printf a\\b" }, expected: "ask" },
+      { label: "arithmetic expansion in shell", toolName: "shell", input: { command: "echo $((1 + 2))" }, expected: "ask" },
+      { label: "arg-position brace in shell", toolName: "shell", input: { command: "echo {a,b}" }, expected: "ask" },
+      { label: "double-bracket in shell", toolName: "shell", input: { command: '[[ -n "x" ]] && echo ok' }, expected: "ask" },
+      // Preserved allow (valid canonical / exact / explicit wildcard)
+      { label: "canonical path inside trusted root", toolName: "write", input: { path: "src/ok.ts", content: "" }, expected: "allow" },
+      { label: "exact shell match", toolName: "shell", input: { command: "git status" }, expected: "allow" },
+      { label: "explicit wildcard shell match", toolName: "shell", input: { command: "npm test" }, expected: "allow" },
+      // Preserved legacy deny/ask (must NEVER downgrade to allow)
+      { label: "legacy workdir-relative deny", toolName: "write", input: { workdir: "sub", path: "legacy-blocked.ts", content: "" }, expected: "deny" },
+      { label: "legacy workdir-relative ask", toolName: "write", input: { workdir: "sub", path: "legacy-confirm.ts", content: "" }, expected: "ask" },
+      { label: "legacy bare shell deny with args", toolName: "shell", input: { command: "rm -rf tmp" }, expected: "deny" },
+      { label: "legacy env-prefixed shell deny", toolName: "shell", input: { command: "FOO=1 /bin/rm -rf tmp" }, expected: "deny" },
+      { label: "legacy shell ask via path", toolName: "shell", input: { command: "/usr/bin/curl https://example.com" }, expected: "ask" },
+    ];
+
+    for (const row of matrix) {
+      expect(await evaluate(row.toolName, row.input), row.label).toBe(row.expected);
+    }
   });
 });

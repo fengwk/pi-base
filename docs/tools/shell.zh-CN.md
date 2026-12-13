@@ -70,9 +70,9 @@ Windows 使用平台默认 shell 配置。
 
 ## Permission
 
-所有模式共用 `permission.shell`。`shell` 工具不按路径匹配，而是先经过 [`src/bash-command-analyzer.ts`](../../src/bash-command-analyzer.ts)。
+前台、`background` 与 `detach` 模式共用 `permission.shell` 及同一套权限判定。`shell` 工具不按路径匹配，也不对命令规则执行路径反斜杠替换或 `HOME` 展开，而是先经过 [`src/bash-command-analyzer.ts`](../../src/bash-command-analyzer.ts)。
 
-Analyzer 按以下顶层分隔符拆分命令：
+Analyzer 在单遍词法扫描中统一处理续行、注释和引号，并按以下顶层分隔符拆分命令：
 
 - `&&`
 - `||`
@@ -82,9 +82,17 @@ Analyzer 按以下顶层分隔符拆分命令：
 - `;`
 - 换行
 
-Analyzer 识别引号、重定向和 heredoc。`command`、`env`、`exec`、`nohup`、`eval`、`source`、`.`、`sh`、`bash`、`dash`、`zsh`、`ksh`、`ksh93`、`mksh` 和 `fish` 标记为动态 wrapper。
+Analyzer 识别常规引号、普通重定向和标准独立 heredoc。`builtin`、`command`、`env`、`exec`、`nohup`、`eval`、`source`、`.`、`sh`、`bash`、`dash`、`zsh`、`ksh`、`ksh93`、`mksh` 和 `fish` 标记为动态 wrapper。
 
-动态命令头、命令替换、process substitution、控制流或无法保守分析的 shell 结构不会被当作已安全解析；如果没有明确 deny，则退回 `ask`。公共 Permission 边界见[架构说明](../architecture.zh-CN.md#路径与文件写入)。
+动态命令头、命令替换、process substitution、算术展开/命令（`$((...))`、`((...))`）、双中括号条件（`[[...]]`）、未加引号的花括号（`{`/`}`）、特殊引号（`$'...'`、`$"..."`）、复杂参数展开（`${...}`）、带 FD 前缀/粘连或未闭合的 heredoc、控制流或其他无法保守分析的 shell 结构不会被当作已安全解析；存在限制性规则时，明确 `deny`（含已解析片段）优先，否则退回 `ask`。
+
+对于可解析的命令片段：
+
+- 精确 `allow` 规则只匹配完整片段，放行附加参数必须使用显式通配符（`*`）；剥离环境变量前缀、可执行文件路径/引号或尾部参数得到的候选不授予额外 `allow`。
+- 限制性规则（`deny` / `ask`）继续匹配剥离和归一化后的兼容候选，不削弱既有约束。
+- 多段复合命令按 `deny > ask > allow` 合并判定结果。
+
+> **迁移说明：** 如果现有 `permission.shell` 配置曾依赖不带通配符的精确 `allow` 放行附加参数（例如用 `"git status": "allow"` 匹配 `git status --short`），或依赖 `"npm *": "allow"` 放行 `NODE_ENV=test npm test`、`/usr/bin/npm test`，请改为显式通配符（如 `"git status*"`）或显式前缀规则（如 `"NODE_ENV=test npm *"`）。完整规则说明见[配置参考中的 `permission`](../configuration.zh-CN.md#permission) 与[架构说明](../architecture.zh-CN.md#路径与文件写入)。
 
 ## 结果与渲染
 

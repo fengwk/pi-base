@@ -70,9 +70,9 @@ The foreground implementation relies on [`src/process-termination.ts`](../../src
 
 ## Permission
 
-All modes use `permission.shell`. The `shell` tool does not match by path; it first goes through [`src/bash-command-analyzer.ts`](../../src/bash-command-analyzer.ts).
+Foreground, `background`, and `detach` modes all use `permission.shell` with the same policy evaluation. The `shell` tool does not match by path and does not apply path slash normalization or `HOME` expansion to shell rules; it first goes through [`src/bash-command-analyzer.ts`](../../src/bash-command-analyzer.ts).
 
-The analyzer splits the command on the following top-level separators:
+The analyzer handles line continuations, comments, and quotes in a single lexical pass and splits the command on the following top-level separators:
 
 - `&&`
 - `||`
@@ -82,9 +82,17 @@ The analyzer splits the command on the following top-level separators:
 - `;`
 - Newlines
 
-The analyzer recognizes quotes, redirections, and heredocs. `command`, `env`, `exec`, `nohup`, `eval`, `source`, `.`, `sh`, `bash`, `dash`, `zsh`, `ksh`, `ksh93`, `mksh`, and `fish` are marked as dynamic wrappers.
+The analyzer recognizes standard quotes, ordinary redirections, and standard standalone heredocs. `builtin`, `command`, `env`, `exec`, `nohup`, `eval`, `source`, `.`, `sh`, `bash`, `dash`, `zsh`, `ksh`, `ksh93`, `mksh`, and `fish` are marked as dynamic wrappers.
 
-Dynamic command heads, command substitution, process substitution, control flow, or shell constructs that cannot be conservatively analyzed are not treated as safely parsed; without an explicit deny, they fall back to `ask`. See the [architecture notes](../architecture.md#paths-and-file-writes) for the public Permission boundaries.
+Dynamic command heads, command substitution, process substitution, arithmetic expansion/commands (`$((...))`, `((...))`), double-bracket tests (`[[...]]`), unquoted braces (`{`/`}`), special quotes (`$'...'`, `$"..."`), complex parameter expansions (`${...}`), FD-prefixed/attached or unterminated heredocs, control flow, or other shell constructs that cannot be conservatively analyzed are not treated as safely parsed; whenever restrictive rules apply, explicit `deny` rules take precedence (including on already-parsed segments) and everything else falls back to `ask`.
+
+For parsed segments:
+
+- Exact `allow` rules match only the complete segment; allowing extra arguments requires an explicit wildcard (`*`). Stripping environment prefixes, executable paths/quoting, or trailing arguments never grants additional `allow`.
+- Restrictive (`deny` / `ask`) rules continue to match stripped and normalized compatibility candidates so existing restrictions are not weakened.
+- Multi-segment commands merge decisions as `deny > ask > allow`.
+
+> **Migration note:** If an existing `permission.shell` config relied on bare exact `allow` rules matching extra arguments (such as `"git status": "allow"` for `git status --short`), or on `"npm *": "allow"` matching `NODE_ENV=test npm test` or `/usr/bin/npm test`, update those entries to explicit wildcards (such as `"git status*"`) or explicit prefixed rules (such as `"NODE_ENV=test npm *"`). See [`permission` in Configuration](../configuration.md#permission) and the [architecture notes](../architecture.md#paths-and-file-writes) for full Permission boundaries.
 
 ## Result and rendering
 

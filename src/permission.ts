@@ -287,18 +287,27 @@ function hasRestrictiveRule(...rulesets: Array<PermissionRuleEntry[] | undefined
   return false;
 }
 
+function normalizeRulePattern(pattern: string, isPathTarget: boolean): string {
+  return isPathTarget ? normalizeSlashes(expandHomePath(pattern)) : pattern.trim();
+}
+
+function normalizeCandidateValue(value: string, isPathTarget: boolean): string {
+  return isPathTarget ? normalizeSlashes(value) : value.trim();
+}
+
 function evaluateRules(target: TargetDescriptor, ...rulesets: Array<PermissionRuleEntry[] | undefined>): PermissionAction {
-  const normalize = (value: string) => normalizeSlashes(target.pathPlatform ? value : value.trim());
-  const allowCandidates = target.allowCandidates.map(normalize);
+  const isPathTarget = target.pathPlatform !== undefined;
+  const caseSensitive = target.pathPlatform !== "win32";
+  const allowCandidates = target.allowCandidates.map((value) => normalizeCandidateValue(value, isPathTarget));
   const restrictiveCandidates = target.restrictiveAliases
-    ? [...allowCandidates, ...target.restrictiveAliases.map(normalize)]
+    ? [...allowCandidates, ...target.restrictiveAliases.map((value) => normalizeCandidateValue(value, isPathTarget))]
     : allowCandidates;
 
   let action: PermissionAction = "allow";
   for (const ruleset of rulesets) {
     if (!ruleset) continue;
     for (const rule of ruleset) {
-      const matcher = wildcardToRegExp(normalize(expandHomePath(rule.pattern)), target.pathPlatform !== "win32");
+      const matcher = wildcardToRegExp(normalizeRulePattern(rule.pattern, isPathTarget), caseSensitive);
       if (rule.action === "allow") {
         if (!target.indeterminate && allowCandidates.some((candidate) => matcher.test(candidate))) {
           action = "allow";
@@ -317,14 +326,32 @@ function evaluateRules(target: TargetDescriptor, ...rulesets: Array<PermissionRu
 function evaluateBashRules(command: string, ...rulesets: Array<PermissionRuleEntry[] | undefined>): PermissionAction {
   const analysis = analyzeBashSurfaceCommand(command);
   if (analysis.kind === "unsupported") {
-    const staticAction = evaluateRules(buildCommandTargetDescriptor(command), ...rulesets);
-    return staticAction === "deny" ? "deny" : "ask";
+    const staticAction = evaluateRules({
+      allowCandidates: [],
+      restrictiveAliases: [command.trim() || "<missing-command>"],
+      indeterminate: true,
+    }, ...rulesets);
+    if (staticAction === "deny") return "deny";
+    for (const segment of analysis.segments) {
+      const segmentAction = evaluateRules({
+        allowCandidates: [],
+        restrictiveAliases: buildBashSurfaceCandidates(segment),
+        indeterminate: true,
+      }, ...rulesets);
+      if (segmentAction === "deny") return "deny";
+    }
+    return "ask";
   }
   if (analysis.segments.length === 0) return evaluateRules(buildCommandTargetDescriptor(command), ...rulesets);
 
   let action: PermissionAction = "allow";
   for (const segment of analysis.segments) {
-    const next = evaluateRules({ allowCandidates: buildBashSurfaceCandidates(segment) }, ...rulesets);
+    const trimmed = segment.trim();
+    const restrictiveAliases = buildBashSurfaceCandidates(trimmed).filter((candidate) => candidate !== trimmed);
+    const next = evaluateRules({
+      allowCandidates: [trimmed],
+      restrictiveAliases,
+    }, ...rulesets);
     if (next === "deny") return "deny";
     if (next === "ask") action = "ask";
   }
