@@ -322,3 +322,321 @@ it("hands a late child wake to the runner", async () => {
   expect(h.requests).toHaveLength(3);
   expect(h.results()).toHaveLength(1);
 });
+
+it("recovers when a deferred agent_settled wake fails before before_agent_start so later results wake without user input", async () => {
+  // Intent: H3 repro — a deferred wake that fails during _prepareRun before before_agent_start must release
+  // wakePending when the outer _emitAgentSettled() rejects, letting a subsequent job wake normally with each ID once.
+  const h = await fixture([{ toolCall: "shell" }, { text: "two" }, { text: "handled both" }]);
+  const error = vi.spyOn(console, "error").mockImplementation(() => {});
+  cleanups.push(() => { error.mockRestore(); });
+  const injected = new Error("deferred prepare failed");
+  let failOnce = true;
+  let settledOnce = false;
+  const sessionInternal = h.session as unknown as { _checkCompaction: (...args: unknown[]) => Promise<boolean> };
+  const originalCheck = sessionInternal._checkCompaction;
+  vi.spyOn(sessionInternal, "_checkCompaction").mockImplementation(async function (this: unknown, ...args: unknown[]) {
+    if (settledOnce && failOnce) {
+      failOnce = false;
+      throw injected;
+    }
+    return originalCheck.apply(this, args);
+  });
+  h.pi.on("agent_settled", () => {
+    if (settledOnce) return;
+    settledOnce = true;
+    finishJob(h.id, "completed", "FIRST DEFERRED");
+  });
+
+  await expect(h.session.prompt("second")).rejects.toBe(injected);
+  expect(h.session.isIdle).toBe(true);
+  expect(h.results()).toHaveLength(0);
+  expect(h.requests).toHaveLength(4);
+
+  // Second job completes while idle with NO user input: must wake and deliver both receipts once each.
+  expect(finishJob(h.ids[1], "completed", "SECOND AFTER FAILURE")).toBe(true);
+  await expect.poll(() => h.requests.length).toBe(5);
+  await h.session.waitForIdle();
+
+  expect(h.results()).toHaveLength(2);
+  const endedIds = h.results().flatMap((entry) => ((entry.details as { endedJobIds?: string[] })?.endedJobIds ?? []));
+  expect(endedIds).toEqual([h.id, h.ids[1]]);
+  const lastReq = JSON.stringify(h.requests[4]);
+  expect(lastReq).toContain("FIRST DEFERRED");
+  expect(lastReq).toContain("SECOND AFTER FAILURE");
+  expect(hasPendingJobWake(h.owner)).toBe(false);
+});
+
+it("keeps deferred wake pending across an earlier deferred extension action and its nested settlement without duplicating", async () => {
+  // Intent: an earlier extension's deferred action fires before_agent_start, resolves waitForIdle(),
+  // and completes an inner _emitAgentSettled(); none of those may clear or duplicate our still-queued wake.
+  const pendingAtStart: boolean[] = [];
+  const pendingAtSettle: boolean[] = [];
+  let armed = false;
+  let triggered = false;
+  let extStarts = 0;
+  const h = await fixture([{ text: "initial" }, { text: "earlier ext" }, { text: "job wake" }], (pi) => {
+    pi.on("agent_settled", () => {
+      if (!armed) return;
+      if (!triggered) {
+        triggered = true;
+        // Queued BEFORE our receipt in Pi's deferred settled actions.
+        void h.session.sendCustomMessage({ customType: "other-ext", content: "EARLIER EXT", display: false }, { triggerTurn: true });
+        finishJob(h.id, "completed", "DEFERRED AFTER EXT");
+        return;
+      }
+      pendingAtSettle.push(hasPendingJobWake(h.owner));
+    });
+    pi.on("before_agent_start", () => {
+      if (!triggered) return;
+      extStarts += 1;
+      pendingAtStart.push(hasPendingJobWake(h.owner));
+    });
+  });
+
+  armed = true;
+  await h.session.prompt("go");
+  await h.session.waitForIdle();
+
+  expect(extStarts).toBe(2);
+  // First start is the unrelated extension action: our wake must still be tracked as pending.
+  expect(pendingAtStart[0]).toBe(true);
+  // Inner settlement after the earlier extension finishes still precedes our queued wake; final settlement clears it.
+  expect(pendingAtSettle).toEqual([true, false]);
+  expect(h.requests).toHaveLength(5);
+  expect(h.results()).toHaveLength(1);
+  expect(JSON.stringify(h.requests[4])).toContain("DEFERRED AFTER EXT");
+  expect(hasPendingJobWake(h.owner)).toBe(false);
+});
+
+it("releases wakePending when an earlier deferred action rejects and skips our queued wake", async () => {
+  // Intent: if an earlier deferred action fails, Pi aborts the deferred loop without invoking our wake;
+  // outer _emitAgentSettled() rejection must release wakePending so later results still wake without user input.
+  const error = vi.spyOn(console, "error").mockImplementation(() => {});
+  cleanups.push(() => { error.mockRestore(); });
+  const earlierFailure = new Error("earlier deferred action failed");
+  let armed = false;
+  let queued = false;
+  let failEarlier = false;
+  const h = await fixture([{ toolCall: "shell" }, { text: "two" }, { text: "recovered" }], (pi) => {
+    pi.on("agent_settled", () => {
+      if (!armed || queued || h.ids.length < 2) return;
+      queued = true;
+      failEarlier = true;
+      void h.session.sendCustomMessage({ customType: "other-ext", content: "FAILING EXT", display: false }, { triggerTurn: true });
+      finishJob(h.id, "completed", "SKIPPED WAKE");
+    });
+  });
+  const sessionInternal = h.session as unknown as { _checkCompaction: (...args: unknown[]) => Promise<boolean> };
+  const originalCheck = sessionInternal._checkCompaction;
+  vi.spyOn(sessionInternal, "_checkCompaction").mockImplementation(async function (this: unknown, ...args: unknown[]) {
+    if (failEarlier) {
+      failEarlier = false;
+      throw earlierFailure;
+    }
+    return originalCheck.apply(this, args);
+  });
+
+  armed = true;
+  await expect(h.session.prompt("second")).rejects.toBe(earlierFailure);
+  expect(h.session.isIdle).toBe(true);
+  expect(h.results()).toHaveLength(0);
+
+  expect(finishJob(h.ids[1], "completed", "NEXT RESULT")).toBe(true);
+  await expect.poll(() => h.requests.length).toBe(5);
+  await h.session.waitForIdle();
+
+  expect(h.results()).toHaveLength(2);
+  const endedIds = h.results().flatMap((entry) => ((entry.details as { endedJobIds?: string[] })?.endedJobIds ?? []));
+  expect(endedIds).toEqual([h.id, h.ids[1]]);
+  expect(hasPendingJobWake(h.owner)).toBe(false);
+});
+
+it("does not duplicate a receipt when failure occurs after the receipt is already committed", async () => {
+  // Intent: once the receipt is committed to the branch, a later deferred action failure must not re-send or duplicate it.
+  const error = vi.spyOn(console, "error").mockImplementation(() => {});
+  cleanups.push(() => { error.mockRestore(); });
+  const laterFailure = new Error("after commit failure");
+  let queued = false;
+  let failNext = false;
+  const h = await fixture([{ toolCall: "shell" }, { text: "two" }, { text: "first handled" }, { text: "second handled" }]);
+  h.pi.on("agent_settled", () => {
+    if (queued || h.ids.length < 2) return;
+    queued = true;
+    finishJob(h.id, "completed", "COMMITTED FIRST");
+    // Queue a failing deferred action AFTER our wake.
+    void h.session.sendCustomMessage({ customType: "after-ext", content: "AFTER", display: false }, { triggerTurn: true });
+  });
+  const sessionInternal = h.session as unknown as { _checkCompaction: (...args: unknown[]) => Promise<boolean> };
+  const originalCheck = sessionInternal._checkCompaction;
+  vi.spyOn(sessionInternal, "_checkCompaction").mockImplementation(async function (this: unknown, ...args: unknown[]) {
+    if (failNext) {
+      failNext = false;
+      throw laterFailure;
+    }
+    const result = await originalCheck.apply(this, args);
+    if (queued && h.results().length === 0) failNext = true;
+    return result;
+  });
+
+  await expect(h.session.prompt("second")).rejects.toBe(laterFailure);
+  expect(h.results()).toHaveLength(1);
+  expect(hasPendingJobWake(h.owner)).toBe(false);
+
+  expect(finishJob(h.ids[1], "completed", "SECOND JOB")).toBe(true);
+  await expect.poll(() => h.requests.length).toBe(6);
+  await h.session.waitForIdle();
+
+  const endedIds = h.results().flatMap((entry) => ((entry.details as { endedJobIds?: string[] })?.endedJobIds ?? []));
+  expect(endedIds).toEqual([h.id, h.ids[1]]);
+});
+
+it("flushes an uncommitted receipt quietly on shutdown after both draft replacement and deferred wake failure", async () => {
+  // Intent: even if a draft was replaced and the subsequent deferred wake failed before commit,
+  // shutdown still persists the receipt quietly once before detaching.
+  const error = vi.spyOn(console, "error").mockImplementation(() => {});
+  cleanups.push(() => { error.mockRestore(); });
+  const injected = new Error("startup failed");
+  let replacedOnce = true;
+  let failOnce = false;
+  const h = await fixture([{ text: "next" }]);
+  h.pi.on("turn_end", () => {
+    if (replacedOnce) finishJob(h.id, "completed", "PERSIST ON SHUTDOWN");
+  });
+  h.pi.on("agent_before_settle", () => {
+    if (!replacedOnce) return;
+    replacedOnce = false;
+    failOnce = true;
+    return { entries: [], continue: false };
+  });
+  const sessionInternal = h.session as unknown as { _checkCompaction: (...args: unknown[]) => Promise<boolean> };
+  const originalCheck = sessionInternal._checkCompaction;
+  vi.spyOn(sessionInternal, "_checkCompaction").mockImplementation(async function (this: unknown, ...args: unknown[]) {
+    if (failOnce) {
+      failOnce = false;
+      throw injected;
+    }
+    return originalCheck.apply(this, args);
+  });
+
+  await expect(h.session.prompt("next")).rejects.toBe(injected);
+  expect(h.results()).toHaveLength(0);
+
+  await h.session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
+  expect(h.results()).toEqual([
+    expect.objectContaining({
+      content: expect.stringContaining("PERSIST ON SHUTDOWN"),
+      details: expect.objectContaining({ endedJobIds: [h.id] }),
+    }),
+  ]);
+});
+
+it("handles user preemption, branch switch, and manual compact cleanly after a deferred wake failure", async () => {
+  // Intent: after a deferred wake fails before commit, a user prompt delivers the retained receipt once,
+  // branch navigation away from its start drops it, and manual compact writes quietly without spin-waking.
+  const error = vi.spyOn(console, "error").mockImplementation(() => {});
+  cleanups.push(() => { error.mockRestore(); });
+
+  // 1. User preemption delivers the retained receipt once.
+  {
+    const h = await fixture([{ text: "next" }, { text: "preempted" }]);
+    let failOnce = false;
+    let settled = false;
+    const sessionInternal = h.session as unknown as { _checkCompaction: (...args: unknown[]) => Promise<boolean> };
+    const orig = sessionInternal._checkCompaction;
+    vi.spyOn(sessionInternal, "_checkCompaction").mockImplementation(async function (this: unknown, ...args: unknown[]) {
+      if (failOnce) { failOnce = false; throw new Error("prep fail 1"); }
+      return orig.apply(this, args);
+    });
+    h.pi.on("agent_settled", () => {
+      if (settled) return;
+      settled = true;
+      failOnce = true;
+      finishJob(h.id, "completed", "USER PREEMPT RECEIPT");
+    });
+    await expect(h.session.prompt("next")).rejects.toThrow("prep fail 1");
+    expect(h.results()).toHaveLength(0);
+    await h.session.prompt("user preempt");
+    expect(h.results()).toHaveLength(1);
+    expect(JSON.stringify(h.requests.at(-1))).toContain("USER PREEMPT RECEIPT");
+    expect(hasPendingJobWake(h.owner)).toBe(false);
+  }
+
+  // 2. Branch switch before the job start drops the retained receipt.
+  {
+    const h = await fixture([{ text: "next" }]);
+    const rootEntry = h.session.sessionManager.getBranch()[0]!;
+    let failOnce = false;
+    let settled = false;
+    const sessionInternal = h.session as unknown as { _checkCompaction: (...args: unknown[]) => Promise<boolean> };
+    const orig = sessionInternal._checkCompaction;
+    vi.spyOn(sessionInternal, "_checkCompaction").mockImplementation(async function (this: unknown, ...args: unknown[]) {
+      if (failOnce) { failOnce = false; throw new Error("prep fail 2"); }
+      return orig.apply(this, args);
+    });
+    h.pi.on("agent_settled", () => {
+      if (settled) return;
+      settled = true;
+      failOnce = true;
+      finishJob(h.id, "completed", "BRANCH DROPPED");
+    });
+    await expect(h.session.prompt("next")).rejects.toThrow("prep fail 2");
+    expect(hasPendingJobWake(h.owner)).toBe(true);
+    await h.session.navigateTree(rootEntry.id, { summarize: false });
+    await h.session.prompt("on root");
+    expect(h.results()).toHaveLength(0);
+    expect(hasPendingJobWake(h.owner)).toBe(false);
+  }
+
+  // 3. Manual compact with a failed wake does not spin-wake.
+  {
+    const h = await fixture([{ text: "next" }, { text: "summary" }, { text: "summary2" }]);
+    let failOnce = false;
+    let settled = false;
+    const sessionInternal = h.session as unknown as { _checkCompaction: (...args: unknown[]) => Promise<boolean> };
+    const orig = sessionInternal._checkCompaction;
+    vi.spyOn(sessionInternal, "_checkCompaction").mockImplementation(async function (this: unknown, ...args: unknown[]) {
+      if (failOnce) { failOnce = false; throw new Error("prep fail 3"); }
+      return orig.apply(this, args);
+    });
+    h.pi.on("agent_settled", () => {
+      if (settled) return;
+      settled = true;
+      failOnce = true;
+      finishJob(h.id, "completed", "NO SPIN COMPACT");
+    });
+    await expect(h.session.prompt("next")).rejects.toThrow("prep fail 3");
+    const reqBeforeCompact = h.requests.length;
+    await h.session.compact();
+    await h.session.waitForIdle();
+    // Only compaction summary call(s) occurred; no extra wake run for the failed receipt.
+    expect(h.requests.slice(reqBeforeCompact).every((req) => !JSON.stringify(req).includes("NO SPIN COMPACT"))).toBe(true);
+  }
+});
+
+it("degrades safely without duplicating when the host does not expose _emitAgentSettled", async () => {
+  // Intent: on an unsupported Pi host without _emitAgentSettled, synchronous deferred wake still
+  // commits once and does not prematurely clear wakePending when sendCustomMessage resolves immediately.
+  const h = await fixture([{ text: "initial" }, { text: "woken" }]);
+  const proto = Object.getPrototypeOf(h.session) as { _emitAgentSettled?: unknown };
+  const saved = proto._emitAgentSettled;
+  try {
+    // Re-run session_start while _emitAgentSettled is hidden so observeAgentSettled returns undefined.
+    proto._emitAgentSettled = undefined;
+    await h.session.extensionRunner.emit({ type: "session_start", reason: "reload" });
+  } finally {
+    proto._emitAgentSettled = saved;
+  }
+  let fired = false;
+  h.pi.on("agent_settled", () => {
+    if (fired) return;
+    fired = true;
+    finishJob(h.id, "completed", "DEGRADED HOST RECEIPT");
+  });
+
+  await h.session.prompt("go");
+  await h.session.waitForIdle();
+
+  expect(h.results()).toHaveLength(1);
+  expect(JSON.stringify(h.requests.at(-1))).toContain("DEGRADED HOST RECEIPT");
+  expect(hasPendingJobWake(h.owner)).toBe(false);
+});
