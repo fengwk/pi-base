@@ -69,6 +69,7 @@ describe("task tool injection", () => {
     const description = loadToolDescription("task");
     expect(description).toMatch(/dispatch confirmation[^.]*started[^.]*not[^.]*finished/i);
     expect(description).toMatch(/completion[^.]*failure[^.]*timeout[^.]*<subagent_result>[^.]*delegating session/i);
+    expect(description).toMatch(/during a steer[^.]*permission for both roles/i);
     expect(description).toMatch(/if the cancellation tool stops the job[^.]*reports the outcome directly instead/i);
     expect(description).not.toContain("job_cancel");
     expect(description).toMatch(/calls nested inside another tool[^.]*synchronously/i);
@@ -159,13 +160,13 @@ describe("task tool injection", () => {
     expect(policy).toMatch(/do not duplicate[^.]*investigation or execution[^.]*delegate the same work again/i);
     expect(policy).toContain("After dispatch, skip unnecessary work.");
     expect(policy).toContain("Delegate what you can and do only what needs your own attention.");
-    expect(policy).not.toMatch(/end your turn|resume the session automatically/i);
+    expect(policy).not.toMatch(/end the current turn|resume the session/i);
     expect(policy).toContain("check the evidence against the assignment");
     expect(policy).toContain("Dispatch newly ready work without waiting for unrelated results");
     expect(policy).toContain("Reuse `session_id` while its context remains useful");
     expect(policy).toContain("responsible for decisions, verification, integration and the overall outcome");
     expect(normalizedPrompt).toContain("not a hard stop or a guaranteed report");
-    expect(sections.rules).toContain("When no independent work remains, end your turn. Managed job results can resume the session automatically.");
+    expect(sections.rules).toMatch(/Asynchronous results can resume the session at eligible boundaries/);
     expect(normalizedPrompt).toContain("The default is `7`");
     expect(normalizedPrompt).not.toContain("Maximize parallel delegation.");
     expect(prompt).toContain("<available_subagents>");
@@ -207,7 +208,7 @@ describe("task tool injection", () => {
     const child = await section();
     expect(parent).toContain("<name>worker</name>");
     expect(child).toContain(parent.replace(/\n<\/subagents>$/, ""));
-    expect(child).toContain("report to the delegating agent");
+    expect(child).toMatch(/managed background jobs finish[^.]*report to the delegating agent/);
     expect(parent).not.toContain("report to the delegating agent");
   });
 

@@ -343,7 +343,7 @@ describe("native MCP with the real pi-base agent and permission policy", () => {
         expect(system?.sections).toBeUndefined();
       }
     } else {
-      expect(first?.sections?.tools).toContain("Use the `read` tool");
+      expect(first?.sections?.tools).toContain("`read`");
       const initial = {
         default: "- Initial tool guideline.\n",
         override: "",

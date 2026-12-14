@@ -413,9 +413,9 @@ export function registerSubagentTaskTool(pi: Pick<ExtensionAPI, "registerTool">,
       if (ready.tag === "started") {
         const { id, kind, summary, sessionId: childId, agentType: type } = ready.job;
         const text = sessionId
-          ? `Resumed session ${sessionRef(childId)} as new job ${id} with its earlier context. Role: ${type}.`
-          : `Dispatched to new subagent session ${sessionRef(childId)} as job ${id}; ${type} is working in the background.`;
-        return reply(`${text}\nExpect <subagent_result> asynchronously on completion, failure, or timeout. Don't repeat this task. Delegate other independent work where appropriate. If nothing needs your attention, end your turn.`, false, {
+          ? `Resumed session ${sessionRef(childId)} as new job ${id}. Role: ${type}.`
+          : `Dispatched to new subagent session ${sessionRef(childId)} as job ${id}. Role: ${type}.`;
+        return reply(`${text}\nExpect <subagent_result> asynchronously on completion, failure, or timeout.`, false, {
           job: { id, kind, summary, sessionId: childId, agentType: type },
           taskAction: { action: sessionId ? "resume" : "dispatch", jobId: id, sessionId: childId, agentType: type },
         });

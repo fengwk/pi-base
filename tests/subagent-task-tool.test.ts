@@ -72,8 +72,8 @@ const baseDeps = (over: Partial<SubagentTaskToolDeps> = {}): SubagentTaskToolDep
 
 const text = (r: { content: Array<{ text: string }> }): string => r.content.map((c) => c.text).join("");
 const render = (component: { render: (width: number) => string[] }): string => component.render(200).join("\n");
-// Intent: both background starts tell the parent when to expect a report and to avoid duplicate work.
-const backgroundGuidance = "Expect <subagent_result> asynchronously on completion, failure, or timeout. Don't repeat this task. Delegate other independent work where appropriate. If nothing needs your attention, end your turn.";
+// Intent: both background starts identify the receipt and its delivery conditions, without extra workflow instructions.
+const backgroundGuidance = "Expect <subagent_result> asynchronously on completion, failure, or timeout.";
 
 describe("task tool", () => {
   it("marks the definition with the owning pi-base module instance", () => {
@@ -112,7 +112,7 @@ describe("task tool", () => {
     expect(result.isError).toBeFalsy();
     const jobId = text(result).match(/jb_[\w-]+/)?.[0];
     expect(jobId).toMatch(/^jb_/);
-    expect(text(result)).toBe(`Dispatched to new subagent session se_spawned as job ${jobId}; worker is working in the background.\n${backgroundGuidance}`);
+    expect(text(result)).toBe(`Dispatched to new subagent session se_spawned as job ${jobId}. Role: worker.\n${backgroundGuidance}`);
     // Intent: historical actions come from the result, not the current registry.
     expect(result).toMatchObject({ details: { taskAction: { action: "dispatch", sessionId: "spawned", agentType: "worker" } } });
     // Intent: the confirmed card puts both IDs above the body and keeps the command's explicit budget.
@@ -269,7 +269,7 @@ describe("task tool", () => {
     expect(result.isError).toBeFalsy();
     const jobId = text(result).match(/jb_[\w-]+/)?.[0];
     expect(jobId).toMatch(/^jb_/);
-    expect(text(result)).toBe(`Resumed session se_saved as new job ${jobId} with its earlier context. Role: worker.\n${backgroundGuidance}`);
+    expect(text(result)).toBe(`Resumed session se_saved as new job ${jobId}. Role: worker.\n${backgroundGuidance}`);
     // Intent: the resume reply names the new job but the UI must also identify the reused session.
     const expanded = render(tool.renderResult(result, { expanded: true }, {}, {}));
     expect(expanded).toContain("se_saved");

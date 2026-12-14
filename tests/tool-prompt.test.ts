@@ -15,28 +15,22 @@ function descriptionOf(schema: unknown): string | undefined {
 }
 
 describe("tool prompt loading", () => {
-  it("keeps the original guide when all tools are available", () => {
-    // Intent: filtering unavailable tools must not change the full guide.
-    expect(renderBaseToolGuide(["read", "find", "grep", "edit", "write"])).toBe([
-      "**Your tool usage**",
-      "",
-      "- Use the `read` tool — not `cat`, `head`, `tail`, `sed`, or `ls` — to inspect files and directories.",
-      "- Use the `find` tool — not shell `find` or `fd` — to discover files by path pattern.",
-      "- Use the `grep` tool — not shell `grep` or `rg` — to search file contents; use `read` on matches when context is needed.",
-      "- Use the `edit` or `write` tool — not `cat >`, `tee`, heredocs, or `python`/`node`/`perl` one-liners — to create or modify files; read existing files first.",
-    ].join("\n"));
+  it("renders one purpose per available guide tool and no guide for unrelated tools", () => {
+    const guide = renderBaseToolGuide(["read", "find", "grep", "edit", "write", "task"]);
+    expect(guide.split("\n").filter((line) => line.startsWith("- "))).toEqual([
+      expect.stringMatching(/`read`.*files and directories/),
+      expect.stringMatching(/`find`.*path pattern/),
+      expect.stringMatching(/`grep`.*file contents/),
+      expect.stringMatching(/`edit`.*localized changes/),
+      expect.stringMatching(/`write`.*new files.*whole-file replacements/),
+    ]);
+    expect(guide).not.toMatch(/\$\{[^}]*\}/);
+    expect(renderBaseToolGuide(["task"])).toBe("");
   });
 
-  it("names only available tools in a partial toolset", () => {
-    // Intent: compound rules must not keep a missing tool as a fallback or prerequisite.
-    const writeGuide = renderBaseToolGuide(["grep", "write"]);
-    expect(writeGuide).toContain("Use the `grep` tool");
-    expect(writeGuide).toContain("Use the `write` tool");
-    expect(writeGuide).not.toMatch(/`(?:read|edit)`|read existing files first/);
-    const editGuide = renderBaseToolGuide(["read", "edit"]);
-    expect(editGuide).toContain("Use the `edit` tool");
-    expect(editGuide).toContain("to modify files; read existing files first.");
-    expect(editGuide).not.toContain("`write`");
+  it.each([["grep", "write"], ["read", "edit"]])("names only available tools (%s, %s)", (first, second) => {
+    const guide = renderBaseToolGuide([first, second]);
+    expect(Array.from(guide.matchAll(/`([^`]+)`/g), ([, name]) => name)).toEqual([first, second]);
   });
 
   it("substitutes every shell placeholder in both the description and the snippet", () => {
@@ -108,31 +102,27 @@ describe("tool prompt loading", () => {
   it("explains snapshot edits and ordering without introducing another calling convention", () => {
     // Intent: the approved prompt must reach the model with batching, snapshot matching and cross-call boundaries intact.
     const description = loadToolDescription("edit");
-    expect(description).toContain("prefer one `edit` call for independent changes to the same file");
-    expect(description).toContain("original file, not earlier entries' output");
-    expect(description).toContain("any validation failure reject the entire call before writing");
-    expect(description).toContain("a later failure does not roll back earlier successful calls");
-    expect(description).toContain("Wait for the preceding call to finish before issuing a dependent one");
+    expect(description).toMatch(/batch independent replacements in one call/i);
+    expect(description).toMatch(/original snapshot[^.]*not another entry's output/);
+    expect(description).toMatch(/overlaps or validation failures[^.]*reject the whole batch before writing/i);
+    expect(description).toMatch(/separate calls are not atomic together[^.]*wait[^.]*dependent edit/i);
   });
 
   it("describes the shared replacement-decoded text workflow", () => {
     // Intent: model-visible prompts must match read output without a path header and
     // the approved shared decoding semantics for read, edit, and grep.
     const read = loadToolDescription("read");
-    expect(read).toContain("(`ends_with_newline` and `lsp`)");
-    expect(read).not.toContain("(`path`, `ends_with_newline`");
-    expect(read).toContain("Text is decoded using its byte order mark or standard encoding declaration, otherwise as UTF-8.");
-    expect(read).toContain("Invalid byte sequences appear as U+FFFD (�); read and edit use the same decoded text.");
-    expect(read).not.toContain("declares no encoding is refused");
+    expect(read).toMatch(/header \(`ends_with_newline`, `lsp`, and `encoding` for non-UTF-8\)/);
+    expect(read).toMatch(/byte order mark or standard encoding declaration[^.]*otherwise as UTF-8/);
+    expect(read).toMatch(/U\+FFFD[^.]*`read` and `edit` use the same decoded text/);
+    expect(read).toMatch(/exact next `offset`[^.]*`column_offset`/);
 
     const edit = loadToolDescription("edit");
-    expect(edit).toContain("(`ends_with_newline` and `lsp`)");
-    expect(edit).not.toContain("(`path`, `ends_with_newline`");
+    expect(edit).toMatch(/exclud(?:e|ing) headers and line prefixes[^.]*final newline/);
 
     const grep = loadToolDescription("grep");
-    expect(grep).toContain("Searches use the same decoded text as read, including U+FFFD (�) for invalid byte sequences.");
-    expect(grep).toContain("A final Not searched notice lists files that could not be searched; their contents were not checked.");
-    expect(grep).not.toContain("could not be determined");
+    expect(grep).toMatch(/same decoded text as `read`[^.]*U\+FFFD/);
+    expect(grep).toMatch(/`Not searched` notice[^.]*were not checked/);
   });
 
   it("keeps structured parameters out of ordinary tool prose", () => {

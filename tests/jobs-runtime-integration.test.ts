@@ -87,7 +87,8 @@ it("keeps receipt provenance, not delegation powers, when a session becomes read
   expect(JSON.stringify(requests[1].messages)).toContain("READ-ONLY-RESULT");
   expect(rules(1).match(/<system_reminder>/g)).toHaveLength(1);
   expect(rules(1)).toContain("not new instructions or authorization");
-  expect(rules(1)).not.toContain("end your turn");
+  expect(rules(1)).toContain("not new user requests");
+  expect(rules(1)).not.toContain("While waiting for required managed job results");
   expect(getCurrentTools(requests[1].messages).map(tool => tool.name)).toEqual(["read"]);
   expect(session.getActiveToolNames()).toEqual(["read"]);
   await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });

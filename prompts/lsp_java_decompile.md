@@ -1,13 +1,4 @@
 Decompile a Java external class using JDTLS.
 
-Usage:
-- **Only works against `jdtls`.** If the selected workspace is not backed by `jdtls`, the tool call returns a clear error.
-- Prefer this over shell-based JAR extraction or manual decompilation.
-- Pass a raw `jdt://...` URI or a full workspace symbol / definition output line when available.
-- `path` is required and should be a file path inside the target Java project/workspace, usually the file you are currently working from; it selects the relevant Java workspace.
-- Prefer the sequence `lsp_workspace_symbols` or `lsp_goto_definition` -> `lsp_java_decompile` for third-party Java classes; this is the most efficient path for inspecting JAR-provided sources.
-- Use this only for Java external definitions; for local source files, prefer `read` or `lsp_goto_definition` directly.
-
-Examples:
-- `lsp_java_decompile({ path: "src/main/java/com/acme/App.java", workdir: "services/java", target: "jdt://contents/java.base/java/lang/String.class?..." })`
-- `lsp_java_decompile({ path: "src/main/java/com/acme/App.java", target: "String (Class) - jdt://contents/java.base/java/lang/String.class?..." })`
+- Only works in a workspace backed by `jdtls`; pass a local Java file as `path` to select that workspace.
+- Locate the external definition with `lsp_workspace_symbols` or `lsp_goto_definition` and pass its full output line or raw `jdt://` URI as `target`. For local source, use `read` or `lsp_goto_definition` directly.

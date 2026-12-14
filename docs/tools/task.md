@@ -37,8 +37,8 @@ Omitting `max_turns` uses `subagent.maxTurns` from the calling session's workspa
 ## Session behavior
 
 - **Dispatch:** omit `session_id` and choose an allowed `subagent_type`. The call starts a background job (`jb_…`) in a new subagent session (`se_…`) and returns once that session receives the prompt. It inherits the working directory, not the delegating session's history. Startup failure returns an error and creates no job.
-- **Resume:** pass an idle subagent's `session_id`. The existing session and context are reused; the call starts a new job.
-- **Steer:** pass the `session_id` of a subagent that is running or waiting, and include the new prompt. Only the delegating session can steer it. The steer is delivered at the subagent's next step boundary (or while it is waiting); the call returns after delivery. If a different `subagent_type` is supplied, the subagent switches roles at a step boundary and continues the same job.
+- **Resume:** pass an idle subagent's `session_id`. The existing session and context are reused; the call starts a new job. The role used for the new job must be allowed.
+- **Steer:** pass the `session_id` of a subagent that is running or waiting, and include the new prompt. Only the delegating session can steer it. The steer is delivered at the subagent's next step boundary (or while it is waiting); the call returns after delivery. If a different `subagent_type` is supplied, the subagent switches roles at a step boundary and continues the same job. A steer that switches roles requires permission for both roles.
 - A `jb_…` value is a job ID, not a session ID. Use `job_list` and `job_cancel` for job operations; use `task` with `se_…` session IDs.
 - A subagent calling `task` directly delegates asynchronously. A call nested inside a wrapper tool runs synchronously and returns `<subagent_result>` directly, without creating a background job.
 

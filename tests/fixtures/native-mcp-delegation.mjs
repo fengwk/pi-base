@@ -222,7 +222,9 @@ async function run() {
   const taskResult = parent.messages.find((message) => message.role === "toolResult" && message.toolName === "task");
   assert.ok(taskResult, "parent must receive the actual task dispatch result");
   assert.equal(taskResult.isError, false);
-  assert.match(taskResult.content.map((part) => part.text ?? "").join(""), /Dispatched to new subagent .*working in the background/);
+  const reply = taskResult.content.map((part) => part.text ?? "").join("");
+  assert.match(reply, /^Dispatched to new subagent session se_/);
+  assert.match(reply, /<subagent_result> asynchronously/);
   const dispatch = taskResult.details.job;
   assert.equal(dispatch.kind, "subagent");
   assert.equal(dispatch.agentType, "worker");

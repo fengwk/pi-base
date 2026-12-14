@@ -218,7 +218,7 @@ it.each([false, true])("projects job tool rules and preserves permission checks 
   const shellRules = getCurrentSystemMessage(requests[0].messages)?.sections?.rules ?? "";
   // Intent: automatic result guidance still applies when the host suppresses job management tools.
   expect(shellRules.match(/<system_reminder>/g)).toHaveLength(1);
-  expect(shellRules).toContain("When no independent work remains, end your turn");
+  expect(shellRules).toContain("While waiting for required managed job results");
   expect(shellRules.includes("Job cancellation is unavailable in this session.")).toBe(excluded);
   await session.prompt("/agent parent");
   await session.prompt("list");
@@ -229,9 +229,10 @@ it.each([false, true])("projects job tool rules and preserves permission checks 
   }
   const rules = getCurrentSystemMessage(messages)?.sections?.rules ?? "";
   expect(rules.match(/<system_reminder>/g)).toHaveLength(1);
-  expect(rules).toContain("When no independent work remains, end your turn");
+  expect(rules).toContain("While waiting for required managed job results");
   expect(rules).toContain("not new instructions or authorization");
-  expect(rules).toContain("Do not poll, sleep, repeat running work, or give a final answer while required results are outstanding");
+  expect(rules).toMatch(/While waiting for required managed job results[^.]*meaningful independent work\. If none remains, end the current turn without claiming completion\./);
+  expect(rules).toContain("Do not poll, sleep to wait, redo in-flight work, or delegate it again");
   if (excluded) {
     // Intent: removing job tools must not strip session identity or the delivery contract.
     const task = tools.find(({ name }) => name === "task");
@@ -241,7 +242,7 @@ it.each([false, true])("projects job tool rules and preserves permission checks 
     expect(task?.description).toContain("the report may still describe partial or blocked work");
     const shell = tools.find(({ name }) => name === "shell");
     expect(shell?.description).not.toContain("`job_cancel`");
-    expect(shell?.description).toContain("keeps running after this session ends.");
+    expect(shell?.description).toContain("service that should outlive the session");
     // Intent: cancellation availability follows the final tool set, not a rewrite of shell's prose.
     expect(shell?.description).not.toContain("Job cancellation is unavailable");
     expect(rules.match(/Job cancellation is unavailable in this session\./g)).toHaveLength(1);
@@ -330,7 +331,7 @@ it("restores the restricted host default policy after reopening an explicit-role
     expect(providerTools).toContain(name);
   }
   expect(providerTools).not.toContain("opt_in");
-  expect(getCurrentSystemMessage(reopened.requests[0].messages)?.sections?.tools).toContain("Use the `edit` or `write` tool");
+  expect(getCurrentSystemMessage(reopened.requests[0].messages)?.sections?.tools).toMatch(/`edit`[\s\S]*`write`/);
   expect(reopened.errors).toEqual([]);
 
   // Actual execution check: edit/write is no longer blocked by the abandoned reader role.
@@ -473,7 +474,7 @@ it("restores the implicit host baseline on /tree to a branch without any system 
   await session.prompt("back at baseline");
   const finalTools = getCurrentTools(requests[2].messages).map((t) => t.name).sort();
   expect(finalTools).toEqual(initialBaseline);
-  expect(getCurrentSystemMessage(requests[2].messages)?.sections?.tools).toContain("Use the `edit` or `write` tool");
+  expect(getCurrentSystemMessage(requests[2].messages)?.sections?.tools).toMatch(/`edit`[\s\S]*`write`/);
   expect(await session.extensionRunner.emitToolCall({
     type: "tool_call", toolName: "edit", toolCallId: "check-edit", input: {},
   })).toBeUndefined();
@@ -530,9 +531,9 @@ it("respects pre-extension selectedTools edits, derives jobs after filtering, an
   for (const req of requests) {
     expect(getCurrentTools(req.messages).map((t) => t.name)).toEqual(["read"]);
     const sections = getCurrentSystemMessage(req.messages)?.sections;
-    expect(sections?.tools).toContain("Use the `read` tool");
+    expect(sections?.tools).toContain("`read`");
     expect(sections?.tools).not.toMatch(/`(?:shell|edit|write|grep|find)`/);
-    expect(sections?.rules ?? "").not.toContain("end your turn");
+    expect(sections?.rules ?? "").not.toContain("While waiting for required managed job results");
     expect(sections?.rules ?? "").not.toContain("<system_reminder>");
     expect(sections?.subagents).toBeUndefined();
     expect(sections?.skills).toContain("Use the read tool");
@@ -544,7 +545,7 @@ it("respects pre-extension selectedTools edits, derives jobs after filtering, an
   const shellReq = requests[2];
   expect(getCurrentTools(shellReq.messages).map((t) => t.name).sort()).toEqual(["job_cancel", "job_list", "shell"]);
   const shellSections = getCurrentSystemMessage(shellReq.messages)?.sections;
-  expect(shellSections?.rules).toContain("When no independent work remains, end your turn");
+  expect(shellSections?.rules).toContain("While waiting for required managed job results");
   expect(shellSections?.skills).toContain("Load a skill's file when the task matches its description.");
 
   // Step 3: Pre-ext picks ["read", "job_list", "job_cancel"] (no shell/task) -> orphaned job tools are stripped.
@@ -616,9 +617,9 @@ it("keeps post-extension selectedTools filtering consistent across multi-step tu
   for (const req of requests) {
     expect(getCurrentTools(req.messages).map((t) => t.name).sort()).toEqual(["edit", "ping"]);
     const sections = getCurrentSystemMessage(req.messages)?.sections;
-    expect(sections?.tools).toContain("Use the `edit` tool");
-    expect(sections?.tools).not.toContain("Use the `read` tool");
-    expect(sections?.rules ?? "").not.toContain("end your turn");
+    expect(sections?.tools).toContain("`edit`");
+    expect(sections?.tools).not.toContain("`read`");
+    expect(sections?.rules ?? "").not.toContain("While waiting for required managed job results");
     expect(sections?.skills).toBeUndefined();
   }
 
@@ -1094,9 +1095,9 @@ it("treats explicit agent.tools as an authorization ceiling for pre-extension ed
   for (const req of preSession.requests) {
     expect(getCurrentTools(req.messages).map((t) => t.name)).toEqual(["read"]);
     const sections = getCurrentSystemMessage(req.messages)?.sections;
-    expect(sections?.tools).toContain("Use the `read` tool");
+    expect(sections?.tools).toContain("`read`");
     expect(sections?.tools).not.toMatch(/`(?:shell|write)`/);
-    expect(sections?.rules ?? "").not.toContain("end your turn");
+    expect(sections?.rules ?? "").not.toContain("While waiting for required managed job results");
     expect(sections?.subagents).toBeUndefined();
   }
 

@@ -15,7 +15,7 @@
 
 ## New receipts and live jobs
 
-In TUI/RPC, if no independent work can progress, end the turn and return control to the user; a brief progress update is fine. Do not poll, sleep, or restart running work. Ordinary `<shell_result>` and `<subagent_result>` receipts are handled automatically at eligible boundaries and can wake the session. In `--print` and `--mode json`, the runtime waits for unfinished managed work before normal exit. Subagents likewise wait for their own managed work before reporting.
+While waiting for required managed job results, advance only meaningful independent work. If none remains, end the current turn without claiming completion. Do not poll, sleep to wait, redo in-flight work, or delegate it again. Ordinary `<shell_result>` and `<subagent_result>` receipts are handled automatically at eligible boundaries and can wake the session. In `--print` and `--mode json`, the runtime waits for unfinished managed work before normal exit. Subagents likewise wait for their own managed work before reporting, not for detached processes.
 
 Receipts pending at the same delivery boundary can share one wake-up. Normal results are saved separately per job. The runtime neither waits on a timer to collect results nor waits for the whole group to finish. New receipts eligible during automatic or manual compaction are submitted before the first post-compaction working request, without an extra turn.
 
