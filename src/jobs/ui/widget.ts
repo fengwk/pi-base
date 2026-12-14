@@ -129,14 +129,9 @@ export function renderJobsWidget(
       const row = `${prefix}${job.agentType} · ${waitingLabel} · ${elapsed}`;
       lines.push(withJobSummary(row, job.summary, width));
     } else {
-      const liveInfo = options.getSubagentLiveInfo?.(job.sessionId);
-      if (liveInfo) {
-        lines.push(formatLiveSubagentWidgetRow(prefix, job, liveInfo, elapsed, width));
-      } else {
-        // lastActivity may describe a finished tool or carry raw arguments/assistant text.
-        // Without a live view there is no verified current tool; fall back to the factual running state.
-        lines.push(formatLiveSubagentWidgetRow(prefix, job, {}, elapsed, width));
-      }
+      // lastActivity may contain stale tool arguments; only a live view proves current activity.
+      const liveInfo = options.getSubagentLiveInfo?.(job.sessionId) ?? {};
+      lines.push(formatLiveSubagentWidgetRow(prefix, job, liveInfo, elapsed, width));
     }
   }
   // As in the previous widget, the overflow marker is outside the ten-line content cap.
