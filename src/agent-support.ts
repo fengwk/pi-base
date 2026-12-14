@@ -1059,21 +1059,23 @@ export function registerAgentSupport(
         : activeAgent.tools === undefined;
       if (preHookEditedTools) {
         const liveTools = pi.getActiveTools();
-        const selectedJobTools = JOB_TOOL_NAMES.filter((name) => promptOptions.selectedTools.includes(name));
-        // A selection that keeps any job tool is a curated job set: omitted job tools were removed
-        // on purpose, including on runs where live no longer has them. It also must not restore a
-        // job tool inherited only from the stale pre-hook snapshot over an existing live narrowing.
-        // A selection without job tools still derives the whole family for a shell/task-only loadout
-        // only when the snapshot knows that family; otherwise the host/hook already narrowed it away.
-        const knownJobFamily = startSelectedTools === undefined
-          || startSelectedTools.some((name) => JOB_TOOL_NAMES.includes(name as (typeof JOB_TOOL_NAMES)[number]));
-        const deriveJobFamily = selectedJobTools.length === 0 && knownJobFamily;
+        const starterNames = subagentControls?.taskToolName
+          ? ["shell", subagentControls.taskToolName]
+          : ["shell", "task"];
+        // A starter admitted by this edit (absent from both the snapshot and live) is a genuine new
+        // capability, so it derives a job family that neither source had. A tool the snapshot or
+        // live already had is either being narrowed or carried by stale options; it cannot widen.
+        const newlyGrantedStarter = startSelectedTools !== undefined
+          && starterNames.some((name) => promptOptions.selectedTools.includes(name)
+            && !startSelectedTools.includes(name) && !liveTools.includes(name));
         const removedJobTools = startSelectedTools !== undefined
           ? new Set(
-              JOB_TOOL_NAMES.filter((name) => selectedJobTools.length > 0
-                ? !promptOptions.selectedTools.includes(name)
-                  || (!liveTools.includes(name) && startSelectedTools.includes(name))
-                : !deriveJobFamily),
+              JOB_TOOL_NAMES.filter((name) => {
+                if (promptOptions.selectedTools.includes(name)) {
+                  return !liveTools.includes(name) && startSelectedTools.includes(name);
+                }
+                return startSelectedTools.includes(name) || liveTools.includes(name) || !newlyGrantedStarter;
+              }),
             )
           : undefined;
         const policy = toolPolicy(activeAgent, ctx, ctx.model, promptOptions.selectedTools, {
