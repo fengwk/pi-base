@@ -45,6 +45,9 @@ export interface JobEndDetails {
   outcomes?: Record<string, JobOutcome>;
 }
 
+/** Why a lost job will not report here; `unknown` covers missing or contradictory legacy evidence. */
+type LostProvenance = "fork" | "untracked" | "unknown";
+
 export interface JobResultSummary {
   id: string;
   kind: "shell" | "subagent";
@@ -106,6 +109,7 @@ export function readBranchJobRecords(branch: readonly SessionEntry[]) {
   const ended = new Set<string>();
   const outcomes = new Map<string, JobOutcome | "lost">();
   const cleanup = new Map<string, NonNullable<JobResultSummary["cleanup"]>>();
+  const lost = new Map<string, LostProvenance>();
   for (const entry of branch) {
     let details: unknown;
     let fallback: "lost" | "cancelled" | undefined;
@@ -136,9 +140,17 @@ export function readBranchJobRecords(branch: readonly SessionEntry[]) {
       if (result?.cleanup) cleanup.set(id, result.cleanup);
       // Direct model cancellation records store only outcomes, not receipt summaries.
       else if (outcome === "failed" && fallback === "cancelled") cleanup.set(id, "unconfirmed");
+      if (fallback === "lost") {
+        const value = isRecord(details) ? details.provenance : undefined;
+        const provenance: LostProvenance = value === "fork" || value === "untracked" ? value : "unknown";
+        // Legacy or contradictory evidence must never be promoted to a fork.
+        const previous = lost.get(id);
+        if (previous === undefined) lost.set(id, provenance);
+        else if (previous !== provenance) lost.set(id, "unknown");
+      }
     }
   }
-  return { starts, ended, outcomes, cleanup };
+  return { starts, ended, outcomes, cleanup, lost };
 }
 
 const OUTCOMES: ReadonlySet<string> = new Set(["completed", "failed", "timed_out", "cancelled"]);
