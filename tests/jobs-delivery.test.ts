@@ -492,6 +492,46 @@ describe("background job delivery with a real Pi session", () => {
     });
   }
 
+  it("releases a before-settle hold on synchronous SDK disposal and reports late stop failures", async () => {
+    // Intent: raw dispose without a job_wait skips session.abort() and session_shutdown. A late
+    // failure must reach stderr, not the stale extension UI or another model request.
+    // Only the first job's already-ready receipt can be committed, and only once.
+    const release = gate();
+    const report = gate();
+    const errors = vi.spyOn(console, "error").mockImplementation(() => report.open());
+    let tool!: ReturnType<typeof jobTool>;
+    const ids: string[] = [];
+    try {
+      const h = await setup([{ toolCall: "shell" }, ...jobSteps], (pi) => {
+        pi.on("agent_before_settle", async () => { await stopJobs([ids[0]], "user", "jobs_panel"); });
+        registerDeliveryProbe(pi);
+        tool = jobTool(pi, job => { ids.push(job.id); }, async reason => {
+          if (reason === "user") return "READY";
+          await release.wait;
+          throw new Error("cannot confirm stop");
+        });
+      }, "json");
+      const run = h.session.prompt("start");
+      await expect.poll(() => jobRegistry.isWaiting(sessionId(h))).toBe(true);
+      h.session.dispose();
+      await run;
+      expect(jobRegistry.isWaiting(sessionId(h))).toBe(false);
+      expect(tool.job.state).toBe("stopping");
+      release.open();
+      await report.wait;
+      expect(errors).toHaveBeenCalledWith(expect.stringContaining("disposed session"), expect.objectContaining({
+        message: expect.stringContaining("cannot confirm stop"),
+      }));
+      expect(tool.job.outcome).toBe("failed");
+      expect(customEntries(h.session, JOB_RESULT_MESSAGE)).toMatchObject([{ details: { endedJobIds: [ids[0]] } }]);
+      expect(errors).toHaveBeenCalledTimes(1);
+      expect(h.requests).toHaveLength(3);
+    } finally {
+      release.open();
+      errors.mockRestore();
+    }
+  });
+
   it("exits before-settle when abort arrives before waiting registers and commits valid pending receipts without continuing", async () => {
     // Intent: run-scoped abort observation covers abort calls that happen before beforeSettle awaits,
     // exiting even while another job is still running and still committing valid receipts quietly.

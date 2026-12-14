@@ -1,5 +1,8 @@
 import type { RetryPolicy } from "@earendil-works/pi-ai";
-import { AgentSession, DefaultResourceLoader, type ContextWithSystemEvent, type CustomMessageEntryDraft, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import {
+  AgentSession, DefaultResourceLoader, type ContextWithSystemEvent, type CustomMessageEntryDraft,
+  type ExtensionAPI, type ExtensionContext, type SessionShutdownEvent,
+} from "@earendil-works/pi-coding-agent";
 
 import { PI_BASE_MODULE_INSTANCE_MARKER, TASK_TOOL_NAME } from "./subagent/constants.js";
 
@@ -158,6 +161,59 @@ export function observePiSessions(): void {
 
 function getBinding(ctx: SessionContext): SessionBinding | undefined {
   return sessionPrototype()[BINDINGS]?.get(ctx.sessionManager);
+}
+
+type SessionEvents = Pick<ExtensionAPI, "on">;
+type CloseHandler = (ctx: ExtensionContext, reason: SessionShutdownEvent["reason"] | "dispose") => void | Promise<void>;
+const closeHandlers = new WeakMap<SessionEvents, CloseHandler[] | "disposed">();
+
+/** Pi can still emit settlement events after direct SDK disposal invalidates every ctx getter. */
+export function isSessionDisposed(pi: SessionEvents): boolean {
+  return closeHandlers.get(pi) === "disposed";
+}
+
+/** Keep Pi's normal shutdown order. Only a direct, synchronous AgentSession.dispose()
+ * skips session_shutdown; release our own resources before that instance invalidates ctx. */
+export function onSessionClose(pi: SessionEvents, handler: CloseHandler): void {
+  pi.on("session_shutdown", (event, ctx) => handler(ctx, event.reason));
+  const handlers = closeHandlers.get(pi);
+  if (handlers && handlers !== "disposed") {
+    handlers.push(handler);
+    return;
+  }
+  const callbacks = [handler];
+  closeHandlers.set(pi, callbacks);
+  let restore: (() => void) | undefined;
+  pi.on("session_shutdown", () => restore?.());
+  pi.on("session_start", (_event, ctx) => {
+    restore?.();
+    const binding = getBinding(ctx);
+    if (!binding || binding.active === false || typeof binding.session.dispose !== "function") return;
+    closeHandlers.set(pi, callbacks);
+    const { session } = binding;
+    const hadOwn = Object.hasOwn(session, "dispose");
+    const original = session.dispose;
+    const dispose = function (this: AgentSession) {
+      if (this === session && restore === cleanup && binding.active !== false) {
+        cleanup();
+        closeHandlers.set(pi, "disposed");
+        const report = (error: unknown) => console.error("Could not clean up disposed session:", error);
+        for (const callback of callbacks) {
+          try { callback(ctx, "dispose")?.catch(report); }
+          catch (error) { report(error); }
+        }
+      }
+      return original.call(this);
+    };
+    const cleanup = () => {
+      restore = undefined;
+      if (session.dispose !== dispose) return;
+      if (hadOwn) session.dispose = original;
+      else delete (session as Partial<AgentSession>).dispose;
+    };
+    session.dispose = dispose;
+    restore = cleanup;
+  });
 }
 
 export function getSessionRunner(ctx: SessionContext): Runner | undefined {

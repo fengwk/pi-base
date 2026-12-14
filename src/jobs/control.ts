@@ -40,6 +40,7 @@ const origins: Record<StopOrigin, string> = {
   model: "the model requested cancellation",
   branch_left: "the session left the branch",
   quit: "pi is exiting",
+  dispose: "the SDK session was disposed",
   switch: "the session switched",
   fork: "the session was forked",
   reload: "extensions reloaded",
@@ -74,6 +75,7 @@ function stopIntro(reason: StopReason, cause: StopCause | undefined, count: numb
     case "session_closed":
       switch (cause) {
         case "quit": return "pi is exiting and requested shutdown of these background jobs:";
+        case "dispose": return "The SDK session was disposed. Shutdown was requested for these background jobs:";
         case "switch": return "The session switched. Shutdown was requested for these background jobs:";
         case "fork": return "This conversation was forked into a new session. Shutdown was requested for these background jobs here:";
         case "reload": return "pi reloaded its extensions. Shutdown was requested for these background jobs:";

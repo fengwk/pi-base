@@ -38,7 +38,7 @@ import { registerAgentSupport } from "./agent-support.js";
 import { getStartupCliOverrides } from "./cli-options.js";
 import { registerGlobalAgentsFile } from "./global-agents.js";
 import { registerSystemPromptModelControl } from "./system-prompt-model.js";
-import { getContextFilePolicy, markSessionStartSeen, observePiSessions, type ContextFilePolicy } from "./pi-session.js";
+import { getContextFilePolicy, markSessionStartSeen, observePiSessions, onSessionClose, type ContextFilePolicy } from "./pi-session.js";
 import { TASK_TOOL_NAME } from "./subagent/constants.js";
 import { resolveSubagentConfig } from "./subagent/config.js";
 import { isRootSession, readDepth, readRootSessionId, ROOT_DEPTH } from "./subagent/depth.js";
@@ -443,7 +443,7 @@ export default function piBaseExtension(pi: ExtensionAPI, options: PiBaseExtensi
       },
     });
   });
-  pi.on("session_shutdown", async (_event, ctx) => {
+  onSessionClose(pi, (ctx) => {
     const shutdownRootSessionId = isRootSession(ctx) ? readRootSessionId(ctx) : null;
     if (shutdownRootSessionId !== null && runtimeDiagnosticHostRootSessionId === shutdownRootSessionId) {
       disposeRuntimeDiagnosticHost?.();

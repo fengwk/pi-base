@@ -19,6 +19,7 @@ import { makeShellJob, registerManagedJobHarness } from "./support/managed-jobs.
 import { JOB_RESULT_MESSAGE, readBranchJobRecords } from "../src/jobs/records.js";
 import { hasUnfinishedJobs, jobRegistry, type DetachedProcess } from "../src/jobs/registry.js";
 import { observePiSessions } from "../src/pi-session.js";
+import { hasSubagentPermissionHost } from "../src/subagent/permission-host.js";
 import { adaptChild } from "../src/subagent/adapter.js";
 import { runSubagent, type SubagentSessionFactory } from "../src/subagent/runner.js";
 import { getSteerQueue } from "../src/subagent/steer.js";
@@ -944,6 +945,49 @@ describe("T7, T8 & T9: stopping, user input, abort, and finite-root followUp/ste
     expect(customEntries(h.session, JOB_RESULT_MESSAGE)).toEqual([
       expect.objectContaining({ details: expect.objectContaining({ endedJobIds: [started[0]], cause: "quit" }) }),
     ]);
+  });
+
+  it.each(["print", "tui"] as const)("retires a %s wait safely on direct SDK disposal without a shutdown event", async mode => {
+    // Intent: low-level SDK users can dispose without AgentSessionRuntime. The invalidated
+    // extension context must not receive late callbacks or retain the selected job.
+    const id = newJobId();
+    const h = await setup([{ text: "seed" }, { toolCall: "job_wait", args: { ids: [id] } }], piBaseExtension, mode,
+      mode === "tui" ? { uiContext: ui => ({ ...ui }) } : {});
+    const { session } = h;
+    const owner = session.sessionManager.getSessionId();
+    await session.prompt("seed");
+    const release = gate();
+    const stop = vi.fn(async () => { await release.wait; return "stopped"; });
+    const job = makeShellJob(owner, owner, id);
+    cleanups.unshift(release.open, async () => { detachSession(owner); await stopJobs([id], "model"); });
+    startJob(job, { stop });
+    session.sessionManager.appendMessage({
+      role: "toolResult", toolName: "shell", toolCallId: "started", timestamp: Date.now(), isError: false,
+      content: [{ type: "text", text: id }], details: { job: { id, kind: "shell", summary: job.summary } },
+    });
+    session.refreshContext();
+    const run = session.prompt("wait");
+    if (mode === "print") await expect.poll(() => jobRegistry.isWaiting(owner)).toBe(true);
+    else await run;
+    expect(hasActiveJobWait(owner)).toBe(true);
+    expect(hasSubagentPermissionHost(owner)).toBe(mode === "tui");
+    const dispose = session.dispose;
+    const outer = () => dispose.call(session);
+    session.dispose = outer;
+    session.dispose();
+    session.dispose();
+    expect(session.dispose).toBe(outer);
+    expect(hasSubagentPermissionHost(owner)).toBe(false);
+    expect(hasActiveJobWait(owner)).toBe(false);
+    expect(stop).toHaveBeenCalledTimes(1);
+    expect(stop).toHaveBeenCalledWith("session_closed", "dispose");
+    release.open();
+    await Promise.all([run, job.ending!.done]);
+    expect(jobRegistry.get(id)).toBeUndefined();
+    expect(jobRegistry.isWaiting(owner)).toBe(false);
+    expect(pendingJobOutcomes(owner).size).toBe(0);
+    expect(customEntries(session, JOB_RESULT_MESSAGE)).toEqual([]);
+    expect(h.requests).toHaveLength(2);
   });
 
   it("retries a dropped draft and ignores duplicate receipts after commit (T7)", async () => {

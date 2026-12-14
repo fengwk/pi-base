@@ -56,3 +56,5 @@ In full-screen mode, click a title to toggle just that item. Pi's `app.tools.exp
 - User stops go to the direct owner. Stopping only a descendant can wake its active subagent owner, not the root. Stopping the owner instead leaves a record in its session for each managed child stopped as a consequence, including the original trigger when known. These records do not wake the stopped owner.
 - `/subagent <id-or-prefix>` opens a session by full ID or unique prefix, with or without `se_`.
 - `/new`, `/resume`, `/fork` and `/reload` wait for managed cleanup or report failure in the old session. Quitting Pi may hand off termination without confirming exit. `/tree` stops only jobs whose start records are absent from the destination path. None of these actions stops detached processes.
+
+**SDK hosts.** Use `await runtime.dispose()` on `AgentSessionRuntime` to run shutdown handlers and record stop receipts. Direct `session.dispose()` is synchronous: it releases the wait and requests managed cleanup, but cannot wait for later stop receipts. Cleanup failures go to stderr.

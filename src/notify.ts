@@ -7,7 +7,7 @@ import { basename, dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { LoadedPiBaseSettings, NotifyConfig } from "./config.js";
 import { findJobWaitStep } from "./jobs/wait-result.js";
-import { onRetryScheduled } from "./pi-session.js";
+import { isSessionDisposed, onRetryScheduled, onSessionClose } from "./pi-session.js";
 
 const DEFAULT_NOTIFY_COMMAND = [resolve(dirname(fileURLToPath(import.meta.url)), "..", "scripts", "notify.sh")];
 const SUPPRESS_COMPLETED_DEFAULT_MS = 5_000;
@@ -114,7 +114,7 @@ export function registerNotifySupport(
     notifiedTurnsByRoot.get(sessionID)?.delete(sessionID);
   });
 
-  pi.on("session_shutdown", async (_event, ctx) => {
+  onSessionClose(pi, (ctx) => {
     const sessionID = resolveSessionId(ctx);
     if (!sessionID) return;
     sessionTurnCounters.delete(sessionID);
@@ -126,6 +126,7 @@ export function registerNotifySupport(
 
   // Pi may emit multiple agent_end events before retries or continuations settle.
   pi.on("agent_end", async (event, ctx) => {
+    if (isSessionDisposed(pi)) return;
     const sessionID = resolveSessionId(ctx);
     if (!sessionID) return;
     takePendingNotification(sessionID);
@@ -148,6 +149,7 @@ export function registerNotifySupport(
   });
 
   pi.on("agent_settled", async (event, ctx) => {
+    if (isSessionDisposed(pi)) return;
     const sessionID = resolveSessionId(ctx);
     if (!sessionID) return;
     const payload = takePendingNotification(sessionID);

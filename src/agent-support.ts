@@ -33,7 +33,9 @@ import {
   getSessionRunner,
   getStartSelectedTools,
   getStartToolGuidelines,
+  isSessionDisposed,
   markSessionStartSeen,
+  onSessionClose,
   setRequestPromptProjection,
   setStartToolsClamp,
 } from "./pi-session.js";
@@ -1253,11 +1255,12 @@ export function registerAgentSupport(
     });
   });
   pi.on("agent_settled", (_event, ctx) => {
+    if (isSessionDisposed(pi)) return;
     runExcludedJobTools = undefined;
     setStartToolsClamp(ctx);
     setRequestPromptProjection(ctx);
   });
-  pi.on("session_shutdown", (_event, ctx) => {
+  onSessionClose(pi, (ctx) => {
     runExcludedJobTools = undefined;
     unregisterSwitchHook(ctx.sessionManager.getSessionId());
     setStartToolsClamp(ctx);

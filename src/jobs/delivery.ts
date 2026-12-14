@@ -4,6 +4,7 @@ import type {
 import {
   commitCustomMessageDrafts,
   getDeliverySession,
+  isSessionDisposed,
   observeAgentSettled,
   onCompactionInterrupt,
   onSessionAbort,
@@ -137,15 +138,18 @@ export function detachSession(id: string): void {
 export function beginJobShutdown(id: string, pi: ExtensionAPI): (() => void) | undefined {
   const binding = sessions.get(id);
   if (binding?.pi !== pi) return;
-  clearWait(binding, true);
   binding.closing = true;
+  clearWait(binding, true);
   binding.recheck?.("recheck");
   return () => {
     if (sessions.get(id) !== binding) return;
     try {
       clearWait(binding, false);
       binding.wakePending = undefined;
-      void flush(binding, false);
+      // A synchronous SDK close can overtake a held boundary. Commit its ready
+      // receipts now, before Pi invalidates ctx, rather than queueing another draft.
+      if (binding.recheck && binding.sdk?.isStreaming) commitReadyReceipts(binding);
+      else void flush(binding, false);
       if (binding.outbox.length) report(binding, "shutdown before commit");
     } finally {
       detachSession(id);
@@ -509,6 +513,25 @@ export async function continueWithJobResults(id: string): Promise<boolean> {
   return true;
 }
 
+function commitReadyReceipts(b: Binding): boolean {
+  if (!b.ctx) return false;
+  const pending = batch(b);
+  if (!pending.length) return false;
+  if (b.wakePending && pending.some(item => item.wake && item.wakeAttempts === 0)) {
+    b.wakePending.piggybackedWake = true;
+  }
+  offer(b, pending);
+  const drafts = pending.map((item): CustomMessageEntryDraft => ({ type: "custom_message", ...message(item) }));
+  try {
+    if (!commitCustomMessageDrafts(b.ctx, drafts)) return false;
+    reconcile(b);
+    return true;
+  } catch (error) {
+    report(b, error);
+    return false;
+  }
+}
+
 function flushBeforeWorkingRequest(
   b: Binding,
   signal?: AbortSignal,
@@ -517,23 +540,7 @@ function flushBeforeWorkingRequest(
   if (sessions.get(b.id) !== b || !b.ctx || signal?.aborted || b.closing || b.interruptingCompact || b.sdk?.isCompacting) {
     return false;
   }
-  const pending = batch(b);
-  let committed = false;
-  if (pending.length) {
-    if (b.wakePending && pending.some(item => item.wake && item.wakeAttempts === 0)) {
-      b.wakePending.piggybackedWake = true;
-    }
-    offer(b, pending);
-    const drafts = pending.map((item): CustomMessageEntryDraft => ({ type: "custom_message", ...message(item) }));
-    try {
-      if (commitCustomMessageDrafts(b.ctx, drafts)) {
-        reconcile(b);
-        committed = true;
-      }
-    } catch (error) {
-      report(b, error);
-    }
-  }
+  const committed = commitReadyReceipts(b);
   if (options.consumeWait !== false && b.wait) {
     // Entering an ordinary working request (never summary/preview/withdrawn steer)
     // retires any prior job_wait selection without changing wakePaused.
@@ -665,7 +672,8 @@ async function beforeSettle(b: Binding, event: AgentBeforeSettleEvent, signal?: 
     pending = batch(b);
     return canResume() && !event.continue && !pending.some(item => item.wake) && (finite(b) || nested) && hasUnfinishedJobs(b.id);
   });
-  if (sessions.get(b.id) !== b) return boundaryResult(b, event, pending, false);
+  // Shutdown owns its final flush. A plain detach still owes the drafts it drained.
+  if (sessions.get(b.id) !== b) return b.closing ? undefined : boundaryResult(b, event, pending, false);
   pending = batch(b);
   return boundaryResult(b, event, pending, outcome !== "abort" && canResume());
 }
@@ -700,6 +708,7 @@ function wasQuietUserStopOnBranch(
 
 export function registerJobDelivery(pi: ExtensionAPI, stop?: () => Promise<unknown>): void {
   function current(ctx: ExtensionContext) {
+    if (isSessionDisposed(pi)) return;
     const b = sessions.get(ctx.sessionManager.getSessionId());
     return b?.pi === pi ? b : undefined;
   }

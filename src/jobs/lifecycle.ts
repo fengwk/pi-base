@@ -1,5 +1,5 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { getDeliverySession } from "../pi-session.js";
+import { getDeliverySession, onSessionClose } from "../pi-session.js";
 import { isRootSession, readRootSessionId } from "../subagent/depth.js";
 import { stopJobs, stopOwnedJobs } from "./control.js";
 import { beginJobShutdown } from "./delivery.js";
@@ -39,15 +39,18 @@ function warn(ctx: ExtensionContext, error: unknown): void {
 }
 
 export function registerJobLifecycle(pi: ExtensionAPI): void {
-  pi.on("session_shutdown", async (event, ctx) => {
+  onSessionClose(pi, async (ctx, reason) => {
     const id = ctx.sessionManager.getSessionId();
     const finish = beginJobShutdown(id, pi);
     if (!finish) return;
     const root = isRootSession(ctx) ? readRootSessionId(ctx) : undefined;
-    const cause = event.reason === "new" || event.reason === "resume" ? "switch" : event.reason;
+    const cause = reason === "new" || reason === "resume" ? "switch" : reason;
     try {
       const stopping = cause === "quit" && !root
         ? stopOwnedJobs(id, "owner_stopped") : stopOwnedJobs(id, "session_closed", cause);
+      // Raw dispose() is synchronous. Stop claims are already sealed; detach in finally
+      // now, and surface any later cleanup failure without using the invalidated ctx.
+      if (cause === "dispose") return stopping.then(() => undefined);
       // Pi 1.2 can emit quit before aborting the root Run. Its hold is already released and
       // stops claimed. Settle the Run before Pi invalidates the session and its handlers.
       const session = root && cause === "quit" ? getDeliverySession(ctx) : undefined;
