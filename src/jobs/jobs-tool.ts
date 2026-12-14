@@ -21,9 +21,7 @@ import {
 import { formatElapsedDuration } from "./duration.js";
 import {
   JOB_END_ENTRY,
-  JOB_REMINDER_MESSAGE,
   readBranchJobRecords,
-  readEndedJobIds,
   type JobResultSummary,
 } from "./records.js";
 import { jobRegistry, type DetachedProcess, type Job, type JobOutcome, type ShellJob } from "./registry.js";
@@ -242,21 +240,6 @@ function verifySingleWaitCallBatch(branch: readonly SessionEntry[], toolCallId: 
   return { ok: false, reason: "Could not confirm the current tool call batch for job_wait. No wait was started." };
 }
 
-function findNotInheritedLostIds(branch: readonly SessionEntry[]): Set<string> {
-  const result = new Set<string>();
-  for (const entry of branch) {
-    if (entry.type !== "custom_message" || entry.customType !== JOB_REMINDER_MESSAGE) continue;
-    const text = typeof entry.content === "string"
-      ? entry.content
-      : Array.isArray(entry.content)
-        ? entry.content.flatMap((part) => part && typeof part === "object" && part.type === "text" && typeof part.text === "string" ? [part.text] : []).join("\n")
-        : "";
-    if (!text.includes("not inherited")) continue;
-    for (const id of readEndedJobIds(entry.details)) result.add(id);
-  }
-  return result;
-}
-
 function formatWaitImmediateLine(id: string, job: Job | undefined, status: BranchJobStatus | undefined): { text: string; isError?: boolean } {
   if (job) {
     return { text: `- ${id}: ${job.state}.` };
@@ -320,7 +303,6 @@ function waitJobs(
   const queued = pendingJobOutcomes(owner);
   const owned = new Map(jobRegistry.owned(owner).map((job) => [job.id, job]));
   const visibleDetached = new Map(jobRegistry.detachedVisibleTo(owner).map((process) => [process.id, process]));
-  let notInherited: Set<string> | undefined;
 
   // Validate all targets before accepting (Priority 2 & 3 reject the entire batch).
   const invalidLines: string[] = [];
@@ -345,9 +327,8 @@ function waitJobs(
     if (live) continue;
     const status = readJobStatusFacts(id, records, queued);
     if (!status || status.outcome === "lost") {
-      notInherited ??= findNotInheritedLostIds(branch);
       invalidLines.push(
-        notInherited.has(id)
+        records.lost.get(id) === "fork"
           ? `- ${id}: not inherited in this session; no result will arrive here.`
           : `- ${id}: untracked; no result will arrive here.`,
       );

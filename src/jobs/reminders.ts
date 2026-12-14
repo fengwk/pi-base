@@ -124,7 +124,7 @@ export function registerJobReminders(pi: ExtensionAPI): void {
     if (!jobs.length) return clear(ctx);
     return { message: {
       customType: JOB_REMINDER_MESSAGE, content: lostText(trigger, jobs), display: true,
-      details: { endedJobIds: jobs.map(({ id }) => id) },
+      details: { endedJobIds: jobs.map(({ id }) => id), provenance: trigger === "fork" ? "fork" : "untracked" },
     } };
   });
 
