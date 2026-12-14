@@ -1,12 +1,8 @@
-import { Type } from "typebox";
 import { setImmediate as next } from "node:timers/promises";
 import { describe, expect, it } from "vitest";
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { finishJob, startJob, stopJobs } from "../src/jobs/control.js";
-import { detachSession, hasActiveJobWait, hasPendingJobWake, pendingJobOutcomes } from "../src/jobs/delivery.js";
+import { finishJob } from "../src/jobs/control.js";
+import { hasActiveJobWait } from "../src/jobs/delivery.js";
 import { newJobId } from "../src/jobs/ids.js";
-import { registerJobSupport } from "../src/jobs/index.js";
-import { registerJobsTools } from "../src/jobs/jobs-tool.js";
 import { JOB_RESULT_MESSAGE } from "../src/jobs/records.js";
 import { jobRegistry, type SubagentJob } from "../src/jobs/registry.js";
 import { findJobWaitStep, parseJobWaitStep } from "../src/jobs/wait-result.js";
@@ -14,7 +10,8 @@ import { observePiSessions } from "../src/pi-session.js";
 import { adaptChild } from "../src/subagent/adapter.js";
 import { runSubagent } from "../src/subagent/runner.js";
 import { getSteerQueue } from "../src/subagent/steer.js";
-import { cleanups, customEntries, setup, type Harness, type MultiToolStep } from "./support/offline-session.js";
+import { registerManagedJobHarness } from "./support/managed-jobs.js";
+import { customEntries, setup, type Harness, type MultiToolStep } from "./support/offline-session.js";
 
 observePiSessions();
 
@@ -25,66 +22,26 @@ const waitOnFirst = (ids: string[]): MultiToolStep => ({
 });
 
 type SteerReply = { delivered: boolean; reason?: string; error?: string };
-
-function registerChildHarness(api: ExtensionAPI, ids: string[]) {
-  registerJobsTools(api);
-  registerJobSupport(api);
-  api.on("session_start", (_event, ctx) => {
-    const id = ctx.sessionManager.getSessionId();
-    cleanups.unshift(() => {
-      detachSession(id);
-      jobRegistry.removeForRoot(id);
-    });
-  });
-  api.registerTool({
-    name: "shell",
-    label: "shell",
-    description: "Start a controlled background job.",
-    parameters: Type.Object({}),
-    async execute(_callId, _params, _signal, _onUpdate, ctx) {
-      const owner = ctx.sessionManager.getSessionId();
-      const id = newJobId();
-      const job = { id, kind: "shell" as const, summary: `job-${ids.length}` };
-      ids.push(id);
-      startJob({
-        ...job,
-        state: "running",
-        ownerSessionId: owner,
-        rootSessionId: owner,
-        startedAt: Date.now(),
-        command: "test",
-        pid: 101,
-        workdir: ctx.cwd,
-        outputPath: "test",
-        deadlineAt: Date.now() + 100_000,
-      }, { stop: async () => `stopped-${id}` });
-      cleanups.unshift(async () => { await stopJobs([id], "model").catch(() => undefined); });
-      return { content: [{ type: "text" as const, text: id }], details: { job } };
-    },
-  });
-}
-
-function state(h: Harness, ids: string[]) {
-  const owner = h.session.sessionManager.getSessionId();
-  return {
-    req: h.requests.map((request) => [
-      request.messages.at(-1)?.role,
-      ...["SAW_A", "SAW_C", "SWITCH"].filter((text) => JSON.stringify(request.messages).includes(text)),
-    ]),
-    wait: hasActiveJobWait(owner),
-    pending: [...pendingJobOutcomes(owner).keys()].map((id) => ids.indexOf(id)),
-    wake: hasPendingJobWake(owner),
-    records: customEntries(h.session, JOB_RESULT_MESSAGE)
-      .flatMap((entry) => (entry.details as { endedJobIds?: string[] } | undefined)?.endedJobIds ?? [])
-      .map((id) => ids.indexOf(id)),
-  };
-}
+type SwitchFailure = () => Promise<{ ok: false; error: string; rollback: "confirmed" }>;
+const failingSwitch: SwitchFailure = async () => ({ ok: false, rollback: "confirmed", error: "role unavailable" });
 
 function requestText(h: Harness, index: number): string {
   return JSON.stringify(h.requests[index]!.messages);
 }
 
-function childFactory(h: Harness, switchAgent?: () => Promise<{ ok: false; error: string; rollback: "confirmed" }>) {
+function receiptIds(h: Harness, ids: readonly string[]): number[] {
+  return customEntries(h.session, JOB_RESULT_MESSAGE)
+    .flatMap((entry) => (entry.details as { endedJobIds?: string[] } | undefined)?.endedJobIds ?? [])
+    .map((id) => ids.indexOf(id));
+}
+
+function reminderCount(h: Harness): number {
+  return h.session.messages.filter(
+    (message) => message.role === "custom" && message.customType === "pi-base-turn-budget",
+  ).length;
+}
+
+function childFactory(h: Harness, switchAgent?: SwitchFailure) {
   return {
     spawn: async () => adaptChild(
       h.session,
@@ -111,149 +68,115 @@ function rootContext(h: Harness, rootId: string) {
   } as never;
 }
 
+function startChild(h: Harness, opts: {
+  maxTurns: number;
+  switchAgent?: SwitchFailure;
+  onStarted?: (job: SubagentJob) => void;
+}) {
+  const childId = h.session.sessionManager.getSessionId();
+  const rootId = `root-${newJobId()}`;
+  const run = runSubagent(rootContext(h, rootId), {
+    agentType: "worker",
+    prompt: "start",
+    childDepth: 2,
+    maxTurns: opts.maxTurns,
+    onStarted: opts.onStarted,
+  }, childFactory(h, opts.switchAgent));
+  return { childId, rootId, run };
+}
+
+function completeJob(id: string, marker: string): void {
+  finishJob(id, "completed", `<shell_result job_id="${id}" state="completed"><output>${marker}</output></shell_result>`);
+}
+
 describe("arbitrated pre-turn_end steer preserves a child job_wait selection", () => {
-  it.each(["auth", "switch", "withdraw"] as const)(
-    "keeps waiting after a %s outcome before delivery turn_end, then wakes once on the target",
-    async (issue) => {
-      // Intent: a steer queued before delivery handles turn_end must be arbitrated separately from
-      // consuming the valid job_wait selection. Auth rejection, confirmed role-switch rollback, and
-      // withdrawal all preserve the wait, suppress the non-target receipt, and wake only on A.
-      const ids: string[] = [];
-      let job: SubagentJob | undefined;
-      let attempt: Promise<SteerReply> | undefined;
-      const controller = issue === "withdraw" ? new AbortController() : undefined;
-      const push = () => {
-        if (attempt) return;
-        attempt = getSteerQueue(job!.id)!.enqueue(
-          "SWITCH",
-          issue === "switch" ? "broken" : undefined,
-          5,
-          controller?.signal,
-          issue === "auth" ? () => { throw Error("permission changed"); } : undefined,
-        );
-      };
-      const h = await setup([
-        launch,
-        waitOnFirst(ids),
-        { text: "REPORT" },
-        { text: "EXTRA" },
-      ], (api) => {
-        api.on("turn_end", (event) => {
-          if (event.toolResults.some((result) => result.toolName === "job_wait")) push();
-        });
-        registerChildHarness(api, ids);
-        if (controller) {
-          // Runs after delivery has established the selection, while the queue entry still exists.
-          api.on("turn_end", (event) => {
-            if (event.toolResults.some((result) => result.toolName === "job_wait")) controller.abort();
-          });
-        }
-      }, "tui");
-
-      const rootId = `root-${newJobId()}`;
-      const run = runSubagent(rootContext(h, rootId), {
-        agentType: "worker",
-        prompt: "start",
-        childDepth: 2,
-        maxTurns: 2,
-        onStarted: (started) => { job = started; },
-      }, childFactory(h, async () => ({ ok: false, rollback: "confirmed", error: "role unavailable" })));
-
-      await expect.poll(() => !!attempt).toBe(true);
-      const rejected = await attempt!;
-      await next();
-      expect(rejected).toMatchObject({ delivered: false });
-      expect(state(h, ids)).toMatchObject({
-        req: [["user"], ["toolResult"]],
-        wait: true,
-        pending: [],
-        records: [],
-      });
-
-      finishJob(ids[1]!, "completed", `<shell_result job_id="${ids[1]}" state="completed"><output>SAW_C</output></shell_result>`);
-      await next();
-      await next();
-      const afterC = state(h, ids);
-      expect(afterC.req).toHaveLength(2);
-      expect(afterC.wait).toBe(true);
-      expect(afterC.wake).toBe(false);
-      expect(afterC.records.filter((id) => id === 1).length).toBeLessThanOrEqual(1);
-      expect(afterC.records).not.toContain(0);
-      expect(h.session.messages.some((message) => message.role === "custom" && message.customType === "pi-base-turn-budget")).toBe(false);
-
-      finishJob(ids[0]!, "completed", `<shell_result job_id="${ids[0]}" state="completed"><output>SAW_A</output></shell_result>`);
-      const result = await run;
-      expect(result.state).toBe("completed");
-      expect(h.requests).toHaveLength(3);
-      expect(requestText(h, 2)).toContain("SAW_A");
-      expect(requestText(h, 2)).toContain("SAW_C");
-      expect(state(h, ids)).toMatchObject({ wait: false });
-      expect(state(h, ids).records.sort()).toEqual([0, 1]);
-      jobRegistry.removeForRoot(rootId);
-    },
-  );
-
-  it("keeps waiting when a role-switch steer is queued before the adapter ends the wait turn", async () => {
-    // Intent: the arbitration window also starts before adapter.finishTurn. A failed switch there
-    // must still preserve the wait and wake once on the target.
+  it.each([
+    ["tool_execution_end", "auth"],
+    ["tool_execution_end", "switch"],
+    ["tool_execution_end", "withdraw"],
+    ["turn_end", "auth"],
+    ["turn_end", "switch"],
+    ["turn_end", "withdraw"],
+  ] as const)("keeps waiting after %s + %s, then wakes once on the target", async (phase, issue) => {
+    // Intent: a steer queued before delivery handles turn_end must be arbitrated separately from
+    // consuming the valid job_wait selection. Auth rejection, confirmed role-switch rollback, and
+    // withdrawal all preserve the wait and wake only on A, in both pre-finishTurn windows.
     const ids: string[] = [];
     let job: SubagentJob | undefined;
     let attempt: Promise<SteerReply> | undefined;
+    const controller = issue === "withdraw" ? new AbortController() : undefined;
     const push = () => {
       if (attempt) return;
-      attempt = getSteerQueue(job!.id)!.enqueue("SWITCH", "broken", 5);
+      attempt = getSteerQueue(job!.id)!.enqueue(
+        "SWITCH",
+        issue === "switch" ? "broken" : undefined,
+        5,
+        controller?.signal,
+        issue === "auth" ? () => { throw Error("permission changed"); } : undefined,
+      );
     };
+    const waitTurn = (results: readonly { toolName?: string }[]) =>
+      results.some((result) => result.toolName === "job_wait");
     const h = await setup([
       launch,
       waitOnFirst(ids),
       { text: "REPORT" },
       { text: "EXTRA" },
     ], (api) => {
-      api.on("tool_execution_end", (event) => {
-        if (event.toolName === "job_wait") push();
-      });
-      registerChildHarness(api, ids);
+      if (phase === "tool_execution_end") {
+        api.on("tool_execution_end", (event) => {
+          if (event.toolName !== "job_wait") return;
+          push();
+          controller?.abort();
+        });
+      } else {
+        api.on("turn_end", (event) => { if (waitTurn(event.toolResults)) push(); });
+      }
+      registerManagedJobHarness(api, ids);
+      if (phase === "turn_end" && controller) {
+        // Runs after delivery has established the selection, while the queue entry still exists.
+        api.on("turn_end", (event) => { if (waitTurn(event.toolResults)) controller.abort(); });
+      }
     }, "tui");
 
-    const rootId = `root-${newJobId()}`;
-    const run = runSubagent(rootContext(h, rootId), {
-      agentType: "worker",
-      prompt: "start",
-      childDepth: 2,
+    const { childId, rootId, run } = startChild(h, {
       maxTurns: 2,
+      switchAgent: failingSwitch,
       onStarted: (started) => { job = started; },
-    }, childFactory(h, async () => ({ ok: false, rollback: "confirmed", error: "role unavailable" })));
+    });
 
     await expect.poll(() => !!attempt).toBe(true);
     expect(await attempt!).toMatchObject({ delivered: false });
-    await next();
-    expect(state(h, ids)).toMatchObject({ req: [["user"], ["toolResult"]], wait: true });
-
-    finishJob(ids[1]!, "completed", `<shell_result job_id="${ids[1]}" state="completed"><output>SAW_C</output></shell_result>`);
-    await next();
-    await next();
-    expect(state(h, ids)).toMatchObject({ wait: true, wake: false });
+    await expect.poll(() => hasActiveJobWait(childId)).toBe(true);
     expect(h.requests).toHaveLength(2);
+    expect(receiptIds(h, ids)).toEqual([]);
+    expect(reminderCount(h)).toBe(0);
 
-    finishJob(ids[0]!, "completed", `<shell_result job_id="${ids[0]}" state="completed"><output>SAW_A</output></shell_result>`);
+    completeJob(ids[1]!, "SAW_C");
+    await next();
+    await next();
+    expect(h.requests).toHaveLength(2);
+    expect(hasActiveJobWait(childId)).toBe(true);
+    expect(receiptIds(h, ids)).not.toContain(0);
+
+    completeJob(ids[0]!, "SAW_A");
     const result = await run;
     expect(result.state).toBe("completed");
     expect(h.requests).toHaveLength(3);
     expect(requestText(h, 2)).toContain("SAW_A");
     expect(requestText(h, 2)).toContain("SAW_C");
+    expect(hasActiveJobWait(childId)).toBe(false);
+    expect(receiptIds(h, ids).sort()).toEqual([0, 1]);
+    expect(reminderCount(h)).toBe(0);
     jobRegistry.removeForRoot(rootId);
   });
 
   it("lets a committed steer consume the selection once and keeps later receipts as normal wakes", async () => {
-    // Intent: the success path is unchanged: a genuinely committed steer retires the wait exactly once,
-    // includes its input in the next request, and later non-target/target receipts each wake normally.
+    // Intent: the success path is unchanged: a genuinely committed steer retires the wait exactly
+    // once and later non-target/target receipts each wake normally.
     const ids: string[] = [];
     let job: SubagentJob | undefined;
     let attempt: Promise<SteerReply> | undefined;
-    const push = () => {
-      if (attempt) return;
-      attempt = getSteerQueue(job!.id)!.enqueue("SWITCH", undefined, 5);
-    };
     const h = await setup([
       launch,
       waitOnFirst(ids),
@@ -262,35 +185,35 @@ describe("arbitrated pre-turn_end steer preserves a child job_wait selection", (
       { text: "AFTER_A" },
     ], (api) => {
       api.on("turn_end", (event) => {
-        if (event.toolResults.some((result) => result.toolName === "job_wait")) push();
+        if (!attempt && event.toolResults.some((result) => result.toolName === "job_wait")) {
+          attempt = getSteerQueue(job!.id)!.enqueue("SWITCH", undefined, 5);
+        }
       });
-      registerChildHarness(api, ids);
+      registerManagedJobHarness(api, ids);
     }, "tui");
 
-    const rootId = `root-${newJobId()}`;
-    const run = runSubagent(rootContext(h, rootId), {
-      agentType: "worker",
-      prompt: "start",
-      childDepth: 2,
+    const { childId, rootId, run } = startChild(h, {
       maxTurns: 2,
       onStarted: (started) => { job = started; },
-    }, childFactory(h));
+    });
 
     await expect.poll(() => !!attempt).toBe(true);
     expect(await attempt!).toMatchObject({ delivered: true });
     await expect.poll(() => h.requests.length).toBe(3);
     expect(requestText(h, 2)).toContain("SWITCH");
-    expect(hasActiveJobWait(h.session.sessionManager.getSessionId())).toBe(false);
+    expect(hasActiveJobWait(childId)).toBe(false);
+    expect(receiptIds(h, ids)).toEqual([]);
 
-    finishJob(ids[1]!, "completed", `<shell_result job_id="${ids[1]}" state="completed"><output>SAW_C</output></shell_result>`);
+    completeJob(ids[1]!, "SAW_C");
     await expect.poll(() => h.requests.length).toBe(4);
     expect(requestText(h, 3)).toContain("SAW_C");
 
-    finishJob(ids[0]!, "completed", `<shell_result job_id="${ids[0]}" state="completed"><output>SAW_A</output></shell_result>`);
+    completeJob(ids[0]!, "SAW_A");
     const result = await run;
     expect(result.state).toBe("completed");
     expect(h.requests).toHaveLength(5);
     expect(requestText(h, 4)).toContain("SAW_A");
+    expect(receiptIds(h, ids).sort()).toEqual([0, 1]);
     jobRegistry.removeForRoot(rootId);
   });
 
@@ -300,10 +223,6 @@ describe("arbitrated pre-turn_end steer preserves a child job_wait selection", (
     const ids: string[] = [];
     let job: SubagentJob | undefined;
     let attempt: Promise<SteerReply> | undefined;
-    const push = () => {
-      if (attempt) return;
-      attempt = getSteerQueue(job!.id)!.enqueue("SWITCH", "broken", 5);
-    };
     const h = await setup([
       launch,
       waitOnFirst(ids),
@@ -311,76 +230,78 @@ describe("arbitrated pre-turn_end steer preserves a child job_wait selection", (
       { text: "AFTER_C" },
     ], (api) => {
       api.on("turn_end", (event) => {
-        if (!event.toolResults.some((result) => result.toolName === "job_wait") || attempt) return;
-        push();
-        finishJob(ids[0]!, "completed", `<shell_result job_id="${ids[0]}" state="completed"><output>SAW_A</output></shell_result>`);
+        if (attempt || !event.toolResults.some((result) => result.toolName === "job_wait")) return;
+        attempt = getSteerQueue(job!.id)!.enqueue("SWITCH", "broken", 5);
+        completeJob(ids[0]!, "SAW_A");
       });
-      registerChildHarness(api, ids);
+      registerManagedJobHarness(api, ids);
     }, "tui");
 
-    const rootId = `root-${newJobId()}`;
-    const run = runSubagent(rootContext(h, rootId), {
-      agentType: "worker",
-      prompt: "start",
-      childDepth: 2,
+    const { childId, rootId, run } = startChild(h, {
       maxTurns: 2,
+      switchAgent: failingSwitch,
       onStarted: (started) => { job = started; },
-    }, childFactory(h, async () => ({ ok: false, rollback: "confirmed", error: "role unavailable" })));
+    });
 
     await expect.poll(() => !!attempt).toBe(true);
     expect(await attempt!).toMatchObject({ delivered: false });
     await expect.poll(() => h.requests.length).toBe(3);
-    expect(hasActiveJobWait(h.session.sessionManager.getSessionId())).toBe(false);
+    expect(hasActiveJobWait(childId)).toBe(false);
     expect(requestText(h, 2)).toContain("SAW_A");
-    expect(h.session.messages.some((message) => message.role === "custom" && message.customType === "pi-base-turn-budget")).toBe(false);
+    expect(reminderCount(h)).toBe(0);
 
-    finishJob(ids[1]!, "completed", `<shell_result job_id="${ids[1]}" state="completed"><output>SAW_C</output></shell_result>`);
+    completeJob(ids[1]!, "SAW_C");
     const result = await run;
     expect(result.state).toBe("completed");
     expect(h.requests).toHaveLength(4);
     expect(requestText(h, 3)).toContain("SAW_C");
+    expect(receiptIds(h, ids).sort()).toEqual([0, 1]);
     jobRegistry.removeForRoot(rootId);
   });
 
-  it("does not treat an overridden wait result as a yielded wait in the child adapter", async () => {
-    // Intent: adapter, delivery, and notify share one structural matcher; a rewritten duplicate-target
-    // result is not a single valid wait, so delivery recovers and the soft budget reminder is not lost.
-    const ids: string[] = [];
-    const h = await setup([
-      { toolCall: "shell" },
-      waitOnFirst(ids),
-      { text: "FINAL_AFTER_OVERRIDE" },
-      { text: "AFTER_JOB" },
-    ], (api) => {
-      api.on("tool_result", (event) => {
-        if (event.toolName !== "job_wait") return;
-        return { content: event.content, details: { waitFor: [ids[0]!, ids[0]!] }, isError: false };
-      });
-      registerChildHarness(api, ids);
-    }, "tui");
+  it.each(["duplicate", "different"] as const)(
+    "treats a rewritten %s-target wait result as an invalid result after a fresh reminder",
+    async (variant) => {
+      // Intent: an overridden result must follow the same recovery as any invalid wait result:
+      // no active wait, one recovery request, then normal receipt wakes. The reminder must be
+      // newly triggered by the failed wait turn (maxTurns=2), never carried from the shell turn.
+      const ids: string[] = [];
+      const h = await setup([
+        launch,
+        waitOnFirst(ids),
+        { text: "FINAL_AFTER_OVERRIDE" },
+        { text: "AFTER_JOBS" },
+      ], (api) => {
+        api.on("tool_result", (event) => {
+          if (event.toolName !== "job_wait") return;
+          const waitFor = variant === "duplicate" ? [ids[0]!, ids[0]!] : [ids[1]!];
+          return { content: event.content, details: { waitFor }, isError: false };
+        });
+        registerManagedJobHarness(api, ids);
+      }, "tui");
 
-    const rootId = `root-${newJobId()}`;
-    const childId = h.session.sessionManager.getSessionId();
-    const run = runSubagent(rootContext(h, rootId), {
-      agentType: "worker",
-      prompt: "start",
-      childDepth: 2,
-      maxTurns: 1,
-    }, childFactory(h));
+      const { childId, rootId, run } = startChild(h, { maxTurns: 2 });
 
-    await expect.poll(() => h.requests.length).toBe(3);
-    expect(hasActiveJobWait(childId)).toBe(false);
-    expect(requestText(h, 2)).toContain("turn budget");
-    expect(h.session.messages.filter((message) => message.role === "custom" && message.customType === "pi-base-turn-budget")).toHaveLength(1);
+      await expect.poll(() => h.requests.length).toBe(3);
+      expect(hasActiveJobWait(childId)).toBe(false);
+      expect(requestText(h, 0)).not.toContain("turn budget");
+      expect(requestText(h, 1)).not.toContain("turn budget");
+      const recovery = requestText(h, 2);
 
-    finishJob(ids[0]!, "completed", `<shell_result job_id="${ids[0]}" state="completed"><output>SAW_JOB</output></shell_result>`);
-    await expect.poll(() => h.requests.length).toBe(4);
-    expect(requestText(h, 3)).toContain("SAW_JOB");
-    const result = await run;
-    expect(result.state).toBe("completed");
-    expect(result.report).toBe("AFTER_JOB");
-    jobRegistry.removeForRoot(rootId);
-  });
+      completeJob(ids[0]!, "SAW_A");
+      completeJob(ids[1]!, "SAW_B");
+      await expect.poll(() => h.requests.length).toBe(4);
+      expect(requestText(h, 3)).toContain("SAW_A");
+      expect(requestText(h, 3)).toContain("SAW_B");
+      const result = await run;
+      expect(result.state).toBe("completed");
+      expect(result.report).toBe("AFTER_JOBS");
+      // `different` is expected red until wait-result compares call arguments with details.waitFor.
+      expect(recovery).toContain("turn budget");
+      expect(reminderCount(h)).toBe(1);
+      jobRegistry.removeForRoot(rootId);
+    },
+  );
 });
 
 describe("shared job_wait step matching", () => {
@@ -390,11 +311,12 @@ describe("shared job_wait step matching", () => {
     role: "toolResult" as const, toolCallId: "call-1", toolName: "job_wait", isError: false, details, ...extra,
   });
 
-  it("accepts one matching non-error call with unique non-empty targets", () => {
+  it("accepts one matching non-error call with identical call/result target sets", () => {
     expect(parseJobWaitStep(assistant([{ type: "text", text: "waiting" }, call]), [result()]))
       .toEqual({ callId: "call-1", waitFor: ["jb_1"] });
-    expect(parseJobWaitStep(assistant([call]), [result({ waitFor: ["jb_1", "jb_2"] })]))
-      .toEqual({ callId: "call-1", waitFor: ["jb_1", "jb_2"] });
+    const twoTargets = { ...call, id: "call-2", arguments: { ids: ["jb_1", "jb_2"] } };
+    expect(parseJobWaitStep(assistant([twoTargets]), [result({ waitFor: ["jb_1", "jb_2"] }, { toolCallId: "call-2" })]))
+      .toEqual({ callId: "call-2", waitFor: ["jb_1", "jb_2"] });
   });
 
   it("rejects invalid or overridden tool results", () => {
@@ -408,6 +330,12 @@ describe("shared job_wait step matching", () => {
     expect(parseJobWaitStep(assistant([call]), [result(), result()])).toBeUndefined();
     expect(parseJobWaitStep(assistant([{ ...call, name: "job_list" }]), [result()])).toBeUndefined();
     expect(parseJobWaitStep(assistant([call], "aborted"), [result()])).toBeUndefined();
+  });
+
+  it("rejects call arguments that differ from the result targets", () => {
+    // Expected red until wait-result matches call.arguments.ids against details.waitFor.
+    expect(parseJobWaitStep(assistant([call]), [result({ waitFor: ["jb_1", "jb_2"] })])).toBeUndefined();
+    expect(parseJobWaitStep(assistant([call]), [result({ waitFor: ["jb_2"] })])).toBeUndefined();
   });
 
   it("recognizes only a run that ends in the wait step", () => {

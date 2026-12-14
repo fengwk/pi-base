@@ -1,6 +1,7 @@
 import { beforeEach, afterEach, describe, expect, it } from "vitest";
 import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import piBaseExtension, { type PiBaseNotifyPayload } from "../index.js";
 import { registerNotifySupport } from "../src/notify.js";
 import { askSubagentPermissionHost, clearSubagentPermissionHost } from "../src/subagent/permission-host.js";
@@ -176,7 +177,13 @@ describe("notify support", () => {
     // result suppresses the completion ping, while an error or details override does not.
     const registry = createToolRegistry({ hasUI: true });
     const payloads: PiBaseNotifyPayload[] = [];
-    registerNotifySupport(registry.pi as any, {
+    const notifyPi: Pick<ExtensionAPI, "on"> = {
+      on(event: string, handler: (...args: never[]) => unknown) {
+        registry.pi.on(event, handler);
+        return () => {};
+      },
+    };
+    registerNotifySupport(notifyPi, {
       loadSettings: () => ({ settings: { notify: { agentEnd: true } } }) as never,
       sendNotification: async (payload) => {
         payloads.push(payload);
