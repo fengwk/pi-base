@@ -262,7 +262,7 @@ async function execute(handle: SubagentSession, args: RunSubagentArgs, reservati
     if (type) args.validateAgent?.(type);
     else if (job) throw Error("Missing child agent type.");
     if (job) {
-      const nextQueue = new SteerQueue(job, next => activity?.restart(next));
+      const nextQueue = new SteerQueue(job, () => activity?.restart());
       queue = nextQueue;
       try {
         jobRegistry.batch(() => {
