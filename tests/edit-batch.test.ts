@@ -219,6 +219,20 @@ describe("edit batches", () => {
     expect(await readFile(file)).toEqual(Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from("A B\nC\r\nG\n", "utf16le")]));
   });
 
+  it("rejects an unpaired low surrogate without applying any edit in the batch", async () => {
+    const root = await createTempWorkspace();
+    const file = join(root, "example.txt");
+    const original = Buffer.from("alpha\r\nomega\n");
+    await writeFile(file, original);
+    const result = await execute(createEdit(), root, [
+      { old_string: "alpha", new_string: "ALPHA" },
+      { old_string: "omega", new_string: "\uDC00" },
+    ]);
+    expect(result.isError).toBe(true);
+    expect(getText(result)).toContain("unpaired UTF-16 surrogate U+DC00 on line 2");
+    expect(await readFile(file)).toEqual(original);
+  });
+
   it("does not partially write a batch when a declared encoding cannot represent its output", async () => {
     // Intent: encoding round-trip failure remains an all-before-write validation for batches.
     const root = await createTempWorkspace();

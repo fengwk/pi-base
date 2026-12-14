@@ -61,9 +61,10 @@ function formatLocations(result: any): string {
 }
 
 function formatWorkspaceSymbols(result: any, limit: number): string {
-  const list = Array.isArray(result) ? result.slice(0, limit) : [];
-  if (list.length === 0) return "No symbols found";
-  return list
+  if (!Array.isArray(result) || result.length === 0) return "No symbols found";
+  if (limit === 0) return "Symbols found, but none displayed (limit: 0).";
+  return result
+    .slice(0, limit)
     .map((symbol: any) => `${symbol.name} (${SYMBOL_KIND_NAMES[symbol.kind] ?? `kind ${symbol.kind}`}) - ${symbol.location?.uri ?? symbol.uri ?? "unknown"}`)
     .join("\n");
 }

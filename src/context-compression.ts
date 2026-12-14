@@ -1,6 +1,6 @@
 import { existsSync, realpathSync } from "node:fs";
-import { dirname, isAbsolute, relative } from "node:path";
-import { normalizeSlashes, resolveToCwd, resolveToolPath } from "./path-utils.js";
+import { dirname } from "node:path";
+import { normalizeSlashes, relativePathWithinRoot, resolveToCwd, resolveToolPath } from "./path-utils.js";
 import type { ContextCompressionConfig } from "./config.js";
 import { readJobStart } from "./jobs/records.js";
 
@@ -177,16 +177,10 @@ function buildSkillRoots(cwd: string, options: ContextCompressionProjectionOptio
   return roots;
 }
 
-function isUnderDirectory(path: string, directory: string): boolean {
-  if (path === directory) return true;
-  const rel = relative(directory, path);
-  return rel !== "" && !rel.startsWith("..") && !isAbsolute(rel);
-}
-
 function isSkillReadPath(path: string | undefined, skillRoots: ReadonlySet<string>): boolean {
   if (!path || skillRoots.size === 0) return false;
   for (const root of skillRoots) {
-    if (path === root || isUnderDirectory(path, root)) return true;
+    if (relativePathWithinRoot(root, path) !== undefined) return true;
   }
   return false;
 }

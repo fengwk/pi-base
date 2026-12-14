@@ -76,6 +76,7 @@ describe("path utilities", () => {
 
     expect(relativePathWithinRoot("C:\\repo", "C:\\repo", "win32")).toBe(".");
     expect(relativePathWithinRoot("C:\\repo", "C:\\REPO\\src\\app.ts", "win32")).toBe("src/app.ts");
+    expect(relativePathWithinRoot("C:\\repo", "C:\\repo\\..cache\\child.txt", "win32")).toBe("..cache/child.txt");
     expect(relativePathWithinRoot("C:\\repo", "C:\\repo2\\src\\app.ts", "win32")).toBeUndefined();
     expect(relativePathWithinRoot("C:\\repo", "D:\\repo\\src\\app.ts", "win32")).toBeUndefined();
     expect(relativePathWithinRoot("C:\\repo", "\\\\server\\share\\src\\app.ts", "win32")).toBeUndefined();

@@ -6,7 +6,7 @@ import { createInterface } from "node:readline";
 import { isInsideGitRepository } from "./git-root.js";
 import { ensureTool } from "./internal/pi-coding-agent-utils.js";
 import { normalizeToLF } from "./line-endings.js";
-import { describeToolWorkdirForDisplay, resolveToolPath, resolveToolWorkdir } from "./path-utils.js";
+import { describeToolWorkdirForDisplay, relativePathWithinRoot, resolveToolPath, resolveToolWorkdir } from "./path-utils.js";
 import { createGracefulTerminator } from "./process-termination.js";
 import { formatOptionalArgs, shortenHomePath, styleAccent, styleMuted, styleOutput, styleToolTitle } from "./render.js";
 import {
@@ -1103,8 +1103,8 @@ function formatMatchBlockLines(block: string, submatches: RipgrepSubmatch[] | un
 
 function formatGrepMatchPath(filePath: string, absolutePath: string, searchPathIsDirectory: boolean): string {
   if (searchPathIsDirectory) {
-    const relative = path.relative(absolutePath, filePath);
-    if (relative && !relative.startsWith("..") && !path.isAbsolute(relative)) return relative.replace(/\\/g, "/");
+    const relative = relativePathWithinRoot(absolutePath, filePath);
+    if (relative !== undefined && relative !== ".") return relative;
   }
   return path.basename(filePath);
 }

@@ -168,6 +168,11 @@ describe("lsp tools", () => {
       expect(getText(result)).toContain("UserService");
       expect(getText(result)).toContain("(Class)");
       expect(getText(result)).toContain("file:///tmp/UserService.java");
+
+      // Intent: a local display limit of zero must not report a nonempty server result as empty.
+      const hidden = await registry.getTool("lsp_workspace_symbols").execute("2", { workdir: ".", path: "src/App.java", query: "UserService", limit: 0 }, undefined, undefined, { cwd: process.cwd() });
+      expect(hidden.isError).not.toBe(true);
+      expect(getText(hidden)).toBe("Symbols found, but none displayed (limit: 0).");
     } finally {
       lspManager.getClient = original;
     }
@@ -195,13 +200,13 @@ describe("lsp tools", () => {
     }
   });
 
-  it("returns no symbols when workspaceSymbols is empty", async () => {
+  it.each([undefined, 0])("returns no symbols when workspaceSymbols is empty (limit: %s)", async (limit) => {
     const registry = createToolRegistry();
     registerLspTools(registry.pi as any);
     const original = lspManager.getClient.bind(lspManager);
     lspManager.getClient = async () => mockLspClient({ workspaceSymbols: async () => [] });
     try {
-      const result = await registry.getTool("lsp_workspace_symbols").execute("1", { workdir: ".", path: "src/App.java", query: "Missing" }, undefined, undefined, { cwd: process.cwd() });
+      const result = await registry.getTool("lsp_workspace_symbols").execute("1", { workdir: ".", path: "src/App.java", query: "Missing", limit }, undefined, undefined, { cwd: process.cwd() });
       expect(getText(result)).toBe("No symbols found");
     } finally {
       lspManager.getClient = original;

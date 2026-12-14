@@ -87,6 +87,20 @@ if (process.env.PI_BASE_FAKE_RG_REQUIRE_IGNORE_CASE === "1" && !process.argv.inc
 }
 
 describe("executeGrep native ripgrep path", () => {
+  it("keeps ..-prefixed directories in displayed match paths", async () => {
+    // Intent: a leading double dot in a directory name is not parent traversal.
+    const root = await createTempWorkspace();
+    fakeToolState.rgPath = "rg";
+    await mkdir(join(root, "..cache"));
+    await writeFile(join(root, "..cache", "child.txt"), "needle nested\n");
+    await writeFile(join(root, "child.txt"), "needle root\n");
+
+    const result = await executeGrep("grep-double-dot", { path: ".", pattern: "needle" }, undefined, undefined, { cwd: root });
+
+    expect(result.isError).not.toBe(true);
+    expect(getText(result).split("\n").sort()).toEqual(["..cache/child.txt:1: needle nested", "child.txt:1: needle root"]);
+  });
+
   it.each([
     { multiline: false, pattern: "a.c", content: "abc\n" },
     { multiline: true, pattern: "alpha\\nbeta", content: "alpha\nbeta\n" },

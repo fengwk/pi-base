@@ -680,6 +680,14 @@ function describeUnrepresentable(encoding: TextEncoding, character: string, text
 }
 
 function encodeExact(text: string, encoding: TextEncoding): Buffer {
+  // Intent: Unicode-mode matching skips valid pairs and catches lone surrogates before lossy encoding.
+  const loneSurrogate = text.search(/[\uD800-\uDFFF]/u);
+  if (loneSurrogate !== -1) {
+    const hex = text.charCodeAt(loneSurrogate).toString(16).toUpperCase();
+    throw new UnrepresentableTextError(
+      `The resulting text cannot be encoded in ${encoding.name}: unpaired UTF-16 surrogate U+${hex} on line ${lineOfOffset(text, loneSurrogate)}.`,
+    );
+  }
   if (encoding.name === "UTF-8") return Buffer.from(text, "utf8");
   if (encoding.name === "US-ASCII") {
     for (let offset = 0; offset < text.length; ) {

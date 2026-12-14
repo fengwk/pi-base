@@ -54,6 +54,25 @@ describe("write behavior", () => {
     expect(await readFile(join(root, "x.ts"), "utf8")).toBe("x");
   });
 
+  it("rejects an unpaired high surrogate without rewriting the existing file", async () => {
+    const root = await createTempWorkspace();
+    const path = "example.txt";
+    const original = Buffer.from("original\n");
+    await writeFile(join(root, path), original);
+    const registry = createToolRegistry();
+    registerWriteTool(registry.pi as any);
+    const write = registry.getTool("write");
+    const invalid = await write.execute("1", { path, content: "first\r\nA\uD800B" }, undefined, undefined, { cwd: root });
+    expect(invalid.isError).toBe(true);
+    expect(getText(invalid)).toContain("unpaired UTF-16 surrogate U+D800 on line 2");
+    expect(await readFile(join(root, path))).toEqual(original);
+
+    // Intent: valid supplementary characters and explicit U+FFFD must still be written verbatim.
+    const valid = await write.execute("2", { path, content: "\u{1F600}\uFFFD" }, undefined, undefined, { cwd: root });
+    expect(valid.isError).not.toBe(true);
+    expect((await readFile(join(root, path))).toString("hex")).toBe("f09f9880efbfbd");
+  });
+
   it.each([
     { label: "path", args: { path: "@@team/notes.txt" } },
     { label: "workdir", args: { workdir: "@@team", path: "notes.txt" } },

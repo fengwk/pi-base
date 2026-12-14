@@ -44,7 +44,7 @@ When the server does not declare `workspace/symbol`, the tool reports the missin
 
 ## Limit
 
-`limit` only restricts the local display. The request itself still returns however many results the server decides.
+`limit` only restricts the local display. With `limit: 0`, the tool still queries the server and reports whether it found any symbols, without displaying them.
 
 Output format:
 

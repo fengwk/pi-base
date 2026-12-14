@@ -406,15 +406,18 @@ describe("context compression", () => {
   });
 
   // Intent: skill reads from <available_skills> must stay visible even when age compression would mask reads.
-  it("does not mask skill read outputs when the path is listed in available_skills", async () => {
+  it.each(["SKILL.md", "..cache/child.txt"])("does not mask %s under a listed skill directory", async (file) => {
     const root = await createTempWorkspace();
     const skillFile = join(root, "skills", "demo-skill", "SKILL.md");
-    await mkdir(dirname(skillFile), { recursive: true });
+    const readPath = `skills/demo-skill/${file}`;
+    const readFilePath = join(root, readPath);
+    await mkdir(dirname(readFilePath), { recursive: true });
     await writeFile(skillFile, "# demo", "utf8");
-    const readBody = `[skills/demo-skill/SKILL.md#A1B2]\n1:# demo`;
+    if (readFilePath !== skillFile) await writeFile(readFilePath, "# demo", "utf8");
+    const readBody = `[${readPath}#A1B2]\n1:# demo`;
     const messages = [
       userMessage("load"),
-      { role: "assistant", content: [{ type: "toolCall", id: "r1", name: "read", arguments: { path: "skills/demo-skill/SKILL.md" } }] },
+      { role: "assistant", content: [{ type: "toolCall", id: "r1", name: "read", arguments: { path: readPath } }] },
       { role: "toolResult", toolCallId: "r1", toolName: "read", content: [{ type: "text", text: readBody }], isError: false },
       assistantTextMessage("ok"),
       userMessage("later"),
