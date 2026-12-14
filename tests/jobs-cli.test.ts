@@ -59,9 +59,10 @@ beforeEach(() => {
   }));
 });
 
-function launch(mode: "print" | "json" | "rpc" | "tui", scenario = "hold") {
+function launch(mode: "print" | "json" | "rpc" | "tui", scenario = "hold", tuiMode?: "regular" | "fullscreen") {
   const args = [process.execPath, cli, "--offline", "--no-extensions", "--no-mcp", "--approve",
     "-e", extension, "-e", provider, "--model", "jobs-local/fixture", "--session", session];
+  if (tuiMode) args.push("--tui-mode", tuiMode);
   if (scenario === "tui-task") args.push("--agent", "parent");
   if (mode === "rpc" || mode === "json") args.push("--mode", mode);
   if (mode === "print") args.push("--print");
@@ -123,6 +124,27 @@ function records(kind: "shell" | "detached" = "shell") {
   const assistants = branch.filter(e => e.type === "message" && e.message.role === "assistant");
   return { job: job!, id: job!.id, assistants, results: custom.filter(e => e.customType === "pi-base-job-result"),
     reminders: custom.filter(e => e.customType === "pi-base-job-reminder") };
+}
+
+function jobStarts() {
+  return SessionManager.open(session).getBranch()
+    .filter(e => e.type === "message" && e.message.role === "toolResult" && e.message.toolName === "shell")
+    .map(e => e.type === "message" && e.message.role === "toolResult" ? readJobStart(e.message.details)?.id : undefined)
+    .filter((id): id is string => !!id);
+}
+
+function receiptIds() {
+  return SessionManager.open(session).getBranch()
+    .filter(e => e.type === "custom_message" && e.customType === "pi-base-job-result")
+    .flatMap(e => e.type === "custom_message" ? ((e.details as { endedJobIds?: string[] })?.endedJobIds ?? []) : []);
+}
+
+async function quietReceipt(id: string, otherId: string) {
+  await wait(`quiet receipt for ${id}`, () => receiptIds().filter(ended => ended === id).length === 1);
+  expect(receiptIds().filter(ended => ended === id)).toHaveLength(1);
+  expect(receiptIds()).not.toContain(otherId);
+  expect(existsSync(file("request-3"))).toBe(false);
+  expect(existsSync(file("request-4"))).toBe(false);
 }
 
 async function cancelled(reason: string, cause: string) {
@@ -232,29 +254,95 @@ describe.skipIf(process.platform === "win32")("Pi CLI managed jobs", () => {
     // Release non-target A first -> exits quietly with NO third model request while CLI keeps holding on B.
     writeFileSync(file("release-a"), "");
     await wait("worker a exit", () => !alive(worker("a")!));
-    await delay(120);
     expect(closed).toBe(false);
     expect(existsSync(file("request-3"))).toBe(false);
+    expect(existsSync(file("request-4"))).toBe(false);
     expect(alive(worker("b")!)).toBe(true);
 
     // Release target B -> wakes once into request-3 seeing both A and B, outputs FINAL_WAIT_ANSWER, exits 0.
     writeFileSync(file("release-b"), "");
     await exit(0, null);
     expect(output).toContain("FINAL_WAIT_ANSWER");
-    expect(existsSync(file("request-3"))).toBe(true);
+    expect(readFileSync(file("request-3"), "utf8")).toContain("WORKER_A_FINISHED");
+    expect(readFileSync(file("request-3"), "utf8")).toContain("WORKER_B_FINISHED");
     expect(existsSync(file("request-4"))).toBe(false);
     expect(alive(worker("b")!)).toBe(false);
 
-    const branch = SessionManager.open(session).getBranch();
-    const starts = branch
-      .filter(e => e.type === "message" && e.message.role === "toolResult" && e.message.toolName === "shell")
-      .map(e => e.type === "message" && e.message.role === "toolResult" ? readJobStart(e.message.details)?.id : undefined)
-      .filter((id): id is string => !!id);
+    const starts = jobStarts();
     expect(starts).toHaveLength(2);
-    const resultEntries = branch.filter(e => e.type === "custom_message" && e.customType === "pi-base-job-result");
-    const endedIds = resultEntries.flatMap(e => e.type === "custom_message" ? ((e.details as { endedJobIds?: string[] })?.endedJobIds ?? []) : []);
+    const endedIds = receiptIds();
     expect(endedIds.sort()).toEqual([...starts].sort());
-    const assistants = branch.filter(e => e.type === "message" && e.message.role === "assistant");
+    for (const id of starts) expect(endedIds.filter(ended => ended === id)).toHaveLength(1);
+    const assistants = SessionManager.open(session).getBranch().filter(e => e.type === "message" && e.message.role === "assistant");
+    expect(assistants.at(-1)).toMatchObject({ message: { content: [{ text: "FINAL_WAIT_ANSWER" }] } });
+  }, timeout);
+
+  // Intent: T12 over RPC — hold on target B, commit A once without a turn, then wake once with both receipts.
+  it("RPC job_wait holds strictly on target B and delivers both receipts on wake", async () => {
+    launch("rpc", "wait-two");
+    await response("prompt");
+    // Interactive modes settle the job_wait run before the target completes; that settlement is the hold barrier.
+    await wait("initial run settled with both workers", () => existsSync(file("settled-2")) && !!worker("a") && !!worker("b"));
+    const [aId, bId] = jobStarts();
+    expect(aId).toBeTruthy();
+    expect(bId).toBeTruthy();
+
+    writeFileSync(file("release-a"), "");
+    await wait("worker a exit", () => !alive(worker("a")!));
+    await quietReceipt(aId!, bId!);
+    expect(alive(worker("b")!)).toBe(true);
+
+    writeFileSync(file("release-b"), "");
+    await wait("final request", () => existsSync(file("request-3")));
+    const request = readFileSync(file("request-3"), "utf8");
+    expect(request).toContain("WORKER_A_FINISHED");
+    expect(request).toContain("WORKER_B_FINISHED");
+    await wait("final settlement", () => existsSync(file("settled-3")));
+    expect(existsSync(file("request-4"))).toBe(false);
+    expect(alive(worker("b")!)).toBe(false);
+    child.stdin.end();
+    await exit();
+
+    const starts = jobStarts();
+    const endedIds = receiptIds();
+    expect(endedIds.sort()).toEqual([...starts].sort());
+    for (const id of starts) expect(endedIds.filter(ended => ended === id)).toHaveLength(1);
+    const assistants = SessionManager.open(session).getBranch().filter(e => e.type === "message" && e.message.role === "assistant");
+    expect(assistants.at(-1)).toMatchObject({ message: { content: [{ text: "FINAL_WAIT_ANSWER" }] } });
+  }, timeout);
+
+  // Intent: T12 over the real TUI (regular and fullscreen) — A lands quietly in the transcript, B wakes once.
+  it.each(["regular", "fullscreen"] as const)("TUI %s job_wait holds strictly on target B and delivers both receipts on wake", async tuiMode => {
+    launch("tui", "wait-two", tuiMode);
+    // Interactive modes settle the job_wait run before the target completes; that settlement is the hold barrier.
+    await wait("initial run settled with both workers", () => existsSync(file("settled-2")) && !!worker("a") && !!worker("b"));
+    const [aId, bId] = jobStarts();
+    expect(aId).toBeTruthy();
+    expect(bId).toBeTruthy();
+
+    writeFileSync(file("release-a"), "");
+    await wait("worker a exit", () => !alive(worker("a")!));
+    await quietReceipt(aId!, bId!);
+    await wait("A receipt painted", () => output.includes("[completed ·") && output.includes(aId!.slice(-6)));
+    expect(alive(worker("b")!)).toBe(true);
+    expect(output).not.toContain("MISSING_RESULTS");
+
+    writeFileSync(file("release-b"), "");
+    await wait("final answer", () => output.includes("FINAL_WAIT_ANSWER"));
+    await wait("final settlement", () => existsSync(file("settled-3")));
+    expect(existsSync(file("request-3"))).toBe(true);
+    expect(readFileSync(file("request-3"), "utf8")).toContain("WORKER_A_FINISHED");
+    expect(readFileSync(file("request-3"), "utf8")).toContain("WORKER_B_FINISHED");
+    expect(existsSync(file("request-4"))).toBe(false);
+    expect(alive(worker("b")!)).toBe(false);
+    child.stdin.write("\x04");
+    await exit();
+
+    const starts = jobStarts();
+    const endedIds = receiptIds();
+    expect(endedIds.sort()).toEqual([...starts].sort());
+    for (const id of starts) expect(endedIds.filter(ended => ended === id)).toHaveLength(1);
+    const assistants = SessionManager.open(session).getBranch().filter(e => e.type === "message" && e.message.role === "assistant");
     expect(assistants.at(-1)).toMatchObject({ message: { content: [{ text: "FINAL_WAIT_ANSWER" }] } });
   }, timeout);
 
