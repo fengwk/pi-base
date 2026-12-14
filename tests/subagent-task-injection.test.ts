@@ -167,7 +167,7 @@ describe("task tool injection", () => {
     expect(policy).toContain("responsible for decisions, verification, integration and the overall outcome");
     expect(normalizedPrompt).toContain("not a hard stop or a guaranteed report");
     expect(sections.rules).toMatch(/Asynchronous results can resume the session at eligible boundaries/);
-    expect(normalizedPrompt).toContain("The default is `7`");
+    expect(normalizedPrompt).toContain("Dispatch or resume sets the budget (default: `7`)");
     expect(normalizedPrompt).not.toContain("Maximize parallel delegation.");
     expect(prompt).toContain("<available_subagents>");
     expect(prompt).toContain("</available_subagents>");
@@ -238,7 +238,7 @@ describe("task tool injection", () => {
       { systemPromptOptions: { cwd: root, selectedTools: registry.getActiveTools() } },
       { cwd: root },
     );
-    expect(String(result?.systemPrompt ?? "")).toContain("The default is `9`");
+    expect(String(result?.systemPrompt ?? "")).toContain("Dispatch or resume sets the budget (default: `9`)");
   });
 
   it("omits delegation sections at maxDepth and escapes subagent descriptions when enabled again", async () => {
