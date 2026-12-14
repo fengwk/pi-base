@@ -1,4 +1,4 @@
-import { beforeEach, afterEach, describe, expect, it } from "vitest";
+import { beforeEach, afterEach, describe, expect, it, vi } from "vitest";
 import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import piBaseExtension, { type PiBaseNotifyPayload } from "../index.js";
@@ -973,8 +973,8 @@ describe("notify support", () => {
     });
   });
 
-  it("does not suppress terminal error notifications after permission rejection", async () => {
-    // Intent: suppressCompletedAfterRejectionMs applies only to successful completion, not failures requiring attention.
+  it("notifies terminal errors without consuming completion suppression after rejection", async () => {
+    // Intent: report failures immediately, but keep successful completions quiet until the rejection window expires.
     const root = await createTempWorkspace();
     const payloads: PiBaseNotifyPayload[] = [];
     const registry = createToolRegistry({ hasUI: true, cwd: root });
@@ -996,17 +996,33 @@ describe("notify support", () => {
       },
     };
 
-    hooks.onPermissionRejected({ ctx: ctx as never });
-    await registry.emit("agent_end", {
-      type: "agent_end",
-      messages: [{ role: "assistant", stopReason: "error", errorMessage: "fatal provider failure", timestamp: 1 }],
-    }, ctx);
-    await registry.emit("agent_settled", { type: "agent_settled" }, ctx);
+    async function settle(stopReason: "error" | "stop") {
+      await registry.emit("agent_end", {
+        type: "agent_end",
+        messages: [{ role: "assistant", stopReason, errorMessage: stopReason === "error" ? "fatal provider failure" : undefined, timestamp: Date.now() }],
+      }, ctx);
+      await registry.emit("agent_settled", { type: "agent_settled" }, ctx);
+    }
 
-    expect(payloads).toEqual([expect.objectContaining({
-      kind: "session.error",
-      sessionID: "rejected-error-session",
-    })]);
+    const clock = vi.spyOn(Date, "now").mockReturnValue(10_000);
+    try {
+      hooks.onPermissionRejected({ ctx: ctx as never });
+      await settle("error");
+      expect(payloads).toEqual([expect.objectContaining({
+        kind: "session.error",
+        sessionID: "rejected-error-session",
+      })]);
+
+      clock.mockReturnValue(69_999);
+      await settle("stop");
+      expect(payloads.map(({ kind }) => kind)).toEqual(["session.error"]);
+
+      clock.mockReturnValue(70_000);
+      await settle("stop");
+      expect(payloads.map(({ kind }) => kind)).toEqual(["session.error", "session.completed"]);
+    } finally {
+      clock.mockRestore();
+    }
   });
 
   it("collapses multiple permission asks in the same turn into one notification", async () => {

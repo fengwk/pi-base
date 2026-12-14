@@ -156,8 +156,11 @@ export function registerNotifySupport(
     if (!payload || event.aborted) return;
     if (payload.kind === "session.completed" && options.hasUnfinishedJobs?.(sessionID)) return;
     const suppressedUntil = suppressCompletedUntil.get(payload.sessionID) ?? 0;
-    if (payload.kind === "session.completed" && Date.now() < suppressedUntil) return;
-    suppressCompletedUntil.delete(payload.sessionID);
+    if (Date.now() < suppressedUntil) {
+      if (payload.kind === "session.completed") return;
+    } else {
+      suppressCompletedUntil.delete(payload.sessionID);
+    }
 
     await sendNotificationBestEffort(sendNotification, payload, ctx);
   });

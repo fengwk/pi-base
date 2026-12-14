@@ -18,9 +18,16 @@ function inferBashError(text: string): boolean {
   return false;
 }
 
-export function inferToolResultIsError(toolName: string, result: Pick<AgentToolResult<any>, "content" | "details"> & { isError?: boolean }): boolean {
+export function inferToolResultIsError(toolName: string, result: Pick<AgentToolResult<any>, "content" | "details"> & { isError?: boolean; structuredContent?: unknown }): boolean {
   if (result.isError === true) return true;
   if (hasPiBaseToolErrorMarker(result.details)) return true;
+  if (toolName === "shell" || toolName === "bash") {
+    const status = result.structuredContent;
+    if (status && typeof status === "object" && !Array.isArray(status) && "exit_code" in status) {
+      const code = status.exit_code;
+      if (typeof code === "number" && Number.isSafeInteger(code)) return code !== 0;
+    }
+  }
   const text = combineTextContent(result).trimStart();
   if (!text) return false;
 

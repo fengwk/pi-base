@@ -1,5 +1,5 @@
 // Intent: shell output gets current normalization while persisted Pi/bash output still survives legacy handling.
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { mkdir, mkdtemp, readFile, rm, stat, utimes, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
@@ -89,6 +89,38 @@ describe("tool output truncation", () => {
         rm(recentDeadProcess, { recursive: true, force: true }),
         rm(staleUnrelated, { recursive: true, force: true }),
       ]);
+    }
+  });
+
+  it("retries exclusive-create collisions without removing the original output", async () => {
+    // Intent: force filename collisions while leaving creation and writes on the real filesystem.
+    const now = vi.spyOn(Date, "now").mockReturnValue(1_800_000_000_000);
+    const random = vi.spyOn(Math, "random").mockReturnValue(0.625);
+    const save = (text: string) => applyUnifiedOutputTruncation("collision-demo", {
+      content: [{ type: "text", text }], details: undefined,
+    });
+    const original = "A".repeat(60_000);
+    const replacement = "B".repeat(60_000);
+    try {
+      const first = await save(original);
+      const firstPath = first.result.details.truncation.outputPath;
+      expect(await readFile(firstPath, "utf8")).toBe(original);
+
+      const exhausted = await save(replacement);
+      expect(exhausted.result.details.truncation.outputPath).toBeUndefined();
+      expect(getText(exhausted.result)).toContain("Full output could not be saved to temporary storage");
+      expect(getText(exhausted.result)).toContain("EEXIST");
+      expect(await readFile(firstPath, "utf8")).toBe(original);
+
+      random.mockReturnValueOnce(0.625).mockReturnValue(0.75);
+      const second = await save(replacement);
+      const secondPath = second.result.details.truncation.outputPath;
+      expect(secondPath).not.toBe(firstPath);
+      expect(await readFile(secondPath, "utf8")).toBe(replacement);
+      expect(await readFile(firstPath, "utf8")).toBe(original);
+    } finally {
+      random.mockRestore();
+      now.mockRestore();
     }
   });
 
@@ -376,6 +408,18 @@ describe("tool output truncation", () => {
     expect(getText(result)).toContain("Error: invalid pattern");
     expect(getText(result)).toContain("The error output was truncated. Full output");
     expect(getText(result)).not.toContain("succeeded");
+  });
+
+  it("uses structured shell status when labeling a truncated diagnostic line", async () => {
+    // Intent: truncation must not label successful diagnostic output as an error.
+    const { result, truncated } = await applyUnifiedOutputTruncation("shell", {
+      content: [{ type: "text", text: `Error: ${"x".repeat(60_000)}` }],
+      details: undefined,
+      structuredContent: { exit_code: 0 },
+    });
+    expect(truncated).toBe(true);
+    expect(getText(result)).toContain("The tool call succeeded but the output was truncated.");
+    expect(getText(result)).not.toContain("The error output was truncated.");
   });
 
   it("tool_result truncation applies to tools outside pi-base registrations", async () => {
