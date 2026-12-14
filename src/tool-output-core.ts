@@ -1,5 +1,5 @@
 import { type AgentToolResult } from "@earendil-works/pi-coding-agent";
-import { chmod, lstat, mkdtemp, readdir, rm, writeFile } from "node:fs/promises";
+import { chmod, lstat, mkdtemp, open, readdir, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { inferToolResultIsError } from "./tool-result.js";
@@ -93,19 +93,29 @@ function getTruncationDir(): Promise<string> {
 
 async function writeFullOutput(text: string, toolName: string): Promise<string> {
   const safeToolName = sanitizeToolNameForFilename(toolName);
-  for (let attempt = 0; attempt < 2; attempt++) {
+  const maxAttempts = 3;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     const dirPromise = getTruncationDir();
     const dir = await dirPromise;
     const filePath = join(dir, `${safeToolName}_${Date.now()}_${Math.random().toString(36).slice(2, 10)}.txt`);
+    let file;
     try {
-      await writeFile(filePath, text, { encoding: "utf8", flag: "wx", mode: 0o600 });
+      file = await open(filePath, "wx", 0o600);
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException).code;
+      if (code === "ENOENT" && truncationDirState?.promise === dirPromise) truncationDirState = undefined;
+      if (attempt < maxAttempts && (code === "EEXIST" || code === "ENOENT")) continue;
+      throw error;
+    }
+    try {
+      try {
+        await file.writeFile(text, "utf8");
+      } finally {
+        await file.close();
+      }
       return filePath;
     } catch (error) {
       await rm(filePath, { force: true }).catch(() => undefined);
-      if (attempt === 0 && (error as NodeJS.ErrnoException).code === "ENOENT") {
-        if (truncationDirState?.promise === dirPromise) truncationDirState = undefined;
-        continue;
-      }
       throw error;
     }
   }

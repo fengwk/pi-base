@@ -482,10 +482,11 @@ export default function piBaseExtension(pi: ExtensionAPI, options: PiBaseExtensi
     const original = {
       content: event.content,
       details: event.details,
-      ...(event.isError ? { isError: true as const } : {}),
+      isError: event.isError,
+      structuredContent: event.structuredContent,
     };
-    const nextIsError = inferToolResultIsError(event.toolName, original as any);
-    const truncated = await applyUnifiedOutputTruncation(event.toolName, original as any);
+    const nextIsError = inferToolResultIsError(event.toolName, original);
+    const truncated = await applyUnifiedOutputTruncation(event.toolName, original);
     const isErrorChanged = Boolean(event.isError) !== nextIsError;
     if (!truncated.truncated && !isErrorChanged) return undefined;
     return {
