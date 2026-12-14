@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { Type } from "typebox";
 import { getCurrentSystemMessage, getCurrentTools } from "@earendil-works/pi-ai";
 import {
-  AgentSessionRuntime, initTheme, SessionManager, type ExtensionAPI,
+  AgentSessionRuntime, initTheme, SessionManager,
 } from "@earendil-works/pi-coding-agent";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import piBaseExtension from "../index.js";
@@ -15,10 +15,9 @@ import {
   pendingJobOutcomes, sendToSession,
 } from "../src/jobs/delivery.js";
 import { newJobId, sessionRef } from "../src/jobs/ids.js";
-import { registerJobSupport } from "../src/jobs/index.js";
-import { registerJobsTools } from "../src/jobs/jobs-tool.js";
+import { makeShellJob, registerManagedJobHarness } from "./support/managed-jobs.js";
 import { JOB_RESULT_MESSAGE, readBranchJobRecords } from "../src/jobs/records.js";
-import { hasUnfinishedJobs, jobRegistry, type DetachedProcess, type ShellJob } from "../src/jobs/registry.js";
+import { hasUnfinishedJobs, jobRegistry, type DetachedProcess } from "../src/jobs/registry.js";
 import { observePiSessions } from "../src/pi-session.js";
 import { adaptChild } from "../src/subagent/adapter.js";
 import { runSubagent, type SubagentSessionFactory } from "../src/subagent/runner.js";
@@ -40,64 +39,12 @@ afterEach(async () => {
   }
 });
 
-function makeShellJob(owner: string, root: string, id = newJobId(), summary = "bg cmd"): ShellJob {
-  return {
-    id,
-    kind: "shell",
-    state: "running",
-    ownerSessionId: owner,
-    rootSessionId: root,
-    startedAt: Date.now() - 5_000,
-    summary,
-    command: summary,
-    workdir: "/tmp",
-    pid: 1001,
-    outputPath: `/tmp/${id}.log`,
-    deadlineAt: Date.now() + 60_000,
-  };
-}
-
-function registerManagedJobHarness(pi: ExtensionAPI, startedIds: string[], opts?: { onStart?: (job: ShellJob) => void }) {
-  registerJobsTools(pi);
-  registerJobSupport(pi);
-  pi.on("session_start", (_e, ctx) => {
-    const id = ctx.sessionManager.getSessionId();
-    cleanups.unshift(() => {
-      detachSession(id);
-      jobRegistry.removeForRoot(id);
-    });
-  });
-  pi.registerTool({
-    name: "shell",
-    label: "shell",
-    description: "Start a test background shell job.",
-    parameters: Type.Object({ label: Type.Optional(Type.String()) }),
-    async execute(_callId, params, _signal, _onUpdate, ctx) {
-      const owner = ctx.sessionManager.getSessionId();
-      const id = newJobId();
-      const job = makeShellJob(owner, owner, id, params.label ?? `job-${startedIds.length + 1}`);
-      startJob(job, { stop: async () => `<shell_result job_id="${id}" state="cancelled">stopped</shell_result>` });
-      startedIds.push(id);
-      cleanups.unshift(async () => { await stopJobs([id], "model").catch(() => undefined); });
-      opts?.onStart?.(job);
-      return {
-        content: [{ type: "text", text: `Started background job ${id}.` }],
-        details: { job: { id, kind: "shell", summary: job.summary, outputPath: job.outputPath } },
-      };
-    },
-  });
-}
-
 function createDisposalRuntime(h: Harness): AgentSessionRuntime {
   const { modelRuntime, resourceLoader, settingsManager, sessionManager } = h.session;
   const cwd = sessionManager.getCwd();
   return new AgentSessionRuntime(h.session, {
     cwd, agentDir: join(cwd, "..", "agent"), modelRuntime, resourceLoader, settingsManager, diagnostics: [],
   }, async () => { throw new Error("runtime creation is not used by dispose"); });
-}
-
-async function waitUntil(check: () => boolean): Promise<void> {
-  while (!check()) await new Promise<void>((resolve) => setImmediate(resolve));
 }
 
 function permutations<T>(items: readonly T[]): T[][] {
@@ -958,19 +905,10 @@ describe("T7, T8 & T9: stopping, user input, abort, and finite-root followUp/ste
     expect(process.listenerCount("SIGTERM")).toBe(beforeSigterm + 1);
     expect(process.listenerCount("SIGHUP")).toBe(beforeSighup + 1);
 
-    // Both aborts land while the finite-root finishTurn hold is still active.
-    const abortWrapper = h.session.abort;
-    let abortCalls = 0;
-    h.session.abort = ((...args: Parameters<typeof abortWrapper>) => {
-      abortCalls++;
-      return abortWrapper.apply(h.session, args);
-    }) as typeof h.session.abort;
-    const firstAbort = h.session.abort();
-    const secondAbort = h.session.abort();
-    // Restore before the hold unwinds so its cleanup restores the pre-hold abort method.
-    h.session.abort = abortWrapper;
-    await Promise.all([firstAbort, secondAbort]);
-    expect(abortCalls).toBe(2);
+    // Intent: both aborts land before the held step unwinds; neither starts a new request or stops the job.
+    await Promise.all([h.session.abort(), h.session.abort()]);
+    expect(h.requests).toHaveLength(2);
+    expect(jobRegistry.get(started[0])?.state).toBe("running");
     await run;
     expect(hasActiveJobWait(owner)).toBe(false);
     expect(jobRegistry.isWaiting(owner)).toBe(false);
@@ -1073,7 +1011,7 @@ describe("T10: real subagent runner + adaptChild integration with job_wait, unre
       const childJobIds: string[] = [];
       let firedC2BeforeTurnEnd = false;
       const firstTurn = gate();
-      const waitTurn = gate();
+      const waiting = gate();
       const dir = await mkdtemp(join(tmpdir(), "pi-job-wait-child-"));
       extraDirs.push(dir);
       const cwd = join(dir, "project");
@@ -1098,14 +1036,8 @@ describe("T10: real subagent runner + adaptChild integration with job_wait, unre
           });
         }
         registerManagedJobHarness(api, childJobIds);
-        api.on("turn_end", (event, ctx) => {
-          const results = event.toolResults;
-          if (results.some((tr) => tr.toolName === "shell") && !results.some((tr) => tr.toolName === "job_wait")) {
-            firstTurn.open();
-          }
-          if (results.some((tr) => tr.toolName === "job_wait") && hasActiveJobWait(ctx.sessionManager.getSessionId())) {
-            waitTurn.open();
-          }
+        api.on("turn_end", event => {
+          if (event.toolResults.some(result => result.toolName === "shell")) firstTurn.open();
         });
       }, "tui", { persistedSession: true });
 
@@ -1127,6 +1059,9 @@ describe("T10: real subagent runner + adaptChild integration with job_wait, unre
       let startedSubagentId: string | undefined;
       let runSettled = false;
       let runPromise!: ReturnType<typeof runSubagent>;
+      const offWaiting = jobRegistry.onChange(() => {
+        if (jobRegistry.isWaiting(childSessionId) && hasActiveJobWait(childSessionId)) waiting.open();
+      });
       // The 500ms idle timer is armed under the fake clock before job_wait clears it.
       vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
       try {
@@ -1144,8 +1079,7 @@ describe("T10: real subagent runner + adaptChild integration with job_wait, unre
 
         await firstTurn.wait;
         expect(vi.getTimerCount()).toBeGreaterThan(0);
-        await waitTurn.wait;
-        await waitUntil(() => hasActiveJobWait(childSessionId) && jobRegistry.isWaiting(childSessionId));
+        await waiting.wait;
         expect(hasActiveJobWait(childSessionId)).toBe(true);
         expect(jobRegistry.isWaiting(childSessionId)).toBe(true);
         expect(child.requests).toHaveLength(2);
@@ -1158,6 +1092,7 @@ describe("T10: real subagent runner + adaptChild integration with job_wait, unre
         expect(hasActiveJobWait(childSessionId)).toBe(true);
         expect(child.session.messages.some((m) => m.role === "custom" && m.customType === "pi-base-turn-budget")).toBe(false);
       } finally {
+        offWaiting();
         vi.useRealTimers();
       }
 
