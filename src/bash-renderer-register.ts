@@ -14,6 +14,7 @@ import {
   type BashRenderTimerRegistry,
 } from "./bash-renderer-core.js";
 import { resolveToolWorkdir } from "./path-utils.js";
+import { onSessionClose } from "./pi-session.js";
 import { BACKGROUND_TIMEOUT_SECONDS, parseTimeoutSeconds, SHELL_TIMEOUT_SECONDS } from "./timeout.js";
 import { withPiBaseErrorMarker } from "./tool-error-marker.js";
 import { getShellEnv } from "./internal/pi-coding-agent-utils.js";
@@ -96,7 +97,7 @@ export function registerBashRendererTool(
         headlessTimerRegistries.delete(timerRegistry);
       }
     });
-    pi.on("session_shutdown", () => {
+    onSessionClose(pi as Pick<ExtensionAPI, "on">, () => {
       timerRegistry.clearAll();
       clearCaches();
       headlessTimerRegistries.delete(timerRegistry);

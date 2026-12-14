@@ -1,7 +1,8 @@
 import { describe, expect, it, vi } from "vitest";
 import { Type } from "typebox";
 import { join } from "node:path";
-import { AgentSessionRuntime, createAgentSessionFromServices, createAgentSessionServices, runPrintMode, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { AgentSessionRuntime, createAgentSession, createAgentSessionFromServices, createAgentSessionServices, runPrintMode, SessionManager, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import piBaseExtension from "../index.js";
 import { setPendingInput, continueWithJobResults, detachSession, hasPendingJobWake, isJobWakePaused, pendingJobOutcomes, registerJobDelivery, sendToSession, wakeSession } from "../src/jobs/delivery.js";
 import { finishJob, startJob, stopJobs, type JobControl } from "../src/jobs/control.js";
 import { newJobId } from "../src/jobs/ids.js";
@@ -530,6 +531,224 @@ describe("background job delivery with a real Pi session", () => {
       release.open();
       errors.mockRestore();
     }
+  });
+
+  it("defers streaming mid-tool receipts through Pi's quiet queue on close without false errors or split tool results", async () => {
+    // Intent: outside a held wait boundary, a tool call may still be executing when close runs.
+    // Committing synchronously there would insert a custom_message between toolCall and toolResult,
+    // causing replay to synthesize a duplicate error toolResult alongside the real result.
+    const entered = gate();
+    const releaseTool = gate();
+    cleanups.push(releaseTool.open);
+    const errors = vi.spyOn(console, "error").mockImplementation(() => {});
+    const ids: string[] = [];
+    const onErrors: unknown[] = [];
+    try {
+      // Subcase A: mid-tool streaming shutdown(switch) where tool finishes afterward -> strict toolCall -> toolResult -> receipt order on reopen.
+      const h = await setup(
+        [{ toolCall: "shell" }, { toolCall: "slow_tool" }, { text: "after" }, { text: "reopened" }],
+        (pi) => {
+          registerDeliveryProbe(pi);
+          jobTool(pi, (job) => { ids.push(job.id); });
+          pi.registerTool({
+            name: "slow_tool", label: "Slow", description: "Waits for release", parameters: Type.Object({}),
+            async execute() {
+              entered.open();
+              await releaseTool.wait;
+              return { content: [{ type: "text", text: "real_slow_done" }], details: undefined };
+            },
+          });
+        },
+        "tui",
+        { persistedSession: true, onExtensionError: (error) => onErrors.push(error) },
+      );
+
+      const run = h.session.prompt("go");
+      await entered.wait;
+      expect(finishJob(ids[0]!, "completed", `<shell_result job_id="${ids[0]}" state="completed">BG_DONE</shell_result>`)).toBe(true);
+      await (h.session.extensionRunner as unknown as { emit: (e: { type: "session_shutdown"; reason: "switch" }) => Promise<void> })
+        .emit({ type: "session_shutdown", reason: "switch" });
+      releaseTool.open();
+      await run;
+      await new Promise((resolve) => setTimeout(resolve, 30));
+
+      expect(errors).not.toHaveBeenCalled();
+      expect(onErrors).toEqual([]);
+
+      const sessionFile = h.session.sessionManager.getSessionFile()!;
+      const reopenedSm = SessionManager.open(sessionFile);
+      const branch = reopenedSm.getBranch();
+      const callAssistantIdx = branch.findIndex(
+        (entry) => entry.type === "message" && entry.message.role === "assistant"
+          && entry.message.content.some((block) => block.type === "toolCall" && block.name === "slow_tool"),
+      );
+      const toolResultIdx = branch.findIndex(
+        (entry) => entry.type === "message" && entry.message.role === "toolResult" && entry.message.toolName === "slow_tool",
+      );
+      const receiptIdx = branch.findIndex(
+        (entry) => entry.type === "custom_message" && entry.customType === JOB_RESULT_MESSAGE,
+      );
+      expect(callAssistantIdx).toBeGreaterThanOrEqual(0);
+      expect(toolResultIdx).toBe(callAssistantIdx + 1);
+      expect(receiptIdx).toBeGreaterThan(toolResultIdx);
+
+      const { modelRuntime, resourceLoader, settingsManager } = h.session;
+      const { session: reopened } = await createAgentSession({
+        cwd: reopenedSm.getCwd(), model: h.session.model, thinkingLevel: "off",
+        modelRuntime, resourceLoader, settingsManager, sessionManager: reopenedSm,
+      });
+      cleanups.unshift(() => reopened.dispose());
+      await reopened.bindExtensions({ mode: "tui" });
+      await reopened.prompt("after reopen");
+      const lastReq = h.requests.at(-1)!;
+      const slowResults = lastReq.messages.filter((m) => m.role === "toolResult" && m.toolName === "slow_tool");
+      expect(slowResults).toHaveLength(1);
+      expect(slowResults[0]).toEqual(expect.objectContaining({
+        isError: false,
+        content: [expect.objectContaining({ text: "real_slow_done" })],
+      }));
+      const slowCallIdx = lastReq.messages.findIndex(
+        (m) => m.role === "assistant" && m.content.some((b) => b.type === "toolCall" && b.name === "slow_tool"),
+      );
+      expect(lastReq.messages[slowCallIdx + 1]?.role).toBe("toolResult");
+
+      // Subcase B: direct synchronous session.dispose() mid-tool never logs a false "shutdown before commit" error,
+      // yet still reports an actual sendCustomMessage failure to stderr.
+      const enteredB = gate();
+      const releaseB = gate();
+      cleanups.push(releaseB.open);
+      const idsB: string[] = [];
+      const hB = await setup(
+        [{ toolCall: "shell" }, { toolCall: "slow_tool" }, { text: "unreachable" }],
+        (pi) => {
+          registerDeliveryProbe(pi);
+          jobTool(pi, (job) => { idsB.push(job.id); });
+          pi.registerTool({
+            name: "slow_tool", label: "Slow", description: "Waits", parameters: Type.Object({}),
+            async execute(_id, _params, signal) {
+              enteredB.open();
+              await new Promise<void>((resolve) => {
+                signal?.addEventListener("abort", () => resolve(), { once: true });
+                void releaseB.wait.then(resolve);
+              });
+              return { content: [{ type: "text", text: "done" }], details: undefined };
+            },
+          });
+        },
+        "tui",
+        { persistedSession: true, onExtensionError: () => {} },
+      );
+      const runB = hB.session.prompt("go");
+      await enteredB.wait;
+      expect(finishJob(idsB[0]!, "completed", `<shell_result job_id="${idsB[0]}" state="completed">BG_B</shell_result>`)).toBe(true);
+      hB.session.dispose();
+      releaseB.open();
+      await runB.catch(() => {});
+      await new Promise((resolve) => setTimeout(resolve, 30));
+      expect(errors).not.toHaveBeenCalled();
+      expect(customEntries(hB.session, JOB_RESULT_MESSAGE)).toHaveLength(1);
+
+      // Subcase C: an actual sendCustomMessage rejection during streaming close still reports to stderr.
+      const enteredC = gate();
+      const releaseC = gate();
+      cleanups.push(releaseC.open);
+      const idsC: string[] = [];
+      const hC = await setup(
+        [{ toolCall: "shell" }, { toolCall: "slow_tool" }, { text: "unreachable" }],
+        (pi) => {
+          registerDeliveryProbe(pi);
+          jobTool(pi, (job) => { idsC.push(job.id); });
+          pi.registerTool({
+            name: "slow_tool", label: "Slow", description: "Waits", parameters: Type.Object({}),
+            async execute(_id, _params, signal) {
+              enteredC.open();
+              await new Promise<void>((resolve) => {
+                signal?.addEventListener("abort", () => resolve(), { once: true });
+                void releaseC.wait.then(resolve);
+              });
+              return { content: [{ type: "text", text: "done" }], details: undefined };
+            },
+          });
+        },
+        "tui",
+        { persistedSession: true, onExtensionError: () => {} },
+      );
+      const runC = hC.session.prompt("go");
+      await enteredC.wait;
+      expect(finishJob(idsC[0]!, "completed", `<shell_result job_id="${idsC[0]}" state="completed">BG_C</shell_result>`)).toBe(true);
+      vi.spyOn(hC.session, "sendCustomMessage").mockRejectedValueOnce(new Error("queue rejected"));
+      hC.session.dispose();
+      releaseC.open();
+      await runC.catch(() => {});
+      await expect.poll(() => errors.mock.calls.length).toBeGreaterThan(0);
+      expect(errors).toHaveBeenCalledWith(expect.stringContaining("queue rejected"));
+    } finally {
+      releaseTool.open();
+      errors.mockRestore();
+    }
+  });
+
+  it("guards all pi-base handlers against stale ctx after direct session.dispose() with queued followUp, while runtime.dispose() prevents extra requests", async () => {
+    // Intent: synchronous session.dispose() invalidates ctx before in-flight work finishes unwinding,
+    // and pure Pi may still dispatch a queued followUp. pi-base handlers must never throw stale-ctx
+    // errors during that unwind, while await runtime.dispose() must stop cleanly with zero extra requests.
+    async function runWithFollowUp(useRuntime: boolean) {
+      const entered = gate();
+      const onErrors: Array<{ event?: string; error?: string }> = [];
+      const h = await setup(
+        [{ toolCall: "slow_tool" }, { text: "extra_after_dispose" }],
+        (pi) => {
+          piBaseExtension(pi);
+          pi.registerTool({
+            name: "slow_tool", label: "Slow", description: "Waits", parameters: Type.Object({}),
+            async execute(_id, _params, signal) {
+              entered.open();
+              await new Promise<void>((resolve) => {
+                signal?.addEventListener("abort", () => resolve(), { once: true });
+              });
+              return { content: [{ type: "text", text: "slow_done" }], details: undefined };
+            },
+          });
+        },
+        "tui",
+        { persistedSession: true, onExtensionError: (error) => onErrors.push(error as { event?: string; error?: string }) },
+      );
+
+      const run = h.session.prompt("start");
+      await entered.wait;
+      // Queue a quiet job result message so reminders.ts's context handler evaluates it during post-dispose unwind.
+      await h.session.sendCustomMessage(
+        {
+          customType: JOB_RESULT_MESSAGE,
+          content: "<shell_result job_id=\"jb_seed\" state=\"completed\">ok</shell_result>",
+          display: true,
+          details: { endedJobIds: ["jb_seed"] },
+        },
+        { triggerTurn: false },
+      );
+      await h.session.followUp("queued follow-up");
+      if (useRuntime) {
+        const { modelRuntime, resourceLoader, settingsManager, sessionManager } = h.session;
+        const cwd = sessionManager.getCwd();
+        const runtime = new AgentSessionRuntime(h.session, {
+          cwd, agentDir: join(cwd, "..", "agent"), modelRuntime, resourceLoader, settingsManager, diagnostics: [],
+        }, async () => { throw new Error("unused"); });
+        await runtime.dispose();
+      } else {
+        h.session.dispose();
+      }
+      await run.catch(() => {});
+      await new Promise((resolve) => setTimeout(resolve, 40));
+      return { requests: h.requests.length, onErrors };
+    }
+
+    const direct = await runWithFollowUp(false);
+    const staleCtxErrors = direct.onErrors.filter((entry) => String(entry.error ?? "").includes("stale"));
+    expect(staleCtxErrors).toEqual([]);
+
+    const managed = await runWithFollowUp(true);
+    expect(managed.requests).toBe(1);
+    expect(managed.onErrors).toEqual([]);
   });
 
   it("exits before-settle when abort arrives before waiting registers and commits valid pending receipts without continuing", async () => {

@@ -946,6 +946,7 @@ export function registerAgentSupport(
   });
 
   pi.on("session_tree", (_, ctx) => {
+    if (isSessionDisposed(pi)) return;
     runExcludedJobTools = undefined;
     knownRegisteredTools = new Set(allRegisteredToolNames());
     catalog = readCatalog(ctx);
@@ -977,6 +978,7 @@ export function registerAgentSupport(
   });
 
   pi.on("model_select", (event, ctx) => {
+    if (isSessionDisposed(pi)) return;
     ensurePersistedRoleRestored(ctx);
     if (switchingModelDepth !== 0) return;
     const activeAgent = resolveActiveAgent();
@@ -993,6 +995,7 @@ export function registerAgentSupport(
   // registry there and at turn boundaries (including turn_end before Pi prepares the next turn's
   // tool diff), preserving live narrowing while admitting newly registered ceiling tools.
   const syncRunTurnTools = (ctx: ExtensionContext): void => {
+    if (isSessionDisposed(pi)) return;
     ensurePersistedRoleRestored(ctx);
     const activeAgent = resolveActiveAgent();
     const newlyRegistered = consumeNewlyRegisteredTools();
@@ -1006,6 +1009,7 @@ export function registerAgentSupport(
   pi.on("turn_end", (_event, ctx) => { syncRunTurnTools(ctx); });
 
   pi.on("tool_call", (event, ctx) => {
+    if (isSessionDisposed(pi)) return;
     // These policies run independently of permission checks, even in YOLO mode or nested calls.
     ensurePersistedRoleRestored(ctx);
     const agent = resolveActiveAgent();
@@ -1025,6 +1029,7 @@ export function registerAgentSupport(
   });
 
   pi.on("before_agent_start", async (event, ctx) => {
+    if (isSessionDisposed(pi)) return;
     ensurePersistedRoleRestored(ctx);
     const activeAgent = resolveActiveAgent();
     const promptOptions = event.systemPromptOptions;

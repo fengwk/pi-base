@@ -1,4 +1,5 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { isSessionDisposed, onSessionClose } from "../pi-session.js";
 import { isRootSession } from "../subagent/depth.js";
 import { escapeJobXmlText, sanitizeJobText } from "../xml.js";
 import { getActiveWaitTargetCount, pendingJobOutcomes } from "./delivery.js";
@@ -114,10 +115,13 @@ export function registerJobReminders(pi: ExtensionAPI): void {
     if (reason === "new") return clear(ctx);
     checkLost(ctx, isRootSession(ctx) ? reason : "interrupted");
   });
-  pi.on("session_tree", (_event, ctx) => checkLost(ctx, "tree"));
-  pi.on("session_shutdown", (_event, ctx) => clear(ctx));
+  pi.on("session_tree", (_event, ctx) => {
+    if (isSessionDisposed(pi)) return;
+    checkLost(ctx, "tree");
+  });
+  onSessionClose(pi, (ctx) => clear(ctx));
   pi.on("before_agent_start", (_event, ctx) => {
-    if (!pending) return;
+    if (isSessionDisposed(pi) || !pending) return;
     const { trigger, ids } = pending;
     // A failed Run preparation may discard this message. Only a real branch record consumes it.
     const jobs = lostJobs(ctx).filter(({ id }) => ids.has(id));
@@ -129,6 +133,7 @@ export function registerJobReminders(pi: ExtensionAPI): void {
   });
 
   pi.on("context", (event, ctx) => {
+    if (isSessionDisposed(pi)) return;
     // Project once per fresh batch, before any later input, without changing the transcript.
     for (let i = event.messages.length - 1; i >= 0; i--) {
       const message = event.messages[i];
@@ -145,10 +150,12 @@ export function registerJobReminders(pi: ExtensionAPI): void {
   });
 
   pi.on("session_compact", (event, ctx) => {
+    if (isSessionDisposed(pi)) return;
     const text = snapshotText(ctx.sessionManager.getSessionId());
     if (text) pi.appendEntry(JOB_SNAPSHOT_ENTRY, { compactionEntryId: event.compactionEntry.id, text });
   });
   pi.on("context", (event, ctx) => {
+    if (isSessionDisposed(pi)) return;
     // The starting messages are committed before context construction, not in before_agent_start.
     const ids = pending?.ids;
     if (ids && !lostJobs(ctx).some(job => ids.has(job.id))) clear(ctx);

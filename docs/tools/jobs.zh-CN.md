@@ -57,4 +57,4 @@
 - `/subagent <id-or-prefix>` 可用完整会话 ID 或无歧义前缀打开会话，`se_` 可省略。
 - `/new`、`/resume`、`/fork` 和 `/reload` 等待受管任务清理，失败时在旧会话报告。退出 Pi 时可能移交终止操作，不等待退出确认。`/tree` 只停止目标路径上没有启动记录的任务。这些操作均不停止 detach 进程。
 
-**SDK 宿主。** 需要执行关闭流程并记录停止回执时，使用 `AgentSessionRuntime` 的 `await runtime.dispose()`。直接调用同步的 `session.dispose()` 会解除等待并请求清理受管任务，但不会等待后续停止回执。清理失败会写入标准错误。
+**SDK 宿主。** 需要等待在途运行中止、执行关闭流程并记录停止回执时，请使用 `AgentSessionRuntime` 的 `await runtime.dispose()`，不要把同步 `session.dispose()` 当作等价替代。直接调用 `session.dispose()` 会跳过 `session_shutdown`，无法等待在途运行、排队跟进消息或后续停止回执；工具仍在执行时的已就绪回执会继续走 Pi 的静默队列以保持工具调用与结果顺序。清理失败会写入标准错误。

@@ -38,7 +38,7 @@ import { registerAgentSupport } from "./agent-support.js";
 import { getStartupCliOverrides } from "./cli-options.js";
 import { registerGlobalAgentsFile } from "./global-agents.js";
 import { registerSystemPromptModelControl } from "./system-prompt-model.js";
-import { getContextFilePolicy, markSessionStartSeen, observePiSessions, onSessionClose, type ContextFilePolicy } from "./pi-session.js";
+import { getContextFilePolicy, isSessionDisposed, markSessionStartSeen, observePiSessions, onSessionClose, type ContextFilePolicy } from "./pi-session.js";
 import { TASK_TOOL_NAME } from "./subagent/constants.js";
 import { resolveSubagentConfig } from "./subagent/config.js";
 import { isRootSession, readDepth, readRootSessionId, ROOT_DEPTH } from "./subagent/depth.js";
@@ -254,6 +254,7 @@ export default function piBaseExtension(pi: ExtensionAPI, options: PiBaseExtensi
   });
   // Keep sessionAgentDir synchronized even on unbound SDK sessions before downstream hooks read cwd-only settings callbacks.
   const syncFromEventContext = (_event: unknown, ctx: ExtensionContext) => {
+    if (isSessionDisposed(pi)) return;
     syncSessionAgentDir(ctx);
   };
   pi.on("before_agent_start", syncFromEventContext);
@@ -326,9 +327,10 @@ export default function piBaseExtension(pi: ExtensionAPI, options: PiBaseExtensi
   });
   registerJobSupport(pi);
   // Stop jobs before awaiting shared LSP shutdown; a late result must not wake the outgoing session.
-  pi.on("session_shutdown", async (_event, ctx) => {
+  onSessionClose(pi, (ctx) => {
+    const root = isRootSession(ctx);
     resolverFactory.clear();
-    if (isRootSession(ctx)) await lspManager.shutdownAll();
+    if (root) return lspManager.shutdownAll();
   });
   const hasJobWork = (sessionId: string) =>
     hasUnfinishedJobs(sessionId) || hasPendingJobWake(sessionId) || hasActiveJobWait(sessionId);
@@ -464,7 +466,7 @@ export default function piBaseExtension(pi: ExtensionAPI, options: PiBaseExtensi
   });
 
   pi.on("context", async (event, ctx) => {
-    if (!Array.isArray(event.messages)) return undefined;
+    if (isSessionDisposed(pi) || !Array.isArray(event.messages)) return undefined;
     const compressionConfig = loadSettings(ctx.cwd, ctx).settings.contextCompression;
     if (!shouldApplyContextCompression(compressionConfig, ctx.model?.provider)) return undefined;
     const messages = applyContextCompressionToMessages(event.messages, ctx.cwd, compressionConfig, { systemPrompt: ctx.getSystemPrompt?.() });

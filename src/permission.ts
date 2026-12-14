@@ -13,6 +13,7 @@ import {
   resolveToolPath,
   resolveToolWorkdir,
 } from "./path-utils.js";
+import { isSessionDisposed } from "./pi-session.js";
 import { LSP_TOOL_NAMES } from "./schemas/lsp.js";
 import { PI_BASE_PERMISSION_STATUS_KEY } from "./yolo-footer.js";
 import { loadRuntimePiBaseSettings, toggleRuntimeYolo } from "./runtime-settings.js";
@@ -568,6 +569,7 @@ export function registerPermissionGuard(
   });
 
   pi.on("tool_call", async (event, ctx) => {
+    if (isSessionDisposed(pi)) return undefined;
     const signal = ctx.signal;
     const loaded = loadSettings(ctx.cwd, ctx);
     const yoloEnabled = isYoloEnabled(ctx.cwd, ctx);

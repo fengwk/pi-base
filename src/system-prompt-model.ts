@@ -1,6 +1,7 @@
 import { contentText } from "@earendil-works/pi-ai";
 import type { BeforeAgentStartEvent, ContextWithSystemEvent, ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { LoadedPiBaseSettings } from "./config.js";
+import { isSessionDisposed, onSessionClose } from "./pi-session.js";
 
 const GENERATED_PREFIX = "<model>\nYou are powered by the model ";
 const GENERATED_SUFFIX = ").\n</model>";
@@ -97,10 +98,14 @@ export function registerSystemPromptModelControl(
 ): void {
   // Later before_agent_start handlers can still change the shared prompt options.
   let prompt: BeforeAgentStartEvent["systemPromptOptions"] | undefined;
-  pi.on("before_agent_start", event => { prompt = event.systemPromptOptions; });
+  pi.on("before_agent_start", event => {
+    if (isSessionDisposed(pi)) return;
+    prompt = event.systemPromptOptions;
+  });
   pi.on("agent_settled", () => { prompt = undefined; });
-  pi.on("session_shutdown", () => { prompt = undefined; });
+  onSessionClose(pi, () => { prompt = undefined; });
   pi.on("context_with_system", (event, ctx) => {
+    if (isSessionDisposed(pi)) return;
     if (prompt?.forceSystemPrompt !== undefined || loadSettings(ctx.cwd, ctx).settings.systemPrompt?.includeModel !== false) return;
     const custom = prompt?.sections.model;
     const messages = stripModelSystemPromptSection(event.messages, custom ? `<model>\n${custom}\n</model>` : undefined);

@@ -108,6 +108,7 @@ export function registerNotifySupport(
   });
 
   pi.on("turn_start", async (_event, ctx) => {
+    if (isSessionDisposed(pi)) return;
     const sessionID = resolveSessionId(ctx);
     if (!sessionID) return;
     sessionTurnCounters.set(sessionID, (sessionTurnCounters.get(sessionID) ?? 0) + 1);

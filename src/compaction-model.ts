@@ -1,7 +1,7 @@
 import type { RetryPolicy } from "@earendil-works/pi-ai";
 import { compact, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { CompactionModelConfig, CompactionThinkingLevel, PiBaseSettings } from "./config.js";
-import { getSessionRetrySettings } from "./pi-session.js";
+import { getSessionRetrySettings, isSessionDisposed } from "./pi-session.js";
 import { reportRuntimeWarning } from "./runtime-diagnostics.js";
 
 type CompactRunner = typeof compact;
@@ -36,6 +36,7 @@ export function registerCompactionModel(
   getRetrySettings: RetrySettingsResolver = getSessionRetrySettings,
 ): void {
   pi.on("session_before_compact", async (event, ctx) => {
+    if (isSessionDisposed(pi)) return undefined;
     const { compactionModel: configured, compactionThinkingLevel } = getConfiguredSettings(ctx.cwd, ctx);
     if (!configured || canUseNativeCompaction(ctx, configured, compactionThinkingLevel)) return undefined;
     if (event.signal.aborted) return { cancel: true };

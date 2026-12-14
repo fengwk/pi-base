@@ -3,7 +3,7 @@ import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { loadGlobalAgentsFileSetting } from "./config.js";
-import type { ContextFilePolicy } from "./pi-session.js";
+import { isSessionDisposed, type ContextFilePolicy } from "./pi-session.js";
 import { reportRuntimeWarning } from "./runtime-diagnostics.js";
 
 // Match the names Pi tries in its agent directory; leave project discovery to Pi.
@@ -23,6 +23,7 @@ export function registerGlobalAgentsFile(
 ): void {
   let lastWarning: string | undefined;
   pi.on("before_agent_start", async (event, ctx) => {
+    if (isSessionDisposed(pi)) return;
     const policy = getPolicy(ctx);
     // A custom loader may supply its own context. Without provenance, don't replace or inject anything.
     if (!policy) return;

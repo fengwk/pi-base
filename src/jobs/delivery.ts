@@ -146,11 +146,18 @@ export function beginJobShutdown(id: string, pi: ExtensionAPI): (() => void) | u
     try {
       clearWait(binding, false);
       binding.wakePending = undefined;
-      // A synchronous SDK close can overtake a held boundary. Commit its ready
-      // receipts now, before Pi invalidates ctx, rather than queueing another draft.
-      if (binding.recheck && binding.sdk?.isStreaming) commitReadyReceipts(binding);
-      else void flush(binding, false);
-      if (binding.outbox.length) report(binding, "shutdown before commit");
+      // A synchronous SDK close can overtake a held boundary (tools already finished). Commit
+      // ready receipts now, before Pi invalidates ctx. When a turn/tool is still streaming
+      // outside a hold, defer through Pi's quiet queue so receipts never split toolCall -> toolResult.
+      if (binding.recheck && binding.sdk?.isStreaming) {
+        commitReadyReceipts(binding);
+        if (binding.outbox.length) report(binding, "shutdown before commit");
+      } else if (binding.sdk?.isStreaming) {
+        void queueQuietReceiptsOnClose(binding).catch((error: unknown) => report(binding, error));
+      } else {
+        void flush(binding, false);
+        if (binding.outbox.length) report(binding, "shutdown before commit");
+      }
     } finally {
       detachSession(id);
     }
@@ -288,7 +295,7 @@ export function pendingJobOutcomes(id: string): ReadonlyMap<string, JobResultSum
 
 function report(b: Binding, error: unknown): void {
   const message = `Could not deliver background job results: ${error}`;
-  if (b.ctx?.hasUI) b.ctx.ui.notify(message, "error");
+  if (!isSessionDisposed(b.pi) && b.ctx?.hasUI) b.ctx.ui.notify(message, "error");
   else console.error(message);
 }
 
@@ -457,6 +464,27 @@ function send(b: Binding, item: Receipt, triggerTurn: boolean): Promise<void> {
     report(b, error);
   });
   return sent;
+}
+
+// Queue ready receipts onto Pi's streaming pending list without claiming synchronous persistence
+// or falsely reporting "shutdown before commit" when Pi defers the write until turn_end/finally.
+function queueQuietReceiptsOnClose(b: Binding): Promise<unknown> {
+  const items = batch(b);
+  if (!items.length) return Promise.resolve();
+  offer(b, items);
+  const sends = items.map((item) => {
+    const payload = message(item);
+    if (!b.sdk) {
+      b.pi.sendMessage(payload, { triggerTurn: false });
+      return Promise.resolve();
+    }
+    try {
+      return Promise.resolve(b.sdk.sendCustomMessage(payload, { triggerTurn: false }));
+    } catch (error) {
+      return Promise.reject(error);
+    }
+  });
+  return Promise.all(sends);
 }
 
 // Start synchronously: quiet appends precede the one triggering message. Never await a Run
