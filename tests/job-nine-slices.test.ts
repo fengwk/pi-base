@@ -13,7 +13,7 @@ import {
   type ExtensionAPI,
 } from "@earendil-works/pi-coding-agent";
 import { afterEach, describe, expect, it } from "vitest";
-import { detachSession, hasActiveJobWait, hasPendingJobWake } from "../src/jobs/delivery.js";
+import { detachSession, hasActiveJobWait, hasPendingJobWake, pendingJobOutcomes } from "../src/jobs/delivery.js";
 import { registerJobSupport } from "../src/jobs/index.js";
 import { registerJobsTools } from "../src/jobs/jobs-tool.js";
 import { JOB_RESULT_MESSAGE, readBranchJobRecords, readJobStart } from "../src/jobs/records.js";
@@ -92,6 +92,7 @@ async function createNineSliceHarness(opts: NineSliceScenarioOptions) {
   const needsRework = new Set<SliceId>();
   const blockedHandled = new Set<SliceId>();
   const reviewLog: string[] = [];
+  const reviewBatches: SliceId[][] = [];
   const requests: TranscriptContext[] = [];
   const errors: unknown[] = [];
 
@@ -290,6 +291,7 @@ async function createNineSliceHarness(opts: NineSliceScenarioOptions) {
 
     // 1. Review any arrived reports first (simulated zero-side-effect review tool).
     if (toReview.length > 0) {
+      reviewBatches.push(toReview.map(({ slice }) => slice));
       const calls: ToolCall[] = [];
       for (const item of toReview) {
         if (item.kind === "ok") {
@@ -443,7 +445,7 @@ async function createNineSliceHarness(opts: NineSliceScenarioOptions) {
   };
 
   return {
-    session, pi: extPi, owner, requests, errors, reviewLog,
+    session, pi: extPi, owner, requests, errors, reviewLog, reviewBatches,
     accepted, dispatched, sliceJobIds,
     release: (s: SliceId) => getSliceRun(s).release.open(),
     waitStarted: (s: SliceId) => getSliceRun(s).started.wait,
@@ -602,6 +604,25 @@ describe("T13: nine-slice incremental subagent collaboration", () => {
   it("6, 7 & 8. handles late B (E before J), early C+F+G (I before E/J), blocked G (never unlocks I), and F rework via resume", async () => {
     // 6 & 7: C, F, G pass first -> I starts BEFORE E and J; then D passes -> E starts before B finishes -> J last!
     const hOrder = await createNineSliceHarness({ mode: "tui" });
+    const reportBarrier = gate();
+    const sameStepTargets: SliceId[] = ["A", "I", "E", "J"];
+    let barrierArmed = false;
+    let barrierEntered = false;
+    // Hold the settle boundary once the final wait is selected, so all four reports
+    // are queued before delivery commits them and starts a single wake request.
+    hOrder.pi.on("turn_end", (event) => {
+      if (barrierArmed || !event.toolResults.some((result) => result.toolName === "job_wait")) return;
+      const allActive = sameStepTargets.every((slice) => {
+        const id = hOrder.sliceJobIds.get(slice);
+        return hOrder.dispatched.has(slice) && !!id && !!jobRegistry.get(id);
+      });
+      if (allActive) barrierArmed = true;
+    });
+    hOrder.pi.on("agent_before_settle", async () => {
+      if (!barrierArmed) return;
+      barrierEntered = true;
+      await reportBarrier.wait;
+    });
     try {
       await hOrder.session.prompt("go");
       await expect.poll(() => hasActiveJobWait(hOrder.owner)).toBe(true);
@@ -620,12 +641,43 @@ describe("T13: nine-slice incremental subagent collaboration", () => {
       hOrder.release("B");
       await expect.poll(() => hOrder.dispatched.has("J")).toBe(true);
 
-      // Release remaining A, I, E, J together (multiple reports in same step!).
-      for (const s of ["A", "I", "E", "J"] as const) hOrder.release(s);
+      // All dependencies passed before their dependants were dispatched: exactly nine starts, no blocked deps.
+      await expect.poll(() => barrierArmed && barrierEntered).toBe(true);
+      expect(hOrder.dispatched.size).toBe(9);
+      expect([...hOrder.accepted].sort()).toEqual(["B", "C", "D", "F", "G"]);
+      for (const slice of ["E", "J", "I"] as const) {
+        expect(DEPS[slice].every((dependency) => hOrder.accepted.has(dependency))).toBe(true);
+      }
+
+      // Barrier: all four jobs report before the held settle boundary releases; one wake must carry all reports.
+      for (const slice of sameStepTargets) hOrder.release(slice);
+      await expect.poll(() => pendingJobOutcomes(hOrder.owner).size).toBe(4);
+      reportBarrier.open();
       await expect.poll(() => JSON.stringify(hOrder.session.messages).includes("FINAL_HANDOFF")).toBe(true);
+
+      // The model saw all four receipts in one request and reviewed them in one assistant step.
+      const sameStepRequest = hOrder.requests.find((request) =>
+        sameStepTargets.every((slice) => JSON.stringify(request.messages).includes(`SLICE_${slice}_COMPLETED_OK`)));
+      expect(sameStepRequest).toBeDefined();
+      const sameStepBatch = hOrder.reviewBatches.find((batch) =>
+        batch.length === 4 && sameStepTargets.every((slice) => batch.includes(slice)));
+      expect(sameStepBatch).toEqual(["A", "E", "J", "I"]);
+      const reviewStep = hOrder.requests
+        .flatMap((request) => request.messages)
+        .filter((message) => message.role === "assistant")
+        .map((message) => Array.isArray(message.content)
+          ? message.content.filter((part) => part.type === "toolCall" && part.name === "review_accept")
+          : [])
+        .find((calls) => calls.length === 4 && sameStepTargets.every((slice) =>
+          calls.some((call) => (call as { arguments?: { slice?: unknown } }).arguments?.slice === slice)));
+      expect(reviewStep).toBeDefined();
+
+      expect([...hOrder.accepted].sort()).toEqual([...ALL_SLICES].sort());
+      expect(hOrder.reviewLog).toHaveLength(9);
       expect(readBranchJobRecords(hOrder.reopenBranch()).starts.size).toBe(9);
       expect(hOrder.errors).toEqual([]);
     } finally {
+      reportBarrier.open();
       await hOrder.cleanup();
     }
 
