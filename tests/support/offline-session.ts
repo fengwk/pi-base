@@ -36,6 +36,8 @@ const roots = new Set<string>();
 const active = new Set<AgentSession>();
 
 export interface OfflineSessionOptions {
+  /** Exercise SDK callers that prompt before binding extensions. */
+  skipBind?: boolean;
   /** Override selected methods on Pi's default stub UI context and pass it through bindExtensions. */
   uiContext?: (defaultContext: ExtensionUIContext) => ExtensionUIContext;
   /** Use a real session file instead of SessionManager.inMemory(). */
@@ -186,7 +188,7 @@ export async function setup(
     else afterEachErrors.push(error);
   });
   const uiContext = options.uiContext?.(created.session.extensionRunner.getUIContext());
-  await created.session.bindExtensions({ mode, ...(uiContext ? { uiContext } : {}) });
+  if (!options.skipBind) await created.session.bindExtensions({ mode, ...(uiContext ? { uiContext } : {}) });
   return { session: created.session, pi: api!, requests };
 }
 

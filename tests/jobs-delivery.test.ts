@@ -1,8 +1,9 @@
 import { describe, expect, it, vi } from "vitest";
 import { Type } from "typebox";
 import { join } from "node:path";
+import { rm, writeFile } from "node:fs/promises";
 import { setImmediate as nextTask } from "node:timers/promises";
-import { AgentSessionRuntime, createAgentSession, createAgentSessionFromServices, createAgentSessionServices, runPrintMode, SessionManager, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { AgentSessionRuntime, createAgentSession, createAgentSessionFromServices, createAgentSessionServices, runPrintMode, SessionManager, type AgentBeforeSettleEvent, type ExtensionAPI, type ExtensionContext, type TurnEndEvent } from "@earendil-works/pi-coding-agent";
 import piBaseExtension from "../index.js";
 import { setPendingInput, continueWithJobResults, detachSession, hasPendingJobWake, isJobWakePaused, pendingJobOutcomes, registerJobDelivery, sendToSession, wakeSession } from "../src/jobs/delivery.js";
 import { finishJob, startJob, stopJobs, type JobControl } from "../src/jobs/control.js";
@@ -801,17 +802,73 @@ describe("background job delivery with a real Pi session", () => {
     }
   });
 
+  it.each([
+    ["turn_end", false],
+    ["agent_before_settle", false],
+    ["agent_before_settle", true],
+  ] as const)("commits one receipt on raw dispose during %s (discard drafts: %s)", async (phase, discard) => {
+    const entered = gate(), release = gate();
+    cleanups.push(release.open);
+    let tool!: ReturnType<typeof jobTool>;
+    const errors: unknown[] = [];
+    const atBoundary = (pi: ExtensionAPI, handler: (event: TurnEndEvent | AgentBeforeSettleEvent) => void | Promise<{ entries?: TurnEndEvent["entries"]; continue: boolean } | undefined>) => {
+      if (phase === "turn_end") pi.on("turn_end", handler);
+      else pi.on("agent_before_settle", handler);
+    };
+    const h = await setup(jobSteps, pi => {
+      const finish = () => { finishJob(tool.job.id, "completed", "UNIQUE RECEIPT"); };
+      if (discard) pi.on("turn_end", event => { if (!event.toolResults.length) finish(); });
+      else atBoundary(pi, finish);
+      registerDeliveryProbe(pi);
+      tool = jobTool(pi);
+      const withoutReceipt = (event: TurnEndEvent | AgentBeforeSettleEvent) =>
+        event.entries.filter(entry => entry.type !== "custom_message" || entry.customType !== JOB_RESULT_MESSAGE);
+      // Exercise close after the final ordinary retry, not just after the first offer.
+      if (discard) pi.on("turn_end", event => ({ entries: withoutReceipt(event), continue: false }));
+      atBoundary(pi, async event => {
+        if (withoutReceipt(event).length === event.entries.length) return;
+        entered.open();
+        await release.wait;
+        return { entries: discard ? [draft("replacement", "LATE HOOK")] : event.entries, continue: false };
+      });
+    }, "tui", { persistedSession: true, onExtensionError: error => errors.push(error) });
+    const run = h.session.prompt("start");
+    await Promise.race([entered.wait, run.then(() => { throw Error("Run ended before offering its receipt"); })]);
+    expect(customEntries(h.session, JOB_RESULT_MESSAGE)).toEqual([]);
+    h.session.dispose();
+    release.open();
+    await run;
+    const branch = SessionManager.open(h.session.sessionManager.getSessionFile()!).getBranch();
+    const results = branch.filter(entry => entry.type === "custom_message" && entry.customType === JOB_RESULT_MESSAGE);
+    expect(results).toEqual([expect.objectContaining({ content: expect.stringContaining("UNIQUE RECEIPT") })]);
+    const toolResult = branch.findIndex(entry => entry.type === "message" && entry.message.role === "toolResult");
+    expect(toolResult).toBeGreaterThanOrEqual(0);
+    expect(branch.indexOf(results[0]!)).toBeGreaterThan(toolResult);
+    if (discard) expect(customEntries(h.session, "replacement")).toHaveLength(1);
+    // Pi can still attempt one provider turn after disposal during a tool's turn_end.
+    expect(errors).toEqual(phase === "turn_end" ? [expect.objectContaining({
+      event: "turn_end", error: "turn_end could not resolve the persisted assistant entry ID",
+    })] : []);
+  });
+
   it("guards all pi-base handlers against stale ctx after direct session.dispose() with queued followUp, while runtime.dispose() prevents extra requests", async () => {
     // Intent: synchronous session.dispose() invalidates ctx before in-flight work finishes unwinding,
     // and pure Pi may still dispatch a queued followUp. pi-base handlers must never throw stale-ctx
     // errors during that unwind, while await runtime.dispose() must stop cleanly with zero extra requests.
+    const settingsFile = process.env.PI_BASE_GLOBAL_SETTINGS_PATH!;
+    await writeFile(settingsFile, JSON.stringify({ permission: { marker: "deny" } }));
+    cleanups.push(() => rm(settingsFile, { force: true }));
     async function runWithFollowUp(useRuntime: boolean) {
       const entered = gate();
+      const marker = vi.fn(async () => ({ content: [{ type: "text" as const, text: "marker" }], details: {} }));
+      const checked = vi.fn();
       const onErrors: Array<{ event?: string; error?: string }> = [];
       const h = await setup(
-        [{ toolCall: "slow_tool" }, { text: "extra_after_dispose" }],
+        [{ toolCall: "slow_tool" }, { toolCall: "marker" }, { text: "done" }],
         (pi) => {
+          pi.on("tool_call", event => { if (event.toolName === "marker") checked(); });
           piBaseExtension(pi);
+          pi.registerTool({ name: "marker", label: "Marker", description: "Counts executions", parameters: Type.Object({}), execute: marker });
           pi.registerTool({
             name: "slow_tool", label: "Slow", description: "Waits", parameters: Type.Object({}),
             async execute(_id, _params, signal) {
@@ -851,7 +908,8 @@ describe("background job delivery with a real Pi session", () => {
         h.session.dispose();
       }
       await run.catch(() => {});
-      await new Promise((resolve) => setTimeout(resolve, 40));
+      expect(marker).not.toHaveBeenCalled();
+      expect(checked).toHaveBeenCalledTimes(useRuntime ? 0 : 1);
       return { requests: h.requests.length, onErrors };
     }
 

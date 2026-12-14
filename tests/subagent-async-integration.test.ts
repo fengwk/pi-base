@@ -268,6 +268,29 @@ describe("offline real-session async subagent integration", () => {
     expect(result.block).toContain(`<subagent_result job_id="${job.id}"`);
   });
 
+  it("refuses unbound SDK task before reserving or spawning a subagent", async () => {
+    const spawn = vi.fn(async () => { throw Error("unexpected spawn"); });
+    const reserve = vi.spyOn(jobRegistry, "reserve");
+    try {
+      const h = await setup([{ toolCall: "task", args: { subagent_type: "worker", prompt: "test" } }, { text: "done" }], pi => {
+        registerDelivery(pi);
+        registerSubagentTaskTool(pi, {
+          factory: { spawn, resume: spawn }, refreshAgentCatalog: () => {},
+          getActiveAgentSubagents: () => ["worker"], hasAgent: name => name === "worker",
+          getMaxConcurrency: () => 2, getMaxTotalConcurrency: () => undefined,
+          getIdleTimeoutMs: () => undefined, getMaxTurns: () => 10,
+        });
+      }, "rpc", { skipBind: true });
+      await h.session.prompt("try task");
+      const reply = h.requests[1]!.messages.find(message => message.role === "toolResult");
+      expect(reply).toMatchObject({ isError: true, content: [expect.objectContaining({ text: expect.stringContaining("bindExtensions") })] });
+      expect(reserve).not.toHaveBeenCalled();
+      expect(spawn).not.toHaveBeenCalled();
+    } finally {
+      reserve.mockRestore();
+    }
+  });
+
   it("keeps an accepted task running after a parent interrupt and saves its report quietly", async () => {
     // Intent: exercise the real task signal, dispatch record, child request and parent's next model input.
     const release = gate();
