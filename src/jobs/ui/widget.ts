@@ -72,18 +72,18 @@ function formatLiveSubagentWidgetRow(
   const modelSuffix = model ? ` · ${model}` : "";
   const title = firstLine(job.summary).replace(/\s+/g, " ").trim();
 
-  // Prioritize role · short title · verified active tool · elapsed; append model only on wider screens.
-  const baseWithModel = `${head}${tail}${modelSuffix}`;
-  if (title) {
-    const withTitleAndModel = `${head} · ${truncateToWidth(title, 32, "…")}${tail}${modelSuffix}`;
-    if (modelSuffix && visibleWidth(withTitleAndModel) <= width) return withTitleAndModel;
-    const spare = width - visibleWidth(head) - visibleWidth(tail) - 3;
-    if (spare >= 3) {
-      return `${head} · ${truncateToWidth(title, Math.min(32, spare), "…")}${tail}`;
-    }
-  } else if (modelSuffix && visibleWidth(baseWithModel) <= width) {
-    return baseWithModel;
+  const baseWidth = visibleWidth(head) + visibleWidth(tail);
+  const modelWidth = visibleWidth(modelSuffix);
+  if (!title) return `${head}${tail}${baseWidth + modelWidth <= width ? modelSuffix : ""}`;
+
+  const separator = " · ";
+  const spare = width - baseWidth - visibleWidth(separator);
+  const withModel = spare - modelWidth;
+  // Keep the previous title allowance before appending a model, but don't cap the displayed title.
+  if (modelSuffix && withModel >= Math.min(32, visibleWidth(title))) {
+    return `${head}${separator}${truncateToWidth(title, withModel, "…")}${tail}${modelSuffix}`;
   }
+  if (spare >= 3) return `${head}${separator}${truncateToWidth(title, spare, "…")}${tail}`;
   return `${head}${tail}`;
 }
 
@@ -113,11 +113,11 @@ export function renderJobsWidget(
       const log = stopping ? undefined : lastLogLine(job);
       lines.push(formatShellWidgetRow(prefix, job.command, stopping, elapsed, log, width));
     } else if (job.state === "stopping") {
-      lines.push(withJobSummary(`${prefix}${job.agentType} · stopping · ${elapsed}`, job.summary, width));
+      lines.push(withJobSummary(`${prefix}${job.agentType} · stopping · ${elapsed}`, job.summary, width, Infinity));
     } else if (isWaiting(job.sessionId)) {
       const waitingLabel = childCount > 0 ? `waiting for ${childCount} job${childCount === 1 ? "" : "s"}` : "waiting";
       const row = `${prefix}${job.agentType} · ${waitingLabel} · ${elapsed}`;
-      lines.push(withJobSummary(row, job.summary, width));
+      lines.push(withJobSummary(row, job.summary, width, Infinity));
     } else {
       // lastActivity may contain stale tool arguments; only a live view proves current activity.
       const liveInfo = options.getSubagentLiveInfo?.(job.sessionId) ?? {};

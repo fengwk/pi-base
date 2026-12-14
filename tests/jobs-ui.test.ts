@@ -1,5 +1,6 @@
 import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { stripVTControlCharacters } from "node:util";
 import { initTheme, type ExtensionAPI, type ExtensionCommandContext, type Theme } from "@earendil-works/pi-coding-agent";
 import { type Component, type KeybindingsManager, type TUI, type TuiMouseEvent, visibleWidth } from "@earendil-works/pi-tui";
 import { afterEach, expect, it, vi } from "vitest";
@@ -111,6 +112,35 @@ it("shows waiting without a zero count and preserves narrow status, identity and
   expect(narrowShells[1]).toContain("stopping · 1m05s");
   expect(narrowShells[2]).toContain("1m05s · PASS 12/12");
   expect(narrowShells.every((line) => visibleWidth(line) <= 50)).toBe(true);
+});
+
+it("uses available columns for multilingual job titles before dropping optional fields", () => {
+  // Intent: use the row budget without letting a model crowd out the title.
+  const helper = agent({ id: "helper", sessionId: "helper", agentType: "helper", summary: "Pi 1.10.0 隔离验证受影响工具和插件的兼容性" });
+  const coder = agent({ id: "coder", sessionId: "coder", agentType: "coder", summary: "调整共享派发偏好，验证任意角色的委派行为", startedAt: 50_000 });
+  const render = (width: number, models = true) => {
+    const lines = renderJobsWidget([helper, coder], [], () => false, () => undefined, 177_000, width, false, {
+      getSubagentLiveInfo: (id) => models ? { model: id === "helper" ? "gpt-6-luna-fast" : "gpt-6.2-sol" } : undefined,
+    });
+    expect(lines.every((line) => visibleWidth(line) <= width)).toBe(true);
+    return lines.map(stripVTControlCharacters);
+  };
+  const full = ["⟳ 2 jobs running", `├─ helper · ${helper.summary} · running · 2m57s`, `└─ coder · ${coder.summary} · running · 2m07s`];
+  expect(render(120)).toEqual([full[0], `${full[1]} · gpt-6-luna-fast`, `${full[2]} · gpt-6.2-sol`]);
+  expect(render(86, false)).toEqual(full);
+  expect(render(86)).toEqual([
+    full[0], "├─ helper · Pi 1.10.0 隔离验证受影响工具和插件的… · running · 2m57s · gpt-6-luna-fast", `${full[2]} · gpt-6.2-sol`,
+  ]);
+  expect(render(64)).toEqual([
+    full[0], "├─ helper · Pi 1.10.0 隔离验证受影响工具和插… · running · 2m57s", "└─ coder · 调整共享派发偏好，验证任意角色的委… · running · 2m07s",
+  ]);
+  expect(render(29)).toEqual([full[0], "├─ helper · running · 2m57s", "└─ coder · running · 2m07s"]);
+
+  const inactive = [agent({ ...helper, state: "stopping" }), coder];
+  const statusRows = renderJobsWidget(inactive, [], (id) => id === "coder", () => undefined, 177_000, 86);
+  expect(statusRows.slice(1)).toEqual([
+    `├─ helper · stopping · 2m57s · ${helper.summary}`, `└─ coder · waiting · 2m07s · ${coder.summary}`,
+  ]);
 });
 
 it("keeps subagent activity factual without a live view", () => {

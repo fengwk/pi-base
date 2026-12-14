@@ -27,12 +27,12 @@ export function duration(start: number, now: number): string {
   return formatElapsedDuration(start, now, "detailed");
 }
 
-export function withJobSummary(row: string, summary: string, width: number): string {
+export function withJobSummary(row: string, summary: string, width: number, maxSummaryWidth = 32): string {
   const separator = " · ";
   const available = width - visibleWidth(row) - visibleWidth(separator);
   if (available < 3) return row; // Leave room for a wide character and the ellipsis.
   const label = firstLine(summary).replace(/\s+/g, " ").trim();
-  return label ? row + separator + truncateToWidth(label, Math.min(32, available), "…") : row;
+  return label ? row + separator + truncateToWidth(label, Math.min(maxSummaryWidth, available), "…") : row;
 }
 
 export function jobTree(jobs: readonly Job[]) {
