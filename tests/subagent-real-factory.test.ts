@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { mkdtemp, symlink } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -16,7 +16,6 @@ const mocked = vi.hoisted(() => ({
   sessionManagerCreate: vi.fn(),
   sessionManagerOpen: vi.fn(),
   settingsManagerCreate: vi.fn(),
-  settingsManagerApplyOverrides: vi.fn(),
   settingsManagerSetProjectTrusted: vi.fn(),
   loaderReload: vi.fn(async () => undefined),
   loaderOptions: vi.fn(),
@@ -138,12 +137,10 @@ beforeEach(() => {
   mocked.sessionManagerCreate.mockReset();
   mocked.sessionManagerOpen.mockReset();
   mocked.settingsManagerCreate.mockReset();
-  mocked.settingsManagerApplyOverrides.mockReset();
   mocked.settingsManagerSetProjectTrusted.mockReset();
   mocked.loaderOptions.mockClear();
   mocked.loaderReload.mockClear();
   mocked.settingsManagerCreate.mockReturnValue({
-    applyOverrides: mocked.settingsManagerApplyOverrides,
     setProjectTrusted: mocked.settingsManagerSetProjectTrusted,
   });
 });
@@ -404,46 +401,47 @@ describe("createRealSubagentFactory", () => {
     expect(session.prompt).not.toHaveBeenCalled();
   });
 
-  it("applies a child-only model retry override through an isolated settings manager", async () => {
-    // Intent: delegated sessions must cap AgentSession retries without mutating the main session's
-    // settings or replacing unrelated global/project settings such as the HTTP idle timeout.
+  it.each([2, 0, undefined])("uses the effective child retry setting after loader reload (%s)", async (maxRetries) => {
+    // Intent: reload must not erase the child override or change provider, project, or main-session settings.
+    const { DefaultResourceLoader, SettingsManager } = await vi.importActual<typeof import("@earendil-works/pi-coding-agent")>("@earendil-works/pi-coding-agent");
     const { createRealSubagentFactory } = await import("../src/subagent/runner.js");
-    const session = fakeSession();
-    const settingsManager = {
-      applyOverrides: mocked.settingsManagerApplyOverrides,
-      setProjectTrusted: mocked.settingsManagerSetProjectTrusted,
-    };
-    mocked.settingsManagerCreate.mockReturnValue(settingsManager);
-    mocked.createAgentSession.mockResolvedValue({ session, extensionsResult: loadedExtensions() });
-    mocked.sessionManagerCreate.mockReturnValue(fakeManager("retry-child"));
+    const root = await mkdtemp(join(tmpdir(), "pi-base-child-retries-"));
+    try {
+      const agentDir = join(root, "agent");
+      const cwd = join(root, "project");
+      await mkdir(agentDir);
+      await mkdir(join(cwd, ".pi"), { recursive: true });
+      await writeFile(join(agentDir, "settings.json"), JSON.stringify({ retry: { maxRetries: 10, provider: { maxRetries: 8 } } }));
+      await writeFile(join(cwd, ".pi", "settings.json"), JSON.stringify({ httpIdleTimeoutMs: 12345 }));
+      const main = SettingsManager.create(cwd, agentDir);
+      main.setProjectTrusted(true);
+      mocked.settingsManagerCreate.mockImplementation((cwd: string, dir: string) => SettingsManager.create(cwd, dir));
+      mocked.loaderReload.mockImplementationOnce(async () => {
+        await new DefaultResourceLoader({ ...mocked.loaderOptions.mock.lastCall![0], extensionFactories: [] }).reload();
+      });
+      mocked.createAgentSession.mockResolvedValue({ session: fakeSession(), extensionsResult: loadedExtensions() });
+      mocked.sessionManagerCreate.mockReturnValue(fakeManager("retry-child"));
 
-    const factory = createRealSubagentFactory({
-      resolveModelMaxRetries: (cwd) => cwd === "/work/repo" ? 2 : undefined,
-    });
-    await factory.spawn({ ctx: fakeCtx(), agentType: "worker", childDepth: 2 });
+      const child = await createRealSubagentFactory({
+        getContextFilePolicy: () => ({ agentDir, noContextFiles: true }),
+        ...(maxRetries === undefined ? {} : { resolveModelMaxRetries: () => maxRetries }),
+      }).spawn({ ctx: { ...fakeCtx(cwd), isProjectTrusted: () => true }, agentType: "worker", childDepth: 2 });
+      await child.dispose();
 
-    expect(mocked.settingsManagerCreate).toHaveBeenCalledWith("/work/repo", "/agent-home");
-    expect(mocked.settingsManagerApplyOverrides).toHaveBeenCalledWith({ retry: { maxRetries: 2 } });
-    expect(mocked.createAgentSession).toHaveBeenCalledWith(expect.objectContaining({ settingsManager }));
-  });
-
-  it("inherits Pi retry settings when no child retry override is configured", async () => {
-    // Intent: loader and session share native settings without an empty retry override.
-    const { createRealSubagentFactory } = await import("../src/subagent/runner.js");
-    const session = fakeSession();
-    mocked.createAgentSession.mockResolvedValue({ session, extensionsResult: loadedExtensions() });
-    mocked.sessionManagerCreate.mockReturnValue(fakeManager("inherited-retry-child"));
-
-    await createRealSubagentFactory().spawn({
-      ctx: fakeCtx(),
-      agentType: "worker",
-      childDepth: 2,
-    });
-
-    expect(mocked.settingsManagerCreate).toHaveBeenCalledWith("/work/repo", "/agent-home");
-    expect(mocked.settingsManagerApplyOverrides).not.toHaveBeenCalled();
-    expect(mocked.createAgentSession.mock.calls[0]?.[0].settingsManager)
-      .toBe(mocked.loaderOptions.mock.calls[0]?.[0].settingsManager);
+      expect(mocked.settingsManagerCreate).toHaveBeenCalledWith(cwd, agentDir);
+      const settings: ReturnType<typeof SettingsManager.create> = mocked.createAgentSession.mock.calls[0]?.[0].settingsManager;
+      expect(settings).toBe(mocked.loaderOptions.mock.lastCall?.[0].settingsManager);
+      expect(settings).not.toBe(main);
+      expect(settings.getRetrySettings().maxRetries).toBe(maxRetries ?? 10);
+      expect(settings.getProviderRetrySettings().maxRetries).toBe(8);
+      expect(settings.getHttpIdleTimeoutMs()).toBe(12345);
+      expect(main.getRetrySettings().maxRetries).toBe(10);
+      expect(main.getProviderRetrySettings().maxRetries).toBe(8);
+      await main.reload();
+      expect(main.getRetrySettings().maxRetries).toBe(10);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
   });
 
   it("disposes a child session when extension binding fails", async () => {

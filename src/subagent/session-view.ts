@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { readFileSync, readdirSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
 import {
-  buildSessionContext, getAgentDir, migrateSessionEntries, parseSessionEntries,
+  buildSessionProjection, getAgentDir, migrateSessionEntries, parseSessionEntries,
   type AgentSession, type AgentSessionEvent, type SessionEntry, type SessionHeader, type ToolDefinition,
 } from "@earendil-works/pi-coding-agent";
 import { AGENT_STATE_ENTRY } from "../agent-support.js";
@@ -99,15 +99,28 @@ export function getPersistedSubagentView(cwd: string, query: string): PersistedS
     const header = file.find(entry => entry.type === "session");
     if (!header || header.id !== sessionId) return;
     const entries = file.filter(entry => entry.type !== "session");
-    const context = buildSessionContext(entries);
+    const context = buildSessionProjection(entries);
+    // Use the active history before context edits, which can hide later input or tool steps.
+    let last: SubagentAssistantMessage | undefined;
+    for (let i = context.entries.length - 1; i >= 0; i--) {
+      const { sourceEntry: entry } = context.entries[i];
+      if (entry.type === "custom_message" || entry.type === "branch_summary") break;
+      if (entry.type === "message" && entry.message.role !== "system") {
+        if (entry.message.role === "assistant") last = entry.message;
+        break;
+      }
+    }
+    const status = last?.stopReason === "aborted" ? "cancelled"
+      : last?.stopReason === "error" || last?.stopReason === "length" ? "error"
+      : last?.stopReason === "stop" && Array.isArray(last.content) && !last.content.some(part => part.type === "toolCall")
+        ? "done" : "incomplete";
     const messages = context.messages as SubagentViewMessage[];
     const assistants = messages.filter(message => message.role === "assistant");
     const finished = assistants.filter(message => String(message.stopReason) !== "pending");
-    const reason = finished.at(-1)?.stopReason;
     const model = assistants.reverse().find(message => message.provider && message.model);
     return { sessionId, source: {
       cwd: header.cwd, agentType: readPersistedAgentType(entries),
-      status: reason === "aborted" ? "cancelled" : reason === "error" || reason === "length" ? "error" : "done",
+      status,
       turns: finished.filter(message => message.stopReason !== "error" && message.stopReason !== "aborted").length,
       toolCount: collectFromMessages(messages).toolCount,
       getModel: () => model ? { provider: model.provider, modelId: model.model } : context.model ?? undefined,

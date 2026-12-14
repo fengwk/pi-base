@@ -204,7 +204,6 @@ export function createRealSubagentFactory(options: RealSubagentFactoryOptions = 
     const settingsManager = SettingsManager.create(ctx.cwd, agentDir);
     settingsManager.setProjectTrusted(ctx.isProjectTrusted());
     const maxRetries = options.resolveModelMaxRetries?.(ctx.cwd);
-    if (maxRetries !== undefined) settingsManager.applyOverrides({ retry: { maxRetries } });
     const resourceLoader = new DefaultResourceLoader({
       cwd: ctx.cwd, agentDir, settingsManager,
       ...(policy?.noContextFiles ? { noContextFiles: true } : {}),
@@ -216,6 +215,8 @@ export function createRealSubagentFactory(options: RealSubagentFactoryOptions = 
     });
     await resourceLoader.reload();
     signal?.throwIfAborted();
+    // Reload rebuilds the effective settings, discarding earlier in-memory overrides.
+    if (maxRetries !== undefined) settingsManager.applyOverrides({ retry: { maxRetries } });
     const priorBranch = resume ? sm.getBranch() : [];
     const priorEntries = resume ? (typeof sm.getEntries === "function" ? sm.getEntries() : priorBranch) : [];
     const priorLeafId = resume

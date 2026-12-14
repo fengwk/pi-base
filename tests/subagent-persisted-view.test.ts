@@ -3,6 +3,7 @@ import { tmpdir } from "node:os";
 import { basename, join, resolve } from "node:path";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { JOB_STEER_MESSAGE } from "../src/jobs/records.js";
 import { getPersistedSubagentView, subagentSessionDir } from "../src/subagent/runner.js";
 
 const trackedFs = vi.hoisted(() => ({
@@ -29,22 +30,23 @@ async function createTempRoot(): Promise<string> {
   return root;
 }
 
-async function createPersistedSession(
-  cwd: string,
-  sessionId: string,
-  sessionDir = subagentSessionDir(cwd),
-  stopReason: "stop" | "length" = "stop",
-): Promise<void> {
-  await mkdir(sessionDir, { recursive: true });
-  const session = SessionManager.create(cwd, sessionDir, { id: sessionId });
+function appendAssistant(session: SessionManager, stopReason: string | undefined, toolCall = false): void {
   session.appendMessage({
     role: "assistant",
-    content: [{ type: "text", text: `report from ${sessionId}` }],
+    content: toolCall ? [{ type: "toolCall", id: "call", name: "tool", arguments: {} }]
+      : [{ type: "text", text: `report from ${session.getSessionId()}` }],
     provider: "provider",
     model: "model",
     usage: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0, cost: { total: 0 } },
     stopReason,
   } as never);
+}
+
+async function createPersistedSession(cwd: string, sessionId: string, sessionDir = subagentSessionDir(cwd)) {
+  await mkdir(sessionDir, { recursive: true });
+  const session = SessionManager.create(cwd, sessionDir, { id: sessionId });
+  appendAssistant(session, "stop");
+  return session;
 }
 
 function legacySessionDir(agentDir: string, cwd: string): string {
@@ -113,18 +115,42 @@ describe("getPersistedSubagentView", () => {
     expectOnlySessionRead("exact-target");
   });
 
-  it("marks a persisted length-truncated terminal response as an error", async () => {
-    // Intent: the read-only viewer must agree with task result semantics after process restart.
-    const agentDir = await createTempRoot();
+  it.each([
+    ["stop", "done"], ["aborted", "cancelled"], ["error", "error"], ["length", "error"],
+    ["pending", "incomplete"], [undefined, "incomplete"],
+  ])("classifies the latest persisted assistant stop reason %s as %s", async (reason, status) => {
+    // Intent: only an explicit successful stop completes the latest task; an older stop cannot mask its outcome.
+    process.env.PI_CODING_AGENT_DIR = await createTempRoot();
     const cwd = await createTempRoot();
-    process.env.PI_CODING_AGENT_DIR = agentDir;
-    await createPersistedSession(cwd, "length-session", subagentSessionDir(cwd), "length");
+    const session = await createPersistedSession(cwd, "resumed");
+    session.appendMessage({ role: "user", content: "Resume", timestamp: 1 });
+    appendAssistant(session, reason);
+    session.appendCustomEntry("metadata", {});
+    expect(getPersistedSubagentView(cwd, "resumed")).toMatchObject({ source: { status } });
+  });
 
-    const persisted = getPersistedSubagentView(cwd, "length-session");
-
-    expect(persisted).not.toBeUndefined();
-    expect(persisted).not.toBe("ambiguous");
-    if (!persisted || persisted === "ambiguous") return;
-    expect(persisted.source.status).toBe("error");
+  it("does not mark a persisted prompt or tool step done before the final response", async () => {
+    // Intent: both a first task and subsequent input remain incomplete until an assistant closes the turn.
+    process.env.PI_CODING_AGENT_DIR = await createTempRoot();
+    const cwd = await createTempRoot();
+    const session = SessionManager.create(cwd, subagentSessionDir(cwd), { id: "child" });
+    const expectStatus = (status: string) => expect(getPersistedSubagentView(cwd, "child")).toMatchObject({ source: { status } });
+    session.appendMessage({ role: "user", content: "First task", timestamp: 1 });
+    expectStatus("incomplete");
+    appendAssistant(session, "stop");
+    expectStatus("done");
+    const newInput = session.appendMessage({ role: "user", content: "New task", timestamp: 2 });
+    expectStatus("incomplete");
+    session.appendContextEdit(newInput, null);
+    expectStatus("incomplete");
+    appendAssistant(session, "toolUse", true);
+    expectStatus("incomplete");
+    session.appendMessage({ role: "toolResult", toolCallId: "call", toolName: "tool", isError: false,
+      content: [{ type: "text", text: "Tool output" }], timestamp: 3 });
+    expectStatus("incomplete");
+    appendAssistant(session, "stop");
+    expectStatus("done");
+    session.appendCustomMessageEntry(JOB_STEER_MESSAGE, "New input", true);
+    expectStatus("incomplete");
   });
 });
