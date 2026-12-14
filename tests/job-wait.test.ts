@@ -5,26 +5,24 @@ import { join } from "node:path";
 import { Type } from "typebox";
 import { getCurrentSystemMessage, getCurrentTools } from "@earendil-works/pi-ai";
 import {
-  createAgentSession, DefaultResourceLoader, initTheme, ModelRuntime, SessionManager, SettingsManager,
-  type ExtensionAPI, type ExtensionFactory,
+  AgentSessionRuntime, initTheme, SessionManager, type ExtensionAPI,
 } from "@earendil-works/pi-coding-agent";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import piBaseExtension from "../index.js";
 import { finishJob, finishJobAfter, startJob, stopJobs, stopSelectedJobs } from "../src/jobs/control.js";
 import {
   detachSession, getActiveWaitTargetCount, hasActiveJobWait, hasPendingJobWake, isJobWakePaused,
-  pendingJobOutcomes, registerJobDelivery, sendToSession,
+  pendingJobOutcomes, sendToSession,
 } from "../src/jobs/delivery.js";
 import { newJobId, sessionRef } from "../src/jobs/ids.js";
 import { registerJobSupport } from "../src/jobs/index.js";
 import { registerJobsTools } from "../src/jobs/jobs-tool.js";
-import { JOB_REMINDER_MESSAGE, JOB_RESULT_MESSAGE, readBranchJobRecords } from "../src/jobs/records.js";
+import { JOB_RESULT_MESSAGE, readBranchJobRecords } from "../src/jobs/records.js";
 import { hasUnfinishedJobs, jobRegistry, type DetachedProcess, type ShellJob } from "../src/jobs/registry.js";
 import { observePiSessions } from "../src/pi-session.js";
 import { adaptChild } from "../src/subagent/adapter.js";
 import { runSubagent, type SubagentSessionFactory } from "../src/subagent/runner.js";
 import { getSteerQueue } from "../src/subagent/steer.js";
-import { registerSubagentTaskTool } from "../src/subagent/task-tool.js";
 import { reloadRuntimePiBaseSettings } from "../src/runtime-settings.js";
 import {
   cleanups, customEntries, gate, setup, type Harness, type MultiToolStep,
@@ -88,6 +86,18 @@ function registerManagedJobHarness(pi: ExtensionAPI, startedIds: string[], opts?
       };
     },
   });
+}
+
+function createDisposalRuntime(h: Harness): AgentSessionRuntime {
+  const { modelRuntime, resourceLoader, settingsManager, sessionManager } = h.session;
+  const cwd = sessionManager.getCwd();
+  return new AgentSessionRuntime(h.session, {
+    cwd, agentDir: join(cwd, "..", "agent"), modelRuntime, resourceLoader, settingsManager, diagnostics: [],
+  }, async () => { throw new Error("runtime creation is not used by dispose"); });
+}
+
+async function waitUntil(check: () => boolean): Promise<void> {
+  while (!check()) await new Promise<void>((resolve) => setImmediate(resolve));
 }
 
 function permutations<T>(items: readonly T[]): T[][] {
@@ -932,7 +942,7 @@ describe("T7, T8 & T9: stopping, user input, abort, and finite-root followUp/ste
     },
   );
 
-  it("releases finite-root hold immediately on abort/dispose without leaking SIGTERM/SIGHUP listeners (T9)", async () => {
+  it("releases a held finite-root wait on double abort without leaking SIGTERM/SIGHUP listeners (T9)", async () => {
     const beforeSigterm = process.listenerCount("SIGTERM");
     const beforeSighup = process.listenerCount("SIGHUP");
     const started: string[] = [];
@@ -944,14 +954,58 @@ describe("T7, T8 & T9: stopping, user input, abort, and finite-root followUp/ste
     const owner = h.session.sessionManager.getSessionId();
     const run = h.session.prompt("go");
     await expect.poll(() => hasActiveJobWait(owner) && jobRegistry.isWaiting(owner)).toBe(true);
+    // The active hold installed its process-exit guards before either abort is issued.
+    expect(process.listenerCount("SIGTERM")).toBe(beforeSigterm + 1);
+    expect(process.listenerCount("SIGHUP")).toBe(beforeSighup + 1);
 
-    // Double abort while held in finite-root finishTurn.
-    await Promise.all([h.session.abort(), h.session.abort()]);
+    // Both aborts land while the finite-root finishTurn hold is still active.
+    const abortWrapper = h.session.abort;
+    let abortCalls = 0;
+    h.session.abort = ((...args: Parameters<typeof abortWrapper>) => {
+      abortCalls++;
+      return abortWrapper.apply(h.session, args);
+    }) as typeof h.session.abort;
+    const firstAbort = h.session.abort();
+    const secondAbort = h.session.abort();
+    // Restore before the hold unwinds so its cleanup restores the pre-hold abort method.
+    h.session.abort = abortWrapper;
+    await Promise.all([firstAbort, secondAbort]);
+    expect(abortCalls).toBe(2);
     await run;
     expect(hasActiveJobWait(owner)).toBe(false);
     expect(jobRegistry.isWaiting(owner)).toBe(false);
     expect(process.listenerCount("SIGTERM")).toBe(beforeSigterm);
     expect(process.listenerCount("SIGHUP")).toBe(beforeSighup);
+  });
+
+  it("releases a held finite-root wait on real runtime dispose and persists the quit receipt (T9)", async () => {
+    // Intent: T9 — real runtime disposal must abort a held active wait, persist the quit receipt,
+    // and leave no SIGTERM/SIGHUP listener or unfinished-job residue.
+    const beforeSigterm = process.listenerCount("SIGTERM");
+    const beforeSighup = process.listenerCount("SIGHUP");
+    const started: string[] = [];
+    const h = await setup([
+      { toolCall: "shell", args: { label: "long" } },
+      { toolCall: "job_wait", getArgs: () => ({ ids: [started[0]!] }) },
+    ], (api) => registerManagedJobHarness(api, started), "print");
+    const owner = h.session.sessionManager.getSessionId();
+    const runtime = createDisposalRuntime(h);
+
+    const run = h.session.prompt("go");
+    await expect.poll(() => hasActiveJobWait(owner) && jobRegistry.isWaiting(owner)).toBe(true);
+    expect(process.listenerCount("SIGTERM")).toBe(beforeSigterm + 1);
+    expect(process.listenerCount("SIGHUP")).toBe(beforeSighup + 1);
+
+    // runtime.dispose() aborts the held Run first, then emits real session_shutdown(quit).
+    await Promise.all([runtime.dispose(), run]);
+    expect(hasActiveJobWait(owner)).toBe(false);
+    expect(jobRegistry.isWaiting(owner)).toBe(false);
+    expect(hasUnfinishedJobs(owner)).toBe(false);
+    expect(process.listenerCount("SIGTERM")).toBe(beforeSigterm);
+    expect(process.listenerCount("SIGHUP")).toBe(beforeSighup);
+    expect(customEntries(h.session, JOB_RESULT_MESSAGE)).toEqual([
+      expect.objectContaining({ details: expect.objectContaining({ endedJobIds: [started[0]], cause: "quit" }) }),
+    ]);
   });
 
   it("retries a dropped draft and ignores duplicate receipts after commit (T7)", async () => {
@@ -1011,13 +1065,15 @@ describe("T10: real subagent runner + adaptChild integration with job_wait, unre
   }
 
   it.each(["during_hold", "before_turn_end"] as const)(
-    "suppresses unread non-target receipts and max_turns=1 reminder during subagent job_wait (%s), then wakes once on target",
+    "suppresses unread non-target receipts and max_turns=2 reminder during subagent job_wait (%s), then wakes once on target",
     async (c2Timing) => {
-      // Intent: T10 — Subagent B starts C1 (target) and C2 (non-target) with max_turns=1, waits on [C1].
+      // Intent: T10 — Subagent B starts C1 (target) and C2 (non-target) with max_turns=2, waits on [C1].
       // Whether C2 commits at turn_end (setting adapter unread=true) or arrives while holding,
       // B must NOT reenter or fire max_turns reminder; when C1 finishes, B wakes ONCE seeing both C2 and C1.
       const childJobIds: string[] = [];
       let firedC2BeforeTurnEnd = false;
+      const firstTurn = gate();
+      const waitTurn = gate();
       const dir = await mkdtemp(join(tmpdir(), "pi-job-wait-child-"));
       extraDirs.push(dir);
       const cwd = join(dir, "project");
@@ -1042,6 +1098,15 @@ describe("T10: real subagent runner + adaptChild integration with job_wait, unre
           });
         }
         registerManagedJobHarness(api, childJobIds);
+        api.on("turn_end", (event, ctx) => {
+          const results = event.toolResults;
+          if (results.some((tr) => tr.toolName === "shell") && !results.some((tr) => tr.toolName === "job_wait")) {
+            firstTurn.open();
+          }
+          if (results.some((tr) => tr.toolName === "job_wait") && hasActiveJobWait(ctx.sessionManager.getSessionId())) {
+            waitTurn.open();
+          }
+        });
       }, "tui", { persistedSession: true });
 
       const childSessionId = child.session.sessionManager.getSessionId();
@@ -1060,19 +1125,41 @@ describe("T10: real subagent runner + adaptChild integration with job_wait, unre
       } as never;
 
       let startedSubagentId: string | undefined;
-      // Turn 1 starts C1 and C2 (turns=1); Turn 2 calls job_wait([C1]) (turns=2 === maxTurns!).
-      // Yielding job_wait at turns=2 must NOT append or consume the turn-budget reminder; it stays due for Turn 3 if Turn 3 calls a tool.
-      const runPromise = runSubagent(ctx, {
-        agentType: "worker",
-        prompt: "coordinate C1 and C2",
-        childDepth: 2,
-        maxTurns: 2,
-        idleTimeoutMs: 500,
-        onStarted: (job) => { startedSubagentId = job.id; },
-      }, factory);
+      let runSettled = false;
+      let runPromise!: ReturnType<typeof runSubagent>;
+      // The 500ms idle timer is armed under the fake clock before job_wait clears it.
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      try {
+        // Turn 1 starts C1 and C2 (turns=1); Turn 2 calls job_wait exactly at maxTurns=2.
+        // Yielding job_wait must NOT append or consume the reminder; it stays due for the next tool turn.
+        runPromise = runSubagent(ctx, {
+          agentType: "worker",
+          prompt: "coordinate C1 and C2",
+          childDepth: 2,
+          maxTurns: 2,
+          idleTimeoutMs: 500,
+          onStarted: (job) => { startedSubagentId = job.id; },
+        }, factory);
+        void runPromise.then(() => { runSettled = true; }, () => { runSettled = true; });
 
-      await expect.poll(() => hasActiveJobWait(childSessionId) && jobRegistry.isWaiting(childSessionId)).toBe(true);
-      expect(child.requests).toHaveLength(2);
+        await firstTurn.wait;
+        expect(vi.getTimerCount()).toBeGreaterThan(0);
+        await waitTurn.wait;
+        await waitUntil(() => hasActiveJobWait(childSessionId) && jobRegistry.isWaiting(childSessionId));
+        expect(hasActiveJobWait(childSessionId)).toBe(true);
+        expect(jobRegistry.isWaiting(childSessionId)).toBe(true);
+        expect(child.requests).toHaveLength(2);
+        expect(vi.getTimerCount()).toBe(0);
+
+        // Cross the 500ms threshold on fake time while the selected wait is still active.
+        await vi.advanceTimersByTimeAsync(600);
+        expect(runSettled).toBe(false);
+        expect(child.requests).toHaveLength(2);
+        expect(hasActiveJobWait(childSessionId)).toBe(true);
+        expect(child.session.messages.some((m) => m.role === "custom" && m.customType === "pi-base-turn-budget")).toBe(false);
+      } finally {
+        vi.useRealTimers();
+      }
 
       if (c2Timing === "during_hold") {
         // Non-target C2 arrives while beforeSettle holds -> buffered quietly in outbox without waking!
@@ -1082,12 +1169,6 @@ describe("T10: real subagent runner + adaptChild integration with job_wait, unre
         // Non-target C2 was committed at turn_end -> unread=true in adapter MUST stay suppressed!
         expect(customEntries(child.session, JOB_RESULT_MESSAGE)).toHaveLength(1);
       }
-      // Verify idle timer is paused AND no spurious request or max_turns=1 reminder fired.
-      await new Promise((r) => setTimeout(r, 80));
-      expect(child.requests).toHaveLength(2);
-      expect(hasActiveJobWait(childSessionId)).toBe(true);
-      expect(child.session.messages.some((m) => m.role === "custom" && m.customType === "pi-base-turn-budget")).toBe(false);
-
       // Target C1 finishes -> B wakes ONCE seeing BOTH C2 and C1, and delivers ONE final report!
       finishJob(childJobIds[0]!, "completed", `<shell_result job_id="${childJobIds[0]}" state="completed"><output>CHILD_C1</output></shell_result>`);
       const result = await runPromise;
@@ -1217,7 +1298,9 @@ describe("T10: real subagent runner + adaptChild integration with job_wait, unre
 });
 
 describe("T11: lifecycle (/tree, reload, shutdown) clears wait cleanly without leaking across branches", () => {
-  it("clears wait on /tree navigation (both leaving and keeping branches) and preserves on shutdown/reload isolation", async () => {
+  it("clears wait on /tree navigation (both leaving and keeping branches)", async () => {
+    // Intent: T11 — /tree navigation clears the selected wait; keeping the job start leaves the job running,
+    // leaving it stops the job. Reload/shutdown isolation is covered by the separate active-wait test below.
     const started: string[] = [];
     const h = await setup([
       { toolCall: "shell", args: { label: "keep-job" } },
@@ -1258,8 +1341,69 @@ describe("T11: lifecycle (/tree, reload, shutdown) clears wait cleanly without l
     expect(jobRegistry.get(started2[0]!)).toBeUndefined();
     expect(beforeStartLeaf).toBeTruthy();
   });
-});
 
-// Keep unused imports check clean (registerSubagentTaskTool / createAgentSession / etc. are tested in job-nine-slices.test.ts)
-void [createAgentSession, DefaultResourceLoader, ModelRuntime, SettingsManager, registerJobDelivery, registerSubagentTaskTool, JOB_REMINDER_MESSAGE];
-void (undefined as unknown as ExtensionFactory);
+  it("isolates an active wait across a real reload and shutdown, leaving the other session waiting", async () => {
+    // Intent: T11 — real session reload/shutdown must clear only the selected wait of that session,
+    // stop its owned job, and never deliver stale wake receipts into another waiting session.
+    const startedA: string[] = [];
+    const startedB: string[] = [];
+    const hA = await setup([
+      { toolCall: "shell", args: { label: "A1" } },
+      { toolCall: "job_wait", getArgs: () => ({ ids: [startedA[0]!] }) },
+      { toolCall: "shell", args: { label: "A2" } },
+      { toolCall: "job_wait", getArgs: () => ({ ids: [startedA[1]!] }) },
+    ], (api) => registerManagedJobHarness(api, startedA), "tui", { persistedSession: true });
+    const hB = await setup([
+      { toolCall: "shell", args: { label: "B1" } },
+      { toolCall: "job_wait", getArgs: () => ({ ids: [startedB[0]!] }) },
+      { text: "B_WOKE" },
+    ], (api) => registerManagedJobHarness(api, startedB), "tui");
+
+    const ownerA = hA.session.sessionManager.getSessionId();
+    const ownerB = hB.session.sessionManager.getSessionId();
+    await hA.session.prompt("A start");
+    await hB.session.prompt("B start");
+    await expect.poll(() => hasActiveJobWait(ownerA) && hasActiveJobWait(ownerB)).toBe(true);
+    expect(hA.requests).toHaveLength(2);
+    expect(hB.requests).toHaveLength(2);
+
+    // Real reload: shutdown(reload) clears A's selected wait and stops its owned job; B stays selected.
+    await hA.session.reload();
+    expect(hasActiveJobWait(ownerA)).toBe(false);
+    expect(jobRegistry.get(startedA[0]!)).toBeUndefined();
+    expect(pendingJobOutcomes(ownerA).size).toBe(0);
+    expect(hasActiveJobWait(ownerB)).toBe(true);
+    expect(hA.requests).toHaveLength(2);
+    expect(hB.requests).toHaveLength(2);
+    expect(customEntries(hB.session, JOB_RESULT_MESSAGE)).toEqual([]);
+
+    // A stale completion cannot re-wake the outgoing A binding.
+    expect(finishJob(startedA[0]!, "completed", `<shell_result job_id="${startedA[0]}" state="completed"><output>STALE_A</output></shell_result>`)).toBe(false);
+    expect(hA.requests).toHaveLength(2);
+    expect(hasActiveJobWait(ownerB)).toBe(true);
+
+    // A fresh selected wait after reload is independent of the old branch and old job.
+    await hA.session.prompt("A restart");
+    expect(hasActiveJobWait(ownerA)).toBe(true);
+    expect(jobRegistry.get(startedA[1]!)).toBeDefined();
+    expect(hA.requests).toHaveLength(4);
+
+    // Real runtime shutdown(quit) clears only A's active wait; B remains waiting.
+    await createDisposalRuntime(hA).dispose();
+    expect(hasActiveJobWait(ownerA)).toBe(false);
+    expect(jobRegistry.get(startedA[1]!)).toBeUndefined();
+    expect(hasActiveJobWait(ownerB)).toBe(true);
+    expect(hB.requests).toHaveLength(2);
+    expect(customEntries(hA.session, JOB_RESULT_MESSAGE).at(-1)).toEqual(
+      expect.objectContaining({ details: expect.objectContaining({ endedJobIds: [startedA[1]], cause: "quit" }) }),
+    );
+
+    // B's still-live job wakes B exactly once; A's stale callbacks made no request.
+    finishJob(startedB[0]!, "completed", `<shell_result job_id="${startedB[0]}" state="completed"><output>B_RESULT</output></shell_result>`);
+    await expect.poll(() => hB.requests.length).toBe(3);
+    await expect.poll(() => hB.session.isIdle).toBe(true);
+    expect(hasActiveJobWait(ownerB)).toBe(false);
+    expect(requestText(hB.requests[2]!)).toContain("B_RESULT");
+    expect(hA.requests).toHaveLength(4);
+  });
+});
