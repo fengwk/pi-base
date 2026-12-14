@@ -158,8 +158,8 @@ describe("task tool injection", () => {
     expect(policy).toMatch(/working directory[^.]*paths[^.]*read or change[^.]*side effects/i);
     expect(policy).toContain("Dispatch all ready, independent tasks in the same turn");
     expect(policy).toMatch(/do not duplicate[^.]*investigation or execution[^.]*delegate the same work again/i);
-    expect(policy).toContain("After dispatch, skip unnecessary work.");
-    expect(policy).toContain("Delegate what you can and do only what needs your own attention.");
+    expect(policy).toContain("Prefer delegating all work that meets the above delegation criteria rather than keeping a task for yourself to do in parallel.");
+    expect(policy).toContain("After dispatch, focus on decisions, review and integration. Apply the same delegation criteria to any remaining or newly available work.");
     expect(policy).not.toMatch(/end the current turn|resume the session/i);
     expect(policy).toContain("check the evidence against the assignment");
     expect(policy).toContain("Dispatch newly ready work without waiting for unrelated results");
@@ -190,7 +190,7 @@ describe("task tool injection", () => {
   });
 
   it("uses the same delegation policy in a subagent session and retains its reporting duty", async () => {
-    // Intent: a subagent with its own allowed roles can delegate without receiving a root-specific policy.
+    // Intent: children share the root policy when eligible and report even when delegation is unavailable.
     const { root } = await setupAgents();
     await writeProjectSettings(root, { subagent: { maxDepth: 3 } });
     const registry = createToolRegistry({ model: defaultModel, models: [defaultModel] });
@@ -210,6 +210,17 @@ describe("task tool injection", () => {
     expect(child).toContain(parent.replace(/\n<\/subagents>$/, ""));
     expect(child).toMatch(/managed background jobs finish[^.]*report to the delegating agent/);
     expect(parent).not.toContain("report to the delegating agent");
+
+    registry.pi.appendEntry(DEPTH_ENTRY, { depth: 3 });
+    const depthLimited = await section();
+    registry.pi.appendEntry(DEPTH_ENTRY, { depth: 2 });
+    await registry.runCommand("agent", "worker", { cwd: root });
+    const leaf = await section();
+    for (const reportOnly of [depthLimited, leaf]) {
+      expect(reportOnly).toMatch(/^<subagents>\nOnce your work and managed background jobs finish[^.]*report to the delegating agent/);
+      expect(reportOnly).not.toContain("Prefer delegating all work");
+      expect(reportOnly).not.toContain("<available_subagents>");
+    }
   });
 
   it("uses the global maxTurns setting when the project does not override it", async () => {

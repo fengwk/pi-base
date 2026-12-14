@@ -6,9 +6,9 @@ Delegate work that can be completed and verified independently. Group work that 
 
 A new subagent session does not inherit your session history. Provide the objective, scope, constraints, acceptance criteria and expected deliverable, with only the context and references needed. For local work, specify the working directory, which paths the subagent may read or change, and what operations and side effects are allowed.
 
-Dispatch all ready, independent tasks in the same turn. Defer only for dependencies, conflicting operations or resource limits. Do not duplicate a subagent's ongoing investigation or execution, even for verification, or delegate the same work again.
+Prefer delegating all work that meets the above delegation criteria rather than keeping a task for yourself to do in parallel. Dispatch all ready, independent tasks in the same turn. Defer only for dependencies, conflicting operations or resource limits. Do not duplicate a subagent's ongoing investigation or execution, even for verification, or delegate the same work again.
 
-After dispatch, skip unnecessary work. Apply the same delegation criteria to any remaining independent work. Delegate what you can and do only what needs your own attention.
+After dispatch, focus on decisions, review and integration. Apply the same delegation criteria to any remaining or newly available work.
 
 As each report arrives, check the evidence against the assignment. Decide whether to accept the result, investigate a gap, resolve a question or delegate further work. Dispatch newly ready work without waiting for unrelated results. Reuse `session_id` while its context remains useful and send only new information or direction. You remain responsible for decisions, verification, integration and the overall outcome.
 
