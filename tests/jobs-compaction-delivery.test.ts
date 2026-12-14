@@ -27,7 +27,7 @@ import { registerJobSupport } from "../src/jobs/index.js";
 import { registerJobsTools } from "../src/jobs/jobs-tool.js";
 import { JOB_RESULT_MESSAGE, JOB_SNAPSHOT_ENTRY } from "../src/jobs/records.js";
 import { observePiSessions } from "../src/pi-session.js";
-import { cleanups, customEntries, type Step } from "./support/offline-session.js";
+import { cleanups, customEntries, gate, type Step } from "./support/offline-session.js";
 
 observePiSessions();
 
@@ -49,6 +49,9 @@ const COMPACT_TRIGGER_USAGE = {
   cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
 };
 
+const AUTO_COMPACTION_OFF = { compaction: { enabled: false, keepRecentTokens: 1 } };
+const THRESHOLD_COMPACTION_ON = { compaction: { enabled: true, reserveTokens: 99950, keepRecentTokens: 1 } };
+
 async function compactionFixture(
   steps: Step[],
   mode: ExtensionContext["mode"] = "tui",
@@ -58,6 +61,8 @@ async function compactionFixture(
     failSummary?: boolean;
     overflowOnce?: boolean;
     virtualModel?: boolean;
+    /** Hold the summary stream after onSummaryStart so a test can steer/abort while it is in flight. */
+    summaryGate?: Promise<void>;
   } = {},
 ) {
   const root = await mkdtemp(join(tmpdir(), "pi-base-t14-"));
@@ -69,6 +74,8 @@ async function compactionFixture(
   const workingRequests: Context[] = [];
   const summaryRequests: Context[] = [];
   let compacting = false;
+  let summaryAborts = 0;
+  let abortedWorkingCalls = 0;
   let stepIndex = 0;
   let overflowed = false;
 
@@ -112,36 +119,71 @@ async function compactionFixture(
     models: [makeModel("m1"), makeModel("m2")].map(({ id, name, reasoning, input, cost: c, contextWindow, maxTokens }) => ({
       id, name, reasoning, input, cost: c, contextWindow, maxTokens,
     })),
-    streamSimple(model, ctx) {
+    streamSimple(model, ctx, options) {
       const stream = createAssistantMessageEventStream();
       const base = { role: "assistant" as const, api: model.api, provider: model.provider, model: model.id };
       if (compacting) {
         summaryRequests.push(ctx);
+        const summaryMsg: AssistantMessage = {
+          ...base,
+          stopReason: "stop",
+          usage: USAGE,
+          timestamp: Date.now(),
+          content: [{ type: "text", text: "COMPACT SUMMARY" }],
+        };
+        let settled = false;
+        const fail = (reason: "aborted" | "error", errorMessage: string) => {
+          if (settled) return;
+          settled = true;
+          options?.signal?.removeEventListener("abort", onAbort);
+          const errorMsg: AssistantMessage = {
+            ...base,
+            stopReason: reason,
+            errorMessage,
+            usage: USAGE,
+            timestamp: Date.now(),
+            content: [],
+          };
+          stream.push({ type: "error", reason, error: errorMsg });
+        };
+        const onAbort = () => {
+          summaryAborts++;
+          fail("aborted", "aborted");
+        };
+        stream.push({ type: "start", partial: summaryMsg });
+        if (options?.signal?.aborted) {
+          onAbort();
+          return stream;
+        }
+        options?.signal?.addEventListener("abort", onAbort, { once: true });
         void (async () => {
           await opts.onSummaryStart?.();
           if (opts.failSummary) {
-            const msg: AssistantMessage = {
-              ...base,
-              stopReason: "error",
-              errorMessage: "summary provider failed",
-              usage: USAGE,
-              timestamp: Date.now(),
-              content: [],
-            };
-            stream.push({ type: "start", partial: msg });
-            stream.push({ type: "error", reason: "error", error: msg });
+            fail("error", "summary provider failed");
             return;
           }
-          const msg: AssistantMessage = {
-            ...base,
-            stopReason: "stop",
-            usage: USAGE,
-            timestamp: Date.now(),
-            content: [{ type: "text", text: "COMPACT SUMMARY" }],
-          };
-          stream.push({ type: "start", partial: msg });
-          stream.push({ type: "done", reason: "stop", message: msg });
+          await opts.summaryGate;
+          if (settled) return;
+          settled = true;
+          options?.signal?.removeEventListener("abort", onAbort);
+          stream.push({ type: "done", reason: "stop", message: summaryMsg });
         })();
+        return stream;
+      }
+
+      if (options?.signal?.aborted) {
+        // Native provider contract: an already-aborted signal must not consume a scripted step.
+        abortedWorkingCalls++;
+        const msg: AssistantMessage = {
+          ...base,
+          stopReason: "aborted",
+          errorMessage: "aborted",
+          usage: USAGE,
+          timestamp: Date.now(),
+          content: [],
+        };
+        stream.push({ type: "start", partial: msg });
+        stream.push({ type: "error", reason: "aborted", error: msg });
         return stream;
       }
 
@@ -288,6 +330,12 @@ async function compactionFixture(
     settingsManager,
     workingRequests,
     summaryRequests,
+    get summaryAborts() {
+      return summaryAborts;
+    },
+    get abortedWorkingCalls() {
+      return abortedWorkingCalls;
+    },
     results: () => customEntries(session, JOB_RESULT_MESSAGE),
     reopenResults: () => {
       const reopened = SessionManager.open(session.sessionFile!);
@@ -306,77 +354,199 @@ async function compactionFixture(
   };
 }
 
-const POST_TOOL_MATRIX = (["tui", "rpc"] as const).flatMap((mode) =>
-  (["A", "B", "AB", "BA"] as const).map((order) => ({ mode, order })),
+type T14Fixture = Awaited<ReturnType<typeof compactionFixture>>;
+type Order = "A" | "B" | "AB" | "BA";
+
+const ORDERS: readonly Order[] = ["A", "B", "AB", "BA"];
+const orderIndexes = (order: Order): number[] =>
+  order === "A" ? [0] : order === "B" ? [1] : order === "AB" ? [0, 1] : [1, 0];
+
+const T14_MATRIX = (["tui", "rpc"] as const).flatMap((mode) =>
+  (["manual", "after_reply", "post_tool"] as const).flatMap((point) =>
+    mode === "rpc" && point !== "post_tool"
+      ? []
+      : ORDERS.map((order) => ({ mode, point, order })),
+  ),
 );
 
-it.each(POST_TOOL_MATRIX)(
-  "T14: post-tool-result auto-compaction delivers receipts on the first post-compact working request without an extra turn ($mode / $order)",
-  async ({ mode, order }) => {
-    // Intent: T14 §6.1 — when auto-compaction runs after tool results and before the next assistant reply,
-    // jobs finishing during summary generation MUST be committed and visible on the VERY FIRST working
-    // request after compaction, with zero extra follow-up request and exactly one JSONL entry per job.
-    const finishDuringSummary = () => {
-      const expected = order === "A" ? [0] : order === "B" ? [1] : order === "AB" ? [0, 1] : [1, 0];
-      for (const idx of expected) {
-        expect(finishJob(h.ids[idx]!, "completed", `T14-RESULT-${idx}`)).toBe(true);
-      }
-      // Still queued in outbox while compaction summary is running.
-      expect(pendingJobOutcomes(h.owner).size).toBe(expected.length);
-    };
+function expectOnceOnFirstRequest(h: T14Fixture, needles: readonly string[], requestIndex: number): void {
+  expect(h.summaryRequests).toHaveLength(1);
+  expect(h.workingRequests).toHaveLength(requestIndex + 1);
+  for (const needle of needles) {
+    expect(JSON.stringify(h.summaryRequests[0])).not.toContain(needle);
+    for (let request = 0; request < h.workingRequests.length; request++) {
+      // Exactly once on the first ordinary request, never on summary or earlier requests.
+      expect(JSON.stringify(h.workingRequests[request]).split(needle)).toHaveLength(request === requestIndex ? 2 : 1);
+    }
+  }
+}
 
-    let h!: Awaited<ReturnType<typeof compactionFixture>>;
+function expectReceiptsOnce(h: T14Fixture, expected: readonly number[]): void {
+  const expectedIds = expected.map((idx) => h.ids[idx]!);
+  const persistedIds = h.reopenResults().flatMap(
+    (entry) => ((entry.details as { endedJobIds?: string[] } | undefined)?.endedJobIds ?? []),
+  );
+  expect(persistedIds).toEqual(expectedIds);
+  expect(pendingJobOutcomes(h.owner).size).toBe(0);
+  expect(hasPendingJobWake(h.owner)).toBe(false);
+}
+
+function expectCompactionSnapshot(h: T14Fixture, expected: readonly number[]): void {
+  const snapshots = h.reopenSnapshots();
+  if (expected.length === 2) {
+    // Both jobs ended before session_compact wrote the snapshot, so no active jobs remained.
+    expect(snapshots).toHaveLength(0);
+    return;
+  }
+  // Only the still-running job appears in the compaction snapshot.
+  const remaining = expected[0] === 0 ? h.ids[1]! : h.ids[0]!;
+  expect(snapshots).toHaveLength(1);
+  expect(JSON.stringify(snapshots[0])).toContain(remaining);
+  expect(JSON.stringify(snapshots[0])).not.toContain(h.ids[expected[0]!]!);
+}
+
+it.each(T14_MATRIX)(
+  "T14: $point compaction delivers receipts on the exact first ordinary request ($mode / $order)",
+  async ({ mode, point, order }) => {
+    // Intent: T14 §6.1 — manual, after-reply and post-tool compaction must deliver receipts that
+    // finish during summary on exactly the first ordinary request, once per job on the branch.
+    const expected = orderIndexes(order);
+    const marker = `T14-${point.toUpperCase()}-RESULT`;
+    let h!: T14Fixture;
     h = await compactionFixture(
-      [{ toolCall: "shell" }, { toolCall: "shell" }, { text: "FINAL-AFTER-COMPACT" }],
+      [
+        { toolCall: "shell" },
+        { toolCall: "shell" },
+        { text: "REPLY-BEFORE-COMPACT" },
+        { text: "FINAL-AFTER-COMPACT" },
+      ],
       mode,
       {
         onSummaryStart: () => {
-          finishDuringSummary();
+          for (const idx of expected) {
+            expect(finishJob(h.ids[idx]!, "completed", `${marker}-${idx}`)).toBe(true);
+          }
+          // Still queued in outbox while compaction summary is running.
+          expect(pendingJobOutcomes(h.owner).size).toBe(expected.length);
         },
       },
     );
-    // Keep compaction disabled during step 0->1 so both jobs A and B launch before compact triggers on step 1->2.
-    h.settingsManager.applyOverrides({ compaction: { enabled: false, keepRecentTokens: 1 } });
+    h.settingsManager.applyOverrides(AUTO_COMPACTION_OFF);
     h.pi.on("turn_end", () => {
-      if (h.ids.length === 2 && h.summaryRequests.length === 0) {
-        h.settingsManager.applyOverrides({ compaction: { enabled: true, reserveTokens: 99950, keepRecentTokens: 1 } });
+      const thresholdReached = point === "post_tool"
+        ? h.ids.length === 2
+        : point === "after_reply" && h.workingRequests.length === 3;
+      if (point !== "manual" && thresholdReached && h.summaryRequests.length === 0) {
+        h.settingsManager.applyOverrides(THRESHOLD_COMPACTION_ON);
       }
     });
 
+    const firstIndex = point === "post_tool" ? 2 : 3;
     await h.session.prompt("launch A and B");
     await h.session.waitForIdle();
+    if (point === "manual") {
+      await h.session.compact();
+      await h.session.waitForIdle();
+      // The manual-compaction wake starts after idle; one combined poll only here.
+      await expect.poll(() => h.session.isIdle && h.workingRequests.length === firstIndex + 1, { timeout: 5000 }).toBe(true);
+    }
+
+    expect(h.workingRequests).toHaveLength(firstIndex + 1);
+    expect(h.session.isIdle).toBe(true);
 
     expect(h.ids).toHaveLength(2);
+    expectOnceOnFirstRequest(h, expected.map((idx) => `${marker}-${idx}`), firstIndex);
+    expectReceiptsOnce(h, expected);
+    expectCompactionSnapshot(h, expected);
+    expect(isJobWakePaused(h.owner)).toBe(false);
+  },
+);
+
+const PAUSED_CASES = [
+  { kind: "steer", order: "receipt-first" },
+  { kind: "steer", order: "preempt-first" },
+  { kind: "abort", order: "receipt-first" },
+  { kind: "abort", order: "preempt-first" },
+] as const;
+
+it.each(PAUSED_CASES)(
+  "T14: paused post-tool summary with $kind / $order delivers the receipt once on the first ordinary request",
+  async ({ kind, order }) => {
+    // Intent: T14 §6.1 — a receipt arriving inside a paused post-tool summary, before/after SDK
+    // steer or abort, must appear once on the first ordinary request; abort pauses wake and starts
+    // no catch-up request, while steer is delivered on that request.
+    const entered = gate();
+    const hold = gate();
+    let h!: T14Fixture;
+    h = await compactionFixture(
+      [
+        { toolCall: "shell" },
+        { toolCall: "shell" },
+        { text: "STEER-OR-ABORT-REPLY" },
+        { text: "FINAL-AFTER-PREEMPT" },
+      ],
+      "tui",
+      {
+        onSummaryStart: () => entered.open(),
+        summaryGate: hold.wait,
+      },
+    );
+    h.settingsManager.applyOverrides(AUTO_COMPACTION_OFF);
+    h.pi.on("turn_end", () => {
+      if (h.ids.length === 2 && h.summaryRequests.length === 0) {
+        h.settingsManager.applyOverrides(THRESHOLD_COMPACTION_ON);
+      }
+    });
+
+    const run = h.session.prompt("launch A and B");
+    await entered.wait;
+    expect(h.ids).toHaveLength(2);
     expect(h.summaryRequests).toHaveLength(1);
-    // Exactly 3 working requests: launch A, launch B, and ONE post-compact reply (no extra catch-up request!).
-    expect(h.workingRequests).toHaveLength(3);
+    expect(h.session.isCompacting).toBe(true);
 
-    const postCompactText = JSON.stringify(h.workingRequests[2]);
-    const expected = order === "A" ? [0] : order === "B" ? [1] : order === "AB" ? [0, 1] : [1, 0];
-    for (const idx of expected) {
-      expect(postCompactText).toContain(`T14-RESULT-${idx}`);
-      // Each receipt appears exactly once in that working request.
-      expect(postCompactText.split(`T14-RESULT-${idx}`)).toHaveLength(2);
+    const marker = "T14-PAUSED-RESULT";
+    const finish = () => {
+      expect(finishJob(h.ids[0]!, "completed", `${marker}-0`)).toBe(true);
+    };
+    if (order === "receipt-first") {
+      finish();
+      expect(pendingJobOutcomes(h.owner).size).toBe(1);
     }
 
-    // Reopen persisted JSONL: exact receipt entries and accurate active-only compaction snapshot.
-    const reopenedResults = h.reopenResults();
-    const persistedIds = reopenedResults.flatMap((e) => (e.details as { endedJobIds?: string[] })?.endedJobIds ?? []);
-    expect(persistedIds).toEqual(expected.map((idx) => h.ids[idx]));
-    expect(pendingJobOutcomes(h.owner).size).toBe(0);
-    expect(hasPendingJobWake(h.owner)).toBe(false);
-
-    const snapshots = h.reopenSnapshots();
-    if (expected.length === 2) {
-      // Both jobs ended before session_compact wrote the snapshot, so no active jobs remained at compaction.
-      expect(snapshots).toHaveLength(0);
+    if (kind === "steer") {
+      await h.session.steer("USER-STEER-DURING-SUMMARY");
+      if (order === "preempt-first") finish();
+      hold.open();
+      await run;
+      await h.session.waitForIdle();
+      expect(h.summaryAborts).toBe(0);
+      expect(h.abortedWorkingCalls).toBe(0);
+      expect(isJobWakePaused(h.owner)).toBe(false);
     } else {
-      // Only the still-running job appears in the compaction snapshot.
-      const remaining = expected[0] === 0 ? h.ids[1]! : h.ids[0]!;
-      expect(snapshots).toHaveLength(1);
-      expect(JSON.stringify(snapshots[0])).toContain(remaining);
-      expect(JSON.stringify(snapshots[0])).not.toContain(h.ids[expected[0]!]!);
+      const aborting = h.session.abort();
+      if (order === "preempt-first") finish();
+      hold.open();
+      await aborting;
+      await run;
+      await h.session.waitForIdle();
+      expect(h.summaryAborts).toBe(1);
+      expect(h.abortedWorkingCalls).toBe(0);
+      expect(isJobWakePaused(h.owner)).toBe(true);
+      expect(h.workingRequests).toHaveLength(2);
+      await h.session.prompt("resume after abort");
+      await h.session.waitForIdle();
+      expect(isJobWakePaused(h.owner)).toBe(false);
     }
+
+    expect(h.workingRequests).toHaveLength(3);
+    expect(h.session.isIdle).toBe(true);
+    expect(h.summaryRequests).toHaveLength(1);
+    expectOnceOnFirstRequest(
+      h,
+      kind === "steer" ? [`${marker}-0`, "USER-STEER-DURING-SUMMARY"] : [`${marker}-0`],
+      2,
+    );
+    expectReceiptsOnce(h, [0]);
   },
 );
 
