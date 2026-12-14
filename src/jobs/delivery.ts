@@ -8,6 +8,7 @@ import {
   onCompactionInterrupt,
   onSessionAbort,
   registerDeferredWakeGate,
+  resumeQueuedWaitInput,
   setBeforeWorkingRequestHook,
   setFiniteRootTurnHold,
   type AgentSettlementFrame,
@@ -17,7 +18,7 @@ import {
 import { isRootSession } from "../subagent/depth.js";
 import { JOB_RESULT_MESSAGE, readBranchJobRecords, type JobResultDetails, type JobResultSummary } from "./records.js";
 import { hasUnfinishedJobs, jobRegistry } from "./registry.js";
-import { parseJobWaitStep } from "./wait-result.js";
+import { findJobWaitStep, parseJobWaitStep } from "./wait-result.js";
 
 type SessionInput = { customType: string; text: string; endedJobIds: string[] }
   & Partial<Omit<JobResultDetails, "endedJobIds">>;
@@ -33,7 +34,6 @@ interface Receipt extends DeliveryOptions {
   input: SessionInput;
   attempts: number;
   wakeAttempts: number;
-  waitEvaluated?: boolean;
 }
 interface WakeAttempt {
   item: Receipt;
@@ -165,16 +165,17 @@ function applyWaitFilterToReceipts(b: Binding, items: readonly Receipt[]): boole
     return branchRecords.starts.has(jobId) && !branchRecords.ended.has(jobId);
   };
   for (const item of items) {
-    if (item.waitEvaluated) continue;
     const ids = item.input.endedJobIds;
     if (!ids.length) continue;
     const matched = ids.some(isValidTargetId);
-    item.waitEvaluated = true;
     if (matched) {
       clearWait(b, true);
       return true;
     }
     item.wake = false;
+    // An earlier settled action can install a new selection before our deferred
+    // wake starts. Release the carrier to this batch; the old gate checks identity.
+    if (b.wakePending?.item === item) b.wakePending = undefined;
   }
   return false;
 }
@@ -612,6 +613,11 @@ async function holdWhile(
   }
 }
 
+function hasQueuedInput(b: Binding): boolean {
+  // Triggered extension messages use agent-core directly and are absent from the user queue.
+  return !!(b.ctx?.hasPendingMessages() || b.sdk?.agent.hasQueuedMessages());
+}
+
 async function holdFiniteRootTurn(
   b: Binding,
   decision: { action: "continue" | "end" } | undefined,
@@ -629,7 +635,7 @@ async function holdFiniteRootTurn(
       && active(b)
       && !b.interruptingCompact
       && !b.pendingInput?.()
-      && !b.ctx?.hasPendingMessages()
+      && !hasQueuedInput(b)
       && hasUnfinishedJobs(b.id)
       && !b.outbox.some(item => item.wake),
     () => !hasUnfinishedJobs(b.id) || b.wait?.kind !== "waiting",
@@ -642,7 +648,7 @@ async function holdFiniteRootTurn(
     && !b.runAborted
     && !b.closing
     && !b.interruptingCompact
-    && b.ctx?.hasPendingMessages()
+    && hasQueuedInput(b)
   ) {
     flushBeforeWorkingRequest(b, signal, { consumeWait: false });
   }
@@ -653,7 +659,7 @@ async function beforeSettle(b: Binding, event: AgentBeforeSettleEvent, signal?: 
   const nested = child(b);
   const isAborted = () => !!signal?.aborted || !!b.runAborted;
   const canResume = () =>
-    !isAborted() && active(b) && event.outcome === "completed" && !b.pendingInput?.() && !b.ctx?.hasPendingMessages();
+    !isAborted() && active(b) && event.outcome === "completed" && !b.pendingInput?.() && !hasQueuedInput(b);
   const outcome = await holdWhile(b, signal, () => {
     if (sessions.get(b.id) !== b) return false;
     pending = batch(b);
@@ -714,6 +720,7 @@ export function registerJobDelivery(pi: ExtensionAPI, stop?: () => Promise<unkno
       };
       void operation.then(done, done);
     }, () => !!b.runAborted) : undefined;
+    let offWaitInput: (() => void) | undefined;
     const unsubscribe = b.sdk?.subscribe(event => {
       if (sessions.get(id) !== b) return;
       if (event.type === "queue_update") b.recheck?.("recheck");
@@ -733,6 +740,13 @@ export function registerJobDelivery(pi: ExtensionAPI, stop?: () => Promise<unkno
       ) {
         b.wakePending.piggybackedWake = false;
       }
+      if (event.type === "agent_end" || event.type === "agent_settled") {
+        offWaitInput?.();
+        offWaitInput = undefined;
+        if (event.type === "agent_end" && !b.runAborted && !child(b) && findJobWaitStep(event.messages)) {
+          offWaitInput = resumeQueuedWaitInput(ctx, signal => flushBeforeWorkingRequest(b, signal, { consumeWait: false }));
+        }
+      }
       if (event.type === "agent_settled") {
         clearRunAbort(b);
         b.phase = undefined;
@@ -751,11 +765,12 @@ export function registerJobDelivery(pi: ExtensionAPI, stop?: () => Promise<unkno
     });
     const offBeforeRequest = setBeforeWorkingRequestHook(ctx, (signal) => flushBeforeWorkingRequest(b, signal));
     const offFiniteHold = finite(b) && isRootSession(ctx)
-      ? setFiniteRootTurnHold(ctx, (decision, signal) => holdFiniteRootTurn(b, decision, signal))
+      ? setFiniteRootTurnHold(ctx, (decision, signal) => holdFiniteRootTurn(b, decision, signal), () => b.recheck?.())
       : undefined;
     b.finiteHoldReady = !!offFiniteHold;
     b.unsubscribe = () => {
       unsubscribe?.();
+      offWaitInput?.();
       offCompact?.();
       offBeforeRequest();
       offFiniteHold?.();

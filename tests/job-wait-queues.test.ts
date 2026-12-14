@@ -78,6 +78,8 @@ it.each(["print", "json", "tui", "rpc"] as const)("drains a follow-up from agent
     });
   }, mode);
   const owner = h.session.sessionManager.getSessionId();
+  const agent = h.session.agent as unknown as { createLoopConfig?: unknown };
+  const loopConfig = agent.createLoopConfig;
   const run = h.session.prompt("launch");
   if (finite) {
     await expect.poll(() => jobRegistry.isWaiting(owner)).toBe(true);
@@ -86,9 +88,10 @@ it.each(["print", "json", "tui", "rpc"] as const)("drains a follow-up from agent
   }
   await run;
   expect(text(h, 3).match(/LATE-FOLLOW/g)).toEqual(["LATE-FOLLOW"]);
-  if (finite) expect(text(h, 3).match(/QUIET-C|TARGET-A/g)).toEqual(["QUIET-C", "TARGET-A"]);
+  if (finite) expect(text(h, 3).match(/QUIET-C|TARGET-A|LATE-FOLLOW/g)).toEqual(["QUIET-C", "TARGET-A", "LATE-FOLLOW"]);
   expect(h.requests).toHaveLength(3);
   expect(h.session.pendingMessageCount).toBe(0);
+  expect(agent.createLoopConfig).toBe(loopConfig);
   expect(hasActiveJobWait(owner)).toBe(false);
 });
 

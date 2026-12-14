@@ -67,9 +67,9 @@ interface SessionBinding {
   reloadFallbackCleanup?: () => void;
   deferredGates?: WeakMap<object, DeferredMessageGateEntry>;
   deferredGateCleanup?: () => void;
-  beforeWorkingRequest?: (signal?: AbortSignal) => boolean;
   beforeWorkingRequestCleanup?: () => void;
   finiteTurnHoldCleanup?: () => void;
+  onQueuedCustom?: () => void;
 }
 
 type PrepareRunSession = {
@@ -121,7 +121,6 @@ export function observePiSessions(): void {
         installPrepareRunCleanup(binding);
         installReloadSessionStartFallback(binding);
         installDeferredCustomMessageGate(binding);
-        installBeforeWorkingRequestHook(binding);
       }
     }
     const sessionManager = this.sessionManager;
@@ -177,7 +176,8 @@ export function getStartSelectedTools(ctx: SessionContext): StartSelectedTools |
 
 /** Only public SDK operations missing from ExtensionContext, scoped to its bound session. */
 export function getDeliverySession(ctx: SessionContext): Pick<AgentSession,
-  "isStreaming" | "isCompacting" | "waitForIdle" | "subscribe" | "sendCustomMessage" | "abort"> | undefined {
+  "isStreaming" | "isCompacting" | "waitForIdle" | "subscribe" | "sendCustomMessage" | "abort">
+  & { agent: Pick<AgentSession["agent"], "hasQueuedMessages"> } | undefined {
   return getBinding(ctx)?.session;
 }
 
@@ -369,7 +369,6 @@ function disposeSessionBinding(binding: SessionBinding): void {
   binding.reloadFallbackCleanup = undefined;
   binding.deferredGateCleanup?.();
   binding.deferredGateCleanup = undefined;
-  binding.beforeWorkingRequest = undefined;
   binding.beforeWorkingRequestCleanup?.();
   binding.beforeWorkingRequestCleanup = undefined;
   binding.finiteTurnHoldCleanup?.();
@@ -403,22 +402,24 @@ export function commitCustomMessageDrafts(
   return true;
 }
 
-function installBeforeWorkingRequestHook(binding: SessionBinding): void {
-  if (binding.beforeWorkingRequestCleanup) return;
+/** Flush around Pi's working projection, including virtual-model compaction inside prepareRequest.
+ * Install only for an attached delivery. A wrapper retained by another extension becomes inert. */
+export function setBeforeWorkingRequestHook(
+  ctx: SessionContext,
+  hook: (signal?: AbortSignal) => boolean,
+): () => void {
+  const binding = getBinding(ctx);
+  if (!binding?.session.agent || binding.active === false) return () => {};
+  binding.beforeWorkingRequestCleanup?.();
   const session = binding.session;
   const agent = session.agent;
-  if (!agent) return;
   const hadOwn = Object.hasOwn(agent, "prepareRequest");
   const original = agent.prepareRequest;
   let active = true;
   const wrapped: NonNullable<typeof original> = async function (this: typeof agent, request, signal) {
-    if (!active || binding.active === false || signal?.aborted) {
-      return original ? (await original.call(this, request, signal)) ?? undefined : undefined;
-    }
-    binding.beforeWorkingRequest?.(signal);
-    const result = original ? (await original.call(this, request, signal)) ?? undefined : undefined;
-    if (!active || (binding.active as boolean | undefined) === false || signal?.aborted) return result;
-    if (binding.beforeWorkingRequest?.(signal)) {
+    if (active && !signal?.aborted) hook(signal);
+    const result = (await original?.call(this, request, signal)) ?? undefined;
+    if (active && !signal?.aborted && hook(signal)) {
       session.refreshContext();
       const projection = session.sessionManager.buildSessionProjection();
       return {
@@ -432,32 +433,17 @@ function installBeforeWorkingRequestHook(binding: SessionBinding): void {
     return result;
   };
   agent.prepareRequest = wrapped;
-  binding.beforeWorkingRequestCleanup = () => {
+  const cleanup = () => {
     if (!active) return;
     active = false;
+    binding.beforeWorkingRequestCleanup = undefined;
     if (agent.prepareRequest === wrapped) {
       if (hadOwn) agent.prepareRequest = original;
       else delete agent.prepareRequest;
     }
   };
-}
-
-/**
- * Register a binding-scoped callback invoked immediately before Pi prepares a working LLM request
- * (never for compaction or branch summaries), both before Pi's projection and after any virtual-model
- * auto-compaction inside prepareRequest.
- */
-export function setBeforeWorkingRequestHook(
-  ctx: SessionContext,
-  hook: (signal?: AbortSignal) => boolean,
-): () => void {
-  const binding = getBinding(ctx);
-  if (!binding || binding.active === false) return () => {};
-  installBeforeWorkingRequestHook(binding);
-  binding.beforeWorkingRequest = hook;
-  return () => {
-    if (binding.beforeWorkingRequest === hook) binding.beforeWorkingRequest = undefined;
-  };
+  binding.beforeWorkingRequestCleanup = cleanup;
+  return cleanup;
 }
 
 /**
@@ -468,11 +454,15 @@ export function setBeforeWorkingRequestHook(
 export function setFiniteRootTurnHold(
   ctx: SessionContext,
   hold: (decision: { action: "continue" | "end" } | undefined, signal?: AbortSignal) => Promise<void>,
+  onQueuedCustom: () => void,
 ): (() => void) | undefined {
   const binding = getBinding(ctx);
   if (!binding || binding.active === false) return undefined;
   const agent = binding.session.agent;
   if (!agent || typeof agent.finishTurn !== "function") return undefined;
+  binding.finiteTurnHoldCleanup?.();
+  installDeferredCustomMessageGate(binding);
+  binding.onQueuedCustom = onQueuedCustom;
   const hadOwn = Object.hasOwn(agent, "finishTurn");
   const original = agent.finishTurn;
   let active = true;
@@ -486,16 +476,63 @@ export function setFiniteRootTurnHold(
   const cleanup = () => {
     if (!active) return;
     active = false;
+    binding.onQueuedCustom = undefined;
     if (agent.finishTurn === wrapped) {
       if (hadOwn) agent.finishTurn = original;
       else delete agent.finishTurn;
     }
   };
-  binding.finiteTurnHoldCleanup?.();
   binding.finiteTurnHoldCleanup = cleanup;
   return () => {
     cleanup();
     if (binding.finiteTurnHoldCleanup === cleanup) binding.finiteTurnHoldCleanup = undefined;
+  };
+}
+
+type QueueReader = () => Promise<AgentSession["messages"]>;
+type LoopFactory = {
+  createLoopConfig?: (...args: unknown[]) => { getSteeringMessages?: QueueReader; getFollowUpMessages?: QueueReader };
+};
+
+/** Pi's continue() drains both queues after an assistant, but only checks steering
+ * after a tool result. A completed job_wait has already yielded: let the first
+ * poll of that continuation select a late follow-up if there is no steer.
+ * Use Pi's own readers (including queue mode and image handling), never move messages. */
+export function resumeQueuedWaitInput(ctx: SessionContext, beforeInput: (signal?: AbortSignal) => void): (() => void) | undefined {
+  const binding = getBinding(ctx);
+  if (!binding || binding.active === false) return;
+  const agent = binding.session.agent;
+  const host = agent as unknown as LoopFactory;
+  const original = host.createLoopConfig;
+  if (typeof original !== "function") return;
+  const hadOwn = Object.hasOwn(host, "createLoopConfig");
+  let active = true;
+  const wrapped: typeof original = function (this: LoopFactory, ...args) {
+    const config = original.apply(this, args);
+    const { getSteeringMessages, getFollowUpMessages } = config;
+    if (!active || !getSteeringMessages || !getFollowUpMessages || !agent.hasQueuedMessages()
+      || agent.state.messages.at(-1)?.role === "assistant") return config;
+    let firstPoll = true;
+    return {
+      ...config,
+      async getSteeringMessages() {
+        if (!firstPoll) return getSteeringMessages.call(config);
+        firstPoll = false;
+        const steer = await getSteeringMessages.call(config);
+        if (!active || binding.active === false || agent.signal?.aborted) return steer;
+        const input = steer.length ? steer : await getFollowUpMessages.call(config);
+        // The next message_start must follow, not precede, the already available receipts.
+        if (input.length && active) beforeInput(agent.signal);
+        return input;
+      },
+    };
+  };
+  host.createLoopConfig = wrapped;
+  return () => {
+    active = false;
+    if (host.createLoopConfig !== wrapped) return;
+    if (hadOwn) host.createLoopConfig = original;
+    else delete host.createLoopConfig;
   };
 }
 
@@ -513,7 +550,13 @@ function installDeferredCustomMessageGate(binding: SessionBinding): void {
       return original.call(this, message, options);
     }
     const entry = gates.get(message);
-    if (!entry) return original.call(this, message, options);
+    if (!entry) {
+      const sent = original.call(this, message, options);
+      // Unlike user input, Pi's streaming custom messages go straight to agent-core
+      // and never emit queue_update. Only signal a recheck; the queue remains Pi's.
+      if (binding.onQueuedCustom && this.agent.hasQueuedMessages()) binding.onQueuedCustom();
+      return sent;
+    }
     if (!entry.armed) {
       entry.armed = true;
       return original.call(this, message, options);
