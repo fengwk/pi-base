@@ -14,10 +14,10 @@ import {
   type AgentSettlementObserver,
   type AgentSettlementOutcome,
 } from "../pi-session.js";
-import { JOB_WAIT_TOOL_NAME } from "../schemas/jobs.js";
 import { isRootSession } from "../subagent/depth.js";
 import { JOB_RESULT_MESSAGE, readBranchJobRecords, type JobResultDetails, type JobResultSummary } from "./records.js";
 import { hasUnfinishedJobs, jobRegistry } from "./registry.js";
+import { parseJobWaitStep } from "./wait-result.js";
 
 type SessionInput = { customType: string; text: string; endedJobIds: string[] }
   & Partial<Omit<JobResultDetails, "endedJobIds">>;
@@ -664,45 +664,15 @@ async function beforeSettle(b: Binding, event: AgentBeforeSettleEvent, signal?: 
   return boundaryResult(b, event, pending, outcome !== "abort" && canResume());
 }
 
-function readWaitForIds(details: unknown): string[] | undefined {
-  if (!details || typeof details !== "object" || Array.isArray(details)) return undefined;
-  const raw = (details as Record<string, unknown>).waitFor;
-  if (!Array.isArray(raw) || !raw.length) return undefined;
-  if (!raw.every((item): item is string => typeof item === "string" && item.length > 0)) return undefined;
-  return raw;
-}
-
 function isSingleValidJobWaitTurn(
   event: TurnEndEvent,
   callId: string,
   expectedIds: ReadonlySet<string>,
 ): boolean {
-  if (event.outcome !== "completed") return false;
-  const msg = event.message as { role?: unknown; stopReason?: unknown; content?: unknown } | undefined;
-  if (!msg || msg.role !== "assistant" || msg.stopReason === "aborted" || msg.stopReason === "error" || msg.stopReason === "length") {
-    return false;
-  }
-  const content = Array.isArray(msg.content) ? msg.content : [];
-  const toolCalls = content.filter(
-    (part): part is { type: string; id?: unknown; name?: unknown } =>
-      !!part && typeof part === "object" && (part as { type?: unknown }).type === "toolCall",
-  );
-  if (toolCalls.length !== 1 || toolCalls[0]!.id !== callId || toolCalls[0]!.name !== JOB_WAIT_TOOL_NAME) {
-    return false;
-  }
-  if (event.toolResults.length !== 1) return false;
-  const result = event.toolResults[0]!;
-  if (result.toolCallId !== callId || result.toolName !== JOB_WAIT_TOOL_NAME || result.isError) {
-    return false;
-  }
-  const waitFor = readWaitForIds(result.details);
-  if (!waitFor || waitFor.length !== expectedIds.size) return false;
-  const unique = new Set(waitFor);
-  if (unique.size !== expectedIds.size) return false;
-  for (const id of expectedIds) {
-    if (!unique.has(id)) return false;
-  }
-  return true;
+  const step = parseJobWaitStep(event.message, event.toolResults);
+  return !!step && step.callId === callId
+    && step.waitFor.length === expectedIds.size
+    && step.waitFor.every((id) => expectedIds.has(id));
 }
 
 function wasQuietUserStopOnBranch(
@@ -827,13 +797,17 @@ export function registerJobDelivery(pi: ExtensionAPI, stop?: () => Promise<unkno
     if (b.wait?.kind === "proposed") {
       const proposed = b.wait;
       b.wait = undefined;
-      const canContinueNormally = active(b) && event.outcome === "completed" && !b.runAborted && !b.pendingInput?.();
+      // Queued input still needs arbitration: until it is actually committed it must not consume
+      // the selection, so establishment only requires an active, completed, non-aborted turn.
+      // Recovery/continuation decisions may still treat pending input as unable to continue.
+      const canEstablish = active(b) && event.outcome === "completed" && !b.runAborted;
+      const canContinueNormally = canEstablish && !b.pendingInput?.();
       const validResult = isSingleValidJobWaitTurn(event, proposed.callId, proposed.ids);
       if (!validResult) {
         if (canContinueNormally && !event.continue) {
           recoverContinue = true;
         }
-      } else if (canContinueNormally && !event.continue) {
+      } else if (canEstablish && !event.continue) {
         reconcile(b);
         b.wait = { kind: "waiting", ids: proposed.ids };
         const hitInOutbox = applyWaitFilterToReceipts(b, b.outbox);
@@ -854,7 +828,7 @@ export function registerJobDelivery(pi: ExtensionAPI, stop?: () => Promise<unkno
             const anyNonQuietMissing = missingTargets.some(
               (id) => !(branch && wasQuietUserStopOnBranch(branch, id, child(b))),
             );
-            if (anyNonQuietMissing) recoverContinue = true;
+            if (anyNonQuietMissing && canContinueNormally) recoverContinue = true;
           } else {
             jobRegistry.changed();
           }

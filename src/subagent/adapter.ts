@@ -12,7 +12,7 @@ import { PI_BASE_MODULE_INSTANCE_MARKER, TASK_TOOL_NAME } from "./constants.js";
 import { DEPTH_ENTRY, ROOT_SESSION_ENTRY, readRootSessionId, rootSessionEntryData } from "./depth.js";
 import { hasActiveJobWait } from "../jobs/delivery.js";
 import { JOB_RESULT_MESSAGE } from "../jobs/records.js";
-import { JOB_WAIT_TOOL_NAME } from "../schemas/jobs.js";
+import { parseJobWaitStep } from "../jobs/wait-result.js";
 import { collectFromMessages, record } from "./monitor.js";
 import { createLiveViewSource, findSubagentSessionPath, readPersistedAgentType, subagentSessionDir } from "./session-view.js";
 import type { SubagentSession, SubagentSessionFactory } from "./runner.js";
@@ -53,11 +53,7 @@ export function adaptChild(session: AgentSession, cwd: string, agentType: string
     const decision = await finish?.call(agent, input, signal);
     if (signal?.aborted || !step) return decision || undefined;
     const waiting = hasActiveJobWait(sessionId);
-    const singleSuccessfulWait = input.toolResults.length === 1
-      && input.toolResults[0]?.toolName === JOB_WAIT_TOOL_NAME
-      && !input.toolResults[0]?.isError
-      && record(input.toolResults[0]?.details)
-      && Array.isArray((input.toolResults[0]!.details as Record<string, unknown>).waitFor);
+    const singleSuccessfulWait = !!parseJobWaitStep(input.message, input.toolResults);
     try {
       const action = step(append, { yieldedWait: waiting || singleSuccessfulWait });
       if (action === "continue") refresh();
