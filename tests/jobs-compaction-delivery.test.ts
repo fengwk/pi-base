@@ -49,6 +49,9 @@ const COMPACT_TRIGGER_USAGE = {
   cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
 };
 
+const AUTO_COMPACTION_OFF = { compaction: { enabled: false, keepRecentTokens: 1 } };
+const THRESHOLD_COMPACTION_ON = { compaction: { enabled: true, reserveTokens: 99950, keepRecentTokens: 1 } };
+
 async function compactionFixture(
   steps: Step[],
   mode: ExtensionContext["mode"] = "tui",
@@ -128,49 +131,35 @@ async function compactionFixture(
           timestamp: Date.now(),
           content: [{ type: "text", text: "COMPACT SUMMARY" }],
         };
-        let started = false;
         let settled = false;
-        const fail = (msg: AssistantMessage, reason: "aborted" | "error") => {
+        const fail = (reason: "aborted" | "error", errorMessage: string) => {
           if (settled) return;
           settled = true;
           options?.signal?.removeEventListener("abort", onAbort);
-          if (!started) {
-            started = true;
-            stream.push({ type: "start", partial: msg });
-          }
-          stream.push({ type: "error", reason, error: msg });
-        };
-        const onAbort = () => {
-          summaryAborts++;
-          fail({
+          const errorMsg: AssistantMessage = {
             ...base,
-            stopReason: "aborted",
-            errorMessage: "aborted",
+            stopReason: reason,
+            errorMessage,
             usage: USAGE,
             timestamp: Date.now(),
             content: [],
-          }, "aborted");
+          };
+          stream.push({ type: "error", reason, error: errorMsg });
         };
+        const onAbort = () => {
+          summaryAborts++;
+          fail("aborted", "aborted");
+        };
+        stream.push({ type: "start", partial: summaryMsg });
         if (options?.signal?.aborted) {
           onAbort();
           return stream;
         }
         options?.signal?.addEventListener("abort", onAbort, { once: true });
-        if (!opts.failSummary) {
-          started = true;
-          stream.push({ type: "start", partial: summaryMsg });
-        }
         void (async () => {
           await opts.onSummaryStart?.();
           if (opts.failSummary) {
-            fail({
-              ...base,
-              stopReason: "error",
-              errorMessage: "summary provider failed",
-              usage: USAGE,
-              timestamp: Date.now(),
-              content: [],
-            }, "error");
+            fail("error", "summary provider failed");
             return;
           }
           await opts.summaryGate;
@@ -380,46 +369,24 @@ const T14_MATRIX = (["tui", "rpc"] as const).flatMap((mode) =>
   ),
 );
 
-function expectFirstOrdinaryRequest(
-  h: T14Fixture,
-  expected: readonly number[],
-  requestIndex: number,
-  markerPrefix: string,
-): void {
+function expectOnceOnFirstRequest(h: T14Fixture, needles: readonly string[], requestIndex: number): void {
   expect(h.summaryRequests).toHaveLength(1);
   expect(h.workingRequests).toHaveLength(requestIndex + 1);
-  expect(JSON.stringify(h.summaryRequests[0])).not.toContain(markerPrefix);
-  for (let request = 0; request < h.workingRequests.length; request++) {
-    const text = JSON.stringify(h.workingRequests[request]);
-    for (const idx of expected) {
-      const marker = `${markerPrefix}-${idx}`;
+  for (const needle of needles) {
+    expect(JSON.stringify(h.summaryRequests[0])).not.toContain(needle);
+    for (let request = 0; request < h.workingRequests.length; request++) {
       // Exactly once on the first ordinary request, never on summary or earlier requests.
-      expect(text.split(marker)).toHaveLength(request === requestIndex ? 2 : 1);
+      expect(JSON.stringify(h.workingRequests[request]).split(needle)).toHaveLength(request === requestIndex ? 2 : 1);
     }
-  }
-}
-
-function expectTextOnceOnRequest(h: T14Fixture, text: string, requestIndex: number): void {
-  expect(JSON.stringify(h.summaryRequests[0])).not.toContain(text);
-  for (let request = 0; request < h.workingRequests.length; request++) {
-    expect(JSON.stringify(h.workingRequests[request]).split(text)).toHaveLength(request === requestIndex ? 2 : 1);
   }
 }
 
 function expectReceiptsOnce(h: T14Fixture, expected: readonly number[]): void {
   const expectedIds = expected.map((idx) => h.ids[idx]!);
-  const results = h.reopenResults();
-  const persistedIds = results.flatMap(
+  const persistedIds = h.reopenResults().flatMap(
     (entry) => ((entry.details as { endedJobIds?: string[] } | undefined)?.endedJobIds ?? []),
   );
   expect(persistedIds).toEqual(expectedIds);
-  for (const id of expectedIds) {
-    expect(
-      results.filter((entry) =>
-        ((entry.details as { endedJobIds?: string[] } | undefined)?.endedJobIds ?? []).includes(id),
-      ),
-    ).toHaveLength(1);
-  }
   expect(pendingJobOutcomes(h.owner).size).toBe(0);
   expect(hasPendingJobWake(h.owner)).toBe(false);
 }
@@ -464,29 +431,31 @@ it.each(T14_MATRIX)(
         },
       },
     );
-    h.settingsManager.applyOverrides({ compaction: { enabled: false, keepRecentTokens: 1 } });
+    h.settingsManager.applyOverrides(AUTO_COMPACTION_OFF);
     h.pi.on("turn_end", () => {
-      if (point === "post_tool" && h.ids.length === 2 && h.summaryRequests.length === 0) {
-        h.settingsManager.applyOverrides({ compaction: { enabled: true, reserveTokens: 99950, keepRecentTokens: 1 } });
-      }
-      if (point === "after_reply" && h.ids.length === 2 && h.workingRequests.length === 3 && h.summaryRequests.length === 0) {
-        h.settingsManager.applyOverrides({ compaction: { enabled: true, reserveTokens: 99950, keepRecentTokens: 1 } });
+      const thresholdReached = point === "post_tool"
+        ? h.ids.length === 2
+        : point === "after_reply" && h.workingRequests.length === 3;
+      if (point !== "manual" && thresholdReached && h.summaryRequests.length === 0) {
+        h.settingsManager.applyOverrides(THRESHOLD_COMPACTION_ON);
       }
     });
 
+    const firstIndex = point === "post_tool" ? 2 : 3;
     await h.session.prompt("launch A and B");
     await h.session.waitForIdle();
     if (point === "manual") {
       await h.session.compact();
       await h.session.waitForIdle();
+      // The manual-compaction wake starts after idle; one combined poll only here.
+      await expect.poll(() => h.session.isIdle && h.workingRequests.length === firstIndex + 1, { timeout: 5000 }).toBe(true);
     }
 
-    const firstIndex = point === "post_tool" ? 2 : 3;
-    await expect.poll(() => h.workingRequests.length, { timeout: 5000 }).toBe(firstIndex + 1);
-    await expect.poll(() => h.session.isIdle).toBe(true);
+    expect(h.workingRequests).toHaveLength(firstIndex + 1);
+    expect(h.session.isIdle).toBe(true);
 
     expect(h.ids).toHaveLength(2);
-    expectFirstOrdinaryRequest(h, expected, firstIndex, marker);
+    expectOnceOnFirstRequest(h, expected.map((idx) => `${marker}-${idx}`), firstIndex);
     expectReceiptsOnce(h, expected);
     expectCompactionSnapshot(h, expected);
     expect(isJobWakePaused(h.owner)).toBe(false);
@@ -522,10 +491,10 @@ it.each(PAUSED_CASES)(
         summaryGate: hold.wait,
       },
     );
-    h.settingsManager.applyOverrides({ compaction: { enabled: false, keepRecentTokens: 1 } });
+    h.settingsManager.applyOverrides(AUTO_COMPACTION_OFF);
     h.pi.on("turn_end", () => {
       if (h.ids.length === 2 && h.summaryRequests.length === 0) {
-        h.settingsManager.applyOverrides({ compaction: { enabled: true, reserveTokens: 99950, keepRecentTokens: 1 } });
+        h.settingsManager.applyOverrides(THRESHOLD_COMPACTION_ON);
       }
     });
 
@@ -569,13 +538,14 @@ it.each(PAUSED_CASES)(
       expect(isJobWakePaused(h.owner)).toBe(false);
     }
 
-    await expect.poll(() => h.workingRequests.length, { timeout: 5000 }).toBe(3);
-    await expect.poll(() => h.session.isIdle).toBe(true);
+    expect(h.workingRequests).toHaveLength(3);
+    expect(h.session.isIdle).toBe(true);
     expect(h.summaryRequests).toHaveLength(1);
-    expectFirstOrdinaryRequest(h, [0], 2, marker);
-    if (kind === "steer") {
-      expectTextOnceOnRequest(h, "USER-STEER-DURING-SUMMARY", 2);
-    }
+    expectOnceOnFirstRequest(
+      h,
+      kind === "steer" ? [`${marker}-0`, "USER-STEER-DURING-SUMMARY"] : [`${marker}-0`],
+      2,
+    );
     expectReceiptsOnce(h, [0]);
   },
 );
