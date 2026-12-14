@@ -60,7 +60,7 @@ it("formats the mixed job tree and detached summary", () => {
     shell({ id: "top" }), agent(), shell({ ownerSessionId: "child", startedAt: 64_000 }),
     agent({ id: "waiter", sessionId: "waiting", agentType: "reviewer" }), shell({ id: "nested", ownerSessionId: "waiting" }),
   ], [detached], (id) => id === "waiting", (job) => job.id === "top" ? "pass" : undefined, 65_000, 120)).toEqual([
-    "⟳ 5 jobs running", "├─ $ npm test · 1m05s · pass", "├─ explorer · 1m05s · turns 2 · tools 3 · test · reading files",
+    "⟳ 5 jobs running", "├─ $ npm test · 1m05s · pass", "├─ explorer · test · running · 1m05s",
     "│  └─ $ npm test · 1s", "└─ reviewer · waiting for 1 job · 1m05s · test", "   └─ $ npm test · 1m05s",
     "⧉ 1 detached process · /jobs to manage",
   ]);
@@ -79,9 +79,9 @@ it("hides an empty widget and caps visible rows and width", () => {
   expect(lines.every((line) => visibleWidth(line) <= 50)).toBe(true);
 });
 
-it("shows waiting without a zero count and prioritizes status, identity and activity over summary on narrow screens", () => {
-  // Intent: a waiting subagent with no registered children must render "waiting", and narrow widths
-  // must preserve live status/identity/activity before allocating remaining columns to summaries or long commands.
+it("shows waiting without a zero count and preserves narrow status, identity and title without inferring activity", () => {
+  // Intent: a waiting subagent with no registered children must render "waiting", and without a live view
+  // narrow widths must keep role, factual running status and elapsed before summaries or long commands.
   const waitingEmpty = agent({ id: "jb_wait0", sessionId: "wait0", agentType: "reviewer", summary: "Investigate bug" });
   const runningBusy = agent({
     id: "jb_busy", sessionId: "busy", agentType: "explorer",
@@ -102,14 +102,38 @@ it("shows waiting without a zero count and prioritizes status, identity and acti
   expect(wide[1]).not.toContain("waiting for 0 jobs");
 
   const narrowAgent = renderJobsWidget([runningBusy], [], () => false, () => undefined, 5_000, 62);
-  expect(narrowAgent[1]).toContain("explorer · 5s · turns 2 · tools 3");
-  expect(narrowAgent[1]).toContain("reading src/index.ts");
+  expect(narrowAgent[1]).toContain("explorer · Very long");
+  expect(narrowAgent[1]).toContain("running · 5s");
+  expect(narrowAgent[1]).not.toContain("reading src/index.ts");
   expect(visibleWidth(narrowAgent[1]!)).toBeLessThanOrEqual(62);
 
   const narrowShells = renderJobsWidget([longShellStopping, longShellActive], [], () => false, (j) => j.id === "jb_act" ? "PASS 12/12" : undefined, 65_000, 50);
   expect(narrowShells[1]).toContain("stopping · 1m05s");
   expect(narrowShells[2]).toContain("1m05s · PASS 12/12");
   expect(narrowShells.every((line) => visibleWidth(line) <= 50)).toBe(true);
+});
+
+it("keeps subagent activity factual without a live view", () => {
+  // Intent: lastActivity can contain raw tool arguments or assistant text, so the widget never renders it;
+  // without a live view it reports only the factual running state while preserving identity and title.
+  const job = agent({ summary: "Inspect auth", lastActivity: '→ shell {"command":"TOKEN=secret"}\nassistant-only text' });
+  for (const width of [120, 62, 32]) {
+    const text = renderJobsWidget([job], [], () => false, () => undefined, 5_000, width).join("\n");
+    expect(text).not.toContain("TOKEN");
+    expect(text).not.toContain("secret");
+    expect(text).not.toContain("assistant-only");
+    expect(text).not.toContain("shell {");
+    expect(text).toContain("explorer");
+    expect(text).toContain("running");
+    expect(text).toContain("5s");
+  }
+  expect(renderJobsWidget([job], [], () => false, () => undefined, 5_000, 120)[1]).toBe("└─ explorer · Inspect auth · running · 5s");
+  const live = renderJobsWidget([job], [], () => false, () => undefined, 5_000, 120, false, {
+    getSubagentLiveInfo: () => ({ activeTool: undefined }),
+  });
+  expect(live[1]).toBe("└─ explorer · Inspect auth · running · 5s");
+  expect(live.join("\n")).not.toContain("TOKEN");
+  expect(live.join("\n")).not.toContain("assistant-only");
 });
 
 it("shows how to manage a surviving job while automatic wake is paused", async () => {
@@ -162,9 +186,9 @@ it("wires the root widget, refreshes visible elapsed durations on demand, avoids
   jobRegistry.add(agent({ startedAt: Date.now() }));
   vi.advanceTimersByTime(50);
   expect(registry.getWidget(JOBS_WIDGET_KEY)?.[0]).toBe("⟳ 1 job running");
-  expect(registry.getWidget(JOBS_WIDGET_KEY)?.[1]).toContain("explorer · 0s");
+  expect(registry.getWidget(JOBS_WIDGET_KEY)?.[1]).toContain("explorer · test · running · 0s");
   vi.advanceTimersByTime(950);
-  expect(registry.getWidget(JOBS_WIDGET_KEY)?.[1]).toContain("explorer · 1s");
+  expect(registry.getWidget(JOBS_WIDGET_KEY)?.[1]).toContain("explorer · test · running · 1s");
   expect(readLogTailSpy).not.toHaveBeenCalled();
 
   // Running shell polls its log every 1s; stopping shell stops polling its log while keeping duration updates.
@@ -200,6 +224,44 @@ it("wires the root widget, refreshes visible elapsed durations on demand, avoids
   await registry.emit("session_shutdown", { reason: "quit" }, { cwd });
   expect(vi.getTimerCount()).toBe(0);
   expect(registry.getWidget(JOBS_WIDGET_KEY)).toBeUndefined();
+});
+
+it("shows only a live view's currently executing tool and falls back after it ends", async () => {
+  // Intent: a live view contributes only executionStarted tools that have not ended; drafts, raw args
+  // and lastActivity never become widget activity, and an empty active set falls back to running.
+  const cwd = await createTempWorkspace();
+  const registry = createToolRegistry();
+  piBaseExtension(registry.pi as never);
+  await registry.emit("session_start", { reason: "startup" }, { cwd });
+  vi.useFakeTimers({ now: 10_000 });
+  let activeTools = [
+    { toolCallId: "draft", toolName: "read", args: { path: "TOKEN" }, executionStarted: false, argsComplete: false },
+    { toolCallId: "running", toolName: "edit", args: { content: "TOKEN" }, executionStarted: true, argsComplete: true },
+  ];
+  const source: SubagentViewSource = {
+    cwd: "/work", getMessages: () => [], getStreamingMessage: () => undefined,
+    getActiveTools: () => activeTools, getCompletedTools: () => [],
+    getToolDefinition: () => undefined, subscribe: () => () => {},
+  };
+  vi.mocked(getLiveSubagentView).mockReturnValue(source);
+  try {
+    jobRegistry.add(agent({ startedAt: Date.now(), summary: "", lastActivity: "assistant-only text" }));
+    vi.advanceTimersByTime(50);
+    const active = registry.getWidget(JOBS_WIDGET_KEY)?.join("\n") ?? "";
+    expect(active).toContain("explorer · edit · 0s");
+    expect(active).not.toContain("read");
+    expect(active).not.toContain("TOKEN");
+    expect(active).not.toContain("assistant-only");
+
+    activeTools = [];
+    vi.advanceTimersByTime(1_000);
+    const ended = registry.getWidget(JOBS_WIDGET_KEY)?.join("\n") ?? "";
+    expect(ended).toContain("explorer · running · 1s");
+    expect(ended).not.toContain("edit");
+  } finally {
+    activeTools = [];
+    await registry.emit("session_shutdown", { reason: "quit" }, { cwd });
+  }
 });
 
 function click(y: number, width = 100, height = 28): TuiMouseEvent {
@@ -258,13 +320,16 @@ it("distinguishes same-role jobs without displacing live status on resize", () =
       }
       if (width >= 56) {
         expect(panel[1]).toContain("检查 API");
-        expect(widget[1]).toContain("reading files");
+        expect(widget[1]).toContain("检查 API");
+        expect(widget[1]).toContain("running");
+        expect(widget[1]).not.toContain("reading files");
       }
       if (width >= 100) {
         expect(widget[1]).toContain("检查 API");
       }
       if (width >= 40) {
-        expect(widget[1]).toContain("explorer · 5s · turns 2 · tools 3");
+        expect(widget[1]).toContain("explorer");
+        expect(widget[1]).toContain("running · 5s");
         expect(panel[1]).toContain("explorer · se_…child · running 5s");
       }
     }

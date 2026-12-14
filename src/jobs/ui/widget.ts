@@ -133,10 +133,9 @@ export function renderJobsWidget(
       if (liveInfo) {
         lines.push(formatLiveSubagentWidgetRow(prefix, job, liveInfo, elapsed, width));
       } else {
-        const row = `${prefix}${job.agentType} · ${elapsed} · turns ${job.turns} · tools ${job.toolCount}`;
-        const activity = plainText(job.lastActivity ?? "").replace(/\s+/g, " ").trim();
-        const activitySuffix = activity ? ` · ${activity}` : "";
-        lines.push(withJobSummary(row, job.summary, width - visibleWidth(activitySuffix)) + activitySuffix);
+        // lastActivity may describe a finished tool or carry raw arguments/assistant text.
+        // Without a live view there is no verified current tool; fall back to the factual running state.
+        lines.push(formatLiveSubagentWidgetRow(prefix, job, {}, elapsed, width));
       }
     }
   }
