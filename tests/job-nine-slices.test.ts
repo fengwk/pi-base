@@ -92,7 +92,6 @@ async function createNineSliceHarness(opts: NineSliceScenarioOptions) {
   const needsRework = new Set<SliceId>();
   const blockedHandled = new Set<SliceId>();
   const reviewLog: string[] = [];
-  const reviewBatches: SliceId[][] = [];
   const requests: TranscriptContext[] = [];
   const errors: unknown[] = [];
 
@@ -291,7 +290,6 @@ async function createNineSliceHarness(opts: NineSliceScenarioOptions) {
 
     // 1. Review any arrived reports first (simulated zero-side-effect review tool).
     if (toReview.length > 0) {
-      reviewBatches.push(toReview.map(({ slice }) => slice));
       const calls: ToolCall[] = [];
       for (const item of toReview) {
         if (item.kind === "ok") {
@@ -445,7 +443,7 @@ async function createNineSliceHarness(opts: NineSliceScenarioOptions) {
   };
 
   return {
-    session, pi: extPi, owner, requests, errors, reviewLog, reviewBatches,
+    session, pi: extPi, owner, requests, errors, reviewLog,
     accepted, dispatched, sliceJobIds,
     release: (s: SliceId) => getSliceRun(s).release.open(),
     waitStarted: (s: SliceId) => getSliceRun(s).started.wait,
@@ -643,6 +641,7 @@ describe("T13: nine-slice incremental subagent collaboration", () => {
 
       // All dependencies passed before their dependants were dispatched: exactly nine starts, no blocked deps.
       await expect.poll(() => barrierArmed && barrierEntered).toBe(true);
+      const wakeRequestIndex = hOrder.requests.length;
       expect(hOrder.dispatched.size).toBe(9);
       expect([...hOrder.accepted].sort()).toEqual(["B", "C", "D", "F", "G"]);
       for (const slice of ["E", "J", "I"] as const) {
@@ -655,22 +654,23 @@ describe("T13: nine-slice incremental subagent collaboration", () => {
       reportBarrier.open();
       await expect.poll(() => JSON.stringify(hOrder.session.messages).includes("FINAL_HANDOFF")).toBe(true);
 
-      // The model saw all four receipts in one request and reviewed them in one assistant step.
-      const sameStepRequest = hOrder.requests.find((request) =>
-        sameStepTargets.every((slice) => JSON.stringify(request.messages).includes(`SLICE_${slice}_COMPLETED_OK`)));
-      expect(sameStepRequest).toBeDefined();
-      const sameStepBatch = hOrder.reviewBatches.find((batch) =>
-        batch.length === 4 && sameStepTargets.every((slice) => batch.includes(slice)));
-      expect(sameStepBatch).toEqual(["A", "E", "J", "I"]);
-      const reviewStep = hOrder.requests
-        .flatMap((request) => request.messages)
-        .filter((message) => message.role === "assistant")
-        .map((message) => Array.isArray(message.content)
-          ? message.content.filter((part) => part.type === "toolCall" && part.name === "review_accept")
-          : [])
-        .find((calls) => calls.length === 4 && sameStepTargets.every((slice) =>
-          calls.some((call) => (call as { arguments?: { slice?: unknown } }).arguments?.slice === slice)));
-      expect(reviewStep).toBeDefined();
+      // The single wake request carries all four receipts; the following request has exactly one
+      // assistant step containing all four corresponding review calls.
+      const wakeRequest = hOrder.requests[wakeRequestIndex];
+      expect(wakeRequest).toBeDefined();
+      const wakeRequestText = JSON.stringify(wakeRequest!.messages);
+      for (const slice of sameStepTargets) {
+        expect(wakeRequestText).toContain(`SLICE_${slice}_COMPLETED_OK`);
+      }
+      const reviewRequest = hOrder.requests[wakeRequestIndex + 1];
+      expect(reviewRequest).toBeDefined();
+      const reviewAssistant = [...reviewRequest!.messages].reverse().find((message) => message.role === "assistant");
+      const reviewCalls = reviewAssistant && Array.isArray(reviewAssistant.content)
+        ? reviewAssistant.content.filter((part) => part.type === "toolCall" && part.name === "review_accept")
+        : [];
+      expect(reviewCalls).toHaveLength(4);
+      expect(reviewCalls.map((call) => (call as { arguments?: { slice?: string } }).arguments?.slice).sort())
+        .toEqual(["A", "E", "I", "J"]);
 
       expect([...hOrder.accepted].sort()).toEqual([...ALL_SLICES].sort());
       expect(hOrder.reviewLog).toHaveLength(9);

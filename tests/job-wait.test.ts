@@ -88,6 +88,18 @@ function registerManagedJobHarness(pi: ExtensionAPI, startedIds: string[], opts?
   });
 }
 
+function createDisposalRuntime(h: Harness): AgentSessionRuntime {
+  const { modelRuntime, resourceLoader, settingsManager, sessionManager } = h.session;
+  const cwd = sessionManager.getCwd();
+  return new AgentSessionRuntime(h.session, {
+    cwd, agentDir: join(cwd, "..", "agent"), modelRuntime, resourceLoader, settingsManager, diagnostics: [],
+  }, async () => { throw new Error("runtime creation is not used by dispose"); });
+}
+
+async function waitUntil(check: () => boolean): Promise<void> {
+  while (!check()) await new Promise<void>((resolve) => setImmediate(resolve));
+}
+
 function permutations<T>(items: readonly T[]): T[][] {
   if (items.length <= 1) return [[...items]];
   const out: T[][] = [];
@@ -947,10 +959,18 @@ describe("T7, T8 & T9: stopping, user input, abort, and finite-root followUp/ste
     expect(process.listenerCount("SIGHUP")).toBe(beforeSighup + 1);
 
     // Both aborts land while the finite-root finishTurn hold is still active.
-    const abortSpy = vi.spyOn(h.session, "abort");
-    await Promise.all([h.session.abort(), h.session.abort()]);
-    expect(abortSpy).toHaveBeenCalledTimes(2);
-    abortSpy.mockRestore();
+    const abortWrapper = h.session.abort;
+    let abortCalls = 0;
+    h.session.abort = ((...args: Parameters<typeof abortWrapper>) => {
+      abortCalls++;
+      return abortWrapper.apply(h.session, args);
+    }) as typeof h.session.abort;
+    const firstAbort = h.session.abort();
+    const secondAbort = h.session.abort();
+    // Restore before the hold unwinds so its cleanup restores the pre-hold abort method.
+    h.session.abort = abortWrapper;
+    await Promise.all([firstAbort, secondAbort]);
+    expect(abortCalls).toBe(2);
     await run;
     expect(hasActiveJobWait(owner)).toBe(false);
     expect(jobRegistry.isWaiting(owner)).toBe(false);
@@ -959,6 +979,8 @@ describe("T7, T8 & T9: stopping, user input, abort, and finite-root followUp/ste
   });
 
   it("releases a held finite-root wait on real runtime dispose and persists the quit receipt (T9)", async () => {
+    // Intent: T9 — real runtime disposal must abort a held active wait, persist the quit receipt,
+    // and leave no SIGTERM/SIGHUP listener or unfinished-job residue.
     const beforeSigterm = process.listenerCount("SIGTERM");
     const beforeSighup = process.listenerCount("SIGHUP");
     const started: string[] = [];
@@ -967,11 +989,7 @@ describe("T7, T8 & T9: stopping, user input, abort, and finite-root followUp/ste
       { toolCall: "job_wait", getArgs: () => ({ ids: [started[0]!] }) },
     ], (api) => registerManagedJobHarness(api, started), "print");
     const owner = h.session.sessionManager.getSessionId();
-    const { modelRuntime, resourceLoader, settingsManager, sessionManager } = h.session;
-    const cwd = sessionManager.getCwd();
-    const runtime = new AgentSessionRuntime(h.session, {
-      cwd, agentDir: join(cwd, "..", "agent"), modelRuntime, resourceLoader, settingsManager, diagnostics: [],
-    }, async () => { throw new Error("runtime creation is not used by dispose"); });
+    const runtime = createDisposalRuntime(h);
 
     const run = h.session.prompt("go");
     await expect.poll(() => hasActiveJobWait(owner) && jobRegistry.isWaiting(owner)).toBe(true);
@@ -1054,6 +1072,8 @@ describe("T10: real subagent runner + adaptChild integration with job_wait, unre
       // B must NOT reenter or fire max_turns reminder; when C1 finishes, B wakes ONCE seeing both C2 and C1.
       const childJobIds: string[] = [];
       let firedC2BeforeTurnEnd = false;
+      const firstTurn = gate();
+      const waitTurn = gate();
       const dir = await mkdtemp(join(tmpdir(), "pi-job-wait-child-"));
       extraDirs.push(dir);
       const cwd = join(dir, "project");
@@ -1078,6 +1098,15 @@ describe("T10: real subagent runner + adaptChild integration with job_wait, unre
           });
         }
         registerManagedJobHarness(api, childJobIds);
+        api.on("turn_end", (event, ctx) => {
+          const results = event.toolResults;
+          if (results.some((tr) => tr.toolName === "shell") && !results.some((tr) => tr.toolName === "job_wait")) {
+            firstTurn.open();
+          }
+          if (results.some((tr) => tr.toolName === "job_wait") && hasActiveJobWait(ctx.sessionManager.getSessionId())) {
+            waitTurn.open();
+          }
+        });
       }, "tui", { persistedSession: true });
 
       const childSessionId = child.session.sessionManager.getSessionId();
@@ -1098,20 +1127,8 @@ describe("T10: real subagent runner + adaptChild integration with job_wait, unre
       let startedSubagentId: string | undefined;
       let runSettled = false;
       let runPromise!: ReturnType<typeof runSubagent>;
-      // Observe the idle timer without sleeping: it must be armed and then cleared by the selected wait.
-      const originalSetTimeout = globalThis.setTimeout;
-      const armedTimers: Array<{ handle: ReturnType<typeof setTimeout>; delay: number }> = [];
-      const clearedTimers = new Set<ReturnType<typeof setTimeout> | string | number>();
-      const setTimeoutSpy = vi.spyOn(globalThis, "setTimeout").mockImplementation((callback, delay, ...args) => {
-        const handle = originalSetTimeout(callback, delay, ...args);
-        armedTimers.push({ handle, delay: Number(delay) });
-        return handle;
-      });
-      const originalClearTimeout = globalThis.clearTimeout;
-      const clearTimeoutSpy = vi.spyOn(globalThis, "clearTimeout").mockImplementation((handle) => {
-        if (handle !== undefined) clearedTimers.add(handle);
-        return originalClearTimeout(handle);
-      });
+      // The 500ms idle timer is armed under the fake clock before job_wait clears it.
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
       try {
         // Turn 1 starts C1 and C2 (turns=1); Turn 2 calls job_wait exactly at maxTurns=2.
         // Yielding job_wait must NOT append or consume the reminder; it stays due for the next tool turn.
@@ -1125,15 +1142,23 @@ describe("T10: real subagent runner + adaptChild integration with job_wait, unre
         }, factory);
         void runPromise.then(() => { runSettled = true; }, () => { runSettled = true; });
 
-        await expect.poll(() => hasActiveJobWait(childSessionId) && jobRegistry.isWaiting(childSessionId)).toBe(true);
+        await firstTurn.wait;
+        expect(vi.getTimerCount()).toBeGreaterThan(0);
+        await waitTurn.wait;
+        await waitUntil(() => hasActiveJobWait(childSessionId) && jobRegistry.isWaiting(childSessionId));
+        expect(hasActiveJobWait(childSessionId)).toBe(true);
+        expect(jobRegistry.isWaiting(childSessionId)).toBe(true);
         expect(child.requests).toHaveLength(2);
-        const idleTimer = armedTimers.find(({ delay }) => delay === 500);
-        expect(idleTimer).toBeDefined();
-        expect(clearedTimers.has(idleTimer!.handle)).toBe(true);
-        expect(armedTimers.filter(({ handle, delay }) => delay === 500 && !clearedTimers.has(handle))).toEqual([]);
+        expect(vi.getTimerCount()).toBe(0);
+
+        // Cross the 500ms threshold on fake time while the selected wait is still active.
+        await vi.advanceTimersByTimeAsync(600);
+        expect(runSettled).toBe(false);
+        expect(child.requests).toHaveLength(2);
+        expect(hasActiveJobWait(childSessionId)).toBe(true);
+        expect(child.session.messages.some((m) => m.role === "custom" && m.customType === "pi-base-turn-budget")).toBe(false);
       } finally {
-        setTimeoutSpy.mockRestore();
-        clearTimeoutSpy.mockRestore();
+        vi.useRealTimers();
       }
 
       if (c2Timing === "during_hold") {
@@ -1144,19 +1169,6 @@ describe("T10: real subagent runner + adaptChild integration with job_wait, unre
         // Non-target C2 was committed at turn_end -> unread=true in adapter MUST stay suppressed!
         expect(customEntries(child.session, JOB_RESULT_MESSAGE)).toHaveLength(1);
       }
-      // Advance fake time past idleTimeoutMs: the paused timer must not fire a timeout,
-      // make a request, or consume the maxTurns=2 budget while the selected wait is active.
-      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
-      try {
-        await vi.advanceTimersByTimeAsync(600);
-        expect(runSettled).toBe(false);
-        expect(child.requests).toHaveLength(2);
-        expect(hasActiveJobWait(childSessionId)).toBe(true);
-        expect(child.session.messages.some((m) => m.role === "custom" && m.customType === "pi-base-turn-budget")).toBe(false);
-      } finally {
-        vi.useRealTimers();
-      }
-
       // Target C1 finishes -> B wakes ONCE seeing BOTH C2 and C1, and delivers ONE final report!
       finishJob(childJobIds[0]!, "completed", `<shell_result job_id="${childJobIds[0]}" state="completed"><output>CHILD_C1</output></shell_result>`);
       const result = await runPromise;
@@ -1377,12 +1389,7 @@ describe("T11: lifecycle (/tree, reload, shutdown) clears wait cleanly without l
     expect(hA.requests).toHaveLength(4);
 
     // Real runtime shutdown(quit) clears only A's active wait; B remains waiting.
-    const { modelRuntime, resourceLoader, settingsManager, sessionManager } = hA.session;
-    const cwd = sessionManager.getCwd();
-    const runtimeA = new AgentSessionRuntime(hA.session, {
-      cwd, agentDir: join(cwd, "..", "agent"), modelRuntime, resourceLoader, settingsManager, diagnostics: [],
-    }, async () => { throw new Error("runtime creation is not used by dispose"); });
-    await runtimeA.dispose();
+    await createDisposalRuntime(hA).dispose();
     expect(hasActiveJobWait(ownerA)).toBe(false);
     expect(jobRegistry.get(startedA[1]!)).toBeUndefined();
     expect(hasActiveJobWait(ownerB)).toBe(true);
