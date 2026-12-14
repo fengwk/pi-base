@@ -25,7 +25,6 @@
 
 - [`job_list`](jobs.zh-CN.md)
 - [`job_cancel`](jobs.zh-CN.md)
-- [`job_wait`](jobs.zh-CN.md)
 - [`task`](task.zh-CN.md)
 - [原生 MCP 工具](mcp.zh-CN.md)
 

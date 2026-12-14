@@ -1,7 +1,6 @@
 import { beforeEach, afterEach, describe, expect, it } from "vitest";
 import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import piBaseExtension, { type PiBaseNotifyPayload } from "../index.js";
 import { registerNotifySupport } from "../src/notify.js";
 import { askSubagentPermissionHost, clearSubagentPermissionHost } from "../src/subagent/permission-host.js";
@@ -170,55 +169,6 @@ describe("notify support", () => {
       sessionID: "jobs-notify-session",
     })]);
     expect(checkedSessions).toEqual(["jobs-notify-session", "jobs-notify-session"]);
-  });
-
-  it("suppresses session.completed only for a structurally successful single job_wait yield", async () => {
-    // Intent: notifications share the same single-call/result matcher as delivery. A valid wait
-    // result suppresses the completion ping, while an error or details override does not.
-    const registry = createToolRegistry({ hasUI: true });
-    const payloads: PiBaseNotifyPayload[] = [];
-    const notifyPi: Pick<ExtensionAPI, "on"> = {
-      on(event: string, handler: (...args: never[]) => unknown) {
-        registry.pi.on(event, handler);
-        return () => {};
-      },
-    };
-    registerNotifySupport(notifyPi, {
-      loadSettings: () => ({ settings: { notify: { agentEnd: true } } }) as never,
-      sendNotification: async (payload) => {
-        payloads.push(payload);
-      },
-    });
-    const ctxFor = (sessionID: string) => ({
-      cwd: process.cwd(),
-      hasUI: true,
-      sessionManager: { getSessionId: () => sessionID, getSessionName: () => "Wait Notify Session" },
-    });
-    const assistant = {
-      role: "assistant" as const, stopReason: "toolUse" as const, timestamp: 1,
-      content: [{ type: "toolCall" as const, id: "call-1", name: "job_wait", arguments: { ids: ["jb_1"] } }],
-    };
-    const result = (details: unknown, isError = false) => ({
-      role: "toolResult" as const, toolCallId: "call-1", toolName: "job_wait", isError, details,
-      content: [{ type: "text" as const, text: "waited" }], timestamp: 2,
-    });
-    const user = { role: "user", content: "go", timestamp: 0 };
-
-    const cases = [
-      { sessionID: "wait-notify-valid", messages: [user, assistant, result({ waitFor: ["jb_1"] })] },
-      { sessionID: "wait-notify-error", messages: [user, assistant, result({ waitFor: ["jb_1"] }, true)] },
-      { sessionID: "wait-notify-overridden", messages: [user, assistant, result({})] },
-    ];
-    for (const { sessionID, messages } of cases) {
-      const ctx = ctxFor(sessionID);
-      await registry.emit("agent_end", { type: "agent_end", messages }, ctx);
-      await registry.emit("agent_settled", { type: "agent_settled", aborted: false }, ctx);
-    }
-
-    expect(payloads.map((payload) => [payload.sessionID, payload.kind])).toEqual([
-      ["wait-notify-error", "session.completed"],
-      ["wait-notify-overridden", "session.completed"],
-    ]);
   });
 
   it("does not let notification delivery failure reject agent_settled", async () => {

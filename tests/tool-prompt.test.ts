@@ -92,16 +92,16 @@ describe("tool prompt loading", () => {
     expect(descriptionOf(replacement.properties.new_string)).toContain("may be empty");
 
     expect(descriptionOf(taskSchema.properties.subagent_type)).toBe(
-      "A type from <available_subagents>. Required for a new subagent; with session_id, omit it to keep the current type.",
+      "A name from <available_subagents>. Required for a new session; with session_id, omit it to keep the current role.",
     );
     expect(descriptionOf(taskSchema.properties.prompt)).toBe(
-      "Instructions for a new subagent, or the new prompt for the subagent given by session_id.",
+      "Self-contained instructions for a new session, or new input for the session identified by session_id.",
     );
     expect(descriptionOf(taskSchema.properties.max_turns)).toBe(
       "Soft turn budget for requesting a phase report; omit to use the configured default. A delivered steer restarts the count.",
     );
     expect(descriptionOf(taskSchema.properties.session_id)).toBe(
-      "Session ID (se_…) of an existing subagent, from the reply that dispatched it or from its <subagent_result>.",
+      "Full subagent session ID (se_…) from the dispatch confirmation or <subagent_result>. Steers a running job or resumes an idle session.",
     );
   });
 

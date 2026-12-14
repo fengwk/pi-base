@@ -1,5 +1,5 @@
 import { escapeJobText } from "../xml.js";
-import { notifyJobsTerminated, sendToSession, wakeSession } from "./delivery.js";
+import { sendToSession, wakeSession } from "./delivery.js";
 import { JOB_RESULT_MESSAGE, systemReminder, type JobResultSummary, type StopOrigin } from "./records.js";
 import { jobRegistry, type Job, type JobOutcome, type Reservation, type StopCause, type StopReason } from "./registry.js";
 
@@ -77,7 +77,7 @@ function stopIntro(reason: StopReason, cause: StopCause | undefined, count: numb
         case "quit": return "pi is exiting and requested shutdown of these background jobs:";
         case "dispose": return "The SDK session was disposed. Shutdown was requested for these background jobs:";
         case "switch": return "The session switched. Shutdown was requested for these background jobs:";
-        case "fork": return "This conversation was forked into a new session. Shutdown was requested for these background jobs here:";
+        case "fork": return "This session was forked. Shutdown was requested for these background jobs in the original session:";
         case "reload": return "pi reloaded its extensions. Shutdown was requested for these background jobs:";
       }
   }
@@ -129,7 +129,7 @@ function publish(completed: Completion[], intent: EndIntent): void {
     }
     for (const [owner, parts] of byOwner) {
       if (!sendsReceipt(intent)) {
-        notifyJobsTerminated(owner, parts.map(({ summary }) => summary.id));
+        wakeSession(owner);
         continue;
       }
       const wake = intent.kind !== "cancel" || (intent.by === "user" && jobRegistry.currentSubagentJob(owner)?.state === "running");

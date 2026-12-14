@@ -92,14 +92,10 @@ for (const hook of ["pre", "post"] as const) {
       for (const request of h.requests) {
         expect(jobNames(declared(request))).toEqual(expected);
         expect(declared(request)).toContain("shell");
-        if (expected.includes("job_wait")) expect(rules(request)).toContain("use job_wait as your only tool call");
-        else {
-          expect(rules(request)).not.toContain("job_wait");
-          expect(rules(request)).toContain("until outstanding jobs report, end your turn.");
-        }
+        expect(rules(request)).toContain("When no independent work remains, end your turn");
+        expect(rules(request).includes("Job cancellation is unavailable")).toBe(!expected.includes("job_cancel"));
         const shell = getCurrentTools(request.messages).find(t => t.name === "shell")!;
-        expect(shell.description.includes("`job_cancel`")).toBe(expected.includes("job_cancel"));
-        if (!expected.includes("job_cancel")) expect(shell.description).toContain("Job cancellation is unavailable");
+        expect(shell.description).not.toContain("`job_cancel`");
       }
       expect(jobNames(session.getActiveToolNames())).toEqual(expected);
       expect(session.messages.find(m => m.role === "toolResult" && m.toolName === tool)).toMatchObject({ isError: true });
@@ -132,7 +128,7 @@ for (const hook of ["pre", "post"] as const) {
       expect(declared(request).includes(tool)).toBe(action === "restore");
       expect(h.session.getActiveToolNames().includes(tool)).toBe(action === "restore");
       if (action === "unrelated") expect(declared(request)).not.toContain("grep");
-      if (tool === "job_wait") expect(rules(request).includes("use job_wait as your only tool call")).toBe(action === "restore");
+      expect(rules(request)).toContain("When no independent work remains, end your turn");
     }
   });
 }
@@ -151,7 +147,7 @@ it("keeps a later hook's veto when the first starter grant derives job tools", a
   h.session.setActiveToolsByName(["read"]);
   await h.session.prompt("first");
   await h.session.prompt("again");
-  expect(h.requests.map(request => jobNames(declared(request)))).toEqual([["job_list", "job_wait"], ["job_list", "job_wait"]]);
+  expect(h.requests.map(request => jobNames(declared(request)))).toEqual([["job_list"], ["job_list"]]);
 });
 
 it.each([{ selection: ["shell"] }, { selection: ["shell", "job_list"] }])("derives jobs on a first starter grant: $selection", async ({ selection }) => {
@@ -163,6 +159,6 @@ it.each([{ selection: ["shell"] }, { selection: ["shell", "job_list"] }])("deriv
   h.session.setActiveToolsByName(["read"]);
   await h.session.prompt("grant shell");
   expect(declared(h.requests[0]).sort()).toEqual(selection.length === 1
-    ? ["job_cancel", "job_list", "job_wait", "shell"] : ["job_list", "shell"]);
-  expect(rules(h.requests[0]).includes("use job_wait as your only tool call")).toBe(selection.length === 1);
+    ? ["job_cancel", "job_list", "shell"] : ["job_list", "shell"]);
+  expect(rules(h.requests[0])).toContain("When no independent work remains, end your turn");
 });

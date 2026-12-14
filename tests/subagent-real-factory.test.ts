@@ -177,7 +177,7 @@ describe("createRealSubagentFactory", () => {
     expect(session.bindExtensions).toHaveBeenCalledWith({});
     expect(session.prompt).not.toHaveBeenCalled();
     // Intent: a handled prompt with no persisted user entry cannot start a job.
-    await expect(child.prompt("go", () => {})).rejects.toThrow(/did not enter/);
+    await expect(child.prompt("go", () => {})).rejects.toThrow("The subagent session did not receive the prompt.");
     expect(mocked.loaderOptions).toHaveBeenCalledWith({
       cwd: "/work/repo",
       agentDir: "/agent-home",

@@ -91,7 +91,7 @@ export function loadAgentCatalog(agentDir = getAgentDir()): AgentCatalog {
         diagnostics.push(`pi-base agent warning: Agent "${agent.name}": tool "bash" was renamed to "shell"; update its tools list.`);
       }
       if (agent.tools?.includes("jobs")) {
-        diagnostics.push(`pi-base agent warning: Agent "${agent.name}": tool "jobs" was split into "job_list", "job_cancel", and "job_wait" and follows shell/task automatically; remove "jobs" from its tools list.`);
+        diagnostics.push(`pi-base agent warning: Agent "${agent.name}": tool "jobs" was split into "job_list" and "job_cancel", which follow shell/task automatically; remove "jobs" from its tools list.`);
       }
       byName.set(agent.name, agent);
       agents.push(agent);

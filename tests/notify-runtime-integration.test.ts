@@ -6,11 +6,11 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { createAssistantMessageEventStream, type AssistantMessage } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
-import { registerJobsTools } from "../src/jobs/jobs-tool.js";
 import { finishJob, startJob, stopJobs } from "../src/jobs/control.js";
-import { hasActiveJobWait, hasPendingJobWake } from "../src/jobs/delivery.js";
+import { hasPendingJobWake } from "../src/jobs/delivery.js";
 import { registerJobSupport } from "../src/jobs/index.js";
 import { newJobId } from "../src/jobs/ids.js";
+import { JOB_RESULT_MESSAGE } from "../src/jobs/records.js";
 import { jobRegistry } from "../src/jobs/registry.js";
 import { registerNotifySupport, type PiBaseNotifyKind } from "../src/notify.js";
 import { observePiSessions } from "../src/pi-session.js";
@@ -122,9 +122,9 @@ describe("notify with Pi's retry lifecycle", () => {
   });
 });
 
-describe("notify with job_wait and managed background jobs (T12)", () => {
-  async function runWaitNotifyScenario(scenario: "natural-complete" | "silent-user-stop-during-wait") {
-    const cwd = await mkdtemp(join(process.env.PI_CODING_AGENT_DIR!, "notify-wait-"));
+describe("notify with managed background jobs", () => {
+  async function runJobNotifyScenario(scenario: "natural-complete" | "silent-user-stop") {
+    const cwd = await mkdtemp(join(process.env.PI_CODING_AGENT_DIR!, "notify-jobs-"));
     const agentDir = join(cwd, "agent");
     await mkdir(agentDir);
     const settingsManager = SettingsManager.create(cwd, agentDir);
@@ -141,7 +141,7 @@ describe("notify with job_wait and managed background jobs (T12)", () => {
       modelsStorePath: join(agentDir, "models-store.json"),
       refreshOnCreate: true, allowModelNetwork: false,
     });
-    runtime.registerProvider("notify-wait", {
+    runtime.registerProvider("notify-jobs", {
       api: "openai-completions", apiKey: "local-test-only", baseUrl: "http://invalid.local",
       models: [{
         id: "fake", name: "Fake", reasoning: false, input: ["text"],
@@ -165,10 +165,9 @@ describe("notify with job_wait and managed background jobs (T12)", () => {
             content: [{ type: "toolCall", id: "c1", name: "shell", arguments: {} }],
           };
         } else if (reqCount === 2) {
-          // Tool-only job_wait yield!
           message = {
-            ...base, stopReason: "toolUse",
-            content: [{ type: "toolCall", id: "c2", name: "job_wait", arguments: { ids: [startedIds[0]!] } }],
+            ...base, stopReason: "stop",
+            content: [{ type: "text", text: "The background job is still running." }],
           };
         } else {
           message = {
@@ -187,15 +186,14 @@ describe("notify with job_wait and managed background jobs (T12)", () => {
     const resourceLoader = new DefaultResourceLoader({
       cwd, agentDir, settingsManager, noContextFiles: true, noSkills: true, noPromptTemplates: true,
       extensionFactories: [{
-        name: "notify-wait-ext",
+        name: "notify-jobs-ext",
         factory: (pi) => {
-          registerJobsTools(pi);
           registerJobSupport(pi);
           registerNotifySupport(pi, {
             loadSettings: () => ({ settings: { notify: { agentEnd: true } } }) as never,
             sendNotification: async ({ kind }) => { notifications.push(kind); },
             hasUnfinishedJobs: (sessionId) =>
-              jobRegistry.hasUnfinished(sessionId) || hasPendingJobWake(sessionId) || hasActiveJobWait(sessionId),
+              jobRegistry.hasUnfinished(sessionId) || hasPendingJobWake(sessionId),
           });
           pi.registerTool({
             name: "shell",
@@ -227,7 +225,7 @@ describe("notify with job_wait and managed background jobs (T12)", () => {
     expect(resourceLoader.getExtensions().errors).toEqual([]);
     const { session } = await createAgentSession({
       cwd, agentDir, settingsManager, resourceLoader, modelRuntime: runtime,
-      model: runtime.getModel("notify-wait", "fake")!, sessionManager: SessionManager.inMemory(cwd),
+      model: runtime.getModel("notify-jobs", "fake")!, sessionManager: SessionManager.inMemory(cwd),
     });
     try {
       const errors: unknown[] = [];
@@ -239,20 +237,21 @@ describe("notify with job_wait and managed background jobs (T12)", () => {
       const owner = session.sessionManager.getSessionId();
       await session.prompt("start work and wait");
       expect(errors).toEqual([]);
-      expect(hasActiveJobWait(owner)).toBe(true);
+      expect(startedIds).toHaveLength(1);
+      expect(jobRegistry.hasUnfinished(owner)).toBe(true);
+      expect(reqCount).toBe(2);
       expect(settledEvents).toEqual([false]);
-      // Tool-only job_wait yield MUST emit 0 session.completed notifications!
       expect(notifications).toEqual([]);
 
-      if (scenario === "silent-user-stop-during-wait") {
-        // User stops the target job quietly via /jobs -> 0 extra model turns AND 0 session.completed notifications!
+      if (scenario === "silent-user-stop") {
         await stopJobs([startedIds[0]!], "user", "jobs_panel");
-        await expect.poll(() => jobRegistry.hasUnfinished(owner)).toBe(false);
-        expect(hasActiveJobWait(owner)).toBe(false);
+        await expect.poll(() => session.sessionManager.getBranch().filter(entry =>
+          entry.type === "custom_message" && entry.customType === JOB_RESULT_MESSAGE,
+        )).toMatchObject([{ details: { endedJobIds: startedIds, reason: "user", cause: "jobs_panel" } }]);
+        expect(jobRegistry.hasUnfinished(owner)).toBe(false);
         expect(reqCount).toBe(2);
         expect(notifications).toEqual([]);
       } else {
-        // Target job completes -> wakes model -> true final text answer emits exactly 1 session.completed!
         finishJob(startedIds[0]!, "completed", `<shell_result job_id="${startedIds[0]}" state="completed"><output>DONE</output></shell_result>`);
         await expect.poll(() => settledEvents.length).toBe(2);
         expect(reqCount).toBe(3);
@@ -268,14 +267,13 @@ describe("notify with job_wait and managed background jobs (T12)", () => {
     }
   }
 
-  it("emits 0 notifications during tool-only job_wait yield and exactly 1 after final reply", async () => {
-    // Intent: T12 — yielding with job_wait does not trigger a false session.completed notification;
-    // only the true final reply after target completion emits one session.completed.
-    await runWaitNotifyScenario("natural-complete");
+  it("notifies only after a background receipt wakes the model and it replies", async () => {
+    // Intent: an ordinary text turn with unfinished jobs is not completion.
+    await runJobNotifyScenario("natural-complete");
   });
 
-  it("emits 0 notifications when a user silently stops the waited job via /jobs", async () => {
-    // Intent: T12 — stopping the waited target quietly clears the wait without a false completion alert.
-    await runWaitNotifyScenario("silent-user-stop-during-wait");
+  it("does not wake or notify when a user stops the background job via /jobs", async () => {
+    // Intent: a quiet stop records its receipt without another model turn or completion alert.
+    await runJobNotifyScenario("silent-user-stop");
   });
 });

@@ -227,7 +227,7 @@ export function startBackgroundShell(options: ShellJobOptions) {
     } catch (error) { cleanup(); throw error; }
     checkExit();
     return {
-      content: `Started background shell job ${id}. Output: ${outputPath}\nThe result will arrive automatically in <shell_result>.`,
+      content: `Started background shell job ${id}. Output: ${outputPath}\nExpect <shell_result> asynchronously on completion, failure, or timeout.`,
       details: { job: { id, kind: "shell" as const, summary: job.summary, outputPath } },
     };
   });

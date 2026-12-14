@@ -36,7 +36,7 @@ These files together form a ready-to-load global configuration. If a file with t
 | Field | Example value | Behavior |
 |------|--------|------|
 | `defaultAgent` | `jiji` | Selects `jiji` when a new session has no persisted Agent and none is specified via `--agent` |
-| `permission` | Reads, searches, and `job_list` / `job_cancel` / `job_wait` are allowed; file modifications ask; `shell` asks by default | Git status, diff, log, and show commands are allowed directly; other `shell` commands go through permission confirmation |
+| `permission` | Reads, searches, and `job_list` / `job_cancel` are allowed; file modifications ask; `shell` asks by default | Git status, diff, log, and show commands are allowed directly; other `shell` commands go through permission confirmation |
 | `render` | 10 lines by default, 20 for `shell`, up to 4000 characters | Controls the visible range of collapsed tool results |
 | `subagent.maxDepth` | `3` | The root session depth is 1 and the maximum delegation depth is 3 |
 | `subagent.maxConcurrency` | `4` | Each parent can have up to 4 direct Subagent jobs running or waiting |
@@ -54,7 +54,9 @@ The example Agents use the following models:
 | `jiji` | `openai/gpt-5.6-sol` | `max` |
 | `coder` | `deepseek/deepseek-v4-flash` | `max` |
 | `explorer` | `deepseek/deepseek-v4-flash` | `high` |
-| `helper` | `deepseek/deepseek-v4-flash` | `high` |
+| `executor` | `deepseek/deepseek-v4-flash` | `high` |
+
+These are example roles, not built-in names. Both `jiji` and `coder` can delegate well-defined procedures to [`executor`](agents/executor.md). If you rename a role, update the `subagents` lists that refer to it.
 
 When the model exists and authentication is configured, the Agent switches to the model and thinking level in the table; otherwise it keeps the current session model and issues a warning. You can replace `model` and `thinkingLevel` in the frontmatter of each Agent file.
 

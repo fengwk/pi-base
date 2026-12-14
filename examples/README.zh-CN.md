@@ -36,7 +36,7 @@ Copy-Item examples/agents/*.md "$HOME/.pi/agent/agents/"
 | 字段 | 示例值 | 行为 |
 |------|--------|------|
 | `defaultAgent` | `jiji` | 全新 session 没有持久化 Agent 且未通过 `--agent` 指定时选择 `jiji` |
-| `permission` | 读取、搜索和 `job_list` / `job_cancel` / `job_wait` 允许；文件修改询问；`shell` 默认询问 | Git 状态、diff、log 和 show 命令直接允许，其他 `shell` 命令进入权限确认 |
+| `permission` | 读取、搜索和 `job_list` / `job_cancel` 允许；文件修改询问；`shell` 默认询问 | Git 状态、diff、log 和 show 命令直接允许，其他 `shell` 命令进入权限确认 |
 | `render` | 默认 10 行、`shell` 20 行、最多 4000 字符 | 控制折叠工具结果的可见范围 |
 | `subagent.maxDepth` | `3` | root session depth 为 1，最大委派深度为 3 |
 | `subagent.maxConcurrency` | `4` | 每个父 session 最多拥有 4 个运行中或等待中的直接 Subagent job |
@@ -54,7 +54,9 @@ Agent 示例使用以下模型：
 | `jiji` | `openai/gpt-5.6-sol` | `max` |
 | `coder` | `deepseek/deepseek-v4-flash` | `max` |
 | `explorer` | `deepseek/deepseek-v4-flash` | `high` |
-| `helper` | `deepseek/deepseek-v4-flash` | `high` |
+| `executor` | `deepseek/deepseek-v4-flash` | `high` |
+
+这些角色名只是示例，不是框架内置名称。`jiji` 和 `coder` 都可以把步骤明确的工作委派给 [`executor`](agents/executor.md)。角色改名时，请同步更新引用它的 `subagents` 列表。
 
 模型存在且已配置认证时，Agent 会切换到表中的 model 和 thinking level；否则保留当前 session model 并产生警告。可以在各 Agent 文件的 frontmatter 中替换 `model` 和 `thinkingLevel`。
 

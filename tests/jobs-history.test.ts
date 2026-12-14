@@ -73,29 +73,21 @@ function toolResult(session: AgentSession, toolName: string) {
     | undefined;
 }
 
-const waitSteps = (id: string) => [
-  { text: "seed" },
-  { toolCall: "job_wait" as const, args: { ids: [id] } },
-  { text: "waited" },
-];
-
 const cancelSteps = (id: string) => [
   { text: "seed" },
-  { toolCall: "job_wait" as const, args: { ids: [id] } },
-  { text: "waited" },
-  { toolCall: "job_cancel" as const, args: { ids: [id] } },
-  { text: "cancelled" },
+  { toolCall: "job_cancel", args: { ids: [id] } },
+  { text: "checked" },
 ];
 
 describe("job history provenance", () => {
   it("does not infer a fork from a command summary", async () => {
-    // Intent: the reminder is untracked, so the same words inside its job summary must not make job_wait claim a fork.
+    // Intent: a command summary's wording must not make cancellation report a fork.
     const id = newJobId();
-    const h = await setup([{ toolCall: "job_wait", args: { ids: [id] } }, { text: "waited" }], piBase, "tui");
+    const h = await setup(cancelSteps(id).slice(1), piBase, "tui");
     appendStart(h.session, id);
     await h.session.extensionRunner.emit({ type: "session_start", reason: "resume" });
-    await h.session.prompt("check");
-    const text = JSON.stringify(toolResult(h.session, "job_wait")?.content ?? "");
+    await h.session.prompt("cancel");
+    const text = JSON.stringify(toolResult(h.session, "job_cancel")?.content ?? "");
     expect(text).toContain("untracked");
     expect(text).not.toContain("not inherited");
   });
@@ -103,12 +95,12 @@ describe("job history provenance", () => {
   it("keeps an ordinary lost job untracked after a real save and reopen", async () => {
     // Intent: a persisted lost start without a fork file stays untracked even when its summary contains the fork wording.
     const id = newJobId();
-    const h = await setup(waitSteps(id), piBase, "tui", { persistedSession: true });
+    const h = await setup(cancelSteps(id), piBase, "tui", { persistedSession: true });
     await h.session.prompt("seed");
     appendStart(h.session, id);
     await reopen(h.session);
-    await h.session.prompt("wait");
-    expect(JSON.stringify(toolResult(h.session, "job_wait")?.content ?? "")).toContain("untracked");
+    await h.session.prompt("cancel");
+    expect(JSON.stringify(toolResult(h.session, "job_cancel")?.content ?? "")).toContain("untracked");
     expect(h.session.sessionManager.getBranch().filter((entry) =>
       entry.type === "custom_message" && entry.customType === JOB_REMINDER_MESSAGE).at(-1)).toMatchObject({
       details: { endedJobIds: [id], provenance: "untracked" },
@@ -118,14 +110,14 @@ describe("job history provenance", () => {
   it("records a real fork structurally and reports it as not inherited", async () => {
     // Intent: the fork artifact and the fork session start are the evidence; the command summary must not decide it.
     const id = newJobId();
-    const h = await setup(waitSteps(id), piBase, "tui", { persistedSession: true });
+    const h = await setup(cancelSteps(id), piBase, "tui", { persistedSession: true });
     await h.session.prompt("seed");
     const startId = appendStart(h.session, id);
     const forked = await forkAt(h, startId);
-    await forked.prompt("wait");
-    const text = JSON.stringify(toolResult(forked, "job_wait")?.content ?? "");
-    expect(text).toContain("not inherited");
-    expect(text).not.toContain("untracked");
+    await forked.prompt("cancel");
+    const result = toolResult(forked, "job_cancel");
+    expect(JSON.stringify(result?.content ?? "")).toContain(`- ${id}: not inherited in this session. No result will arrive here.`);
+    expect(result?.details).toMatchObject({ endedJobIds: [], outcomes: {} });
     expect(forked.sessionManager.getBranch().filter((entry) =>
       entry.type === "custom_message" && entry.customType === JOB_REMINDER_MESSAGE).at(-1)).toMatchObject({
       details: { endedJobIds: [id], provenance: "fork" },
@@ -141,18 +133,18 @@ describe("job history provenance", () => {
   ])("treats %s evidence as untracked", async (_name, seed) => {
     // Intent: old reminders have no provenance; contradictory structured evidence must not be promoted to a fork.
     const id = newJobId();
-    const h = await setup(waitSteps(id), piBase, "tui", { persistedSession: true });
+    const h = await setup(cancelSteps(id), piBase, "tui", { persistedSession: true });
     await h.session.prompt("seed");
     appendStart(h.session, id);
     seed(h.session, id);
     await reopen(h.session);
-    await h.session.prompt("wait");
-    const text = JSON.stringify(toolResult(h.session, "job_wait")?.content ?? "");
+    await h.session.prompt("cancel");
+    const text = JSON.stringify(toolResult(h.session, "job_cancel")?.content ?? "");
     expect(text).toContain("untracked");
     expect(text).not.toContain("not inherited");
   });
 
-  it("keeps a legacy jobs cancellation read-only across wait and cancel after a real save and reopen", async () => {
+  it("keeps a legacy jobs cancellation read-only after a real save and reopen", async () => {
     // Intent: the pre-split jobs tool recorded only ended IDs and outcomes; reopening must report that fact without acting.
     const id = newJobId();
     const h = await setup(cancelSteps(id), piBase, "tui", { persistedSession: true });
@@ -165,12 +157,6 @@ describe("job history provenance", () => {
     await reopen(h.session);
 
     const before = h.session.sessionManager.getBranch();
-    await h.session.prompt("wait");
-    const waitText = JSON.stringify(toolResult(h.session, "job_wait")?.content ?? "");
-    expect(waitText).toContain("cancelled");
-    expect(waitText).toContain("recorded in this session");
-    expect(waitText).not.toContain("Wait requested");
-
     await h.session.prompt("cancel");
     const cancel = toolResult(h.session, "job_cancel");
     expect(JSON.stringify(cancel?.content ?? "")).toContain("already cancelled");

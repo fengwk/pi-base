@@ -28,11 +28,10 @@ More and more people inject large numbers of rules and tools into agents, believ
 | `task` | Start, resume, or steer Subagents; direct delegations run in the background |
 | `job_list` | List this session's active background jobs and visible detached processes; derived when `shell` or `task` is available |
 | `job_cancel` | Request cancellation for active background jobs or visible detached processes; derived when `shell` or `task` is available |
-| `job_wait` | Yield until any specified background job ends or new input resumes work; model-only, derived when `shell` or `task` is available |
 
 All models default to `edit` and `write` for file changes. Use `shell` to delete or move files. An Agent's `tools` list is not a hard limit: matching `toolModels` rules can also grant ordinary tools outside the list. See the [Agent tool policy](docs/agents.md).
 
-Run long commands as background jobs with `shell` (`background: true`), or delegate with a direct `task` call. The session can keep working, call `job_wait` when nothing else can progress, and receive job results automatically. Detached commands (`detach: true`) do not send completion results.
+Run long commands as background jobs with `shell` (`background: true`), or delegate with a direct `task` call. In TUI/RPC, keep advancing independent work; when none can progress, end the turn and return control to the user, with a brief progress update if useful. Ordinary results are delivered automatically at eligible boundaries and can wake the session. Detached commands (`detach: true`) do not send completion results.
 
 See the [tool documentation](docs/tools/README.md) for parameters and usage boundaries.
 

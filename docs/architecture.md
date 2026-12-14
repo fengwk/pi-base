@@ -33,7 +33,7 @@ Pi
    - `grep`
    - `find`
    - `shell`
-   - `job_list`, `job_cancel`, `job_wait`
+   - `job_list`, `job_cancel`
    - `edit`
    - `write`
    - three LSP tools
@@ -54,7 +54,7 @@ Registration order is constrained by the following dependencies: Permission reus
 | [`src/runtime-settings.ts`](../src/runtime-settings.ts) | Cached runtime configuration and YOLO state scoped by `(agentDir, globalSettingsPath, cwd)` |
 | [`src/agent-support.ts`](../src/agent-support.ts) | Markdown Agent loading, switching, and tool and skill allowlists |
 | [`src/subagent/`](../src/subagent/) | `task`, session creation/resumption, concurrency, permission relay, and UI |
-| [`src/jobs/`](../src/jobs/) | IDs and the active job registry (`ids`, `registry`), transcript records (`records`), start/stop control (`control`), receipt delivery and `job_wait` selection (`delivery`), lifecycle and reminders (`lifecycle`, `reminders`), shell execution and process cleanup (`shell-jobs`, `guardian`), and the `job_list` / `job_cancel` / `job_wait` tools (`jobs-tool`) |
+| [`src/jobs/`](../src/jobs/) | IDs and the active job registry (`ids`, `registry`), transcript records (`records`), start/stop control (`control`), receipt delivery (`delivery`), lifecycle and reminders (`lifecycle`, `reminders`), shell execution and process cleanup (`shell-jobs`, `guardian`), and the `job_list` / `job_cancel` tools (`jobs-tool`) |
 | [`src/jobs/ui/`](../src/jobs/ui/) | [Job tree, panels, and message renderers](background-jobs-design.zh-CN.md#11-界面) |
 | [`src/lsp/`](../src/lsp/) | LSP discovery, client pool, and tool implementations |
 | [`src/permission.ts`](../src/permission.ts) | Tool call permission matching and confirmation |
@@ -86,13 +86,14 @@ Subagent sessions carry their own depth, root session id, and Agent state, and d
 
 ### before_agent_start
 
-pi-base owns the default conversation prompt and uses Pi's structured renderer. The Agent module updates `event.systemPromptOptions` in place instead of returning an opaque `systemPrompt`:
+pi-base owns the default system prompt and uses Pi's structured renderer. The Agent module updates `event.systemPromptOptions` in place instead of returning an opaque `systemPrompt`:
 
 - The preamble comes from the active Agent's Markdown body, then the configured prompt (`--system-prompt` or `SYSTEM.md`), then [`prompts/system.md`](../prompts/system.md). This skips Pi's default identity, tool summaries, generic rules, and documentation links.
 - `<tools>` contains usage guidance, not the tool declarations. Before each model request, pi-base refreshes its `<tools>`, `<rules>`, and `<subagents>` sections from the final tool declarations and contributed guidelines. Explicit sections and forced prompts from other extensions are left intact.
-- `<subagents>` contains delegation instructions and `<available_subagents>` when `task` is available under the Agent and depth policies.
+- `<subagents>` contains the same [delegation policy](../prompts/task-system.md) at any depth where `task` is available, plus the current role's `<available_subagents>`. Subagent sessions also receive reporting instructions, even when they cannot delegate further.
+- `<rules>` separates job scheduling from message provenance. When cancellation is unavailable, the rules say so without rewriting `shell`. A request carrying a job result or reminder retains the source and trust rules even after tool restrictions remove the job tools.
 - pi-base replaces Pi's global context file with the [configured global instructions](configuration.md#globalagentsfile). Pi still discovers project context files and renders the combined context, appended instructions, and filtered skills. `<cwd>` contains the normalized, XML-escaped path.
-- When [`systemPrompt.includeModel`](configuration.md#systemprompt) is `false`, pi-base strips Pi's generated `<model>` section (and model-only mid-conversation patches) during `context_with_system` before provider requests, while preserving explicit `sections.model` overrides and `forceSystemPrompt`.
+- When [`systemPrompt.includeModel`](configuration.md#systemprompt) is `false`, pi-base strips Pi's generated `<model>` section (and model-only patches within a session) during `context_with_system` before provider requests, while preserving explicit `sections.model` overrides and `forceSystemPrompt`.
 
 Extensions can still contribute other sections before or after this hook. An explicit `forceSystemPrompt` continues to override the rendered text.
 
@@ -105,7 +106,7 @@ Synchronize the Agent's tool selection with current registrations at
 
 ### Background jobs
 
-The session that starts a background shell command or directly delegates a Subagent owns the job across Pi runs. Results go to the owner's active branch. Interrupting the root run pauses automatic wake-ups but leaves dispatched jobs running. Explicit stops apply recursively to managed children. Detached processes live outside the job tree.
+The session that starts a background shell command or directly delegates a Subagent owns the job across Pi runs. Results are routed to the owner subject to delivery and branch checks. Interrupting the root run pauses automatic wake-ups but leaves dispatched jobs running. Explicit stops apply recursively to managed children. Detached processes live outside the job tree.
 
 [Background job architecture](background-jobs-design.zh-CN.md) (in Chinese) covers [Subagent scheduling](background-jobs-design.zh-CN.md#6-子代理调度), [delivery and wake-ups](background-jobs-design.zh-CN.md#7-回执送达与唤醒), [stops and session lifecycle](background-jobs-design.zh-CN.md#8-停止与会话生命周期), and [branch reconciliation and compaction](background-jobs-design.zh-CN.md#9-分支对账与压缩).
 

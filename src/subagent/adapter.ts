@@ -10,9 +10,7 @@ import { AGENT_STATE_ENTRY, beginSubagentSwitch, type AgentRuntimeConfig } from 
 import type { ContextFilePolicy } from "../pi-session.js";
 import { PI_BASE_MODULE_INSTANCE_MARKER, TASK_TOOL_NAME } from "./constants.js";
 import { DEPTH_ENTRY, ROOT_SESSION_ENTRY, readRootSessionId, rootSessionEntryData } from "./depth.js";
-import { hasActiveJobWait } from "../jobs/delivery.js";
 import { JOB_RESULT_MESSAGE } from "../jobs/records.js";
-import { parseJobWaitStep } from "../jobs/wait-result.js";
 import { collectFromMessages, record } from "./monitor.js";
 import { createLiveViewSource, findSubagentSessionPath, readPersistedAgentType, subagentSessionDir } from "./session-view.js";
 import type { SubagentSession, SubagentSessionFactory } from "./runner.js";
@@ -52,17 +50,15 @@ export function adaptChild(session: AgentSession, cwd: string, agentType: string
   const finishTurn: typeof finish = async (input, signal) => {
     const decision = await finish?.call(agent, input, signal);
     if (signal?.aborted || !step) return decision || undefined;
-    const waiting = hasActiveJobWait(sessionId);
-    const singleSuccessfulWait = !!parseJobWaitStep(input.message, input.toolResults);
     try {
-      const action = step(append, { yieldedWait: waiting || singleSuccessfulWait });
+      const action = step(append);
       if (action === "continue") refresh();
       if (action === "end") {
         ending = true;
         if (input.toolResults.length) unread = true;
       }
       if (action) return { action };
-      return unread && !waiting ? { action: "continue" } : decision || undefined;
+      return unread ? { action: "continue" } : decision || undefined;
     } catch (error) {
       // Pi may convert adapter errors to messages; preserve the original failure for the runner.
       failure = error;
@@ -131,7 +127,7 @@ export function adaptChild(session: AgentSession, cwd: string, agentType: string
     }
     ending = false;
     if (failure) throw failure;
-    if (!committed && canEnter()) throw Error("Subagent prompt did not enter the conversation.");
+    if (!committed && canEnter()) throw Error("The subagent session did not receive the prompt.");
   }
 
   let baseline: Set<string> | undefined;
@@ -155,7 +151,7 @@ export function adaptChild(session: AgentSession, cwd: string, agentType: string
       if (failure) throw failure;
       return collectFromMessages(fresh().flatMap(entry => entry.type === "message" ? [entry.message] : []));
     },
-    hasUnreadResults: () => unread && !hasActiveJobWait(sessionId),
+    hasUnreadResults: () => unread,
     pending: () => !session.isIdle || session.pendingMessageCount > 0,
     subscribe: listener => session.subscribe(listener),
     view: view.source,

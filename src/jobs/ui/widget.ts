@@ -1,6 +1,6 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
-import { getActiveWaitTargetCount, isJobWakePaused } from "../delivery.js";
+import { isJobWakePaused } from "../delivery.js";
 import { jobRegistry, type DetachedProcess, type Job } from "../registry.js";
 import { duration, firstLine, jobTree, plainText, withJobSummary } from "./format.js";
 import { readLogTail } from "./tail.js";
@@ -14,8 +14,6 @@ export interface SubagentWidgetLiveInfo {
 }
 
 export interface RenderJobsWidgetOptions {
-  rootWaitCount?: number;
-  getWaitTargetCount?: (sessionId: string) => number | undefined;
   getSubagentLiveInfo?: (sessionId: string) => SubagentWidgetLiveInfo | undefined;
 }
 
@@ -104,11 +102,8 @@ export function renderJobsWidget(
   if (jobs.length) {
     const stopping = jobs.filter((job) => job.state === "stopping").length;
     const running = jobs.length - stopping;
-    const waitHint = options.rootWaitCount && options.rootWaitCount > 0
-      ? ` · waiting for any of ${options.rootWaitCount}`
-      : "";
     const hint = wakePaused ? " · /jobs to manage · auto-wake paused until your next message" : "";
-    lines.push(`⟳ ${running} job${running === 1 ? "" : "s"} running${stopping ? ` · ${stopping} stopping` : ""}${waitHint}${hint}`);
+    lines.push(`⟳ ${running} job${running === 1 ? "" : "s"} running${stopping ? ` · ${stopping} stopping` : ""}${hint}`);
   }
   const rows = visibleRows(jobs, detached.length);
   for (const { job, prefix, childCount } of rows) {
@@ -120,12 +115,7 @@ export function renderJobsWidget(
     } else if (job.state === "stopping") {
       lines.push(withJobSummary(`${prefix}${job.agentType} · stopping · ${elapsed}`, job.summary, width));
     } else if (isWaiting(job.sessionId)) {
-      const explicitWait = options.getWaitTargetCount?.(job.sessionId);
-      const waitingLabel = explicitWait && explicitWait > 0
-        ? `waiting for any of ${explicitWait}`
-        : childCount > 0
-          ? `waiting for ${childCount} job${childCount === 1 ? "" : "s"}`
-          : "waiting";
+      const waitingLabel = childCount > 0 ? `waiting for ${childCount} job${childCount === 1 ? "" : "s"}` : "waiting";
       const row = `${prefix}${job.agentType} · ${waitingLabel} · ${elapsed}`;
       lines.push(withJobSummary(row, job.summary, width));
     } else {
@@ -166,8 +156,6 @@ export function mountJobsWidget(
     ui.setWidget(JOBS_WIDGET_KEY, jobs.length || detached.length ? () => ({
       render: (width) => renderJobsWidget(jobs, detached, (id) => jobRegistry.isWaiting(id),
         (job) => logs.get(job.id)?.line, Date.now(), width, isJobWakePaused(rootId), {
-          rootWaitCount: getActiveWaitTargetCount(rootId),
-          getWaitTargetCount: getActiveWaitTargetCount,
           getSubagentLiveInfo: options.getSubagentLiveInfo,
         }),
       invalidate() {},

@@ -6,7 +6,6 @@
     "find": "allow",
     "job_list": "allow",
     "job_cancel": "allow",
-    "job_wait": "allow",
     "edit": "ask",
     "write": "ask",
     "shell": {

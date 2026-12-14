@@ -91,12 +91,13 @@ function formatAvailableAgents(agentNames: string[]): string {
   return agentNames.length > 0 ? agentNames.join(" / ") : "no available agents";
 }
 
-function formatTaskCommand(params: { subagent_type?: unknown; max_turns?: unknown; session_id?: unknown }): string {
-  const agentType = readString(params.subagent_type);
-  const maxTurns = params.max_turns;
-  const sessionId = readString(params.session_id);
-  const action = sessionId ? `se_${shortId(parseSessionRef(sessionId))}` : agentType || "<missing-subagent_type>";
-  return `task ${action}${typeof maxTurns === "number" && Number.isInteger(maxTurns) && maxTurns > 0 ? ` --max-turns ${maxTurns}` : ""}`;
+function formatTaskCommand(params: Static<typeof taskSchema>, confirmedTarget?: string): string {
+  const agentType = readString(params?.subagent_type);
+  const maxTurns = params?.max_turns;
+  const ref = readString(params?.session_id);
+  const session = !isJobId(ref) && validSessionId(parseSessionRef(ref)) ? sessionRef(ref) : "";
+  const target = confirmedTarget ?? ([agentType, session].filter(Boolean).join(" · ") || "<missing-subagent_type>");
+  return `task ${target}${typeof maxTurns === "number" && Number.isInteger(maxTurns) && maxTurns > 0 ? ` --max-turns ${maxTurns}` : ""}`;
 }
 
 function readOptionalPositiveInteger(value: unknown, name: string): number | undefined {
@@ -113,13 +114,10 @@ function dimBlock(text: string, theme: Theme): string {
     .join("\n");
 }
 
-function actionLabel(action: TaskAction, expanded: boolean): string {
-  const label = action.action === "dispatch" ? `⟳ dispatched ${action.agentType}`
+function actionLabel(action: TaskAction): string {
+  return action.action === "dispatch" ? `⟳ dispatched ${action.agentType}`
     : action.action === "resume" ? `⟳ resumed ${action.agentType}`
     : `↪ steered ${action.previousType ? `${action.previousType} → ` : ""}${action.agentType}`;
-  // Older resume and steer replies omit the session ID.
-  if (expanded) return plainText(action.action === "dispatch" ? label : `${label} · ${sessionRef(action.sessionId)}`);
-  return plainText(`${label} · se_${shortId(action.sessionId)} · jb_${shortId(action.jobId)}`);
 }
 
 function isTextContentItem(item: unknown): item is { type?: unknown; text?: unknown } {
@@ -171,11 +169,11 @@ function extractRunResult(result: unknown): RunResult | undefined {
   return undefined;
 }
 
-function renderTaskCall(args: Static<typeof taskSchema>, theme: Theme, lastComponent: unknown, label?: string) {
+function renderTaskCall(args: Static<typeof taskSchema>, theme: Theme, lastComponent: unknown, target?: string, label?: string) {
   const text = lastComponent instanceof Text ? lastComponent : new Text("", 0, 0);
   const prompt = displayString(args?.prompt);
   text.setText([
-    title(theme, plainText(formatTaskCommand(args ?? {}))),
+    title(theme, plainText(formatTaskCommand(args, target))),
     "",
     dimBlock(label || plainText(prompt), theme),
   ].join("\n"));
@@ -239,14 +237,6 @@ function renderFinalResult(
   context: { cwd?: string } | undefined,
   deps: Pick<SubagentTaskToolDeps, "getCollapsedResultLines" | "getCollapsedResultMaxChars">,
 ) {
-  const action = (result as { details?: TaskToolDetails }).details?.taskAction;
-  if (action && !isError) {
-    const header = title(theme, actionLabel(action, !!expanded));
-    const body = expanded
-      ? `\n\n${paint(theme, "muted", "Reply to agent")}\n${paint(theme, "toolOutput", plainText(textContent(result)))}`
-      : paint(theme, "muted", expandHint(context));
-    return new Text(`\n${header}${body}`, 0, 0);
-  }
   const parsed = extractRunResult(result);
   if (!parsed && !isError) return new Text(plainText(textContent(result)), 0, 0);
   const state = parsed?.state ?? "error";
@@ -285,16 +275,28 @@ export function registerSubagentTaskTool(pi: Pick<ExtensionAPI, "registerTool">,
     parameters: taskSchema,
     executionMode: "parallel",
     renderCall(args: Static<typeof taskSchema>, theme, context) {
-      // Until dispatch is confirmed, show the actual instructions, including during approval.
-      return renderTaskCall(args ?? {}, theme, context.lastComponent, context.expanded ? undefined : context.state?.jobTitle);
+      // Until an action is confirmed, show the actual instructions, including during approval.
+      return renderTaskCall(args, theme, context.lastComponent, context.state?.confirmedTarget,
+        context.expanded ? undefined : context.state?.jobTitle);
     },
     renderResult(result, renderOptions, theme, context) {
       if (renderOptions.isPartial) return new Text("", 0, 0);
+      const action = context.isError ? undefined : (result.details as TaskToolDetails | undefined)?.taskAction;
+      const target = action ? `${action.agentType} · ${sessionRef(action.sessionId)} · ${action.jobId}` : undefined;
       // Only dispatch/resume has a job start record. Pi renders the call before the result.
-      const label = shortJobLabel(readString(context.args?.title));
-      if (label && !context.isError && context.state && !context.state.jobTitle && readJobStart(result.details)?.kind === "subagent") {
+      const label = !context.isError && readJobStart(result.details)?.kind === "subagent"
+        ? shortJobLabel(readString(context.args?.title)) || undefined : undefined;
+      if (context.state && (context.state.confirmedTarget !== target || context.state.jobTitle !== label)) {
+        context.state.confirmedTarget = target;
         context.state.jobTitle = label;
         queueMicrotask(() => context.invalidate?.());
+      }
+      if (action) {
+        const header = title(theme, plainText(actionLabel(action)));
+        const body = renderOptions.expanded
+          ? `\n\n${paint(theme, "muted", "Reply to agent")}\n${paint(theme, "toolOutput", plainText(textContent(result)))}`
+          : "";
+        return new Text(`\n${header}${body}`, 0, 0);
       }
       return renderFinalResult(result, renderOptions.expanded, theme, context.isError, context, deps);
     },
@@ -329,7 +331,7 @@ export function registerSubagentTaskTool(pi: Pick<ExtensionAPI, "registerTool">,
         const job = jobRegistry.get(ref);
         let hint = "";
         if (job?.kind === "subagent" && job.ownerSessionId === parentSessionId) {
-          try { validateAgent(job.agentType); hint = ` Job ${ref} belongs to subagent ${sessionRef(job.sessionId)}.`; }
+          try { validateAgent(job.agentType); hint = ` Job ${ref} belongs to subagent session ${sessionRef(job.sessionId)}.`; }
           catch { /* No metadata outside the current delegation policy. */ }
         }
         return reply(`session_id takes a subagent session ID (se_…), not a job ID.${hint}`, true);
@@ -357,8 +359,8 @@ export function registerSubagentTaskTool(pi: Pick<ExtensionAPI, "registerTool">,
             await waitForOpen(busy, signal);
             continue;
           }
-          if (existing.ownerSessionId !== parentSessionId) return reply(`Not delivered: subagent ${sessionRef(sessionId)} is working on a job started by another agent; only that agent can steer it.`, true);
-          if (existing.state === "stopping") return reply(`Not delivered: subagent ${sessionRef(sessionId)} is stopping.`, true);
+          if (existing.ownerSessionId !== parentSessionId) return reply(`Not delivered: subagent session ${sessionRef(sessionId)} is working on a job started by another session; only the delegating session can steer it.`, true);
+          if (existing.state === "stopping") return reply(`Not delivered: the job in subagent session ${sessionRef(sessionId)} is stopping.`, true);
           if (nested) return errorResult(`Not delivered: subagent session ${sessionRef(sessionId)} is currently running and nested calls cannot steer it.`);
           const authorize = (source: string) => validateAgent(source, agentType);
           try { authorize(existing.agentType); }
@@ -412,8 +414,8 @@ export function registerSubagentTaskTool(pi: Pick<ExtensionAPI, "registerTool">,
         const { id, kind, summary, sessionId: childId, agentType: type } = ready.job;
         const text = sessionId
           ? `Resumed session ${sessionRef(childId)} as new job ${id} with its earlier context. Role: ${type}.`
-          : `Dispatched to new subagent ${sessionRef(childId)} as job ${id}; ${type} is working in the background.`;
-        return reply(`${text}\nThe report will arrive automatically in <subagent_result>.`, false, {
+          : `Dispatched to new subagent session ${sessionRef(childId)} as job ${id}; ${type} is working in the background.`;
+        return reply(`${text}\nExpect <subagent_result> asynchronously on completion, failure, or timeout. Don't repeat this task. Delegate other independent work where appropriate. If nothing needs your attention, end your turn.`, false, {
           job: { id, kind, summary, sessionId: childId, agentType: type },
           taskAction: { action: sessionId ? "resume" : "dispatch", jobId: id, sessionId: childId, agentType: type },
         });

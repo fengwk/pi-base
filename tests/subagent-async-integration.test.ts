@@ -453,8 +453,9 @@ describe("offline real-session async subagent integration", () => {
     expect(b.requests).toHaveLength(2);
   });
 
-  it("processes an already committed receipt when its companion steer is withdrawn", async () => {
-    // Intent: delivery suppresses its own continuation for a queued steer, but the receipt still needs a request.
+  it.each(["withdrawal", "confirmed role rollback"])("processes an already committed receipt after steer %s", async mode => {
+    // Intent: a queued steer suppresses delivery's continuation, but rejection must not strand the receipt.
+    const rollback = mode === "confirmed role rollback";
     const first = gate(), reached = gate(), release = gate();
     cleanups.push(first.open, release.open);
     const a = await setup([]);
@@ -463,19 +464,27 @@ describe("offline real-session async subagent integration", () => {
       pi.on("turn_end", async event => { if (!event.turnIndex) { reached.open(); await release.wait; } });
     }, "print");
     const c = await setup([{ text: "RECEIPT-ONLY" }], registerDelivery, "print");
+    const switchAgent = vi.fn(async () => ({ ok: false, rollback: "confirmed", error: "role unavailable" } as const));
+    const childFactory = factory(b.session, "B");
     let job: SubagentJob | undefined;
-    const run = runSubagent(context(a.session), { prompt: "task", agentType: "B", childDepth: 1, onStarted: j => { job = j; } }, factory(b.session, "B"));
+    const run = runSubagent(context(a.session), { prompt: "task", agentType: "B", childDepth: 1, onStarted: j => { job = j; } }, {
+      ...childFactory, spawn: async params => ({ ...await childFactory.spawn(params), switchAgent }),
+    });
     const current = await waitFor(() => job);
     await runSubagent(context(b.session), { prompt: "child", agentType: "C", childDepth: 2, onStarted: j => recordDispatch(b.session, j) }, factory(c.session, "C"));
     const abort = new AbortController();
-    const pending = getSteerQueue(current.id)!.enqueue("WITHDRAWN", undefined, 1, abort.signal);
+    const pending = getSteerQueue(current.id)!.enqueue("REJECTED-STEER", rollback ? "broken" : undefined, 1, abort.signal);
     first.open();
     await reached.wait;
-    abort.abort();
-    try { expect((await pending).delivered).toBe(false); } finally { release.open(); }
-    expect((await run).report).toBe("after receipt");
+    if (!rollback) abort.abort();
+    release.open();
+    expect(await pending).toMatchObject(rollback
+      ? { delivered: false, reason: "failed", error: expect.stringContaining("role unavailable") }
+      : { delivered: false });
+    expect(switchAgent).toHaveBeenCalledTimes(rollback ? 1 : 0);
+    expect(await run).toMatchObject({ state: "completed", report: "after receipt" });
     expect(b.requests).toHaveLength(2);
-    expect(JSON.stringify(b.requests[1])).not.toContain("WITHDRAWN");
+    expect(JSON.stringify(b.requests[1])).not.toContain("REJECTED-STEER");
     expect(JSON.stringify(b.requests[1]).split("RECEIPT-ONLY")).toHaveLength(2);
   });
 

@@ -790,9 +790,8 @@ it("keeps root receipt clicks local and resets on host reconstruction", () => {
   expect(registry.getMessages()).toEqual([]);
 });
 
-it("renders root explicit wait count, subagent subset wait count, and live subagent tool activity with narrow fallback", () => {
-  // Intent: T12 — widget shows "waiting for any of N" on root/subagent when an explicit subset wait is active
-  // (never confusing total childCount with subset wait size), and formats verified live subagent tools safely across widths.
+it("renders waiting child counts and live subagent tool activity across widths", () => {
+  // Intent: show ordinary child counts and fit verified tool activity to the available width.
   const subA = agent({ id: "jb_sub_a", sessionId: "sub-a", agentType: "coder", summary: "Slice E subagent transaction" });
   const subB = agent({ id: "jb_sub_b", sessionId: "sub-b", agentType: "coder", summary: "Slice I prompts and docs" });
   const subWait = agent({ id: "jb_sub_w", sessionId: "sub-wait", agentType: "reviewer", summary: "Coordinate 3 children" });
@@ -809,8 +808,6 @@ it("renders root explicit wait count, subagent subset wait count, and live subag
     120,
     false,
     {
-      rootWaitCount: 2,
-      getWaitTargetCount: (id) => (id === "sub-wait" ? 1 : undefined),
       getSubagentLiveInfo: (id) => (
         id === "sub-a"
           ? { activeTool: "edit", model: "gpt-5" }
@@ -820,25 +817,10 @@ it("renders root explicit wait count, subagent subset wait count, and live subag
       ),
     },
   );
-  expect(wide[0]).toBe("⟳ 6 jobs running · waiting for any of 2");
+  expect(wide[0]).toBe("⟳ 6 jobs running");
   expect(wide[1]).toBe("├─ coder · Slice E subagent transaction · edit · 1m05s · gpt-5");
   expect(wide[2]).toBe("├─ coder · Slice I prompts and docs · running · 1m05s · gpt-5");
-  expect(wide[3]).toBe("└─ reviewer · waiting for any of 1 · 1m05s · Coordinate 3 children");
-  expect(wide[3]).not.toContain("waiting for 3 jobs");
-
-  // Without explicit wait target count, subagent falls back to registered childCount and root omits wait suffix.
-  const implicitWait = renderJobsWidget(
-    [subWait, child1, child2, child3],
-    [],
-    (id) => id === "sub-wait",
-    () => undefined,
-    65_000,
-    120,
-    false,
-    { rootWaitCount: 0 },
-  );
-  expect(implicitWait[0]).toBe("⟳ 4 jobs running");
-  expect(implicitWait[1]).toBe("└─ reviewer · waiting for 3 jobs · 1m05s · Coordinate 3 children");
+  expect(wide[3]).toBe("└─ reviewer · waiting for 3 jobs · 1m05s · Coordinate 3 children");
 
   // Narrow screens drop optional model and title while keeping role · activeTool · elapsed within column width.
   for (const width of [48, 32, 20]) {

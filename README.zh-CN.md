@@ -28,11 +28,10 @@
 | `task` | 启动、恢复或引导 Subagent；直接委派在后台运行 |
 | `job_list` | 列出本会话的直属后台任务和可见 detach 进程；`shell` 或 `task` 可用时自动派生 |
 | `job_cancel` | 请求取消直属后台任务或可见 detach 进程；`shell` 或 `task` 可用时自动派生 |
-| `job_wait` | 让出当前回合直到任一指定后台任务结束或新输入恢复工作；仅对模型开放，`shell` 或 `task` 可用时自动派生 |
 
 所有模型默认使用 `edit` 和 `write` 修改文件，使用 `shell` 删除或移动文件。Agent 的 `tools` 列表不是最终权限边界：[工具策略](docs/agents.zh-CN.md)中的 `toolModels` 规则也可以授予列表外的普通工具。
 
-长命令可通过 `shell` 的 `background: true` 在后台运行，也可直接调用 `task` 在后台委派。发起任务的 session 可以继续处理独立工作，无事可推进时调用 `job_wait` 等待，并自动收到任务结果。使用 `detach: true` 的命令不发送完成回执。
+长命令可通过 `shell` 的 `background: true` 在后台运行，也可直接调用 `task` 在后台委派。在 TUI/RPC 中，有独立工作就继续推进；否则结束本轮并把控制权交还用户，必要时可简报进度。普通结果在符合条件的边界自动送达，并可唤醒会话。使用 `detach: true` 的命令不发送完成回执。
 
 参数和使用边界见[工具文档](docs/tools/README.zh-CN.md)。
 

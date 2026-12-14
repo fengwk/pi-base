@@ -10,7 +10,8 @@ import { jobRegistry } from "../src/jobs/registry.js";
 import { getSteerQueue } from "../src/subagent/steer.js";
 import { stopJobs } from "../src/jobs/control.js";
 import { attachSession, detachSession } from "../src/jobs/delivery.js";
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { stripVTControlCharacters } from "node:util";
+import { initTheme, ToolExecutionComponent, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { DEPTH_ENTRY, ROOT_SESSION_ENTRY, rootSessionEntryData } from "../src/subagent/depth.js";
 
 afterEach(() => {
@@ -71,6 +72,8 @@ const baseDeps = (over: Partial<SubagentTaskToolDeps> = {}): SubagentTaskToolDep
 
 const text = (r: { content: Array<{ text: string }> }): string => r.content.map((c) => c.text).join("");
 const render = (component: { render: (width: number) => string[] }): string => component.render(200).join("\n");
+// Intent: both background starts tell the parent when to expect a report and to avoid duplicate work.
+const backgroundGuidance = "Expect <subagent_result> asynchronously on completion, failure, or timeout. Don't repeat this task. Delegate other independent work where appropriate. If nothing needs your attention, end your turn.";
 
 describe("task tool", () => {
   it("marks the definition with the owning pi-base module instance", () => {
@@ -104,22 +107,59 @@ describe("task tool", () => {
 
   it("dispatches a valid task in the background", async () => {
     const tool = registerAndCapture(baseDeps());
-    const result = await tool.execute("1", { subagent_type: "worker", prompt: "go" }, undefined, undefined, ctx());
+    const args = { subagent_type: "worker", prompt: "go", max_turns: 3 };
+    const result = await tool.execute("1", args, undefined, undefined, ctx());
     expect(result.isError).toBeFalsy();
-    expect(text(result)).toContain("Dispatched to new subagent se_spawned as job jb_");
-    expect(text(result)).toContain("worker is working in the background.\nThe report will arrive automatically in <subagent_result>.");
+    const jobId = text(result).match(/jb_[\w-]+/)?.[0];
+    expect(jobId).toMatch(/^jb_/);
+    expect(text(result)).toBe(`Dispatched to new subagent session se_spawned as job ${jobId}; worker is working in the background.\n${backgroundGuidance}`);
     // Intent: historical actions come from the result, not the current registry.
     expect(result).toMatchObject({ details: { taskAction: { action: "dispatch", sessionId: "spawned", agentType: "worker" } } });
-    const history = render(tool.renderResult(result, {}, {}, {}));
-    expect(history).toContain("dispatched worker");
-    expect(history).not.toContain("completed");
+    // Intent: the confirmed card puts both IDs above the body and keeps the command's explicit budget.
+    const history = { args, state: {} };
+    expect(render(tool.renderResult(result, {}, {}, history)).trim()).toBe("⟳ dispatched worker");
+    expect(render(tool.renderCall(args, {}, history)).replace(/ +$/gm, "")).toBe(`task worker · se_spawned · ${jobId} --max-turns 3\n\ngo`);
     // Intent: expansion reveals the exact acknowledgment, not a reconstructed status or final report.
-    expect(history).toContain("ctrl+o to expand");
-    expect(history).not.toContain("The report will arrive");
     const expanded = render(tool.renderResult(result, { expanded: true }, {}, {}));
     expect(expanded).toContain("Reply to agent");
     expect(expanded.replace(/\s+/g, " ")).toContain(text(result).replace(/\s+/g, " "));
     expect(expanded).not.toContain("ctrl+o to expand");
+  });
+
+  it("refreshes a replayed titleless resume with the saved role and full IDs", async () => {
+    // Intent: Pi renders the call before the result; only the saved confirmation knows the resolved role and job ID.
+    const sessionId = "019bdf01-2345-789a-bcde-f0123456789a";
+    const factory = fakeFactory();
+    const tool = registerAndCapture(baseDeps({ factory: {
+      ...factory, resume: async options => ({ ...await factory.resume(options), agentType: "worker" }),
+    } }));
+    const args = { session_id: `se_${sessionId}`, prompt: "Continue\nwith previous context" };
+    const result = await tool.execute("resume", args, undefined, undefined, ctx());
+    expect(result.isError).toBeFalsy();
+    const jobId = text(result).match(/jb_[\w-]+/)?.[0];
+    expect(jobId).toMatch(/^jb_/);
+    jobRegistry.removeForRoot("parent");
+
+    initTheme("dark", false);
+    const requestRender = vi.fn();
+    const row = new ToolExecutionComponent("task", "resume", args, { showImages: false }, tool as never,
+      { requestRender } as never, "/tmp/work");
+    const lines = (width = 200) => row.render(width).map(line => stripVTControlCharacters(line).trim()).filter(Boolean);
+    expect(lines()).toEqual([`task se_${sessionId}`, "Continue", "with previous context"]);
+    row.updateResult(JSON.parse(JSON.stringify(result)));
+    await Promise.resolve();
+    expect(requestRender).toHaveBeenCalledOnce();
+
+    const header = `task worker · se_${sessionId} · ${jobId}`;
+    const collapsed = [header, "Continue", "with previous context", "⟳ resumed worker"];
+    expect(lines()).toEqual(collapsed);
+    expect(lines(32).join("").replace(/\s/g, "")).toBe(collapsed.join("").replace(/\s/g, ""));
+    row.setExpanded(true);
+    expect(lines()).toEqual([...collapsed, "Reply to agent", ...text(result).split("\n")]);
+    row.setExpanded(false);
+    expect(lines()).toEqual(collapsed);
+    await Promise.resolve();
+    expect(requestRender).toHaveBeenCalledOnce();
   });
 
   it.each([
@@ -227,7 +267,9 @@ describe("task tool", () => {
     );
 
     expect(result.isError).toBeFalsy();
-    expect(text(result)).toContain("Resumed session se_saved as new job jb_");
+    const jobId = text(result).match(/jb_[\w-]+/)?.[0];
+    expect(jobId).toMatch(/^jb_/);
+    expect(text(result)).toBe(`Resumed session se_saved as new job ${jobId} with its earlier context. Role: worker.\n${backgroundGuidance}`);
     // Intent: the resume reply names the new job but the UI must also identify the reused session.
     const expanded = render(tool.renderResult(result, { expanded: true }, {}, {}));
     expect(expanded).toContain("se_saved");
@@ -567,7 +609,7 @@ describe("task tool", () => {
     }));
 
     const dispatched = await tool.execute("dispatch", { subagent_type: "worker", prompt: "original", title: "Initial label" }, undefined, undefined, ctx());
-    expect(text(dispatched)).toContain("Dispatched to new subagent se_steer-child");
+    expect(text(dispatched)).toContain("Dispatched to new subagent session se_steer-child");
     const job = jobRegistry.currentSubagentJob("steer-child")!;
     const queue = getSteerQueue(job.id)!;
     const args = { subagent_type: "other", prompt: "new direction", session_id: "steer-child", title: "Ignored label" };
@@ -583,7 +625,7 @@ describe("task tool", () => {
     expect(received).toEqual([expect.stringContaining("new direction")]);
     expect(result).toMatchObject({ details: { taskAction: { action: "steer", previousType: "worker", agentType: "other", jobId: job.id } } });
     expect(result).not.toHaveProperty("details.job");
-    expect(render(tool.renderResult(result, {}, {}, {}))).toContain("→ other");
+    expect(render(tool.renderResult(result, {}, {}, {})).trim()).toBe("↪ steered worker → other");
     // Intent: distinguish a committed role switch from dispatching a second job.
     const expanded = render(tool.renderResult(result, { expanded: true }, {}, {}));
     expect(expanded).toContain("se_steer-child");
@@ -593,8 +635,10 @@ describe("task tool", () => {
     // Intent: even a role switch cannot rename the job or hide the actual steer.
     expect(job.summary).toBe("Initial label");
     const context = { args, state: {} };
+    const call = () => render(tool.renderCall(args, {}, context)).replace(/ +$/gm, "");
+    expect(call()).toBe("task other · se_steer-child\n\nnew direction");
     tool.renderResult(result, {}, {}, context);
-    expect(render(tool.renderCall(args, {}, context))).toContain("new direction");
+    expect(call()).toBe(`task other · se_steer-child · ${job.id}\n\nnew direction`);
   });
 
   it("withdraws a queued steer when its caller is interrupted before delivery", async () => {
@@ -872,7 +916,7 @@ describe("task tool", () => {
     releasePrompt();
 
     expect(nonOwner.isError).toBe(true);
-    expect(text(nonOwner)).toContain("started by another agent");
+    expect(text(nonOwner)).toContain("only the delegating session can steer it");
     expect(jobReference.isError).toBe(true);
     expect(text(jobReference)).toContain("session_id takes a subagent session ID (se_…), not a job ID.");
     expect(text(jobReference)).toContain(job.id);

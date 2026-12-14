@@ -3,6 +3,8 @@ import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import piBaseExtension from "../index.js";
+import { DEPTH_ENTRY } from "../src/subagent/depth.js";
+import { loadToolDescription } from "../src/tool-prompt.js";
 import { buildSystemPromptSections, createTempWorkspace, createToolRegistry } from "./helpers.js";
 
 async function writeAgentFile(agentDir: string, relativePath: string, content: string): Promise<void> {
@@ -62,6 +64,16 @@ async function setupAgents(): Promise<{ root: string; globalPath: string }> {
 }
 
 describe("task tool injection", () => {
+  it("distinguishes dispatch confirmations, later reports, and nested results", () => {
+    // Intent: dispatch is not completion, and only successful cancellation replaces the async report.
+    const description = loadToolDescription("task");
+    expect(description).toMatch(/dispatch confirmation[^.]*started[^.]*not[^.]*finished/i);
+    expect(description).toMatch(/completion[^.]*failure[^.]*timeout[^.]*<subagent_result>[^.]*delegating session/i);
+    expect(description).toMatch(/if the cancellation tool stops the job[^.]*reports the outcome directly instead/i);
+    expect(description).not.toContain("job_cancel");
+    expect(description).toMatch(/calls nested inside another tool[^.]*synchronously/i);
+  });
+
   it("injects `task` for an agent with subagents while below maxDepth", async () => {
     // Intent: an agent declaring `subagents` at root depth (1 < default maxDepth 2) gains `task`.
     const { root } = await setupAgents();
@@ -93,8 +105,8 @@ describe("task tool injection", () => {
   });
 
   it("injects task instructions and available subagents into the system prompt when delegating", async () => {
-    // Intent: expose the async dispatch contract and task instructions with valid subagents only to agents
-    // with `task` active; the task loadout also gains runtime jobs.
+    // Intent: expose delegation priorities only with active `task` and valid subagents;
+    // keep turn-ending and automatic result delivery guidance in the runtime rules.
     const { root } = await setupAgents();
     await writeProjectSettings(root, { subagent: { maxTurns: 7 } });
     const registry = createToolRegistry({ model: defaultModel, models: [defaultModel] });
@@ -127,24 +139,33 @@ describe("task tool injection", () => {
     expect(sections.preamble).toBe("Orchestrate.");
     expect(sections.subagents).toMatch(/^<subagents>\n[\s\S]*<available_subagents>[\s\S]*<\/subagents>$/);
     expect(prompt).not.toContain("<pi_base_subagents>");
-    expect(result.systemPromptOptions.selectedTools).toEqual(["read", "grep", "task", "job_list", "job_cancel", "job_wait"]);
+    expect(result.systemPromptOptions.selectedTools).toEqual(["read", "grep", "task", "job_list", "job_cancel"]);
     for (const name of ["existing_extension", "before_extension", "after_extension"]) {
       expect(sections[name]).toBeDefined();
     }
     expect(result.systemPromptOptions.forceSystemPrompt).toBeUndefined();
     expect(result.buildSystemPrompt()).toBe(prompt);
     expect(rawOptions.sections).toEqual({ existing_extension: "Existing extension." });
-    expect(normalizedPrompt).toContain("Choose subagents by their descriptions, not their names");
-    expect(normalizedPrompt).toContain("even if you could do it yourself");
-    expect(normalizedPrompt).toContain("A new subagent does not see this conversation");
-    expect(normalizedPrompt).toContain("Dispatch all ready, independent tasks in the same turn");
-    expect(normalizedPrompt).toContain("outside the delegated scope");
-    expect(normalizedPrompt).toContain("Do not repeat its investigation or execution");
-    expect(normalizedPrompt).toContain("dispatch newly ready work without waiting for unrelated results");
-    expect(normalizedPrompt).toContain("reuse `session_id` while its context is useful");
+    const policy = sections.subagents.split("<available_subagents>")[0];
+    expect(policy).toContain("Choose subagents by their descriptions, not their names");
+    expect(policy).not.toMatch(/\b(jiji|helper|executor|coder|builds|tests|conversation)\b/i);
+    expect(policy).toMatch(/no available subagent fits[^.]+cost more/i);
+    expect(policy).toMatch(/personally when the user asks/i);
+    expect(policy).toMatch(/critical work[^.]*distort the user's intent[^.]*even if delegation would be faster/i);
+    expect(policy).toMatch(/split it further only[^.]*context transfer[^.]*coordination and integration/i);
+    expect(policy).toContain("A new subagent session does not inherit your session history");
+    expect(policy).toMatch(/working directory[^.]*paths[^.]*read or change[^.]*side effects/i);
+    expect(policy).toContain("Dispatch all ready, independent tasks in the same turn");
+    expect(policy).toMatch(/do not duplicate[^.]*investigation or execution[^.]*delegate the same work again/i);
+    expect(policy).toContain("After dispatch, skip unnecessary work.");
+    expect(policy).toContain("Delegate what you can and do only what needs your own attention.");
+    expect(policy).not.toMatch(/end your turn|resume the session automatically/i);
+    expect(policy).toContain("check the evidence against the assignment");
+    expect(policy).toContain("Dispatch newly ready work without waiting for unrelated results");
+    expect(policy).toContain("Reuse `session_id` while its context remains useful");
+    expect(policy).toContain("responsible for decisions, verification, integration and the overall outcome");
     expect(normalizedPrompt).toContain("not a hard stop or a guaranteed report");
-    expect(sections.rules).toContain("job_wait");
-    expect(sections.rules).toContain("end the turn");
+    expect(sections.rules).toContain("When no independent work remains, end your turn. Managed job results can resume the session automatically.");
     expect(normalizedPrompt).toContain("The default is `7`");
     expect(normalizedPrompt).not.toContain("Maximize parallel delegation.");
     expect(prompt).toContain("<available_subagents>");
@@ -161,10 +182,33 @@ describe("task tool injection", () => {
     );
     expect(String(workerResult?.systemPrompt ?? "")).not.toContain("<available_subagents>");
     expect(workerResult.systemPrompt).not.toContain("Choose subagents");
-    expect(workerResult.systemPrompt).not.toContain("outstanding jobs report");
+    expect(workerResult.systemPrompt).not.toContain("Managed job results can resume the session automatically.");
     expect(buildSystemPromptSections(workerResult.systemPromptOptions).subagents).toBeUndefined();
     expect(workerResult.systemPromptOptions.selectedTools).toEqual(["read"]);
     expect(buildSystemPromptSections(workerResult.systemPromptOptions).preamble).toBe("Work.");
+  });
+
+  it("uses the same delegation policy in a subagent session and retains its reporting duty", async () => {
+    // Intent: a subagent with its own allowed roles can delegate without receiving a root-specific policy.
+    const { root } = await setupAgents();
+    await writeProjectSettings(root, { subagent: { maxDepth: 3 } });
+    const registry = createToolRegistry({ model: defaultModel, models: [defaultModel] });
+    piBaseExtension(registry.pi as never);
+    await registry.emit("session_start", { reason: "startup" }, { cwd: root });
+    await registry.runCommand("agent", "orchestrator", { cwd: root });
+    const section = async () => {
+      const result = await registry.emit("before_agent_start", {
+        systemPromptOptions: { cwd: root, selectedTools: registry.getActiveTools() },
+      }, { cwd: root });
+      return buildSystemPromptSections(result.systemPromptOptions).subagents;
+    };
+    const parent = await section();
+    registry.pi.appendEntry(DEPTH_ENTRY, { depth: 2 });
+    const child = await section();
+    expect(parent).toContain("<name>worker</name>");
+    expect(child).toContain(parent.replace(/\n<\/subagents>$/, ""));
+    expect(child).toContain("report to the delegating agent");
+    expect(parent).not.toContain("report to the delegating agent");
   });
 
   it("uses the global maxTurns setting when the project does not override it", async () => {

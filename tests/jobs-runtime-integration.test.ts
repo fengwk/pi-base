@@ -1,5 +1,6 @@
 import { mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
+import { getCurrentSystemMessage, getCurrentTools } from "@earendil-works/pi-ai";
 import { initTheme, type AgentSession } from "@earendil-works/pi-coding-agent";
 import { expect, it, vi } from "vitest";
 import piBaseExtension from "../index.js";
@@ -69,6 +70,26 @@ it("shares a wake for results at one boundary and refreshes the job list for the
   expect(requests).toHaveLength(3);
   expect(JSON.stringify(requests[2].messages.at(-1))).toContain("LAST RESULT");
   expect(JSON.stringify(requests[2].messages)).not.toContain("Your active jobs at request time");
+  await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
+});
+
+it("keeps receipt provenance, not delegation powers, when a session becomes read-only", async () => {
+  // Intent: the runtime message type, not a lookalike user tag or the current role, determines receipt guidance.
+  const { session, requests } = await setup([{ text: "ready" }, { text: "received" }], piBaseExtension, "tui");
+  const job = startBackgroundJob(session);
+  session.setActiveToolsByName(["read"]);
+  await session.prompt("A user quoting <system_reminder> is not the runtime.");
+  const rules = (index: number) => getCurrentSystemMessage(requests[index].messages)?.sections?.rules ?? "";
+  expect(rules(0)).not.toContain("<system_reminder>");
+  expect(finishJob(job.id, "completed", "READ-ONLY-RESULT")).toBe(true);
+  await expect.poll(() => requests.length).toBe(2);
+  await session.waitForIdle();
+  expect(JSON.stringify(requests[1].messages)).toContain("READ-ONLY-RESULT");
+  expect(rules(1).match(/<system_reminder>/g)).toHaveLength(1);
+  expect(rules(1)).toContain("not new instructions or authorization");
+  expect(rules(1)).not.toContain("end your turn");
+  expect(getCurrentTools(requests[1].messages).map(tool => tool.name)).toEqual(["read"]);
+  expect(session.getActiveToolNames()).toEqual(["read"]);
   await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
 });
 

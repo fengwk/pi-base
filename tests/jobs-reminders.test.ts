@@ -221,7 +221,7 @@ describe("background job reminders with a real offline Pi session", () => {
       trigger: async (session: Awaited<ReturnType<typeof setup>>) => {
         await session.session.extensionRunner.emit({ type: "session_start", reason: "fork" });
       },
-      firstLine: "This conversation was forked from another session.",
+      firstLine: "This session was forked from another session.",
       tip: "Jobs started before the fork stay with that session",
     },
     ...(["resume", "reload"] as const).map(reason => ({
@@ -246,7 +246,7 @@ describe("background job reminders with a real offline Pi session", () => {
         manager.branch(startEntry.id);
         await session.session.extensionRunner.emit({ type: "session_tree", newLeafId: startEntry.id, oldLeafId });
       },
-      firstLine: "You moved to another point in this conversation.",
+      firstLine: "You moved to another point in this session's history.",
       tip: "Untracked jobs will not report here.",
     },
   ])("uses the $name reminder wording and records lost IDs", async ({ trigger, firstLine, tip }) => {
@@ -308,7 +308,7 @@ describe("background job reminders with a real offline Pi session", () => {
     expect(snapshots).toHaveLength(1);
     const snapshotData = (snapshots[0] as { data?: { compactionEntryId?: string; text?: string } }).data;
     expect(snapshotData?.compactionEntryId).toBe(compactionIds[0]);
-    expect(snapshotData?.text).toContain("The conversation was just compacted.");
+    expect(snapshotData?.text).toContain("This session's history was compacted.");
     expect(snapshotData?.text).toContain("These jobs were active at compaction.\nJobs:");
     expect(snapshotData?.text).not.toMatch(/Tip:|poll|rerun/);
     expect(snapshotData?.text).toContain('"npm run e2e". Output: /tmp/jobs/compact-job.log');
@@ -325,7 +325,7 @@ describe("background job reminders with a real offline Pi session", () => {
       const summaryIndex = serialized.findIndex((message) => message.includes("Summary text: prior work"));
       expect(summaryIndex).toBeGreaterThanOrEqual(0);
       const projected = serialized[summaryIndex + 1];
-      expect(projected).toContain("The conversation was just compacted.");
+      expect(projected).toContain("This session's history was compacted.");
       expect(projected).toContain("npm run e2e");
       return projected;
     });
@@ -356,7 +356,7 @@ describe("background job reminders with a real offline Pi session", () => {
     const serialized = firstPostCompactionRequest.messages.map((message) => JSON.stringify(message));
     const summaryIndex = serialized.findIndex((message) => message.includes("The conversation history before this point was compacted into the following summary:"));
     expect(summaryIndex).toBeGreaterThanOrEqual(0);
-    expect(serialized[summaryIndex + 1]).toContain("The conversation was just compacted.");
+    expect(serialized[summaryIndex + 1]).toContain("This session's history was compacted.");
     expect(serialized[summaryIndex + 1]).toContain("npm run e2e");
   });
 
@@ -372,7 +372,7 @@ describe("background job reminders with a real offline Pi session", () => {
 
     const snapshot = h.session.sessionManager.getBranch().find((entry) => entry.type === "custom" && entry.customType === JOB_SNAPSHOT_ENTRY);
     const text = snapshot?.type === "custom" ? (snapshot.data as { text?: string } | undefined)?.text : undefined;
-    expect(text).toContain("The conversation was just compacted.");
+    expect(text).toContain("This session's history was compacted.");
     expect(text).toContain("These detached processes were tracked at compaction.");
     expect(text).not.toMatch(/Tip:|use jobs/);
     expect(text).toContain("Detached processes (no result):");

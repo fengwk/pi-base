@@ -71,7 +71,6 @@ interface SessionBinding {
   deferredGates?: WeakMap<object, DeferredMessageGateEntry>;
   deferredGateCleanup?: () => void;
   beforeWorkingRequestCleanup?: () => void;
-  finiteTurnHoldCleanup?: () => void;
   onQueuedCustom?: () => void;
 }
 
@@ -427,8 +426,7 @@ function disposeSessionBinding(binding: SessionBinding): void {
   binding.deferredGateCleanup = undefined;
   binding.beforeWorkingRequestCleanup?.();
   binding.beforeWorkingRequestCleanup = undefined;
-  binding.finiteTurnHoldCleanup?.();
-  binding.finiteTurnHoldCleanup = undefined;
+  binding.onQueuedCustom = undefined;
 }
 
 type BoundaryCommitSession = {
@@ -502,93 +500,14 @@ export function setBeforeWorkingRequestHook(
   return cleanup;
 }
 
-/**
- * Compose `agent.finishTurn` on a bound finite-mode root session right after Pi's own
- * turn_end boundary finishes (and before agent-core drains follow-up queues), so an active
- * `job_wait` can wait for a target receipt or queued follow-up without an extra bare-tool turn.
- */
-export function setFiniteRootTurnHold(
-  ctx: SessionContext,
-  hold: (decision: { action: "continue" | "end" } | undefined, signal?: AbortSignal) => Promise<void>,
-  onQueuedCustom: () => void,
-): (() => void) | undefined {
+/** Notify a held settlement when Pi queues streaming custom input without queue_update. */
+export function onQueuedCustomMessage(ctx: SessionContext, notify: () => void): () => void {
   const binding = getBinding(ctx);
-  if (!binding || binding.active === false) return undefined;
-  const agent = binding.session.agent;
-  if (!agent || typeof agent.finishTurn !== "function") return undefined;
-  binding.finiteTurnHoldCleanup?.();
+  if (!binding || binding.active === false) return () => {};
   installDeferredCustomMessageGate(binding);
-  binding.onQueuedCustom = onQueuedCustom;
-  const hadOwn = Object.hasOwn(agent, "finishTurn");
-  const original = agent.finishTurn;
-  let active = true;
-  const wrapped: NonNullable<typeof original> = async function (this: typeof agent, turn, signal) {
-    const decision = (await original.call(this, turn, signal)) ?? undefined;
-    if (!active || binding.active === false || signal?.aborted) return decision;
-    await hold(decision, signal);
-    return decision;
-  };
-  agent.finishTurn = wrapped;
-  const cleanup = () => {
-    if (!active) return;
-    active = false;
-    binding.onQueuedCustom = undefined;
-    if (agent.finishTurn === wrapped) {
-      if (hadOwn) agent.finishTurn = original;
-      else delete agent.finishTurn;
-    }
-  };
-  binding.finiteTurnHoldCleanup = cleanup;
+  binding.onQueuedCustom = notify;
   return () => {
-    cleanup();
-    if (binding.finiteTurnHoldCleanup === cleanup) binding.finiteTurnHoldCleanup = undefined;
-  };
-}
-
-type QueueReader = () => Promise<AgentSession["messages"]>;
-type LoopFactory = {
-  createLoopConfig?: (...args: unknown[]) => { getSteeringMessages?: QueueReader; getFollowUpMessages?: QueueReader };
-};
-
-/** Pi's continue() drains both queues after an assistant, but only checks steering
- * after a tool result. A completed job_wait has already yielded: let the first
- * poll of that continuation select a late follow-up if there is no steer.
- * Use Pi's own readers (including queue mode and image handling), never move messages. */
-export function resumeQueuedWaitInput(ctx: SessionContext, beforeInput: (signal?: AbortSignal) => void): (() => void) | undefined {
-  const binding = getBinding(ctx);
-  if (!binding || binding.active === false) return;
-  const agent = binding.session.agent;
-  const host = agent as unknown as LoopFactory;
-  const original = host.createLoopConfig;
-  if (typeof original !== "function") return;
-  const hadOwn = Object.hasOwn(host, "createLoopConfig");
-  let active = true;
-  const wrapped: typeof original = function (this: LoopFactory, ...args) {
-    const config = original.apply(this, args);
-    const { getSteeringMessages, getFollowUpMessages } = config;
-    if (!active || !getSteeringMessages || !getFollowUpMessages || !agent.hasQueuedMessages()
-      || agent.state.messages.at(-1)?.role === "assistant") return config;
-    let firstPoll = true;
-    return {
-      ...config,
-      async getSteeringMessages() {
-        if (!firstPoll) return getSteeringMessages.call(config);
-        firstPoll = false;
-        const steer = await getSteeringMessages.call(config);
-        if (!active || binding.active === false || agent.signal?.aborted) return steer;
-        const input = steer.length ? steer : await getFollowUpMessages.call(config);
-        // The next message_start must follow, not precede, the already available receipts.
-        if (input.length && active) beforeInput(agent.signal);
-        return input;
-      },
-    };
-  };
-  host.createLoopConfig = wrapped;
-  return () => {
-    active = false;
-    if (host.createLoopConfig !== wrapped) return;
-    if (hadOwn) host.createLoopConfig = original;
-    else delete host.createLoopConfig;
+    if (binding.onQueuedCustom === notify) binding.onQueuedCustom = undefined;
   };
 }
 

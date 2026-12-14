@@ -99,7 +99,7 @@ thinkingLevel: bogus
     });
     expect(catalog.diagnostics).toEqual(expect.arrayContaining([
       expect.stringContaining('tool "bash" was renamed to "shell"'),
-      expect.stringContaining('tool "jobs" was split into "job_list", "job_cancel", and "job_wait"'),
+      expect.stringContaining('tool "jobs" was split into "job_list" and "job_cancel"'),
       expect.stringContaining('duplicate agent name "reviewer"'),
       expect.stringContaining('reserved name "default"'),
       expect.stringContaining('invalid thinkingLevel "bogus"'),
@@ -116,7 +116,6 @@ describe("agent-tool-policy", () => {
       makeTool("shell"),
       makeTool("job_list"),
       makeTool("job_cancel"),
-      makeTool("job_wait", "model-only"),
       makeTool("task"),
       makeTool("search_only", "deferred"),
       makeTool("root_only", "model-only"),
@@ -124,10 +123,10 @@ describe("agent-tool-policy", () => {
     ];
     const available = getAvailableTools(allTools);
     expect(available.map((t) => t.name)).not.toContain("secret");
-    expect(getDeclarableToolNames(available)).toEqual(["read", "shell", "job_list", "job_cancel", "job_wait", "task", "root_only"]);
+    expect(getDeclarableToolNames(available)).toEqual(["read", "shell", "job_list", "job_cancel", "task", "root_only"]);
 
-    const defaultToolNames = ["read", "job_list", "job_cancel", "job_wait", "shell"];
-    const runtimeOwned = new Set(["job_list", "job_cancel", "job_wait", "task"]);
+    const defaultToolNames = ["read", "job_list", "job_cancel", "shell"];
+    const runtimeOwned = new Set(["job_list", "job_cancel", "task"]);
     const model = makeModel("anthropic", "claude-sonnet-4");
 
     // Implicit agent with defaultToolNames preserves job tools position and derives task when delegating.
@@ -142,13 +141,11 @@ describe("agent-tool-policy", () => {
       canDelegateNow: true,
       defaultToolNames,
     });
-    expect(implicitPolicy.declared).toEqual(["read", "job_list", "job_cancel", "job_wait", "shell", "root_only", "task"]);
+    expect(implicitPolicy.declared).toEqual(["read", "job_list", "job_cancel", "shell", "root_only", "task"]);
     expect(implicitPolicy.missingJobTools).toEqual([]);
     expect(implicitPolicy.callable("search_only")).toBe(true);
     expect(implicitPolicy.callable("root_only", false)).toBe(true);
     expect(implicitPolicy.callable("root_only", true)).toBe(false);
-    expect(implicitPolicy.callable("job_wait", false)).toBe(true);
-    expect(implicitPolicy.callable("job_wait", true)).toBe(false);
     expect(implicitPolicy.callable("job_list", true)).toBe(true);
     expect(implicitPolicy.callable("job_cancel", true)).toBe(true);
 
@@ -163,25 +160,24 @@ describe("agent-tool-policy", () => {
       taskToolName: "task",
       canDelegateNow: false,
     });
-    expect(explicitPolicy.declared).toEqual(["read", "shell", "job_list", "job_cancel", "job_wait"]);
+    expect(explicitPolicy.declared).toEqual(["read", "shell", "job_list", "job_cancel"]);
     expect(explicitPolicy.callable("read")).toBe(true);
     expect(explicitPolicy.callable("job_list")).toBe(true);
     expect(explicitPolicy.callable("job_cancel")).toBe(true);
-    expect(explicitPolicy.callable("job_wait")).toBe(true);
     expect(explicitPolicy.callable("search_only")).toBe(false);
 
     // Reports missingJobTools individually when one job tool is excluded without dropping the others.
-    const noWaitPolicy = evaluateAgentToolPolicy({
+    const noCancelPolicy = evaluateAgentToolPolicy({
       agent: { tools: ["shell"] },
-      availableTools: available.filter((t) => t.name !== "job_wait"),
+      availableTools: available.filter((t) => t.name !== "job_cancel"),
       model,
       origin: [],
       rules: undefined,
       runtimeOwned,
       canDelegateNow: false,
     });
-    expect(noWaitPolicy.declared).toEqual(["shell", "job_list", "job_cancel"]);
-    expect(noWaitPolicy.missingJobTools).toEqual(["job_wait"]);
+    expect(noCancelPolicy.declared).toEqual(["shell", "job_list"]);
+    expect(noCancelPolicy.missingJobTools).toEqual(["job_cancel"]);
 
     // "constrain" mode treats an explicit allowlist as an authorization ceiling over origin:
     // narrows to origin, strips unlisted tools, admits explicitly sourced ceiling tools, and reports modelBlocked.
@@ -222,7 +218,7 @@ describe("agent-tool-policy", () => {
         admit: new Set(["task"]),
       },
     });
-    expect(restoredTaskPolicy.declared).toEqual(["read", "task", "job_list", "job_cancel", "job_wait"]);
+    expect(restoredTaskPolicy.declared).toEqual(["read", "task", "job_list", "job_cancel"]);
     expect(restoredTaskPolicy.modelBlocked).toEqual([]);
 
     const blockedStarterPolicy = evaluateAgentToolPolicy({

@@ -21,7 +21,7 @@ export interface ToolPolicyOptions {
    */
   admit?: ReadonlySet<string>;
   /**
-   * Controls when runtime-owned job tools (`job_list`, `job_cancel`, `job_wait`) may be derived
+   * Controls when runtime-owned job tools (`job_list`, `job_cancel`) may be derived
    * if absent from `origin`:
    * - `"always"` (default in `"apply"` mode): derive whenever `shell` or `task` is declared.
    * - `"on-admit"` (default in `"constrain"` mode): derive only when a job starter (`shell` or `task`)

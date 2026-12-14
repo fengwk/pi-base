@@ -1,7 +1,8 @@
 import { describe, expect, it, vi } from "vitest";
 import { Type } from "typebox";
 import { join } from "node:path";
-import { AgentSessionRuntime, createAgentSession, createAgentSessionFromServices, createAgentSessionServices, runPrintMode, SessionManager, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { setImmediate as nextTask } from "node:timers/promises";
+import { AgentSessionRuntime, createAgentSession, createAgentSessionFromServices, createAgentSessionServices, runPrintMode, SessionManager, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import piBaseExtension from "../index.js";
 import { setPendingInput, continueWithJobResults, detachSession, hasPendingJobWake, isJobWakePaused, pendingJobOutcomes, registerJobDelivery, sendToSession, wakeSession } from "../src/jobs/delivery.js";
 import { finishJob, startJob, stopJobs, type JobControl } from "../src/jobs/control.js";
@@ -9,7 +10,7 @@ import { newJobId } from "../src/jobs/ids.js";
 import { registerJobSupport } from "../src/jobs/index.js";
 import { JOB_RESULT_MESSAGE } from "../src/jobs/records.js";
 import { jobRegistry, type ShellJob, type StopReason } from "../src/jobs/registry.js";
-import { observePiSessions } from "../src/pi-session.js";
+import { observePiSessions, setBeforeWorkingRequestHook } from "../src/pi-session.js";
 import { DEPTH_ENTRY } from "../src/subagent/depth.js";
 import { cleanups, customEntries, draft, gate, lastMessages, setup, type Harness, type Step } from "./support/offline-session.js";
 
@@ -235,6 +236,118 @@ describe("background job delivery with a real Pi session", () => {
     expect(JSON.stringify(h.requests[2].messages.at(-1))).toContain("native follow-up");
     await stopJobs([tool.job.id], "model");
     await run;
+  });
+
+  it.each([
+    { mode: "print", deliverAs: "steer", child: false },
+    { mode: "json", deliverAs: "followUp", child: false },
+    { mode: "rpc", deliverAs: "steer", child: true },
+  ] as const)("releases a $mode natural hold for a custom $deliverAs (child=$child)", async ({ mode, deliverAs, child }) => {
+    // Intent: a streaming custom trigger bypasses queue_update but must reach the model before the job ends.
+    let tool!: ReturnType<typeof jobTool>;
+    const steps = deliverAs === "followUp" ? [...jobSteps, { text: "Handled follow-up" }] : jobSteps;
+    const h = await setup(steps, pi => { registerDeliveryProbe(pi); tool = jobTool(pi); }, mode);
+    if (child) h.session.sessionManager.appendCustomEntry(DEPTH_ENTRY, { depth: 2 });
+    const id = sessionId(h);
+    const run = h.session.prompt("start");
+    await expect.poll(() => jobRegistry.isWaiting(id)).toBe(true);
+    receipt(id, "QUIET RECEIPT", false);
+    const note = { customType: "note", content: "QUIET-NOTE", display: true };
+    await h.session.sendCustomMessage(note, { triggerTurn: false });
+    await h.session.sendCustomMessage({ ...note, content: "NEXT-RUN" }, { deliverAs: "nextTurn" });
+    await nextTask();
+    expect(jobRegistry.isWaiting(id)).toBe(true);
+    expect(h.requests).toHaveLength(2);
+
+    await h.session.sendCustomMessage({ ...note, content: "TRIGGERED" }, { deliverAs, triggerTurn: true });
+    const text = (index: number) => JSON.stringify(h.requests[index].messages);
+    const triggeredRequest = () => h.requests.findIndex(r => JSON.stringify(r.messages).includes("TRIGGERED"));
+    await expect.poll(triggeredRequest).toBeGreaterThanOrEqual(2);
+    const index = triggeredRequest();
+    // Pi can answer the newly committed quiet messages first, then drain its follow-up queue.
+    if (deliverAs === "followUp" && index === 3) {
+      expect(text(2).match(/QUIET RECEIPT|QUIET-NOTE|TRIGGERED|NEXT-RUN/g)).toEqual(["QUIET RECEIPT", "QUIET-NOTE"]);
+    } else expect(index).toBe(2);
+    expect(text(index).match(/QUIET RECEIPT|QUIET-NOTE|TRIGGERED|NEXT-RUN/g)).toEqual([
+      "QUIET RECEIPT", "QUIET-NOTE", "TRIGGERED",
+    ]);
+    await expect.poll(() => jobRegistry.isWaiting(id)).toBe(true);
+    await stopJobs([tool.job.id], "model");
+    await run;
+    expect(jobRegistry.isWaiting(id)).toBe(false);
+    expect(h.requests).toHaveLength(index + 1);
+    expect(customEntries(h.session, JOB_RESULT_MESSAGE)).toMatchObject([{ content: "QUIET RECEIPT" }]);
+  });
+
+  it.each(["one-at-a-time", "all"] as const)("preserves native late follow-up mode %s and steer precedence", async mode => {
+    // Intent: Pi still drains late input using its native order and queue mode after an ordinary answer.
+    const h = await setup([{ text: "first" }, { text: "answer" }, { text: "answer" }, { text: "answer" }], pi => {
+      registerDeliveryProbe(pi);
+      pi.on("agent_end", async () => {
+        if (h.requests.length !== 1) return;
+        await h.session.followUp("FOLLOW-ONE");
+        await h.session.followUp("FOLLOW-TWO");
+        await h.session.steer("STEER-FIRST");
+      });
+    }, "tui");
+    h.session.agent.followUpMode = mode;
+    await h.session.prompt("go");
+    const first = JSON.stringify(h.requests[1].messages);
+    expect(first).toContain("STEER-FIRST");
+    expect(first).not.toContain("FOLLOW-ONE");
+    expect(h.requests).toHaveLength(mode === "all" ? 3 : 4);
+    expect(JSON.stringify(h.requests.at(-1)?.messages).match(/FOLLOW-ONE|FOLLOW-TWO/g)).toEqual(["FOLLOW-ONE", "FOLLOW-TWO"]);
+    expect(h.session.pendingMessageCount).toBe(0);
+  });
+
+  it("honors a queue clear and an image follow-up arriving at settlement", async () => {
+    // Intent: withdrawn input never reaches the model; newer late input keeps its image and is delivered once.
+    const pixel = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+    const h = await setup([{ text: "first" }, { text: "second" }, { text: "answered" }], pi => {
+      registerDeliveryProbe(pi);
+      pi.on("agent_end", async () => {
+        if (h.requests.length !== 1) return;
+        await h.session.followUp("RETRACTED");
+        h.session.clearQueue();
+      });
+      pi.on("agent_before_settle", async () => {
+        if (h.requests.length === 2) await h.session.followUp("AT-SETTLE", [{ type: "image", data: pixel, mimeType: "image/png" }]);
+      });
+    }, "rpc");
+    await h.session.prompt("first");
+    expect(h.requests).toHaveLength(1);
+    await h.session.prompt("second");
+    expect(h.requests).toHaveLength(3);
+    expect(JSON.stringify(h.requests[2].messages).match(/RETRACTED|AT-SETTLE/g)).toEqual(["AT-SETTLE"]);
+    expect(h.session.messages.at(-2)).toMatchObject({ role: "user", content: [
+      { type: "text", text: "AT-SETTLE" }, { type: "image", mimeType: "image/png" },
+    ] });
+  });
+
+  it("restores a working request hook on unbind and does not revive a stale hook beneath another wrapper", async () => {
+    // Intent: the host hook belongs only to an attached delivery, not every observed Pi session.
+    let ctx!: ExtensionContext;
+    const h = await setup([{ text: "ok" }], pi => {
+      pi.on("session_start", (_event, context) => { ctx = context; });
+    });
+    const { agent } = h.session;
+    const original = agent.prepareRequest;
+    const off = setBeforeWorkingRequestHook(ctx, () => false);
+    expect(agent.prepareRequest).not.toBe(original);
+    off();
+    expect(agent.prepareRequest).toBe(original);
+    let stale = 0;
+    const remove = setBeforeWorkingRequestHook(ctx, () => { stale++; return false; });
+    const wrapped = agent.prepareRequest!;
+    const foreign: typeof wrapped = (request, signal) => wrapped.call(agent, request, signal);
+    agent.prepareRequest = foreign;
+    remove();
+    const last = setBeforeWorkingRequestHook(ctx, () => false);
+    remove();
+    await h.session.prompt("hello");
+    expect(stale).toBe(0);
+    last();
+    expect(agent.prepareRequest).toBe(foreign);
   });
 
   it("holds a child without installing root signal listeners", async () => {
@@ -494,7 +607,7 @@ describe("background job delivery with a real Pi session", () => {
   }
 
   it("releases a before-settle hold on synchronous SDK disposal and reports late stop failures", async () => {
-    // Intent: raw dispose without a job_wait skips session.abort() and session_shutdown. A late
+    // Intent: raw dispose skips session.abort() and session_shutdown. A late
     // failure must reach stderr, not the stale extension UI or another model request.
     // Only the first job's already-ready receipt can be committed, and only once.
     const release = gate();

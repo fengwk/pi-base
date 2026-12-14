@@ -100,7 +100,7 @@ pi-base 默认在主会话和子 Agent 的 `<project_context>` 中加入 `~/.age
 
 这项配置不会安装工具、探测服务商是否支持、自动加载 `codemode` 或 `deferred` 工具，也不绕过权限规则。`task` 等由 runtime 管理的工具仍有自己的启用条件，模型规则只能进一步限制它们。
 
-`toolModels.jobs`、`toolModels.job_list`、`toolModels.job_cancel` 和 `toolModels.job_wait` 都会导致配置报错。这三个任务工具跟随过滤后可用的 `shell` 或 `task`。可按模型限制来源工具，或用 `permission.job_list`、`permission.job_cancel` 和 `permission.job_wait` 分别控制调用。
+`toolModels.jobs`、`toolModels.job_list` 和 `toolModels.job_cancel` 都会导致配置报错。这两个任务工具跟随过滤后可用的 `shell` 或 `task`。可按模型限制来源工具，或用 `permission.job_list` 和 `permission.job_cancel` 分别控制调用。
 
 ## `lsp`
 
@@ -183,7 +183,7 @@ Server 字段：
 
 > **Shell 规则迁移说明：** 不带 `*` 的精确 `allow` 规则（如 `"git status": "allow"`）现在只匹配精确命令，不再放行附加参数；`"npm *": "allow"` 需要空格及参数，也不再自动放行 `NODE_ENV=test npm test` 或 `/usr/bin/npm test`；`$((...))`、`((...))`、`[[...]]`、未加引号的 `{...}`、`builtin` 等语法会保守退回 `ask`（除非已明确 deny）。如需放行带参数或带环境变量前缀的命令，请改用显式通配符（如 `"git status*"`）或显式前缀规则（如 `"NODE_ENV=test npm *"`）。既有的 `deny` 与 `ask` 规则保持兼容。
 
-> **任务工具迁移说明（`jobs` → `job_list`、`job_cancel`、`job_wait`）：** 全局或项目任一层出现旧键 `permission.jobs`（含与新键混用）都会直接报错，防止旧限制静默落回默认 `allow`。请将原 `permission.jobs` 规则分别复制到 `permission.job_list`、`permission.job_cancel` 和 `permission.job_wait`（三者均按通用目标 `"*"` 匹配，可再按需细分）。同样需要更新 `contextCompression.tools`、`render.collapsedToolResultLines`、`render.collapsedToolResultMaxChars` 以及宿主 CLI 过滤参数（例如将 `--exclude-tools jobs` 改为 `--exclude-tools job_list,job_cancel,job_wait`）。
+> **任务工具迁移说明（`jobs` → `job_list`、`job_cancel`）：** 全局或项目任一层出现旧键 `permission.jobs`（含与新键混用）都会直接报错，防止旧限制静默落回默认 `allow`。请将原 `permission.jobs` 规则分别复制到 `permission.job_list` 和 `permission.job_cancel`（两者均按通用目标 `"*"` 匹配，可再按需细分）。同样需要更新 `contextCompression.tools`、`render.collapsedToolResultLines`、`render.collapsedToolResultMaxChars` 以及宿主 CLI 过滤参数（例如将 `--exclude-tools jobs` 改为 `--exclude-tools job_list,job_cancel`）。
 
 Permission 用于防误操作，不是安全沙箱。
 

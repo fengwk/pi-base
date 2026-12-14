@@ -55,7 +55,7 @@ describe("job stop control", () => {
       { reason: "owner_stopped", intro: "The owning job was stopping, so shutdown was requested for its background jobs." },
       { reason: "session_closed", cause: "quit", intro: "pi is exiting and requested shutdown of these background jobs:" },
       { reason: "session_closed", cause: "switch", intro: "The session switched. Shutdown was requested for these background jobs:" },
-      { reason: "session_closed", cause: "fork", intro: "This conversation was forked into a new session. Shutdown was requested for these background jobs here:" },
+      { reason: "session_closed", cause: "fork", intro: "This session was forked. Shutdown was requested for these background jobs in the original session:" },
       { reason: "session_closed", cause: "reload", intro: "pi reloaded its extensions. Shutdown was requested for these background jobs:" },
     ];
     for (const { reason, cause, intro } of cases) {

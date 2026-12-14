@@ -115,7 +115,7 @@ Return SLOW_DONE.
 
     await registry.emit("session_start", { reason: "startup" }, { cwd: root });
     expect(registry.getStatuses().get("00-pi-base-agent")).toContain("agent:it-orchestrator");
-    expect(registry.getActiveTools()).toEqual(["task", "job_list", "job_cancel", "job_wait"]);
+    expect(registry.getActiveTools()).toEqual(["task", "job_list", "job_cancel"]);
 
     const promptResult = await registry.emit(
       "before_agent_start",
@@ -145,7 +145,7 @@ Return SLOW_DONE.
     );
 
     expect(result.isError).toBeFalsy();
-    expect(getText(result)).toContain("Dispatched to new subagent se_it-child-session as job jb_");
+    expect(getText(result)).toContain("Dispatched to new subagent session se_it-child-session as job jb_");
     expect(result.details).toMatchObject({
       job: { kind: "subagent", sessionId: "it-child-session", agentType: "it-slowworker", summary: "Run the slow worker integration check and return SLOW_DONE." },
     });

@@ -31,7 +31,6 @@ describe("tool schemas with Pi's argument validator", () => {
     ["task", { subagent_type: "coder", title: "Inspect a file", prompt: "Inspect the file." }],
     ["job_list", {}],
     ["job_cancel", { ids: ["jb_01a26fa3-11a2-7afb-8e6c-c35942e655fb"] }],
-    ["job_wait", { ids: ["jb_01a26fa3-11a2-7afb-8e6c-c35942e655fb"] }],
   ])("accepts the registered %s JSON Schema", (name, args) => {
     // Intent: the shell schema is validated through Pi's public host API like every registered tool.
     expect(validate(name, args)).toEqual(args);
@@ -67,41 +66,38 @@ describe("tool schemas with Pi's argument validator", () => {
   });
 
   it("enforces strict job tool registration, raw shape validation, and duplicate deduplication (T1)", () => {
-    // Intent: only job_list, job_cancel, and job_wait are registered; scalar/null/number/whitespace/extra-key
+    // Intent: only job_list and job_cancel are registered; scalar/null/number/whitespace/extra-key
     // shapes are rejected before pi-schema coercion without mutating raw arguments, and duplicates preserve first-seen order.
     expect(() => registry.getTool("jobs")).toThrow();
     expect(() => registry.getTool("job")).toThrow();
     expect(() => registry.getTool("wait")).toThrow();
     expect(() => registry.getTool("job_cancal")).toThrow();
-    expect(registry.getTool("job_wait").exposure).toBe("model-only");
+    expect(() => registry.getTool("job_wait")).toThrow();
 
     expect(() => validate("job_list", { action: "list" })).toThrow(/job_list/);
     expect(() => validate("job_list", { ids: ["jb_1"] })).toThrow(/job_list/);
 
     const duplicateInput = { ids: ["jb_b", "jb_a", "jb_b", "jb_c", "jb_a"] };
     expect(validate("job_cancel", duplicateInput)).toEqual({ ids: ["jb_b", "jb_a", "jb_c"] });
-    expect(validate("job_wait", duplicateInput)).toEqual({ ids: ["jb_b", "jb_a", "jb_c"] });
     expect(duplicateInput).toEqual({ ids: ["jb_b", "jb_a", "jb_b", "jb_c", "jb_a"] });
 
-    for (const toolName of ["job_cancel", "job_wait"] as const) {
-      for (const bad of [
-        {},
-        { ids: [] },
-        { ids: "jb_1" },
-        { ids: null },
-        { ids: { a: "jb_1" } },
-        { ids: [null] },
-        { ids: [123] },
-        { ids: [""] },
-        { ids: ["   "] },
-        { ids: [" jb_1"] },
-        { ids: ["jb_1 "] },
-        { ids: ["jb_1"], action: "cancel" },
-        { ids: ["jb_1"], timeout_seconds: 10 },
-        { ids: ["jb_1"], mode: "all" },
-      ] as Record<string, unknown>[]) {
-        expect(() => validate(toolName, bad)).toThrow();
-      }
+    for (const bad of [
+      {},
+      { ids: [] },
+      { ids: "jb_1" },
+      { ids: null },
+      { ids: { a: "jb_1" } },
+      { ids: [null] },
+      { ids: [123] },
+      { ids: [""] },
+      { ids: ["   "] },
+      { ids: [" jb_1"] },
+      { ids: ["jb_1 "] },
+      { ids: ["jb_1"], action: "cancel" },
+      { ids: ["jb_1"], timeout_seconds: 10 },
+      { ids: ["jb_1"], mode: "all" },
+    ]) {
+      expect(() => validate("job_cancel", bad)).toThrow();
     }
   });
 });

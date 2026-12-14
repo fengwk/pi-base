@@ -1,8 +1,7 @@
 Delegate one task to a subagent in its own session.
 
-- A new session requires a `subagent_type` from `<available_subagents>` and a self-contained `prompt`.
-- Give new or resumed work a short, one-line `title` for job lists and receipts. It is optional; the first line of `prompt` is the fallback. Steering does not rename a running job.
-- Direct calls dispatch in the background. The report arrives automatically in <subagent_result> after the subagent and its background jobs finish. Calls nested inside another tool return the result synchronously instead.
-- `session_id` takes a full session ID (se_…), not a job ID (jb_…). Omit `subagent_type` to keep the role or specify another allowed role to switch while retaining context.
-- Only the delegating agent can steer its running job, by direct call. Switching roles during a steer requires permission for both roles. A delivered steer keeps the job ID; the original task and delivered steers share one report. A stopping job cannot accept steers. Resuming an ended session starts a new job with its earlier context.
-- Results go to the caller. They include the task, delivered steers and report or failure details. `completed` means the run finished; the report may still describe partial or blocked work.
+- Start a new subagent session with a `subagent_type` from `<available_subagents>` and a self-contained `prompt`. Give each new job a short `title` when useful.
+- Direct calls start a background job or steer a running job. A dispatch confirmation means the job started, not that it finished. On completion, failure, or timeout, expect an asynchronous <subagent_result> in the delegating session. If the cancellation tool stops the job, it reports the outcome directly instead. Calls nested inside another tool return the result synchronously.
+- To steer or resume, pass a full session ID (se_…), not a job ID (jb_…). Omit `subagent_type` to keep the current role, or specify another allowed role to switch.
+- Only the delegating session can steer a running job, by direct call. Switching roles requires permission for both roles. A delivered steer keeps the job ID. A stopping job cannot accept steers. Resuming an idle session starts a new job with its earlier context.
+- A subagent normally reports after its own work and managed background jobs finish. The result includes the original task, delivered steers and one report or failure details. `completed` means the job ended normally; the report may still describe partial or blocked work.

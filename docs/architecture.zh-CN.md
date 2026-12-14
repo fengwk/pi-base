@@ -33,7 +33,7 @@ Pi
    - `grep`
    - `find`
    - `shell`
-   - `job_list`、`job_cancel`、`job_wait`
+   - `job_list`、`job_cancel`
    - `edit`
    - `write`
    - 三个 LSP 工具
@@ -54,7 +54,7 @@ Pi
 | [`src/runtime-settings.ts`](../src/runtime-settings.ts) | 按 `(agentDir, globalSettingsPath, cwd)` 缓存运行时配置和 YOLO 状态 |
 | [`src/agent-support.ts`](../src/agent-support.ts) | Markdown Agent 加载、切换、工具与 skill allowlist |
 | [`src/subagent/`](../src/subagent/) | `task`、session 创建/恢复、并发、权限中继和 UI |
-| [`src/jobs/`](../src/jobs/) | ID 与活动任务注册中心（`ids`、`registry`）、会话记录（`records`）、启停控制（`control`）、回执送达与 `job_wait` 选集（`delivery`）、生命周期和提醒（`lifecycle`、`reminders`）、命令执行和进程清理（`shell-jobs`、`guardian`）、`job_list` / `job_cancel` / `job_wait` 工具（`jobs-tool`） |
+| [`src/jobs/`](../src/jobs/) | ID 与活动任务注册中心（`ids`、`registry`）、会话记录（`records`）、启停控制（`control`）、回执送达（`delivery`）、生命周期和提醒（`lifecycle`、`reminders`）、命令执行和进程清理（`shell-jobs`、`guardian`）、`job_list` / `job_cancel` 工具（`jobs-tool`） |
 | [`src/jobs/ui/`](../src/jobs/ui/) | [任务树、面板与消息渲染](background-jobs-design.zh-CN.md#11-界面) |
 | [`src/lsp/`](../src/lsp/) | LSP discovery、client pool 和工具实现 |
 | [`src/permission.ts`](../src/permission.ts) | 工具调用权限匹配和确认 |
@@ -90,7 +90,8 @@ pi-base 决定普通会话的默认提示词，沿用 Pi 的结构化渲染。Ag
 
 - 开场正文按顺序取当前 Agent 的 Markdown 正文、配置的提示词（`--system-prompt` 或 `SYSTEM.md`）、内置 [`prompts/system.md`](../prompts/system.md)。不再生成 Pi 的默认身份介绍、工具摘要、通用规则和文档链接。
 - `<tools>` 放使用指南，实际工具和参数单独声明。每次请求模型前，pi-base 根据最终工具声明和扩展提供的规则，刷新自己生成的 `<tools>`、`<rules>` 和 `<subagents>`。其他扩展显式提供的段落和强制提示词不受影响。
-- `<subagents>` 包含委派说明和 `<available_subagents>`，仅当 Agent 和深度策略允许使用 `task` 时出现。
+- 只要可以使用 `task`，各层 Agent 的 `<subagents>` 就包含相同的[委派规则](../prompts/task-system.md)和当前角色的 `<available_subagents>`。子会话还会收到汇报要求，即使不能继续委派也一样。
+- `<rules>` 分开处理任务调度和消息来源。取消工具不可用时，由规则说明，不改写 `shell` 的工具描述。收缩工具集后，只要请求仍包含任务回执或提醒，就保留来源与信任规则。
 - pi-base 用[配置的全局规则](configuration.zh-CN.md#globalagentsfile)替换 Pi 的全局上下文文件。Pi 继续查找项目规则，并渲染合并后的上下文、追加指令和过滤后的 Skills。`<cwd>` 使用规范化并经过 XML 转义的路径。
 - 当 [`systemPrompt.includeModel`](configuration.zh-CN.md#systemprompt) 设为 `false` 时，pi-base 会在 `context_with_system` 阶段剥离 Pi 自动生成的 `<model>` 段落（以及切模型产生的仅含 `model` 的中段补丁消息），同时保留其他扩展显式设置的 `sections.model` 与 `forceSystemPrompt`。
 
@@ -105,7 +106,7 @@ pi-base 决定普通会话的默认提示词，沿用 Pi 的结构化渲染。Ag
 
 ### 后台任务
 
-后台 Shell 和直接委派的 Subagent 由发起会话管理，可以跨越多次 Pi 运行。任务结束后，回执写入所属会话的有效分支。中断根会话的本次运行只暂停回执自动唤醒，已派发的任务继续执行。显式停止会递归清理受管子任务。detach 进程独立于任务树。
+后台 Shell 和直接委派的 Subagent 由发起会话管理，可以跨越多次 Pi 运行。任务结束后，回执按送达条件与分支校验交给所属会话。中断根会话的本次运行只暂停回执自动唤醒，已派发的任务继续执行。显式停止会递归清理受管子任务。detach 进程独立于任务树。
 
 [后台任务架构设计](background-jobs-design.zh-CN.md)说明[子代理调度](background-jobs-design.zh-CN.md#6-子代理调度)、[回执送达与唤醒](background-jobs-design.zh-CN.md#7-回执送达与唤醒)、[停止与会话生命周期](background-jobs-design.zh-CN.md#8-停止与会话生命周期)和[分支对账与压缩](background-jobs-design.zh-CN.md#9-分支对账与压缩)。
 

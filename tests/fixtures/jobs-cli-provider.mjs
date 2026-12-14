@@ -3,6 +3,7 @@ import { createAssistantMessageEventStream } from "@earendil-works/pi-ai";
 
 export default function fixture(pi) {
   const scenario = process.env.JOBS_SCENARIO;
+  const two = scenario === "two-jobs";
   let calls = 0;
   let hostMode;
   pi.on("session_start", (_event, ctx) => {
@@ -25,57 +26,6 @@ export default function fixture(pi) {
       if (fork) writeFileSync("fork-request", request);
       const start = call === 1 && scenario !== "resume" && !fork;
       writeFileSync(`request-${call}`, request);
-      if (scenario === "wait-two") {
-        let message;
-        if (call === 1) {
-          message = {
-            role: "assistant", api: model.api, provider: model.provider, model: model.id, timestamp: Date.now(),
-            usage: { input: 10, output: 10, cacheRead: 0, cacheWrite: 0, totalTokens: 20,
-              cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
-            stopReason: "toolUse",
-            content: [
-              { type: "toolCall", name: "shell", id: "launch-a", arguments: { command: "exec node worker.mjs a", background: true } },
-              { type: "toolCall", name: "shell", id: "launch-b", arguments: { command: "exec node worker.mjs b", background: true } },
-            ],
-          };
-        } else if (call === 2) {
-          const ids = [...request.matchAll(/jb_[a-zA-Z0-9_-]+/g)].map(m => m[0]);
-          const uniqueIds = [...new Set(ids)];
-          const targetId = uniqueIds[1];
-          // The finite hold is the only host that installs these listeners; the marker proves it.
-          if (hostMode === "print" || hostMode === "json") {
-            const signals = ["SIGTERM", "SIGHUP"];
-            const before = signals.map(signal => process.listenerCount(signal));
-            const timer = setInterval(() => {
-              if (signals.every((signal, i) => process.listenerCount(signal) > before[i])) {
-                clearInterval(timer);
-                writeFileSync("holding-wait", "");
-              }
-            }, 10).unref();
-          }
-          message = {
-            role: "assistant", api: model.api, provider: model.provider, model: model.id, timestamp: Date.now(),
-            usage: { input: 10, output: 10, cacheRead: 0, cacheWrite: 0, totalTokens: 20,
-              cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
-            stopReason: "toolUse",
-            content: [
-              { type: "toolCall", name: "job_wait", id: "wait-b", arguments: { ids: [targetId] } },
-            ],
-          };
-        } else {
-          const sawBoth = request.includes("WORKER_A_FINISHED") && request.includes("WORKER_B_FINISHED");
-          message = {
-            role: "assistant", api: model.api, provider: model.provider, model: model.id, timestamp: Date.now(),
-            usage: { input: 10, output: 10, cacheRead: 0, cacheWrite: 0, totalTokens: 20,
-              cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
-            stopReason: "stop",
-            content: [{ type: "text", text: sawBoth ? "FINAL_WAIT_ANSWER" : "MISSING_RESULTS" }],
-          };
-        }
-        stream.push({ type: "start", partial: message });
-        stream.push({ type: "done", reason: message.stopReason, message });
-        return stream;
-      }
       const task = scenario === "tui-task";
       const received = request.includes(task ? "CHILD_REPORT" : "WORKER_FINISHED");
       const mode = scenario === "foreground" ? {} : scenario === "detach" ? { detach: true } : { background: true };
@@ -83,15 +33,22 @@ export default function fixture(pi) {
       // The parent's receipt repeats the task; only the child sees the prompt on its own.
       const child = task && last?.role === "user" && (typeof last.content === "string"
         ? last.content === "Check fixture" : last.content.some(block => block.text === "Check fixture"));
-      const text = child ? "CHILD_REPORT\nsecond\nthird\nLAST_DETAIL"
-        : scenario === "resume" ? "REOPENED" : received ? "FINAL_ANSWER" : call === 2 ? "WAITING" : "SUMMARY";
+      const text = two
+        ? request.includes("WORKER_B_FINISHED") ? "ANSWER_B"
+          : request.includes("WORKER_A_FINISHED") ? "ANSWER_A"
+          : call === 2 ? "JOBS_STARTED" : "FOLLOWUP_ANSWER"
+        : child ? "CHILD_REPORT\nsecond\nthird\nLAST_DETAIL"
+          : scenario === "resume" ? "REOPENED" : received ? "FINAL_ANSWER" : call === 2 ? "WAITING" : "SUMMARY";
       const message = {
         role: "assistant", api: model.api, provider: model.provider, model: model.id, timestamp: Date.now(),
         usage: { input: 10, output: 10, cacheRead: 0, cacheWrite: 0, totalTokens: 20,
           cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
         stopReason: start ? "toolUse" : "stop",
-        content: start ? [{ type: "toolCall", name: task ? "task" : "shell", id: "launch",
-          arguments: task ? { subagent_type: "worker", title: "Verify sample", prompt: "Check fixture" } : { command: "exec node worker.mjs", ...mode } }] : [{ type: "text", text }],
+        content: !start ? [{ type: "text", text }] : two
+          ? ["a", "b"].map(tag => ({ type: "toolCall", name: "shell", id: `launch-${tag}`,
+            arguments: { command: `exec node worker.mjs ${tag}`, background: true } }))
+          : [{ type: "toolCall", name: task ? "task" : "shell", id: "launch",
+            arguments: task ? { subagent_type: "worker", title: "Verify sample", prompt: "Check fixture" } : { command: "exec node worker.mjs", ...mode } }],
       };
       stream.push({ type: "start", partial: message });
       if ((["active", "detach"].includes(scenario) && call === 2) || (scenario === "tui" && call === 3)) {
@@ -102,14 +59,15 @@ export default function fixture(pi) {
         writeFileSync("active", "");
         return stream;
       }
-      if (scenario === "hold" && call === 2) {
-        // Signal only after the finite-mode settlement barrier has installed both listeners.
+      const finite = hostMode === "print" || hostMode === "json";
+      if ((scenario === "hold" && call === 2) || (two && finite && (call === 2 || call === 3))) {
+        // Mark entry into the finite-mode keepalive, both before and between receipts.
         const signals = ["SIGTERM", "SIGHUP"];
         const before = signals.map(signal => process.listenerCount(signal));
         const timer = setInterval(() => {
           if (signals.every((signal, i) => process.listenerCount(signal) > before[i])) {
             clearInterval(timer);
-            writeFileSync("holding", "");
+            writeFileSync(call === 2 ? "holding" : `holding-${call}`, "");
           }
         }, 10).unref();
       }

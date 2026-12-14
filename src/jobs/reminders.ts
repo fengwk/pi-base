@@ -2,7 +2,7 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { isSessionDisposed, onSessionClose } from "../pi-session.js";
 import { isRootSession } from "../subagent/depth.js";
 import { escapeJobXmlText, sanitizeJobText } from "../xml.js";
-import { getActiveWaitTargetCount, pendingJobOutcomes } from "./delivery.js";
+import { pendingJobOutcomes } from "./delivery.js";
 import { formatElapsedDuration } from "./duration.js";
 import { sessionRef } from "./ids.js";
 import {
@@ -13,8 +13,8 @@ import { jobRegistry } from "./registry.js";
 import { showJobNotice } from "./ui/reminder.js";
 
 const lostIntro = {
-  fork: "This conversation was forked from another session.",
-  tree: "You moved to another point in this conversation.",
+  fork: "This session was forked from another session.",
+  tree: "You moved to another point in this session's history.",
   interrupted: "This subagent session was interrupted unexpectedly.",
   startup: "Session reopened with missing job results.",
   resume: "This session was resumed with missing job results.",
@@ -68,7 +68,7 @@ function snapshotText(sessionId: string): string | undefined {
   const detached = jobRegistry.detachedVisibleTo(sessionId);
   if (!jobs.length && !detached.length) return undefined;
   const now = Date.now();
-  const lines = ["The conversation was just compacted."];
+  const lines = ["This session's history was compacted."];
   if (jobs.length) {
     lines.push("These jobs were active at compaction.", "Jobs:");
     for (const job of jobs) {
@@ -77,11 +77,8 @@ function snapshotText(sessionId: string): string | undefined {
         lines.push(`- ${job.id} shell, ${job.state} ${age}: ${JSON.stringify(sanitizeJobText(job.command))}${job.outputPath ? `. Output: ${job.outputPath}` : ""}`);
       } else {
         const waiting = job.state === "running" && jobRegistry.isWaiting(job.sessionId);
-        const explicitWait = waiting ? getActiveWaitTargetCount(job.sessionId) : undefined;
         const count = waiting ? jobRegistry.owned(job.sessionId).length : 0;
-        const activity = explicitWait
-          ? `waiting for any of ${explicitWait},`
-          : count ? `waiting for ${count} job${count === 1 ? "" : "s"},` : waiting ? "waiting" : job.state;
+        const activity = count ? `waiting for ${count} job${count === 1 ? "" : "s"},` : waiting ? "waiting" : job.state;
         lines.push(`- ${job.id} ${subagentLabel(job.sessionId, job.agentType)}, ${activity} ${age}: ${JSON.stringify(sanitizeJobText(job.summary))}`);
       }
     }

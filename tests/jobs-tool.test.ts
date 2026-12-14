@@ -125,17 +125,17 @@ describe("jobs tool", () => {
   });
 
   // Intent: runtime message guidance must not depend on registration of these management tools.
-  it("registers job_list, job_cancel, and job_wait (model-only) without legacy aliases or promptGuidelines", async () => {
+  it("registers only job_list and job_cancel without legacy aliases or promptGuidelines", async () => {
     const root = makeRoot();
     const registered = tools();
-    expect([...registered.keys()]).toEqual(["job_list", "job_cancel", "job_wait"]);
-    expect(registered.get("job_wait").exposure).toBe("model-only");
+    expect([...registered.keys()]).toEqual(["job_list", "job_cancel"]);
+    expect(registered.has("job_wait")).toBe(false);
     for (const def of registered.values()) {
       expect(def.promptGuidelines).toBeUndefined();
       expect(def.description.length).toBeGreaterThan(20);
     }
     const result = await execList(root);
-    expect(result.content).toEqual([{ type: "text", text: "No jobs are running." }]);
+    expect(result.content).toEqual([{ type: "text", text: "No active jobs or detached processes are tracked in this session." }]);
   });
 
   // Intent: cancelling subagent jobs stops their descendants and tolerates a subagent session reference.

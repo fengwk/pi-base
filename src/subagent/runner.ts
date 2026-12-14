@@ -34,7 +34,7 @@ export interface SubagentSession {
   sessionId: string;
   agentType?: string;
   prompt(text: string, onEntered: () => void, canEnter?: () => boolean): Promise<void>;
-  setStep?(decide: (append: Append, info?: { yieldedWait?: boolean }) => "continue" | "end" | undefined, fail: (error: unknown) => void): void;
+  setStep?(decide: (append: Append) => "continue" | "end" | undefined, fail: (error: unknown) => void): void;
   reenter?(canEnter: () => boolean, commit: (append: Append) => boolean): Promise<void>;
   switchAgent?(agentType: string): Promise<SubagentSwitchResult | SubagentSwitchRollback>;
   pending?(): boolean;
@@ -207,7 +207,6 @@ async function execute(handle: SubagentSession, args: RunSubagentArgs, reservati
   let activity: ReturnType<typeof monitor> | undefined;
   let viewInstalled = false;
   let abortListenerAdded = false;
-  let lastTurnYieldedWait = false;
   const running = () => failure === undefined && !timeout && !aborting && (started && job ? job.state === "running" : !signal.aborted);
   const pending = () => !!queue?.peek() || !running();
   const hasResults = () => hasPendingJobWake(sessionId) || handle.hasUnreadResults?.();
@@ -357,20 +356,18 @@ async function execute(handle: SubagentSession, args: RunSubagentArgs, reservati
     signal.addEventListener("abort", onAbort, { once: true });
     abortListenerAdded = true;
     if (signal.aborted) cancelLocal(true);
-    handle.setStep?.((append, info) => {
-      lastTurnYieldedWait = Boolean(info?.yieldedWait);
+    handle.setStep?.(append => {
       if (!running()) return "end";
       if (activity?.terminal) return undefined; // Let Pi finish native retries.
       if (job && queue) {
         if (queue.commit(append, job.agentType)) return "continue";
         if (queue.peek()) return "end";
       }
-      if (info?.yieldedWait) return undefined;
       return appendReminder(append);
     }, fail);
     activity.progress({ kind: "status", text: `started ${type} session ${sessionId}` });
     await handle.prompt(args.prompt, entered, running);
-    if (running() && job && !started) throw Error("Subagent prompt did not enter the conversation.");
+    if (running() && job && !started) throw Error("The subagent session did not receive the prompt.");
     while (running()) {
       if (activity.terminal) {
         terminalFailure = Boolean(activity.terminal.aborted);
@@ -389,9 +386,7 @@ async function execute(handle: SubagentSession, args: RunSubagentArgs, reservati
       }
       if (handle.hasUnreadResults?.() && handle.reenter) {
         // The original role still owes a response. Startup also drains any new receipts once.
-        const skipBudgetReminder = lastTurnYieldedWait;
-        lastTurnYieldedWait = false;
-        await handle.reenter(running, append => { if (!skipBudgetReminder) appendReminder(append); return true; });
+        await handle.reenter(running, append => { appendReminder(append); return true; });
         continue;
       }
       if (hasUnfinishedJobs(sessionId) || handle.pending?.()) {

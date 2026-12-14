@@ -30,7 +30,7 @@ import { LSP_TOOL_NAMES } from "./schemas/lsp.js";
 import { JOB_TOOL_NAMES } from "./schemas/jobs.js";
 import { registerNotifySupport, type RegisterNotifySupportOptions } from "./notify.js";
 import { hasUnfinishedJobs } from "./jobs/registry.js";
-import { hasActiveJobWait, hasPendingJobWake } from "./jobs/delivery.js";
+import { hasPendingJobWake } from "./jobs/delivery.js";
 import { registerJobSupport } from "./jobs/index.js";
 import { registerJobsTools } from "./jobs/jobs-tool.js";
 import { cleanJobLogsOnce } from "./jobs/shell-jobs.js";
@@ -333,7 +333,7 @@ export default function piBaseExtension(pi: ExtensionAPI, options: PiBaseExtensi
     if (root) return lspManager.shutdownAll();
   });
   const hasJobWork = (sessionId: string) =>
-    hasUnfinishedJobs(sessionId) || hasPendingJobWake(sessionId) || hasActiveJobWait(sessionId);
+    hasUnfinishedJobs(sessionId) || hasPendingJobWake(sessionId);
   const notifyHooks = registerNotifySupport(pi, {
     loadSettings,
     ...options.notify,

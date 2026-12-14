@@ -21,7 +21,7 @@ import {
 import { Type } from "typebox";
 import { expect, it } from "vitest";
 import { finishJob, startJob, stopJobs } from "../src/jobs/control.js";
-import { detachSession, hasActiveJobWait, hasPendingJobWake, isJobWakePaused, pendingJobOutcomes } from "../src/jobs/delivery.js";
+import { detachSession, hasPendingJobWake, isJobWakePaused, pendingJobOutcomes } from "../src/jobs/delivery.js";
 import { newJobId } from "../src/jobs/ids.js";
 import { registerJobSupport } from "../src/jobs/index.js";
 import { registerJobsTools } from "../src/jobs/jobs-tool.js";
@@ -462,6 +462,44 @@ it.each(T14_MATRIX)(
   },
 );
 
+it.each(["manual", "after_reply"] as const)(
+  "T14: %s compaction records a panel stop quietly and delivers it on the next natural wake",
+  async (point) => {
+    // Intent: a quiet stop during compaction does not start a working request or hide the receipt from a later wake.
+    let h!: T14Fixture;
+    h = await compactionFixture(
+      [{ toolCall: "shell" }, { toolCall: "shell" }, { text: "launched" }, { text: "read receipts" }],
+      "tui",
+      {
+        onSummaryStart: async () => {
+          await stopJobs([h.ids[1]!], "user", "jobs_panel");
+          expect(pendingJobOutcomes(h.owner).has(h.ids[1]!)).toBe(true);
+        },
+      },
+    );
+    h.settingsManager.applyOverrides(AUTO_COMPACTION_OFF);
+    if (point === "after_reply") {
+      h.pi.on("turn_end", () => {
+        if (h.workingRequests.length === 3 && h.summaryRequests.length === 0) {
+          h.settingsManager.applyOverrides(THRESHOLD_COMPACTION_ON);
+        }
+      });
+    }
+
+    await h.session.prompt("launch A and B");
+    if (point === "manual") await h.session.compact();
+    await h.session.waitForIdle();
+    await expect.poll(() => pendingJobOutcomes(h.owner).size).toBe(0);
+    expect(h.workingRequests).toHaveLength(3);
+    expectReceiptsOnce(h, [1]);
+
+    expect(finishJob(h.ids[0]!, "completed", "A-FINISHED-AFTER-COMPACT")).toBe(true);
+    await h.session.waitForIdle();
+    expectOnceOnFirstRequest(h, [`STOP ${h.ids[1]!}`, "A-FINISHED-AFTER-COMPACT"], 3);
+    expectReceiptsOnce(h, [1, 0]);
+  },
+);
+
 const PAUSED_CASES = [
   { kind: "steer", order: "receipt-first" },
   { kind: "steer", order: "preempt-first" },
@@ -688,94 +726,4 @@ it("T14: post-reply auto-compaction before agent_before_settle delivers receipts
   expect(h.reopenResults()).toHaveLength(1);
   expect(pendingJobOutcomes(h.owner).size).toBe(0);
   expect(isJobWakePaused(h.owner)).toBe(false);
-});
-
-it.each(["manual", "post_reply"] as const)(
-  "T14 + job_wait (%s compact): summary does not consume wait, non-target B stays quiet, and target A later wakes once with both B and A",
-  async (compactKind) => {
-    // Intent: T14 — while waiting ONLY on A, compaction summary must NOT consume job_wait;
-    // non-target B finishing during compaction is recorded quietly without waking; later A wakes once seeing both B and A.
-    let h!: Awaited<ReturnType<typeof compactionFixture>>;
-    h = await compactionFixture(
-      [
-        { toolCall: "shell" },
-        { toolCall: "shell" },
-        { toolCall: "job_wait", getArgs: () => ({ ids: [h.ids[0]!] }) },
-        { text: "FINAL-AFTER-WAIT-AND-COMPACT" },
-      ],
-      "tui",
-      {
-        onSummaryStart: () => {
-          // Non-target B finishes during summary generation!
-          expect(finishJob(h.ids[1]!, "completed", "NON-TARGET-B-DURING-COMPACT")).toBe(true);
-        },
-      },
-    );
-    h.settingsManager.applyOverrides({ compaction: { enabled: false, keepRecentTokens: 1 } });
-    if (compactKind === "post_reply") {
-      h.pi.on("turn_end", (event) => {
-        if (event.toolResults.some((tr) => tr.toolName === "job_wait") && h.summaryRequests.length === 0) {
-          h.settingsManager.applyOverrides({ compaction: { enabled: true, reserveTokens: 99950, keepRecentTokens: 1 } });
-        }
-      });
-    }
-
-    await h.session.prompt("start A and B then wait on A");
-    await h.session.waitForIdle();
-
-    if (compactKind === "manual") {
-      expect(hasActiveJobWait(h.owner)).toBe(true);
-      await h.session.compact();
-      await h.session.waitForIdle();
-    }
-
-    // Summary ran, wait on A is STILL active, non-target B committed quietly with ZERO extra working request!
-    expect(h.summaryRequests).toHaveLength(1);
-    expect(hasActiveJobWait(h.owner)).toBe(true);
-    expect(h.workingRequests).toHaveLength(3);
-    expect(h.reopenResults().map((e) => JSON.stringify(e)).join("\n")).toContain("NON-TARGET-B-DURING-COMPACT");
-
-    // Now target A finishes -> wakes ONCE, and request #4 sees BOTH B and A!
-    expect(finishJob(h.ids[0]!, "completed", "TARGET-A-AFTER-COMPACT")).toBe(true);
-    await expect.poll(() => h.workingRequests.length).toBe(4);
-    await expect.poll(() => h.session.isIdle).toBe(true);
-    expect(hasActiveJobWait(h.owner)).toBe(false);
-    const wakeText = JSON.stringify(h.workingRequests[3]);
-    expect(wakeText).toContain("NON-TARGET-B-DURING-COMPACT");
-    expect(wakeText).toContain("TARGET-A-AFTER-COMPACT");
-    expect(h.reopenResults()).toHaveLength(2);
-  },
-);
-
-it("T14 + job_wait: target A finishing during post-reply compaction clears wait and appears on the first post-compact working request", async () => {
-  let h!: Awaited<ReturnType<typeof compactionFixture>>;
-  h = await compactionFixture(
-    [
-      { toolCall: "shell" },
-      { toolCall: "shell" },
-      { toolCall: "job_wait", getArgs: () => ({ ids: [h.ids[0]!] }) },
-      { text: "SAW-TARGET-A-IMMEDIATELY" },
-    ],
-    "tui",
-    {
-      onSummaryStart: () => {
-        expect(finishJob(h.ids[0]!, "completed", "TARGET-A-IN-COMPACT")).toBe(true);
-      },
-    },
-  );
-  h.settingsManager.applyOverrides({ compaction: { enabled: false } });
-  h.pi.on("turn_end", (event) => {
-    if (event.toolResults.some((tr) => tr.toolName === "job_wait") && h.summaryRequests.length === 0) {
-      h.settingsManager.applyOverrides({ compaction: { enabled: true, reserveTokens: 99950, keepRecentTokens: 1 } });
-    }
-  });
-
-  await h.session.prompt("start A and B then wait on A");
-  await h.session.waitForIdle();
-
-  expect(h.summaryRequests).toHaveLength(1);
-  expect(h.workingRequests).toHaveLength(4);
-  expect(hasActiveJobWait(h.owner)).toBe(false);
-  expect(JSON.stringify(h.workingRequests[3])).toContain("TARGET-A-IN-COMPACT");
-  expect(h.reopenResults()).toHaveLength(1);
 });

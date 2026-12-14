@@ -121,7 +121,7 @@ describe.skipIf(process.platform === "win32")("shell jobs on POSIX", () => {
     await writeFile(join(cwd, "go"), "");
     await waitFor(() => job.state === "ended");
     const outputPath = result.details.job.outputPath!;
-    expect(result.content).toBe(`Started background shell job ${id}. Output: ${outputPath}\nThe result will arrive automatically in <shell_result>.`);
+    expect(result.content).toBe(`Started background shell job ${id}. Output: ${outputPath}\nExpect <shell_result> asynchronously on completion, failure, or timeout.`);
     expect(await readFile(outputPath, "utf8")).toBe("background-output");
     expect(job.outcome).toBe("completed");
   });

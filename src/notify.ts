@@ -6,7 +6,6 @@ import { existsSync } from "node:fs";
 import { basename, dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { LoadedPiBaseSettings, NotifyConfig } from "./config.js";
-import { findJobWaitStep } from "./jobs/wait-result.js";
 import { isSessionDisposed, onRetryScheduled, onSessionClose } from "./pi-session.js";
 
 const DEFAULT_NOTIFY_COMMAND = [resolve(dirname(fileURLToPath(import.meta.url)), "..", "scripts", "notify.sh")];
@@ -285,7 +284,6 @@ function resolveAgentEndNotificationKind(
   const stopReason = lastAssistant?.stopReason;
   if (stopReason === "aborted" || stopReason === "pending") return undefined;
   if (stopReason === "error") return "session.error";
-  if (findJobWaitStep(event.messages)) return undefined;
   return "session.completed";
 }
 

@@ -288,7 +288,7 @@ function sanitizePermissionConfig(value: unknown): PermissionConfig | undefined 
   for (const [toolName, rule] of Object.entries(value as Record<string, unknown>)) {
     if (toolName === "bash") throw new Error("permission.bash: the bash tool was renamed to shell; move these rules to permission.shell.");
     if (toolName === "jobs") {
-      throw new Error("permission.jobs: the jobs tool was split into job_list, job_cancel, and job_wait; replace permission.jobs with rules for permission.job_list, permission.job_cancel, and permission.job_wait.");
+      throw new Error("permission.jobs: the jobs tool was split into job_list and job_cancel; replace permission.jobs with rules for permission.job_list and permission.job_cancel.");
     }
     output[toolName] = sanitizePermissionRule(rule, `permission.${toolName}`);
   }
@@ -315,7 +315,7 @@ function sanitizeCollapsedToolResultConfig(value: unknown, path: string): NonNeg
       throw new InvalidRenderValueError(`${path}.bash: the bash tool was renamed to shell; use ${path}.shell.`);
     }
     if (toolName === "jobs") {
-      throw new InvalidRenderValueError(`${path}.jobs: the jobs tool was split into job_list, job_cancel, and job_wait; use ${path}.job_list, ${path}.job_cancel, or ${path}.job_wait.`);
+      throw new InvalidRenderValueError(`${path}.jobs: the jobs tool was split into job_list and job_cancel; use ${path}.job_list or ${path}.job_cancel.`);
     }
     output[toolName] = sanitizeBoundedInteger(count, `${path}.${toolName}`, 0, "non-negative integer", InvalidRenderValueError);
   }
@@ -458,7 +458,7 @@ function sanitizeContextCompressionToolsConfig(value: unknown): string[] {
     if (!normalizedToolName) throw new Error("contextCompression.tools contains an empty tool name.");
     if (normalizedToolName === "bash") throw new Error('contextCompression.tools: the bash tool was renamed to shell; replace "bash" with "shell".');
     if (normalizedToolName === "jobs") {
-      throw new Error('contextCompression.tools: the jobs tool was split into job_list, job_cancel, and job_wait; replace "jobs" with "job_list", "job_cancel", or "job_wait".');
+      throw new Error('contextCompression.tools: the jobs tool was split into job_list and job_cancel; replace "jobs" with "job_list" or "job_cancel".');
     }
     if (seen.has(normalizedToolName)) continue;
     seen.add(normalizedToolName);
@@ -519,7 +519,7 @@ function sanitizeToolModelsConfig(value: unknown): ToolModelsConfig {
     }
     if (toolName === "bash") throw new Error("toolModels.bash: the bash tool was renamed to shell; move these rules to toolModels.shell.");
     if (toolName === "jobs") {
-      throw new Error("toolModels.jobs: the jobs tool was split into job_list, job_cancel, and job_wait, which follow shell and task automatically. Configure toolModels.shell or toolModels.task, or use permission.job_list, permission.job_cancel, or permission.job_wait to restrict calls.");
+      throw new Error("toolModels.jobs: the jobs tool was split into job_list and job_cancel, which follow shell and task automatically. Configure toolModels.shell or toolModels.task, or use permission.job_list or permission.job_cancel to restrict calls.");
     }
     if ((JOB_TOOL_NAMES as readonly string[]).includes(toolName)) {
       throw new Error(`toolModels.${toolName}: ${toolName} follows shell and task automatically. Configure toolModels.shell or toolModels.task, or use permission.${toolName} to restrict calls.`);
