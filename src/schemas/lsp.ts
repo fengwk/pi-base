@@ -19,5 +19,5 @@ export const lspWorkspaceSymbolsSchema = Type.Object({
 export const lspJavaDecompileSchema = Type.Object({
   path: Type.String({ description: "Any local `.java` file in the target workspace. This path is used to infer the workspace root and locate JDTLS." }),
   workdir: Type.Optional(Type.String({ description: "Working directory for resolving relative paths. Defaults to the agent's current working directory. If provided, relative paths resolve from that directory." })),
-  target: Type.String({ description: "A raw `jdt://` URI, a workspace symbol output line, or a `file://` / `.class` path." }),
+  target: Type.String({ description: "A raw `jdt://` URI, an LSP output line containing a `jdt://` URI, or a standalone `file://` URI / `.class` path." }),
 });

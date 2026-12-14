@@ -170,7 +170,7 @@ job_cancel({ ids: ["jb_…", "jb_…"] })
 | `maxDepth` | 2 | 根会话深度为 1，达到上限后不注入 `task` |
 | `maxConcurrency` | 10 | 限制每个发起会话直接委派的并发数 |
 | `maxTotalConcurrency` | 不启用 | 限制整棵委派树的并发数 |
-| `maxTurns` | 50 | 未指定 `max_turns` 时的软预算 |
+| `maxTurns` | 50 | 派发或恢复时未指定 `max_turns` 的默认软预算 |
 | `idleTimeoutMs` | 不启用 | 限制子会话连续无活动的时长 |
 | `modelMaxRetries` | 继承 Pi 的 `retry.maxRetries` | 子会话的模型请求重试上限，0 表示禁用 |
 
@@ -218,7 +218,7 @@ job_cancel({ ids: ["jb_…", "jb_…"] })
 
 [活动监测](../src/subagent/monitor.ts)分别跟踪步骤预算和无活动时间：
 
-- **预算控制汇报频率。** 计数从派发、resume 或最近一次已提交的 steer 开始，只计成功的助手步骤。下次提醒阈值（`nextReminderAt`）初始为 `max_turns`；达到阈值后的首个包含普通工具调用的成功步骤会尝试写入[阶段报告提醒](../prompts/subagent-max-turns.md)。纯文本步骤既不消耗到期提醒，也不触发额外请求；提醒仅在实际追加成功后才计为已送达（据此区分首次与重复提醒并汇报进度），随后将下次阈值设为当前成功步数 `+ 5`，不对过期阈值机械累加导致追补。追加失败不产生虚假进度，也不推进提醒状态。达到预算既不强制停止，也不保证立即产出报告。新输入优先于到期提醒；仅在实际提交 steer 后重置计数与提醒阈值（撤回或失败不重置），预算仍为派发或恢复时确定的值。
+- **预算控制汇报频率。** 计数从派发、resume 或最近一次已提交的 steer 开始，只计成功的助手步骤。下次提醒阈值（`nextReminderAt`）初始为 `max_turns`；达到阈值后的首个包含普通工具调用的成功步骤会尝试写入[阶段报告提醒](../prompts/subagent-max-turns.md)。纯文本步骤既不消耗到期提醒，也不触发额外请求；提醒仅在实际追加成功后才计为已送达（据此区分首次与重复提醒并汇报进度），随后将下次阈值设为当前成功步数 `+ 5`，不对过期阈值机械累加导致追补。追加失败不产生虚假进度，也不推进提醒状态。达到预算既不强制停止，也不保证立即产出报告。新输入优先于到期提醒；仅在实际提交 steer 后重置计数与提醒阈值（撤回或失败不重置也不改预算），未指定 `max_turns` 时沿用当前预算，显式指定时按同批最后一条指定值更新预算。
 - **无活动超时控制停滞。** 会话活动重置计时。工具执行中、等待子任务或停止时暂停计时。已登记的 Job 触发超时后由控制层停止子树。`max_turns` 不是硬超时，`idleTimeoutMs` 也不限制总运行时间。
 - **错误按运行结果处理。** 允许 Pi 完成自身的重试。最终错误、截断或不可恢复的中断不能把工具调用步骤当作完成报告。失败或停止时可附本次工作已有的部分文本。
 
@@ -369,7 +369,7 @@ SDK 需要等待在途运行中止、执行关闭流程并记录停止回执时�
 
 手动或自动压缩后的首个工作请求还会补充最多 8 条当前分支因本次压缩不再可见的任务结果，保留状态及日志路径或子会话引用，按 Job ID 去重，跳过已有可见回执的 ID，优先保留清理风险、失败和超时。请求出错、中断或响应被截断后可再次补充，成功响应后不再重复。不重放回执，不额外持久化或唤醒，也不保证模型处理这些结果。
 
-[工具输出压缩](../src/context-compression.ts)与 Pi 的会话压缩各自工作。前者跳过带有效 `details.job` 的启动结果，保留 ID 和日志线索；自定义回执和提醒不是普通工具输出。仅在扩展使用定制模型或思考档位发出的摘要请求中，长回执才会缩短并标明来源；普通请求和 Pi 原生压缩回退不受影响。
+[工具输出压缩](../src/context-compression.ts)与 Pi 的会话压缩各自工作。前者跳过带有效 `details.job` 的启动结果，保留 ID 和日志线索；自定义回执和提醒不是普通工具输出。仅在配置了 `compactionModel`（且模型或 `compactionThinkingLevel` 与当前会话不同）并由扩展发出的摘要请求中，长回执才会缩短并标明来源；普通请求和 Pi 原生压缩回退不受影响。
 
 ## 10. 消息协议
 
@@ -496,7 +496,7 @@ SDK 需要等待在途运行中止、执行关闭流程并记录停止回执时�
 |---|---|---|
 | `shell` / `task` 的工具结果 | `details.job`：`id`、`kind`、`summary`，按类型附 `sessionId`、`agentType`、`outputPath`、`pid` | 记录启动，`kind` 为 `shell`、`subagent` 或 `detached` |
 | `task` 的操作确认 | `details.taskAction`：动作、Job ID、会话 ID、角色和可选的切换前角色 | 区分 `dispatch`、`resume`、`steer`；steer 不增加启动记录 |
-| `pi-base-job-result` 自定义消息 | `details.endedJobIds`、`details.jobs[]`，取消时可附 `reason`、`cause`，连带停止可附原始触发来源 `origin`；仅清理异常或退出移交时附 `cleanup`（`unconfirmed` 或 `deferred_on_quit`） | 确认回执，保存各项结果、摘要、时长和最终角色 |
+| `pi-base-job-result` 自定义消息 | `details.endedJobIds`、`details.jobs[]`，取消时可附 `reason`、`cause`，连带停止可附原始触发来源 `origin`；清理异常、退出移交或退出时已确认清理时附 `cleanup`（`unconfirmed`、`deferred_on_quit` 或退出时的 `confirmed`） | 确认回执，保存各项结果、摘要、时长和最终角色 |
 | `job_cancel`（及只读历史 `jobs` 取消）工具结果 | `details.endedJobIds`、`outcomes` | 记录本次取消取得的结束事实，结束 ID 可包含递归停止的后代 |
 | `pi-base-job-end` 内部条目 | `data.endedJobIds`、`reason: "model"`、`outcomes` | 持久化嵌套取消，不展示给模型 |
 | `pi-base-job-steer` 自定义消息 | `details.jobId`、`sequence` 和提示正文 | 标识一次已送达的追加输入 |

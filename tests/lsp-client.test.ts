@@ -6,7 +6,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { describe, expect, it, vi } from "vitest";
-import { buildJdtlsWorkspaceDataDir, LspClient, LspManager, lspManager } from "../src/lsp/client.js";
+import { buildJdtlsWorkspaceDataDir, buildLspSpawnInvocation, LspClient, LspManager, lspManager } from "../src/lsp/client.js";
 import { LspDiscoveryResolver } from "../src/lsp/discovery.js";
 import { createTempWorkspace, writeWorkspaceFile } from "./helpers.js";
 
@@ -1415,6 +1415,41 @@ describe("LspClient internals", () => {
         initSpy.mockRestore();
         stopSpy.mockRestore();
       }
+    });
+
+    it("routes Windows .cmd/.bat LSP shims through cmd.exe while keeping native binaries direct", () => {
+      // Intent: Node >= 22.19 fails with EINVAL when spawning .cmd/.bat directly on Windows.
+      const cmdShim = buildLspSpawnInvocation(
+        ["C:\\Users\\Alice Smith\\AppData\\npm\\typescript-language-server.cmd", "--stdio", "100%PATH%"],
+        "win32",
+        "C:\\Windows\\System32\\cmd.exe",
+      );
+      expect(cmdShim).toEqual({
+        command: "C:\\Windows\\System32\\cmd.exe",
+        args: [
+          "/d",
+          "/s",
+          "/c",
+          '""C:\\Users\\Alice Smith\\AppData\\npm\\typescript-language-server.cmd" "--stdio" "100"^%"PATH"^%"""',
+        ],
+        windowsVerbatimArguments: true,
+      });
+
+      const winExe = buildLspSpawnInvocation(["C:\\tools\\gopls.exe", "-remote=auto"], "win32");
+      expect(winExe).toEqual({ command: "C:\\tools\\gopls.exe", args: ["-remote=auto"] });
+
+      const posixBin = buildLspSpawnInvocation(["/usr/local/bin/jdtls.cmd", "--stdio"], "linux");
+      expect(posixBin).toEqual({ command: "/usr/local/bin/jdtls.cmd", args: ["--stdio"] });
+    });
+
+    it("rejects non-regular files when opening an LSP document", async () => {
+      // Intent: readLspTextFile must fail fast on directories/special files instead of blocking or misreading.
+      const root = await createTempWorkspace();
+      const dirAsFile = join(root, "fake.ts");
+      await mkdir(dirAsFile, { recursive: true });
+      const client = new LspClient(root, { id: "typescript", command: ["fake-lsp"], extensions: [".ts"] } as any);
+      (client as any).proc = { stdin: { write: () => undefined }, exitCode: null, killed: false };
+      await expect(client.openFile(dirAsFile)).rejects.toThrow("not a regular file");
     });
   });
 });

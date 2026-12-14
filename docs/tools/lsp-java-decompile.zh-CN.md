@@ -23,7 +23,7 @@
 |------|------|------|
 | `path` | 是 | 目标 Java workspace 中任意本地 `.java` 文件 |
 | `workdir` | 否 | 相对路径解析基准 |
-| `target` | 是 | `jdt://` URI、包含 URI 的结果行、`file://` URI 或 `.class` 路径 |
+| `target` | 是 | `jdt://` URI、包含 `jdt://` URI 的结果行、单独的 `file://` URI 或 `.class` 路径 |
 
 ## 执行链
 

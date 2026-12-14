@@ -2233,4 +2233,70 @@ describe("permission guard", () => {
       expect(await evaluate(row.toolName, row.input), row.label).toBe(row.expected);
     }
   });
+
+  it("checks both path and non-jdt target for lsp_java_decompile", async () => {
+    // Intent: lsp_java_decompile uses `path` only to pick the workspace while `target` can point to
+    // any local .class or file:// URL, so path permissions must cover both unless target is a jdt:// URI.
+    const root = await createTempWorkspace();
+    const outsideAsk = await createTempWorkspace();
+    const outsideDeny = await createTempWorkspace();
+    await mkdir(join(root, "src"), { recursive: true });
+    await writeFile(join(root, "src", "Main.java"), "class Main {}\n", "utf8");
+    const askClass = join(outsideAsk, "Ask.class");
+    await writeFile(askClass, "bytecode", "utf8");
+    const denyClass = join(outsideDeny, "Secret.class");
+    await writeFile(denyClass, "bytecode", "utf8");
+    const insideClass = join(root, "src", "Local.class");
+    await writeFile(insideClass, "bytecode", "utf8");
+    await writeProjectSettings(root, {
+      permission: {
+        lsp_java_decompile: {
+          "*": "ask",
+          "src/**": "allow",
+          [`${outsideDeny}/**`]: "deny",
+        },
+      },
+    });
+    const registry = createToolRegistry();
+    registerPermissionGuard(registry.pi as any);
+    await registry.emit("session_start", { reason: "startup" }, { cwd: root });
+
+    // Local .class target inside allowed src/** is allowed.
+    expect(
+      await registry.emit("tool_call", {
+        toolName: "lsp_java_decompile",
+        input: { path: "src/Main.java", target: "src/Local.class" },
+      }, { cwd: root, hasUI: false }),
+    ).toBeUndefined();
+
+    // External jdt:// URI delegates to JDTLS rather than local file resolution and remains allowed.
+    expect(
+      await registry.emit("tool_call", {
+        toolName: "lsp_java_decompile",
+        input: { path: "src/Main.java", target: "jdt://contents/java.base/java.lang/String.class" },
+      }, { cwd: root, hasUI: false }),
+    ).toBeUndefined();
+
+    // Outside .class target under `* -> ask` requires approval even when workspace `path` is allowed.
+    for (const target of [askClass, `file://${askClass}`]) {
+      expect(
+        await registry.emit("tool_call", {
+          toolName: "lsp_java_decompile",
+          input: { path: "src/Main.java", target },
+        }, { cwd: root, hasUI: false }),
+        target,
+      ).toMatchObject({ block: true, reason: expect.stringContaining("Permission approval is required") });
+    }
+
+    // Denied outside .class path and file:// URL are denied even when workspace `path` is allowed.
+    for (const target of [denyClass, `file://${denyClass}`]) {
+      expect(
+        await registry.emit("tool_call", {
+          toolName: "lsp_java_decompile",
+          input: { path: "src/Main.java", target },
+        }, { cwd: root, hasUI: false }),
+        target,
+      ).toMatchObject({ block: true, reason: expect.stringContaining("denied") });
+    }
+  });
 });

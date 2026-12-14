@@ -187,6 +187,115 @@ function buildGenericTargetDescriptor(_toolName: string): TargetDescriptor {
   return { allowCandidates: ["*"] };
 }
 
+async function describePathTarget(
+  toolName: string,
+  rawInputPath: string,
+  rawWorkdir: unknown,
+  cwd: string,
+  loaded: LoadedPiBaseSettings,
+  platform: NodeJS.Platform,
+  syntaxPlatform: NodeJS.Platform,
+  fsOps: PermissionPathFs,
+): Promise<TargetDescriptor> {
+  const pathApi = pathApiForPlatform(syntaxPlatform);
+  const trustedRoot = resolveTrustedRoot(cwd, loaded, syntaxPlatform);
+  let targetCwd: string;
+  let malformedWorkdir = false;
+  try {
+    targetCwd = resolveToolWorkdir(rawWorkdir, cwd, syntaxPlatform).cwd;
+  } catch {
+    // Argument validation belongs to the tool. Keep session cwd aliases for explicit deny rules,
+    // and treat the target as indeterminate so malformed workdir cannot auto-grant allow.
+    malformedWorkdir = true;
+    targetCwd = pathApi.resolve(cwd);
+  }
+  const resolvePath = LSP_TOOL_NAMES.some((name) => name === toolName) ? resolveLspToolPath : resolveToolPath;
+  let target: { rawPath: string; absolutePath: string };
+  try {
+    target = resolvePath(rawInputPath, targetCwd, syntaxPlatform);
+  } catch {
+    // A malformed file URL will be rejected by the LSP tool itself; preserve the raw input for
+    // explicit deny rules and avoid auto-allowing when restrictive rules apply.
+    return {
+      allowCandidates: [],
+      restrictiveAliases: uniquePathStrings([rawInputPath]),
+      indeterminate: true,
+      pathPlatform: platform,
+    };
+  }
+
+  const relativeToWorkdir = normalizeRelativePath(pathApi.relative(targetCwd, target.absolutePath));
+  const lexicalRelativeToTrustedRoot = relativePathWithinRoot(trustedRoot, target.absolutePath, syntaxPlatform);
+  const lexicalAliases = uniquePathStrings([
+    target.rawPath,
+    relativeToWorkdir,
+    lexicalRelativeToTrustedRoot,
+    target.absolutePath,
+  ]);
+
+  if (malformedWorkdir) {
+    return {
+      allowCandidates: [],
+      restrictiveAliases: lexicalAliases,
+      indeterminate: true,
+      pathPlatform: platform,
+    };
+  }
+
+  let canonicalRoot: string;
+  try {
+    canonicalRoot = await fsOps.realpath(trustedRoot);
+  } catch {
+    return {
+      allowCandidates: [],
+      restrictiveAliases: lexicalAliases,
+      indeterminate: true,
+      pathPlatform: platform,
+    };
+  }
+
+  const resolvedTarget = await resolveCanonicalPath(target.absolutePath, syntaxPlatform, fsOps);
+  if (!resolvedTarget.ok) {
+    return {
+      allowCandidates: [],
+      restrictiveAliases: lexicalAliases,
+      indeterminate: true,
+      pathPlatform: platform,
+    };
+  }
+
+  const canonicalRelative = relativePathWithinRoot(canonicalRoot, resolvedTarget.canonicalPath, syntaxPlatform);
+  const allowRelativeCandidate = canonicalRelative ? normalizeSlashes(canonicalRelative) : undefined;
+  const allowAbsoluteCandidate = normalizeSlashes(resolvedTarget.canonicalPath);
+  const allowCandidates = uniquePathStrings([
+    allowRelativeCandidate,
+    allowAbsoluteCandidate,
+  ]);
+  const allowSet = new Set(allowCandidates);
+  const restrictiveAliases = lexicalAliases.filter((alias) => !allowSet.has(alias));
+  return {
+    allowCandidates,
+    allowRelativeCandidate,
+    allowAbsoluteCandidate,
+    restrictiveAliases,
+    pathPlatform: platform,
+  };
+}
+
+function moreRestrictiveAction(first: PermissionAction, second: PermissionAction): PermissionAction {
+  if (first === "deny" || second === "deny") return "deny";
+  if (first === "ask" || second === "ask") return "ask";
+  return "allow";
+}
+
+function getDecompileFileTarget(toolName: string, input: Record<string, unknown>): string | undefined {
+  if (toolName !== "lsp_java_decompile") return undefined;
+  if (typeof input.target !== "string") return undefined;
+  const trimmed = input.target.trim();
+  if (!trimmed || trimmed.includes("jdt://")) return undefined;
+  return trimmed;
+}
+
 async function describeTarget(
   toolName: string,
   input: Record<string, unknown>,
@@ -197,89 +306,7 @@ async function describeTarget(
   fsOps: PermissionPathFs,
 ): Promise<TargetDescriptor> {
   if (typeof input.path === "string" && input.path.length > 0) {
-    const pathApi = pathApiForPlatform(syntaxPlatform);
-    const trustedRoot = resolveTrustedRoot(cwd, loaded, syntaxPlatform);
-    let targetCwd: string;
-    let malformedWorkdir = false;
-    try {
-      targetCwd = resolveToolWorkdir(input.workdir, cwd, syntaxPlatform).cwd;
-    } catch {
-      // Argument validation belongs to the tool. Keep session cwd aliases for explicit deny rules,
-      // and treat the target as indeterminate so malformed workdir cannot auto-grant allow.
-      malformedWorkdir = true;
-      targetCwd = pathApi.resolve(cwd);
-    }
-    const resolvePath = LSP_TOOL_NAMES.some((name) => name === toolName) ? resolveLspToolPath : resolveToolPath;
-    let target: { rawPath: string; absolutePath: string };
-    try {
-      target = resolvePath(input.path, targetCwd, syntaxPlatform);
-    } catch {
-      // A malformed file URL will be rejected by the LSP tool itself; preserve the raw input for
-      // explicit deny rules and avoid auto-allowing when restrictive rules apply.
-      return {
-        allowCandidates: [],
-        restrictiveAliases: uniquePathStrings([input.path]),
-        indeterminate: true,
-        pathPlatform: platform,
-      };
-    }
-
-    const relativeToWorkdir = normalizeRelativePath(pathApi.relative(targetCwd, target.absolutePath));
-    const lexicalRelativeToTrustedRoot = relativePathWithinRoot(trustedRoot, target.absolutePath, syntaxPlatform);
-    const lexicalAliases = uniquePathStrings([
-      target.rawPath,
-      relativeToWorkdir,
-      lexicalRelativeToTrustedRoot,
-      target.absolutePath,
-    ]);
-
-    if (malformedWorkdir) {
-      return {
-        allowCandidates: [],
-        restrictiveAliases: lexicalAliases,
-        indeterminate: true,
-        pathPlatform: platform,
-      };
-    }
-
-    let canonicalRoot: string;
-    try {
-      canonicalRoot = await fsOps.realpath(trustedRoot);
-    } catch {
-      return {
-        allowCandidates: [],
-        restrictiveAliases: lexicalAliases,
-        indeterminate: true,
-        pathPlatform: platform,
-      };
-    }
-
-    const resolvedTarget = await resolveCanonicalPath(target.absolutePath, syntaxPlatform, fsOps);
-    if (!resolvedTarget.ok) {
-      return {
-        allowCandidates: [],
-        restrictiveAliases: lexicalAliases,
-        indeterminate: true,
-        pathPlatform: platform,
-      };
-    }
-
-    const canonicalRelative = relativePathWithinRoot(canonicalRoot, resolvedTarget.canonicalPath, syntaxPlatform);
-    const allowRelativeCandidate = canonicalRelative ? normalizeSlashes(canonicalRelative) : undefined;
-    const allowAbsoluteCandidate = normalizeSlashes(resolvedTarget.canonicalPath);
-    const allowCandidates = uniquePathStrings([
-      allowRelativeCandidate,
-      allowAbsoluteCandidate,
-    ]);
-    const allowSet = new Set(allowCandidates);
-    const restrictiveAliases = lexicalAliases.filter((alias) => !allowSet.has(alias));
-    return {
-      allowCandidates,
-      allowRelativeCandidate,
-      allowAbsoluteCandidate,
-      restrictiveAliases,
-      pathPlatform: platform,
-    };
+    return describePathTarget(toolName, input.path, input.workdir, cwd, loaded, platform, syntaxPlatform, fsOps);
   }
   if (typeof input.command === "string") {
     return buildCommandTargetDescriptor(input.command);
@@ -448,7 +475,12 @@ function summarizePromptInput(input: unknown): string {
   if (!input || typeof input !== "object") return stringifyPromptArguments(input);
   const record = input as Record<string, unknown>;
   if (typeof record.command === "string") return record.command;
-  if (typeof record.path === "string") return record.path;
+  if (typeof record.path === "string") {
+    if (typeof record.target === "string" && record.target.trim().length > 0 && !record.target.includes("jdt://")) {
+      return `${record.path} -> ${record.target.trim()}`;
+    }
+    return record.path;
+  }
 
   const summaryEntries = Object.entries(record).filter(([key]) => ![
     "workdir",
@@ -584,13 +616,26 @@ export function registerPermissionGuard(
     if (!hasRestrictiveRule(globalRules, toolRules)) return undefined;
 
     const syntaxPlatform = resolvePathSyntaxPlatform(platform, ctx.cwd, hasCustomFs);
-    const action = event.toolName === "shell" && typeof event.input.command === "string"
-      ? evaluateBashRules(event.input.command, globalRules, toolRules)
-      : evaluateRules(
-          await describeTarget(event.toolName, event.input, ctx.cwd, loaded, platform, syntaxPlatform, pathFs),
+    let action: PermissionAction;
+    if (event.toolName === "shell" && typeof event.input.command === "string") {
+      action = evaluateBashRules(event.input.command, globalRules, toolRules);
+    } else {
+      action = evaluateRules(
+        await describeTarget(event.toolName, event.input, ctx.cwd, loaded, platform, syntaxPlatform, pathFs),
+        globalRules,
+        toolRules,
+      );
+      const decompileFileTarget = getDecompileFileTarget(event.toolName, event.input);
+      if (decompileFileTarget && action !== "deny") {
+        const workdir = (event.input as Record<string, unknown>).workdir;
+        const targetAction = evaluateRules(
+          await describePathTarget(event.toolName, decompileFileTarget, workdir, ctx.cwd, loaded, platform, syntaxPlatform, pathFs),
           globalRules,
           toolRules,
         );
+        action = moreRestrictiveAction(action, targetAction);
+      }
+    }
 
     if (action === "allow") return undefined;
     if (action === "deny") {

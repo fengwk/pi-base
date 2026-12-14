@@ -1,4 +1,5 @@
 import { readFileSync } from "node:fs";
+import { systemReminder } from "../jobs/records.js";
 import { jobRegistry, type SubagentJob } from "../jobs/registry.js";
 import type { RunSubagentArgs, SubagentProgressUpdate, SubagentSession } from "./runner.js";
 
@@ -48,8 +49,7 @@ export function monitor(handle: SubagentSession, args: RunSubagentArgs, job: Sub
   const active = new Map<string, string>();
   let timer: NodeJS.Timeout | undefined;
   let waiting = jobRegistry.isWaiting(id);
-  let turns = 0, tools = 0, base = 0;
-  const limit = args.maxTurns;
+  let turns = 0, tools = 0, base = 0, limit = args.maxTurns;
   let nextReminderAt = limit && limit > 0 ? limit : undefined;
   let reminded = false;
   let terminal: { error: string; aborted: boolean } | undefined;
@@ -114,8 +114,9 @@ export function monitor(handle: SubagentSession, args: RunSubagentArgs, job: Sub
   return {
     get terminal() { return terminal; }, get partial() { return partial; }, get needsResponse() { return needsResponse; },
     withdrawn() { if (terminal?.aborted) terminal = undefined; },
-    restart() {
+    restart(next?: number) {
       base = turns;
+      if (next !== undefined) limit = next;
       nextReminderAt = limit && limit > 0 ? limit : undefined;
       reminded = false;
     },
@@ -128,9 +129,9 @@ export function monitor(handle: SubagentSession, args: RunSubagentArgs, job: Sub
       const text = repeated
         ? `turn budget still exceeded (${count}/${limit}); asking subagent for an updated phase report`
         : `turn budget reached (${count}/${limit}); asking subagent for a phase report`;
-      const content = finishPrompt + (repeated
+      const content = systemReminder(finishPrompt + (repeated
         ? `\n\nThis is a repeated reminder. You are ${past} successful assistant turns past the budget (${count}/${limit}). Return an updated phase report now.`
-        : "");
+        : ""));
       return {
         text,
         content,

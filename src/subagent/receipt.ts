@@ -1,6 +1,6 @@
 import { sessionRef } from "../jobs/ids.js";
 import { jobRegistry, type SubagentJob } from "../jobs/registry.js";
-import { escapeJobText as escape } from "../xml.js";
+import { escapeJobText as escapeAttr, escapeJobXmlText as escapeText } from "../xml.js";
 import { bounded } from "./monitor.js";
 import type { RunResult } from "./runner.js";
 
@@ -9,9 +9,9 @@ export function formatRunResult(result: RunResult, prompt = "", job?: SubagentJo
   const timedOut = result.cleanup !== "unconfirmed"
     && (result.timedOut === true || (job?.outcome ?? job?.ending?.intent.kind) === "timed_out");
   const state = timedOut ? "timed_out" : result.state === "error" ? "failed" : result.state;
-  const block = (tag: string, text: string) => `<${tag}>\n${escape(text)}\n</${tag}>`;
+  const block = (tag: string, text: string) => `<${tag}>\n${escapeText(text)}\n</${tag}>`;
   const id = result.sessionId ? sessionRef(result.sessionId) : "";
-  const lines = [`<subagent_result${job ? ` job_id="${escape(job.id)}"` : ""} session_id="${escape(id)}" state="${state}">`,
+  const lines = [`<subagent_result${job ? ` job_id="${escapeAttr(job.id)}"` : ""} session_id="${escapeAttr(id)}" state="${state}">`,
     block("task", prompt), ...steers.map(text => block("steer", text))];
   if (state === "completed") lines.push(block("result", result.report ?? "(no textual report produced)"));
   else {

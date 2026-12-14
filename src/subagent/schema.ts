@@ -17,7 +17,7 @@ export const taskSchema = Type.Object({
   })),
   max_turns: Type.Optional(Type.Integer({
     minimum: 1,
-    description: "Soft turn budget for requesting a phase report, set only at dispatch or resume; omit to use the configured default. A delivered steer restarts the count without changing the budget.",
+    description: "Soft turn budget for requesting a phase report; omit to use the configured default on dispatch or resume, or to keep the current budget when steering. A delivered steer restarts the count.",
   })),
   session_id: Type.Optional(Type.String({
     description: "Full subagent session ID (se_…) from the dispatch confirmation or <subagent_result>. Steers a running job or resumes an idle session.",

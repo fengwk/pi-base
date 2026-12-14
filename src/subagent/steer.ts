@@ -10,6 +10,7 @@ interface Steer {
   sequence: number;
   prompt: string;
   agentType?: string;
+  maxTurns?: number;
   signal?: AbortSignal;
   authorize?: (source: string) => void;
   finish(reply: Reply): void;
@@ -23,15 +24,15 @@ export class SteerQueue {
   private sequence = 0;
   readonly delivered: string[] = [];
 
-  constructor(private readonly job: SubagentJob, private readonly restartBudget: () => void) {
+  constructor(private readonly job: SubagentJob, private readonly restartBudget: (limit?: number) => void) {
     queues.set(job.id, this);
   }
 
-  enqueue(prompt: string, agentType: string | undefined, signal?: AbortSignal,
+  enqueue(prompt: string, agentType: string | undefined, maxTurns?: number, signal?: AbortSignal,
     authorize?: Steer["authorize"]): Promise<Reply> {
     return new Promise(resolve => {
       const withdraw = () => steer.finish({ delivered: false, reason: "interrupted" });
-      const steer: Steer = { prompt, agentType, signal, authorize, sequence: ++this.sequence,
+      const steer: Steer = { prompt, agentType, maxTurns, signal, authorize, sequence: ++this.sequence,
         finish: reply => {
           const index = this.pending.indexOf(steer);
           if (index >= 0) this.pending.splice(index, 1);
@@ -79,7 +80,7 @@ export class SteerQueue {
       if (!append(JOB_STEER_MESSAGE, content, { jobId, sequence: head.sequence })) throw Error("Could not persist steer.");
       committed = true;
       this.delivered.push(head.prompt);
-      this.restartBudget();
+      this.restartBudget(head.maxTurns);
       head.finish({ delivered: true, action: { action: "steer", jobId, sessionId, agentType: role, previousType } });
       if (previousType) jobRegistry.updateSubagent(jobId, { agentType: role });
     }

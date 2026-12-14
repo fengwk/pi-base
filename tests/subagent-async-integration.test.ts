@@ -92,7 +92,7 @@ describe("offline real-session async subagent integration", () => {
     const refresh = vi.fn();
     const unsubscribe = getLiveSubagentView(job.sessionId)!.subscribeRefresh!(refresh);
     const inputs = Array.from({ length: mode === "duplicate" ? 2 : mode === "budget" ? 0 : 1 }, () =>
-      queue.enqueue("UNIQUE-INPUT", mode === "switch" ? "other" : undefined, controller.signal));
+      queue.enqueue("UNIQUE-INPUT", mode === "switch" ? "other" : undefined, undefined, controller.signal));
     if (mode === "withdraw") controller.abort();
     release.open();
     const result = await run;
@@ -134,8 +134,9 @@ describe("offline real-session async subagent integration", () => {
     expect(customEntries(child.session, "pi-base-job-steer")).toHaveLength(1);
   });
 
-  it("restarts a soft budget from the last committed input", async () => {
-    // Intent: count two new turns from the last committed input before issuing a reminder.
+  it("restarts a soft budget from the last committed input and preserves an explicit steer update", async () => {
+    // Intent: the first steer updates the budget from 1 to 2, a following steer without maxTurns keeps 2,
+    // and two new turns run before issuing a reminder.
     const reached = gate(), release = gate();
     cleanups.push(release.open);
     const parent = await setup([]);
@@ -144,10 +145,10 @@ describe("offline real-session async subagent integration", () => {
       pi.on("turn_end", async event => { if (!event.turnIndex) { reached.open(); await release.wait; } });
     }, "print", { persistedSession: true });
     let job!: SubagentJob;
-    const run = runSubagent(context(parent.session), { agentType: "worker", prompt: "start", childDepth: 1, maxTurns: 2, onStarted: j => { job = j; } }, factory(child.session, "worker"));
+    const run = runSubagent(context(parent.session), { agentType: "worker", prompt: "start", childDepth: 1, maxTurns: 1, onStarted: j => { job = j; } }, factory(child.session, "worker"));
     await reached.wait;
     const queue = getSteerQueue(job.id)!;
-    const pending = [queue.enqueue("one", undefined), queue.enqueue("two", undefined)];
+    const pending = [queue.enqueue("one", undefined, 2), queue.enqueue("two", undefined)];
     release.open();
     const result = await run;
     expect((await Promise.all(pending)).every(reply => reply.delivered)).toBe(true);
@@ -229,7 +230,7 @@ describe("offline real-session async subagent integration", () => {
       factory(child.session, role, type => { role = type; }));
     const current = await waitFor(() => job);
     const controller = new AbortController();
-    const reply = getSteerQueue(current.id)!.enqueue("SECRET-INPUT", "other", controller.signal);
+    const reply = getSteerQueue(current.id)!.enqueue("SECRET-INPUT", "other", 1, controller.signal);
     first.open();
     await reached.wait;
     controller.abort();
@@ -328,17 +329,23 @@ describe("offline real-session async subagent integration", () => {
     expect(JSON.stringify(parent.requests[2]).split("CHILD REPORT")).toHaveLength(2);
   });
 
-  it.each([undefined, 3])("keeps the dispatch budget after steer (max_turns=%s)", async maxTurns => {
-    // Intent: a committed steer resets the count, not the five-turn dispatch budget.
+  it.each([
+    { maxTurns: undefined, expectedBudget: 5 },
+    { maxTurns: 3, expectedBudget: 3 },
+    { maxTurns: 6, expectedBudget: 6 },
+  ])("preserves or updates the turn budget on steer (max_turns=$maxTurns)", async ({ maxTurns, expectedBudget }) => {
+    // Intent: omitting max_turns on steer keeps the five-turn dispatch budget (not the default 2);
+    // specifying max_turns on steer replaces the budget with the requested value.
     const reached = gate(), release = gate();
     cleanups.push(release.open);
     const child = await setup([
-      ...Array.from({ length: 6 }, () => ({ toolCall: "noop" })), { text: "phase report" },
+      ...Array.from({ length: expectedBudget + 1 }, () => ({ toolCall: "noop" })), { text: "phase report" },
     ], pi => {
       registerDelivery(pi);
       pi.on("turn_end", async event => { if (!event.turnIndex) { reached.open(); await release.wait; } });
     }, "print");
     const sessionId = child.session.sessionManager.getSessionId();
+    const getMaxTurns = vi.fn(() => 2);
     const parent = await setup([
       { toolCall: "task", args: { subagent_type: "worker", prompt: "start", max_turns: 5 } },
       { toolCall: "task", args: { session_id: sessionId, prompt: "steer input", ...(maxTurns === undefined ? {} : { max_turns: maxTurns }) } },
@@ -349,7 +356,7 @@ describe("offline real-session async subagent integration", () => {
         factory: factory(child.session, "worker"), refreshAgentCatalog: () => {},
         getActiveAgentSubagents: () => ["worker"], hasAgent: name => name === "worker",
         getMaxConcurrency: () => 2, getMaxTotalConcurrency: () => undefined,
-        getIdleTimeoutMs: () => undefined, getMaxTurns: () => 2,
+        getIdleTimeoutMs: () => undefined, getMaxTurns,
       });
     }, "rpc");
     const run = parent.session.prompt("dispatch and steer");
@@ -359,9 +366,10 @@ describe("offline real-session async subagent integration", () => {
     release.open();
     await run;
     await expect.poll(() => job.outcome).toBe("completed");
+    expect(getMaxTurns).not.toHaveBeenCalled();
     expect(customEntries(child.session, "pi-base-job-steer")).toHaveLength(1);
     expect(child.requests.map(request => JSON.stringify(request).includes("delegated task turn budget")))
-      .toEqual([false, false, false, false, false, false, true]);
+      .toEqual([...Array.from({ length: expectedBudget + 1 }, () => false), true]);
   });
 
   it("delivers a steer at the real child turn boundary and records it in the receipt", async () => {
@@ -533,7 +541,7 @@ describe("offline real-session async subagent integration", () => {
     const current = await waitFor(() => job);
     await runSubagent(context(b.session), { prompt: "child", agentType: "C", childDepth: 2, onStarted: j => recordDispatch(b.session, j) }, factory(c.session, "C"));
     const abort = new AbortController();
-    const pending = getSteerQueue(current.id)!.enqueue("REJECTED-STEER", rollback ? "broken" : undefined, abort.signal);
+    const pending = getSteerQueue(current.id)!.enqueue("REJECTED-STEER", rollback ? "broken" : undefined, 1, abort.signal);
     first.open();
     await reached.wait;
     if (!rollback) abort.abort();
@@ -626,8 +634,8 @@ describe("offline real-session async subagent integration", () => {
   });
 
   it("resets soft-budget reminder state on committed steer so the next reminder is first, not repeated", async () => {
-    // Intent: E3 after a first reminder has fired, a committed steer resets the count and reminder state without changing the budget,
-    // while a withdrawn steer leaves the reminder state untouched.
+    // Intent: E3 after a first reminder has fired, a committed steer without maxTurns resets the count and reminder state
+    // while keeping the active budget, and a withdrawn steer carrying maxTurns=50 leaves both budget and reminder state untouched.
     const reachedTurn2 = gate(), releaseTurn2 = gate();
     cleanups.push(releaseTurn2.open);
     const parent = await setup([]);
@@ -652,7 +660,7 @@ describe("offline real-session async subagent integration", () => {
     await reachedTurn2.wait;
     const queue = getSteerQueue(job.id)!;
     const withdrawnController = new AbortController();
-    const withdrawn = queue.enqueue("WITHDRAWN-STEER", undefined, withdrawnController.signal);
+    const withdrawn = queue.enqueue("WITHDRAWN-STEER", undefined, 50, withdrawnController.signal);
     withdrawnController.abort();
     expect((await withdrawn).delivered).toBe(false);
     const committed = queue.enqueue("COMMITTED-STEER", undefined);
@@ -661,6 +669,8 @@ describe("offline real-session async subagent integration", () => {
     expect(await run).toMatchObject({ state: "completed", report: "done" });
     const budgetEntries = customEntries(child.session, "pi-base-turn-budget");
     expect(budgetEntries).toHaveLength(2);
+    expect(budgetEntries[0]?.content).toMatch(/^<system_reminder>\n[\s\S]*\n<\/system_reminder>$/);
+    expect(budgetEntries[1]?.content).toMatch(/^<system_reminder>\n[\s\S]*\n<\/system_reminder>$/);
     expect(JSON.stringify(budgetEntries[0])).not.toContain("repeated reminder");
     expect(JSON.stringify(budgetEntries[1])).not.toContain("repeated reminder");
   });

@@ -79,7 +79,7 @@ describe("bash command analyzer", () => {
     // double-quoted arithmetic expansion `$((...))` is conservatively unsupported because Bash
     // evaluates arithmetic expressions (including indirect array subscripts) at runtime.
     expect(segments("printf '%s' '$(rm -rf tmp)' '`whoami`'")).toEqual(["printf '%s' '$(rm -rf tmp)' '`whoami`'"]);
-    expect(segments("echo \\$(date)")).toEqual(["echo \\$(date)"]);
+    expect(segments("echo \\$\\(date\\)")).toEqual(["echo \\$\\(date\\)"]);
     expect(segments('echo \\`date\\`')).toEqual(['echo \\`date\\`']);
     expect(analyzeBashSurfaceCommand('echo "$((1 + 2))"')).toMatchObject({
       kind: "unsupported",
@@ -101,7 +101,7 @@ describe("bash command analyzer", () => {
     expect(segments(`printf '%s' "<(rm -rf tmp)" ">(rm -rf tmp)"`)).toEqual([
       `printf '%s' "<(rm -rf tmp)" ">(rm -rf tmp)"`,
     ]);
-    expect(segments("echo \\<(date)")).toEqual(["echo \\<(date)"]);
+    expect(segments("echo \\<\\(date\\)")).toEqual(["echo \\<\\(date\\)"]);
   });
 
   it("marks compound shell syntax unsupported instead of trusting its outer segment", () => {
@@ -137,9 +137,19 @@ describe("bash command analyzer", () => {
     expect(segments("echo foo#bar && echo done")).toEqual(["echo foo#bar", "echo done"]);
   });
 
-  it("handles line continuations and CRLF newlines", () => {
+  it("handles line continuations and fails closed on CR/CRLF newlines", () => {
     expect(segments("npm test \\\n  && npm run build")).toEqual(["npm test", "npm run build"]);
-    expect(segments("git status\r\nnpm test")).toEqual(["git status", "npm test"]);
+    for (const crCommand of [
+      "git status\r\nnpm test",
+      "git status \\\r\nrm -rf /",
+      "echo ok <<'EOF'\r; rm -rf /\nEOF\r",
+    ]) {
+      expect(analyzeBashSurfaceCommand(crCommand), crCommand).toEqual({
+        kind: "unsupported",
+        reason: "carriage_return",
+        segments: [],
+      });
+    }
   });
   it("keeps heredoc bodies with the command that owns them", () => {
     expect(segments("cat <<EOF\nhello\nEOF\necho done")).toEqual([
@@ -366,6 +376,24 @@ describe("bash command analyzer", () => {
       ["echo (a && rm -rf tmp)", "compound_shell_syntax"],
       ["A=(1 2) && echo ok", "compound_shell_syntax"],
       ["FOO[x]=1", "compound_shell_syntax"],
+      ["git status\v#; rm -rf /", "non_posix_whitespace"],
+      ["git status\f#; rm -rf /", "non_posix_whitespace"],
+      ["git status\u00a0#; rm -rf /", "non_posix_whitespace"],
+      ["echo .(e:'rm -rf /':)", "compound_shell_syntax"],
+      ["ls /et[c](e:'rm -rf /':)", "compound_shell_syntax"],
+      ["echo \\$(date)", "compound_shell_syntax"],
+      ["trap 'rm -rf /' EXIT", "dynamic_shell_wrapper"],
+      ["let 'a[$(rm -rf /)]'", "dynamic_shell_wrapper"],
+      ["declare -i x='a[$(rm -rf /)]'", "dynamic_shell_wrapper"],
+      ["typeset -i x='a[$(rm -rf /)]'", "dynamic_shell_wrapper"],
+      ["local -i x='a[$(rm -rf /)]'", "dynamic_shell_wrapper"],
+      ["readonly -i x='a[$(rm -rf /)]'", "dynamic_shell_wrapper"],
+      ["printf -v 'a[$(rm -rf /)]' 1", "dynamic_shell_wrapper"],
+      ["printf '-v' 'a[$(rm -rf /)]' 1", "dynamic_shell_wrapper"],
+      ["noglob rm -rf /", "dynamic_shell_wrapper"],
+      ["nocorrect rm -rf /", "dynamic_shell_wrapper"],
+      ["- rm -rf /", "dynamic_shell_wrapper"],
+      ["repeat 1 rm -rf /", "compound_shell_syntax"],
     ] as const) {
       expect(analyzeBashSurfaceCommand(command), command).toMatchObject({
         kind: "unsupported",
@@ -373,9 +401,12 @@ describe("bash command analyzer", () => {
       });
     }
 
-    // Quoted/escaped literal forms and simple double-quoted variable reads remain supported.
+    // Quoted/escaped literal forms, literal heredoc bodies, and simple double-quoted reads remain supported.
     expect(segments("echo '$((1 + 2))'")).toEqual(["echo '$((1 + 2))'"]);
     expect(segments("cat <<'EOF'\n$((1 + 2))\nEOF")).toEqual(["cat <<'EOF'\n$((1 + 2))\nEOF"]);
+    expect(segments("cat <<'EOF'\n{\"a\": 1}\nEOF")).toEqual(["cat <<'EOF'\n{\"a\": 1}\nEOF"]);
+    expect(segments('echo "hello\u00a0world"')).toEqual(['echo "hello\u00a0world"']);
+    expect(segments("printf -- -v 'literal'")).toEqual(["printf -- -v 'literal'"]);
     expect(segments("echo '{a,b}' '[['")).toEqual(["echo '{a,b}' '[['"]);
     expect(segments('echo "{a,b}" "[[" "${HOME}"')).toEqual(['echo "{a,b}" "[[" "${HOME}"']);
     expect(segments("echo \\{ \\[\\[")).toEqual(["echo \\{ \\[\\["]);

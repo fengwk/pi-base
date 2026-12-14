@@ -3,7 +3,7 @@ import type { SubagentSwitchResult, SubagentSwitchRollback } from "../agent-supp
 import { finishJob, finishJobAfter, startJob, stopOwnedJobs, type EndIntent, type StopOutcome } from "../jobs/control.js";
 import { continueWithJobResults, hasPendingJobWake, setPendingInput, wakeSession } from "../jobs/delivery.js";
 import { newJobId, sessionRef } from "../jobs/ids.js";
-import { shortJobLabel } from "../jobs/records.js";
+import { shortJobLabel, TURN_BUDGET_MESSAGE } from "../jobs/records.js";
 import { hasUnfinishedJobs, jobRegistry, type Reservation, type StopReason, type SubagentJob } from "../jobs/registry.js";
 import { formatRunResult } from "./receipt.js";
 import { readRootSessionId } from "./depth.js";
@@ -262,7 +262,7 @@ async function execute(handle: SubagentSession, args: RunSubagentArgs, reservati
     if (type) args.validateAgent?.(type);
     else if (job) throw Error("Missing child agent type.");
     if (job) {
-      const nextQueue = new SteerQueue(job, () => activity?.restart());
+      const nextQueue = new SteerQueue(job, next => activity?.restart(next));
       queue = nextQueue;
       try {
         jobRegistry.batch(() => {
@@ -298,7 +298,7 @@ async function execute(handle: SubagentSession, args: RunSubagentArgs, reservati
     const reminder = activity?.reminder();
     if (!reminder) return;
     try {
-      if (!append("pi-base-turn-budget", reminder.content)) return;
+      if (!append(TURN_BUDGET_MESSAGE, reminder.content)) return;
     } catch {
       return;
     }

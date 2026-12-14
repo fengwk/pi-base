@@ -20,6 +20,8 @@ export interface TaskAction {
 export const JOB_REMINDER_MESSAGE = "pi-base-job-reminder";
 /** Custom message carrying a steer inside the subagent session (§10.8). */
 export const JOB_STEER_MESSAGE = "pi-base-job-steer";
+/** Custom message carrying a turn-budget wrap-up reminder inside the subagent session (§10.8). */
+export const TURN_BUDGET_MESSAGE = "pi-base-turn-budget";
 /** Custom entry, outside the model context, holding a compaction reminder snapshot (§9.3). */
 export const JOB_SNAPSHOT_ENTRY = "pi-base-job-snapshot";
 

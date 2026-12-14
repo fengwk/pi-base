@@ -42,10 +42,10 @@ import {
 import { projectToolPromptSections, renderPromptGuidelines } from "./tool-prompt.js";
 import { PI_BASE_AGENT_STATUS_KEY } from "./yolo-footer.js";
 import { sanitizeSingleLineLabel, stripAnsi } from "./text-sanitize.js";
-import { escapeXml } from "./xml.js";
+import { escapeXmlText } from "./xml.js";
 import type { StartupCliOverrides } from "./cli-options.js";
 import type { ToolModelsConfig } from "./config.js";
-import { JOB_REMINDER_MESSAGE, JOB_RESULT_MESSAGE } from "./jobs/records.js";
+import { JOB_REMINDER_MESSAGE, JOB_RESULT_MESSAGE, TURN_BUDGET_MESSAGE } from "./jobs/records.js";
 import { JOB_CANCEL_TOOL_NAME, JOB_TOOL_NAMES } from "./schemas/jobs.js";
 
 export type { AgentModelRef, AgentRuntimeConfig, AgentThinkingLevel } from "./agent-catalog.js";
@@ -176,8 +176,8 @@ export function registerAgentSupport(
         const description = sub?.description?.trim() || (sub ? "(no description)" : "(agent not found)");
         return [
           "  <subagent>",
-          `    <name>${escapeXml(name)}</name>`,
-          `    <description>${escapeXml(description)}</description>`,
+          `    <name>${escapeXmlText(name)}</name>`,
+          `    <description>${escapeXmlText(description)}</description>`,
           "  </subagent>",
         ].join("\n");
       });
@@ -855,11 +855,13 @@ export function registerAgentSupport(
     const previousAgent = resolveActiveAgent();
     catalog = readCatalog(ctx);
     const requested = pickAgentFromEntries(ctx);
+    const branchEntries = (ctx.sessionManager.getBranch?.() ?? ctx.sessionManager.getEntries()) as BranchHistoryEntry[];
     const branch = inspectBranchToolHistory(
-      (ctx.sessionManager.getBranch?.() ?? ctx.sessionManager.getEntries()) as BranchHistoryEntry[],
+      branchEntries,
       catalog,
       AGENT_STATE_ENTRY,
     );
+    const hasBranchMessages = branchEntries.some((entry) => entry.type === "message");
     const active = pi.getActiveTools();
     const available = new Set(allRegisteredToolNames());
     knownRegisteredTools = available;
@@ -909,12 +911,15 @@ export function registerAgentSupport(
     sessionStarted = true;
 
     if (!requested.persisted) {
-      const startupName = options.getStartupAgentName?.()?.trim();
-      const agentName = startupName || options.getConfiguredDefaultAgentName?.(ctx.cwd)?.trim();
+      const isFreshSession = event.reason === "new"
+        || (event.reason === "startup" && !branch.hasSystemMessage && !hasBranchMessages);
+      const startupName = event.reason === "startup" ? options.getStartupAgentName?.()?.trim() : undefined;
+      const defaultAgentName = isFreshSession ? options.getConfiguredDefaultAgentName?.(ctx.cwd)?.trim() : undefined;
+      const agentName = startupName || defaultAgentName;
       if (agentName) {
         if (catalog.byName.has(agentName)) {
           // Restored agents, including subagents with seeded state, never reapply model/thinking.
-          const cli = options.getStartupCliOverrides?.(ctx);
+          const cli = event.reason === "startup" ? options.getStartupCliOverrides?.(ctx) : undefined;
           const applied = await safeApplyAgent(agentName, ctx, {
             persist: true,
             notify: false,
@@ -1031,7 +1036,7 @@ export function registerAgentSupport(
     const configuredPrompt = promptOptions.customPrompt;
     promptOptions.customPrompt = activeAgent?.prompt
       ?? (configuredPrompt?.trim() ? configuredPrompt : DEFAULT_SYSTEM_PROMPT);
-    promptOptions.sections.cwd = escapeXml(promptOptions.cwd.replace(/\\/g, "/"));
+    promptOptions.sections.cwd = escapeXmlText(promptOptions.cwd.replace(/\\/g, "/"));
 
     const startSelectedTools = getStartSelectedTools(ctx);
     const recordRunExcludedJobTools = (finalTools: readonly string[]): void => {
@@ -1207,7 +1212,9 @@ export function registerAgentSupport(
       if (promptOptions.forceSystemPrompt !== undefined) return messages;
       // A narrower role may still receive results. Identify them by their runtime type, not by quoted text.
       const hasJobMessages = messages.some(message => message.role === "custom"
-        && (message.customType === JOB_RESULT_MESSAGE || message.customType === JOB_REMINDER_MESSAGE));
+        && (message.customType === JOB_RESULT_MESSAGE
+          || message.customType === JOB_REMINDER_MESSAGE
+          || message.customType === TURN_BUDGET_MESSAGE));
       return projectToolPromptSections(messages, (names, current) => {
         const updatedSections = {
           tools: options.baseToolGuide(names).trim(),

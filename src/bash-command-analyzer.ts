@@ -2,8 +2,12 @@ export type BashSurfaceAnalysis =
   | { kind: "supported"; segments: string[] }
   | { kind: "unsupported"; reason: string; segments: string[] };
 
-function normalizeLineEndings(command: string): string {
-  return command.replace(/\r\n?/g, "\n");
+function isPosixWhitespace(char: string): boolean {
+  return char === " " || char === "\t" || char === "\n";
+}
+
+function trimPosixWhitespace(value: string): string {
+  return value.replace(/^[ \t\n]+|[ \t\n]+$/g, "");
 }
 
 function skipLineContinuations(input: string, index: number): number {
@@ -294,8 +298,14 @@ function consumeHeredocBodies(
  * unquoted braces), and dynamic wrappers/builtins are marked unsupported.
  */
 export function analyzeBashSurfaceCommand(command: string): BashSurfaceAnalysis {
-  const input = normalizeLineEndings(command);
+  // POSIX bash/zsh treat CR (`\r`) as an ordinary character rather than a newline, so normalizing
+  // `\r\n` or lone `\r` creates line-continuation and heredoc parser differentials. Fail closed.
+  if (command.includes("\r")) {
+    return { kind: "unsupported", reason: "carriage_return", segments: [] };
+  }
+  const input = command;
   const segments: string[] = [];
+  const segmentHeaders: string[] = [];
   let current = "";
   let quote: "single" | "double" | undefined;
   let parenDepth = 0;
@@ -305,7 +315,7 @@ export function analyzeBashSurfaceCommand(command: string): BashSurfaceAnalysis 
   const pendingHeredocs: PendingHeredoc[] = [];
 
   const pushCurrentSegment = (): { reason: string } | undefined => {
-    const trimmed = current.trim();
+    const trimmed = trimPosixWhitespace(current);
     current = "";
     atWordStart = true;
     lastUnquotedRedirectOp = undefined;
@@ -315,6 +325,7 @@ export function analyzeBashSurfaceCommand(command: string): BashSurfaceAnalysis 
     if ("reason" in extracted) return extracted;
     const segmentIndex = segments.length;
     segments.push(trimmed);
+    segmentHeaders.push(trimmed);
     if (extracted.delimiters.length > 0) pendingHeredocs.push({ segmentIndex, delimiters: extracted.delimiters });
     return undefined;
   };
@@ -324,7 +335,7 @@ export function analyzeBashSurfaceCommand(command: string): BashSurfaceAnalysis 
     for (const pending of pendingHeredocs) {
       const consumed = consumeHeredocBodies(input, currentNewlineIndex, pending.delimiters);
       if ("reason" in consumed) return consumed;
-      segments[pending.segmentIndex] = `${segments[pending.segmentIndex]}${consumed.text}`.trim();
+      segments[pending.segmentIndex] = trimPosixWhitespace(`${segments[pending.segmentIndex]}${consumed.text}`);
       currentNewlineIndex = consumed.nextIndex - 1;
     }
     pendingHeredocs.length = 0;
@@ -464,9 +475,13 @@ export function analyzeBashSurfaceCommand(command: string): BashSurfaceAnalysis 
     if (char === "<" || char === ">") {
       lastUnquotedRedirectOp = char;
       atWordStart = false;
-    } else if (/\s/.test(char)) {
+    } else if (isPosixWhitespace(char)) {
       atWordStart = true;
       lastUnquotedRedirectOp = undefined;
+    } else if (/\s/.test(char)) {
+      // Non-POSIX whitespace (\v, \f, \u00a0, etc.) is ordinary word text in bash/zsh; fail closed
+      // so it can never split words or initiate comments differently from the real shell.
+      return { kind: "unsupported", reason: "non_posix_whitespace", segments };
     } else {
       atWordStart = false;
       lastUnquotedRedirectOp = undefined;
@@ -480,15 +495,15 @@ export function analyzeBashSurfaceCommand(command: string): BashSurfaceAnalysis 
   if (pushError) return { kind: "unsupported", reason: pushError.reason, segments };
   if (pendingHeredocs.length > 0) return { kind: "unsupported", reason: "unterminated_heredoc", segments };
 
-  for (const segment of segments) {
-    const reason = unsupportedSurfaceReason(segment);
+  for (const header of segmentHeaders) {
+    const reason = unsupportedSurfaceReason(header);
     if (reason) return { kind: "unsupported", reason, segments };
   }
   return { kind: "supported", segments };
 }
 
 export function tokenizeBashSurfaceSegment(segment: string): string[] {
-  const input = normalizeLineEndings(segment);
+  const input = segment;
   const tokens: string[] = [];
   let current = "";
   let quote: "single" | "double" | "backtick" | undefined;
@@ -617,7 +632,7 @@ export function tokenizeBashSurfaceSegment(segment: string): string[] {
       continue;
     }
 
-    if (/\s/.test(char) && parenDepth === 0 && braceDepth === 0 && doubleBracketDepth === 0) {
+    if (isPosixWhitespace(char) && parenDepth === 0 && braceDepth === 0 && doubleBracketDepth === 0) {
       pushToken();
       continue;
     }
@@ -634,9 +649,28 @@ function isAssignmentToken(token: string): boolean {
 }
 
 const DYNAMIC_SHELL_WRAPPERS = new Set(["sh", "bash", "dash", "zsh", "ksh", "ksh93", "mksh", "fish"]);
-const COMMAND_LAUNCHERS = new Set(["builtin", "command", "env", "exec", "nohup"]);
+const COMMAND_LAUNCHERS = new Set([
+  "-",
+  "alias",
+  "builtin",
+  "command",
+  "declare",
+  "env",
+  "exec",
+  "fc",
+  "let",
+  "local",
+  "nocorrect",
+  "noglob",
+  "nohup",
+  "readonly",
+  "shopt",
+  "trap",
+  "typeset",
+]);
 const COMPOUND_SHELL_KEYWORDS = new Set([
   "!",
+  "always",
   "case",
   "coproc",
   "do",
@@ -646,8 +680,10 @@ const COMPOUND_SHELL_KEYWORDS = new Set([
   "esac",
   "fi",
   "for",
+  "foreach",
   "function",
   "if",
+  "repeat",
   "select",
   "then",
   "time",
@@ -656,6 +692,7 @@ const COMPOUND_SHELL_KEYWORDS = new Set([
 ]);
 
 interface ExecutableTokenSurface {
+  value: string;
   name: string;
   hasExpansion: boolean;
   hasRedirection: boolean;
@@ -710,6 +747,7 @@ function analyzeExecutableToken(token: string): ExecutableTokenSurface {
     value += char;
   }
   return {
+    value,
     name: value.split(/[\\/]/).pop() ?? value,
     hasExpansion,
     hasRedirection,
@@ -747,13 +785,18 @@ function hasUnsupportedTokenSyntax(token: string): boolean {
     }
     if (char === "{" || char === "}") return true;
     if (char === "[" && next === "[") return true;
-    if (char === "(") {
-      if (i === 0) return true;
-      const prev = token[i - 1];
-      if (prev === "=" || prev === "*" || prev === "+" || prev === "@" || prev === "!" || prev === "?") {
-        return true;
-      }
-    }
+    // Unquoted parentheses can trigger subshells, extglobs, or zsh BARE_GLOB_QUAL `(e:...:)`.
+    if (char === "(" || char === ")") return true;
+  }
+  return false;
+}
+
+function hasPrintfAssignOption(tokens: string[], commandIndex: number): boolean {
+  for (let i = commandIndex + 1; i < tokens.length; i++) {
+    const arg = analyzeExecutableToken(tokens[i]!).value;
+    if (arg === "--") break;
+    if (!arg.startsWith("-") || arg === "-") break;
+    if (arg.startsWith("-v")) return true;
   }
   return false;
 }
@@ -784,6 +827,7 @@ function unsupportedSurfaceReason(segment: string): string | undefined {
   if (COMMAND_LAUNCHERS.has(executable.name)) return "dynamic_shell_wrapper";
   if (executable.name === "eval" || executable.name === "source" || executable.name === ".") return "dynamic_shell_wrapper";
   if (DYNAMIC_SHELL_WRAPPERS.has(executable.name)) return "dynamic_shell_wrapper";
+  if (executable.name === "printf" && hasPrintfAssignOption(tokens, index)) return "dynamic_shell_wrapper";
 
   for (let i = index; i < tokens.length; i++) {
     if (hasUnsupportedTokenSyntax(tokens[i]!)) return "compound_shell_syntax";
@@ -804,7 +848,7 @@ function addPrefixCandidates(candidates: string[], tokens: string[]): void {
  * for matching `deny` and `ask` rules. Callers must NOT use these reduced candidates to grant `allow`.
  */
 export function buildBashSurfaceCandidates(segment: string): string[] {
-  const trimmed = segment.trim();
+  const trimmed = trimPosixWhitespace(segment);
   if (!trimmed) return [];
 
   const tokens = tokenizeBashSurfaceSegment(trimmed);

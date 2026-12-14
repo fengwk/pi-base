@@ -1,4 +1,4 @@
-import { escapeJobText } from "../xml.js";
+import { escapeJobText, escapeJobXmlText } from "../xml.js";
 import { sendToSession, wakeSession } from "./delivery.js";
 import { JOB_RESULT_MESSAGE, systemReminder, type JobResultSummary, type StopOrigin } from "./records.js";
 import { jobRegistry, type Job, type JobOutcome, type Reservation, type StopCause, type StopReason } from "./registry.js";
@@ -240,7 +240,7 @@ async function clean(claim: Claim, intent: EndIntent, complete?: () => Promise<S
     }
     const tag = `${job.kind}_result`;
     const session = job.kind === "subagent" ? ` session_id="se_${escapeJobText(job.sessionId)}"` : "";
-    const block = `<${tag} job_id="${escapeJobText(job.id)}"${session} state="failed">\n<error>${escapeJobText(result.error)}</error>\n</${tag}>`;
+    const block = `<${tag} job_id="${escapeJobText(job.id)}"${session} state="failed">\n<error>${escapeJobXmlText(result.error)}</error>\n</${tag}>`;
     return { job, result, block };
   }
 }

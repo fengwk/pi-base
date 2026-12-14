@@ -321,7 +321,7 @@ the [migration guide](mcp-migration.md) for the one-time CLI and safety rules.
 | `maxTotalConcurrency` | Not enabled | Limit on Subagent startup reservations and unfinished Subagent jobs across the root delegation tree |
 | `idleTimeoutMs` | Not enabled | Timeout when there is no session activity; pauses during tool execution, waits for child jobs and shutdown |
 | `modelMaxRetries` | Inherit Pi `retry.maxRetries` | Automatic model-call retries for each delegated session; `0` disables them |
-| `maxTurns` | `50` | Default turn budget at dispatch or resume for requesting a phase report, not a hard stop. A delivered steer restarts the count without changing the budget. |
+| `maxTurns` | `50` | Default turn budget at dispatch or resume for requesting a phase report, not a hard stop. A delivered steer restarts the count and keeps the current budget unless `max_turns` is specified. |
 
 ## `contextCompression`
 
@@ -364,7 +364,7 @@ Enable it only in long sessions with dense tool calls that show clear context pr
 }
 ```
 
-`compactionModel` must use the `provider/model` format.
+`compactionModel` must use the `provider/model` format. `compactionThinkingLevel` takes effect only when `compactionModel` is also configured.
 
 Custom compaction streams through the session's model registry, preserving request-time provider authentication and configured endpoints/headers. Resolved OAuth tokens are not replayed as explicit API keys. If the model is unavailable or the request fails, pi-base warns and falls back to Pi's current-model compaction.
 

@@ -389,19 +389,37 @@ function send(b: Binding, item: Receipt, triggerTurn: boolean): Promise<void> {
 // Queue ready receipts onto Pi's streaming pending list without claiming synchronous persistence
 // or falsely reporting "shutdown before commit" when Pi defers the write until turn_end/finally.
 function queueQuietReceiptsOnClose(b: Binding): Promise<unknown> {
-  // An offer isn't a commit, even if this was the last ordinary retry.
-  reconcile(b);
-  const items = b.outbox;
-  if (!items.length) return Promise.resolve();
+  // While streaming, tool results (job starts) may not have been appended to the branch yet.
+  // Skip only receipts already recorded as ended here, and defer full start/end filtering to
+  // guardQuietCustomAppends at Pi's safe flush boundary.
   const manager = b.ctx?.sessionManager;
+  const seen = manager ? new Set(readBranchJobRecords(manager.getBranch()).ended) : new Set<string>();
+  const items: Receipt[] = [];
+  for (const item of b.outbox) {
+    const ids = item.input.endedJobIds;
+    if (!ids.length) {
+      items.push(item);
+      continue;
+    }
+    const keep = new Set(ids.filter(id => !seen.has(id)));
+    if (!keep.size) continue;
+    if (keep.size !== ids.length) {
+      if (!item.select) continue;
+      item.input = item.select(keep);
+    }
+    for (const id of keep) seen.add(id);
+    items.push(item);
+  }
+  b.outbox = items;
+  if (!items.length) return Promise.resolve();
   const payloads = items.map(message);
   if (b.ctx && manager) {
     const fallbacks = new Map(payloads.flatMap((payload, index) => {
       const item = items[index]!;
       if (!payload.details.endedJobIds.length) return [];
       return [[payload.details, () => {
-        const { ended } = readBranchJobRecords(manager.getBranch());
-        const ids = payload.details.endedJobIds.filter(id => !ended.has(id));
+        const { starts, ended } = readBranchJobRecords(manager.getBranch());
+        const ids = payload.details.endedJobIds.filter(id => starts.has(id) && !ended.has(id));
         if (!ids.length) return;
         if (ids.length === payload.details.endedJobIds.length || !item.select) return payload;
         return message({ ...item, input: item.select(new Set(ids)) });

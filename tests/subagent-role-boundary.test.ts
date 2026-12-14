@@ -69,7 +69,7 @@ it.each(["switch", "missing", "withdraw", "withdraw after tool"])("applies the r
   await start.wait;
   const controller = new AbortController();
   const queue = getSteerQueue(id)!;
-  const reply = queue.enqueue("INPUT-1", "other", controller.signal);
+  const reply = queue.enqueue("INPUT-1", "other", 3, controller.signal);
   const implicit = mode === "switch" ? queue.enqueue("INPUT-2", undefined) : undefined;
   release.open();
   if (mode.startsWith("withdraw")) {
@@ -165,8 +165,8 @@ it("keeps original role permissions, budget, follow-up queue, and descendants al
     expect(source).toBe("reader");
   });
   // First steer fails switch cleanly (missing model); second steer stays on original role and commits.
-  const badSteer = queue.enqueue("BAD-SWITCH", "broken");
-  const goodSteer = queue.enqueue("GOOD-FOLLOWUP", undefined, undefined, authorizeFollowup);
+  const badSteer = queue.enqueue("BAD-SWITCH", "broken", 99);
+  const goodSteer = queue.enqueue("GOOD-FOLLOWUP", undefined, undefined, undefined, authorizeFollowup);
   releaseFirst.open();
 
   expect(await badSteer).toMatchObject({ delivered: false, reason: "failed", error: expect.stringContaining('could not switch to "broken"') });
@@ -195,7 +195,7 @@ it("keeps original role permissions, budget, follow-up queue, and descendants al
 });
 
 it("preserves original turn budget reminder on unread tool results when a switch steer fails with confirmed rollback", async () => {
-  // Intent: E2 a failed switch steer must not reset the original role's due budget reminder.
+  // Intent: E2 confirmed rollback of a switch steer carrying maxTurns=99 must not change or reset the original role's due budget reminder.
   const releaseFirst = gate();
   cleanups.push(releaseFirst.open);
   const { session, requests } = await setup([
@@ -225,7 +225,7 @@ it("preserves original turn budget reminder on unread tool results when a switch
   });
   await started.wait;
 
-  const badSteer = getSteerQueue(job.id)!.enqueue("RESET-ATTEMPT", "broken");
+  const badSteer = getSteerQueue(job.id)!.enqueue("RESET-ATTEMPT", "broken", 99);
   releaseFirst.open();
   expect(await badSteer).toMatchObject({ delivered: false, reason: "failed" });
   const result = await run;

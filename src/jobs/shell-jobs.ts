@@ -6,7 +6,7 @@ import type { ChildProcess } from "node:child_process";
 import { DEFAULT_MAX_BYTES, truncateTail } from "@earendil-works/pi-coding-agent";
 import { resolveSignalExitCode, spawnShellCommand } from "../bash-operations.js";
 import { BACKGROUND_TIMEOUT_SECONDS } from "../timeout.js";
-import { escapeJobText } from "../xml.js";
+import { escapeJobXmlText } from "../xml.js";
 import { finishJobAfter, isQuitIntent, startJob, type JobCleanup } from "./control.js";
 import { newJobId } from "./ids.js";
 import { jobRegistry, type JobOutcome, type ShellJob } from "./registry.js";
@@ -71,15 +71,15 @@ function summaryOf(command: string): string {
 
 function shellResult(job: ShellJob, state: JobOutcome, code?: number, error?: string, cleanup?: JobCleanup): string {
   const attributes = [`job_id="${job.id}"`, `state="${state}"`, ...(code !== undefined ? [`exit_code="${code}"`] : [])];
-  const lines = [`<shell_result ${attributes.join(" ")}>`, `<command>${escapeJobText(job.command)}</command>`,
-    `<output>\n${escapeJobText(readOutput(job.outputPath))}\n</output>`];
+  const lines = [`<shell_result ${attributes.join(" ")}>`, `<command>${escapeJobXmlText(job.command)}</command>`,
+    `<output>\n${escapeJobXmlText(readOutput(job.outputPath))}\n</output>`];
   const intent = job.ending?.intent;
   if (intent?.kind === "timed_out") lines.push(`Reached timeout_seconds (${(job.deadlineAt - job.startedAt) / 1000}).`);
-  if (error) lines.push(`<error>${escapeJobText(error)}</error>`);
+  if (error) lines.push(`<error>${escapeJobXmlText(error)}</error>`);
   else {
     if (cleanup === "deferred_on_quit") lines.push("Shutdown requested on exit; process termination not yet confirmed.");
     else if (cleanup === "confirmed" || state === "timed_out" || state === "cancelled") lines.push("Process group shutdown confirmed.");
-    lines.push(`Log: ${escapeJobText(job.outputPath)}`);
+    lines.push(`Log: ${escapeJobXmlText(job.outputPath)}`);
   }
   return [...lines, "</shell_result>"].join("\n");
 }

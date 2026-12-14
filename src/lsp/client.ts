@@ -1,10 +1,10 @@
-import { closeSync, existsSync, fstatSync, openSync, readFileSync, readdirSync, statSync, type BigIntStats } from "node:fs";
+import { closeSync, constants as fsConstants, existsSync, fstatSync, openSync, readSync, readdirSync, statSync, type BigIntStats } from "node:fs";
 import { createHash } from "node:crypto";
 import { homedir } from "node:os";
 import { dirname, extname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
-import { BinaryFileError, decodeTextFile } from "../text-codec.js";
+import { BinaryFileError, decodeTextFile, MAX_TEXT_FILE_BYTES } from "../text-codec.js";
 import { createGracefulTerminator, type GracefulTerminator } from "../process-termination.js";
 import { findBestJavaHome, LspDiscoveryResolver, type LspServerConfig, type LspWorkspaceDataConfig } from "./discovery.js";
 
@@ -40,13 +40,35 @@ function fileFingerprint({ dev, ino, size, ctimeNs, mtimeNs }: BigIntStats): str
   return `${dev}:${ino}:${size}:${ctimeNs}:${mtimeNs}`;
 }
 
+function readBoundedFd(fd: number, maxBytes: number): Buffer {
+  const chunks: Buffer[] = [];
+  let total = 0;
+  const scratch = Buffer.allocUnsafe(64 * 1024);
+  for (;;) {
+    const read = readSync(fd, scratch, 0, scratch.length, null);
+    if (read === 0) break;
+    total += read;
+    if (total > maxBytes) {
+      throw new Error(`file exceeds ${Math.round(maxBytes / (1024 * 1024))} MiB limit`);
+    }
+    chunks.push(Buffer.from(scratch.subarray(0, read)));
+  }
+  return Buffer.concat(chunks, total);
+}
+
 function readLspTextFile(filePath: string): { text: string; fingerprint: string | undefined } {
   try {
-    const fd = openSync(filePath, "r");
+    const openFlags = fsConstants.O_RDONLY | (fsConstants.O_NONBLOCK ?? 0);
+    const fd = openSync(filePath, openFlags);
     try {
       // Stat the same file we read, even if the path is replaced mid-read.
-      const before = fileFingerprint(fstatSync(fd, { bigint: true }));
-      const bytes = readFileSync(fd);
+      const beforeStat = fstatSync(fd, { bigint: true });
+      if (!beforeStat.isFile()) throw new Error("not a regular file");
+      if (beforeStat.size > BigInt(MAX_TEXT_FILE_BYTES)) {
+        throw new Error(`file exceeds ${Math.round(MAX_TEXT_FILE_BYTES / (1024 * 1024))} MiB limit`);
+      }
+      const before = fileFingerprint(beforeStat);
+      const bytes = readBoundedFd(fd, MAX_TEXT_FILE_BYTES);
       const after = fileFingerprint(fstatSync(fd, { bigint: true }));
       // A concurrent write invalidates the fingerprint so the next scan reads again.
       return { text: decodeTextFile(bytes, filePath).text, fingerprint: before === after ? after : undefined };
@@ -57,6 +79,38 @@ function readLspTextFile(filePath: string): { text: string; fingerprint: string 
     if (error instanceof BinaryFileError) throw new Error(`LSP cannot open binary file: ${filePath}`);
     throw new Error(`LSP cannot open ${filePath}: ${(error as Error).message}`);
   }
+}
+
+function quoteWinCmdToken(arg: string): string {
+  if (/[\r\n]/.test(arg)) throw new Error("LSP command arguments must not contain newlines.");
+  // Inside double quotes, cmd.exe treats spaces and metacharacters (& | < > ( ) ^) literally,
+  // while % can still trigger env expansion. Split % out as unquoted ^% and double trailing \.
+  const escaped = arg
+    .replace(/(\\*)"/g, '$1$1\\"')
+    .replace(/(\\+)$/, "$1$1")
+    .replace(/%/g, '"^%"');
+  return `"${escaped}"`;
+}
+
+/**
+ * Node >= 22.19 rejects direct `spawn()` of `.cmd`/`.bat` shims on Windows with EINVAL.
+ * Route batch shims through `cmd.exe /d /s /c` with explicit verbatim quoting.
+ */
+export function buildLspSpawnInvocation(
+  command: string[],
+  platform: NodeJS.Platform = process.platform,
+  comSpec: string = process.env.ComSpec || "cmd.exe",
+): { command: string; args: string[]; windowsVerbatimArguments?: boolean } {
+  const [executable, ...args] = command;
+  if (platform === "win32" && /\.(cmd|bat)$/i.test(executable)) {
+    const cmdLine = [executable, ...args].map(quoteWinCmdToken).join(" ");
+    return {
+      command: comSpec,
+      args: ["/d", "/s", "/c", `"${cmdLine}"`],
+      windowsVerbatimArguments: true,
+    };
+  }
+  return { command: executable, args };
 }
 
 function isJdtlsCommand(command: string[]): boolean {
@@ -289,11 +343,13 @@ export class LspClient {
     this.transportFailure = null;
     const jdtlsEnhancedCommand = isJdtlsCommand(this.server.command) ? enhanceJdtlsCommand(this.server.command, this.root, this.server.workspaceData) : this.server.command;
     const jdtlsEnv = enhanceJdtlsEnv(jdtlsEnhancedCommand, process.env);
-    this.proc = spawn(jdtlsEnhancedCommand[0], jdtlsEnhancedCommand.slice(1), {
+    const invocation = buildLspSpawnInvocation(jdtlsEnhancedCommand);
+    this.proc = spawn(invocation.command, invocation.args, {
       cwd: this.root,
       detached: process.platform !== "win32",
       stdio: ["pipe", "pipe", "pipe"],
       env: { ...process.env, ...jdtlsEnv },
+      ...(invocation.windowsVerbatimArguments ? { windowsVerbatimArguments: true } : {}),
     });
     this.terminator = createGracefulTerminator(this.proc, { killTree: true });
     this.proc.on("error", (err) => {

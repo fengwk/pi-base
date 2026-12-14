@@ -23,7 +23,7 @@ Obtain source code or decompiled text of external Java classes through JDTLS.
 |------|------|------|
 | `path` | Yes | Any local `.java` file in the target Java workspace |
 | `workdir` | No | Base for resolving relative paths |
-| `target` | Yes | A `jdt://` URI, a result line containing a URI, a `file://` URI, or a `.class` path |
+| `target` | Yes | A `jdt://` URI, a result line containing a `jdt://` URI, a standalone `file://` URI, or a `.class` path |
 
 ## Execution chain
 

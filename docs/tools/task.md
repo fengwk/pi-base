@@ -28,11 +28,11 @@ The injection logic lives in [`src/agent-support.ts`](../../src/agent-support.ts
 | `prompt` | yes | — | Self-contained instructions for a new session, or new input for an existing session. For local work, specify the working directory, allowed paths, operations and side effects. |
 | `title` | no | First line of `prompt` | A short, one-line label. The 80 Unicode code point limit applies only to display. Longer titles are accepted on dispatch and resume. A blank title uses the default. |
 | `session_id` | no | — | Full subagent session ID (`se_…`), from the dispatch confirmation or `<subagent_result>`. Do not pass a job ID (`jb_…`). |
-| `max_turns` | no | configured value, default 50 | Soft reminder budget, not a hard stop. |
+| `max_turns` | no | dispatch/resume: configured value (default 50); steer: current budget | Soft reminder budget, not a hard stop. |
 
 Dispatch and resume each set a new job summary. A steer never renames the current job. The `job_list` output, receipt titles, job tree widget, `/jobs` panel and saved summaries use this label. The child session and report retain the original `prompt`.
 
-Omitting `max_turns` uses `subagent.maxTurns` from the calling session's workspace. The static [tool schema](../../src/subagent/schema.ts) is registered without reading project settings.
+On dispatch or resume, omitting `max_turns` uses `subagent.maxTurns` from the calling session's workspace; when steering, omitting `max_turns` keeps the current budget and specifying it updates the budget. The static [tool schema](../../src/subagent/schema.ts) is registered without reading project settings.
 
 ## Session behavior
 
@@ -73,7 +73,7 @@ The `<subagent_result>` receipt is a record, not an instruction. `completed` mea
 
 Partial reports are capped at 4,000 characters; truncation is marked. Tool-calling turns and tool output are excluded. The full transcript remains in the persisted subagent session.
 
-Dispatch or resume sets the budget using `max_turns` or the configured default. Only successful assistant turns count toward it. A committed steer resets the count without changing the budget; withdrawn or failed steers do not reset the count. Once the count reaches the next reminder threshold (initially `max_turns`), the first eligible tool-calling turn appends a wrap-up reminder; plain-text turns do not consume a due reminder or trigger an extra turn. First vs. repeated reminders are determined by actual append success, a failed append emits no false progress, and each successfully appended reminder schedules the next threshold at `turns + 5` (at least five successful turns later). The budget does not guarantee a report, and a new steer takes priority over a due reminder.
+Dispatch or resume sets the budget using `max_turns` or the configured default. Only successful assistant turns count toward it. A committed steer resets the count and keeps the current budget unless `max_turns` is specified (the last explicitly specified value in a committed batch wins); withdrawn or failed steers do not change the budget or reset the count. Once the count reaches the next reminder threshold (initially the active budget), the first eligible tool-calling turn appends a wrap-up reminder; plain-text turns do not consume a due reminder or trigger an extra turn. First vs. repeated reminders are determined by actual append success, a failed append emits no false progress, and each successfully appended reminder schedules the next threshold at `turns + 5` (at least five successful turns later). The budget does not guarantee a report, and a new steer takes priority over a due reminder.
 
 ## Permission
 

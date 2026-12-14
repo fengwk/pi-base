@@ -5,7 +5,7 @@ import { rm, writeFile } from "node:fs/promises";
 import { setImmediate as nextTask } from "node:timers/promises";
 import { AgentSessionRuntime, createAgentSession, createAgentSessionFromServices, createAgentSessionServices, runPrintMode, SessionManager, type AgentBeforeSettleEvent, type ExtensionAPI, type ExtensionContext, type TurnEndEvent } from "@earendil-works/pi-coding-agent";
 import piBaseExtension from "../index.js";
-import { setPendingInput, continueWithJobResults, detachSession, hasPendingJobWake, isJobWakePaused, pendingJobOutcomes, registerJobDelivery, sendToSession, wakeSession } from "../src/jobs/delivery.js";
+import { beginJobShutdown, setPendingInput, continueWithJobResults, detachSession, hasPendingJobWake, isJobWakePaused, pendingJobOutcomes, registerJobDelivery, sendToSession, wakeSession } from "../src/jobs/delivery.js";
 import { finishJob, startJob, stopJobs, type JobControl } from "../src/jobs/control.js";
 import { newJobId } from "../src/jobs/ids.js";
 import { registerJobSupport } from "../src/jobs/index.js";
@@ -1270,4 +1270,60 @@ describe("background job delivery with a real Pi session", () => {
       ]);
     });
   }
+
+  it("keeps streaming close receipts whose toolResult start lands before Pi's safe flush boundary", async () => {
+    // Intent: during streaming tool execution, a job's toolResult start record may not be on the branch
+    // yet when beginJobShutdown queues quiet receipts; reconciliation must wait for Pi's safe flush point.
+    const startedJobId = newJobId();
+    const unstartedJobId = newJobId();
+    const releaseTool = gate();
+    let finishShutdown: (() => void) | undefined;
+    let ownerId = "";
+
+    const h = await setup([{ toolCall: "shell" }, { text: "after" }], (pi) => {
+      registerDeliveryProbe(pi);
+      pi.on("session_start", (_event, ctx) => { ownerId = ctx.sessionManager.getSessionId(); });
+      pi.registerTool({
+        name: "shell",
+        label: "Shell",
+        description: "Simulates streaming close before toolResult commits.",
+        parameters: Type.Object({}),
+        async execute() {
+          sendToSession(ownerId, {
+            customType: JOB_RESULT_MESSAGE,
+            text: "STREAMING_CLOSE_RECEIPT",
+            endedJobIds: [startedJobId],
+            jobs: [{ id: startedJobId, kind: "shell", summary: "bg", outcome: "cancelled" }],
+          }, { wake: false });
+          sendToSession(ownerId, {
+            customType: JOB_RESULT_MESSAGE,
+            text: "ORPHAN_BRANCH_RECEIPT",
+            endedJobIds: [unstartedJobId],
+            jobs: [{ id: unstartedJobId, kind: "shell", summary: "orphan", outcome: "cancelled" }],
+          }, { wake: false });
+          finishShutdown = beginJobShutdown(ownerId, pi);
+          finishShutdown?.();
+          await releaseTool.wait;
+          return {
+            content: [{ type: "text", text: "started" }],
+            details: { job: { id: startedJobId, kind: "shell", summary: "bg" } },
+          };
+        },
+      });
+    }, "tui");
+
+    const prompt = h.session.prompt("run");
+    await expect.poll(() => finishShutdown !== undefined).toBe(true);
+    releaseTool.open();
+    await prompt;
+    await h.session.waitForIdle();
+
+    const committed = customEntries(h.session, JOB_RESULT_MESSAGE);
+    expect(committed).toEqual([
+      expect.objectContaining({
+        content: "STREAMING_CLOSE_RECEIPT",
+        details: expect.objectContaining({ endedJobIds: [startedJobId] }),
+      }),
+    ]);
+  });
 });

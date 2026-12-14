@@ -6,7 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Type } from "typebox";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { escapeXml } from "../src/xml.js";
+import { escapeJobXmlText } from "../src/xml.js";
 import { startBackgroundShell, startDetachedShell, stopDetached, cleanJobLogsOnce } from "../src/jobs/shell-jobs.js";
 import { newJobId } from "../src/jobs/ids.js";
 import { jobRegistry } from "../src/jobs/registry.js";
@@ -159,8 +159,10 @@ describe.skipIf(process.platform === "win32")("shell jobs on POSIX", () => {
       entry.type === "custom_message" && entry.customType === JOB_RESULT_MESSAGE) as { content: string; details: unknown } | undefined;
     expect(jobId).toMatch(/^jb_/);
     expect(await stat(outputPath).then(({ size }) => size)).toBeGreaterThan(100_000);
-    expect(receipt?.content).toContain(`<shell_result job_id="${jobId}" state="failed" exit_code="7">\n<command>${escapeXml(command)}</command>\n<output>\n`);
-    expect(receipt?.content).toContain(`\n[Showing the end of the output. Full output: ${escapeXml(outputPath)}]\n</output>\nLog: ${escapeXml(outputPath)}\n</shell_result>\n</system_reminder>`);
+    expect(receipt?.content).toContain(`<shell_result job_id="${jobId}" state="failed" exit_code="7">\n<command>${escapeJobXmlText(command)}</command>\n<output>\n`);
+    expect(receipt?.content).toContain(`\n[Showing the end of the output. Full output: ${escapeJobXmlText(outputPath)}]\n</output>\nLog: ${escapeJobXmlText(outputPath)}\n</shell_result>\n</system_reminder>`);
+    expect(receipt?.content).not.toContain("&apos;");
+    expect(receipt?.content).not.toContain("&quot;");
     expect(receipt?.content).toContain("&lt;/output&gt;&amp;\n[Showing");
     expect(receipt?.details).toMatchObject({
       endedJobIds: [jobId], jobs: [{ id: jobId, kind: "shell", summary: command, outcome: "failed" }],
