@@ -45,7 +45,7 @@ Frontmatter 之后的 Markdown 正文作为 Agent 的开场提示。正文为空
 |------|------|------|
 | `name` | 是 | Agent 名；缺少非空名称的文件会被忽略并输出警告 |
 | `description` | 否 | `/agent` 选择器和 Subagent 列表中的简介 |
-| `model` | 否 | `provider/model` 格式；找不到模型时保留当前 session 模型并警告 |
+| `model` | 否 | `provider/model` 格式；模型选择行为见下文 |
 | `thinkingLevel` | 否 | `off`、`minimal`、`low`、`medium`、`high`、`xhigh` 或 `max` |
 | `tools` | 否 | 当前 Agent 可使用的工具名数组 |
 | `skills` | 否 | 对模型可见的 skill 名或含 `*` 的通配模式数组 |
@@ -142,7 +142,7 @@ pi --agent reviewer
 - 未知 tool：保留 allowlist 名称，允许后续动态注册。通过 `/agent` 显式切换时，仍不可用的工具会触发警告。
 - 未知 skill，或未匹配任何可用 skill 的通配模式：保持隐藏并警告。
 - 未知 subagent：从 allowlist 移除并警告。
-- 模型不存在或无法激活：保留当前 session 模型。
+- 主会话选择 Agent 时，如果无法启用其模型，则保留当前模型并警告。子代理仅在其 Agent 未指定模型时继承调用方会话的模型；显式指定的模型不存在或未配置认证时，拒绝启动。
 
 ## 相关实现与测试
 

@@ -92,7 +92,7 @@ No extra tool arguments or confirmation steps are required.
 
 ## Concurrency
 
-The full read-match-write flow sits in the process-local file change queue. Concurrent modifications to the same file are serialized; a later edit re-reads and matches the file after the previous operation completes, rejecting stale old text instead of blindly overwriting it. Separate calls are not one transaction: a later failure does not roll back earlier successful calls or automatically cancel other independent calls. The queue is not a cross-process lock.
+The full read-match-write flow sits in the process-local file change queue, keyed by the resolved path. Modifications on that path are serialized; a later edit re-reads and matches the file after the previous operation completes, rejecting stale old text instead of blindly overwriting it. Different hard-link names do not share a queue; use one path and make changes in sequence. Separate calls are not one transaction: a later failure does not roll back earlier successful calls or automatically cancel other independent calls. The queue is not a cross-process lock.
 
 ## Diff
 
