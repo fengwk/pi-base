@@ -89,7 +89,7 @@ function completeJob(id: string, marker: string): void {
   finishJob(id, "completed", `<shell_result job_id="${id}" state="completed"><output>${marker}</output></shell_result>`);
 }
 
-describe("arbitrated pre-turn_end steer preserves a child job_wait selection", () => {
+describe("steer arbitration preserves a child job_wait selection until commit", () => {
   it.each([
     ["tool_execution_end", "auth"],
     ["tool_execution_end", "switch"],
@@ -97,10 +97,11 @@ describe("arbitrated pre-turn_end steer preserves a child job_wait selection", (
     ["turn_end", "auth"],
     ["turn_end", "switch"],
     ["turn_end", "withdraw"],
+    ["turn_start", "withdraw"],
   ] as const)("keeps waiting after %s + %s, then wakes once on the target", async (phase, issue) => {
     // Intent: a steer queued before delivery handles turn_end must be arbitrated separately from
     // consuming the valid job_wait selection. Auth rejection, confirmed role-switch rollback, and
-    // withdrawal all preserve the wait and wake only on A, in both pre-finishTurn windows.
+    // withdrawal preserve the wait, even if the next run is already entering its first request.
     const ids: string[] = [];
     let job: SubagentJob | undefined;
     let attempt: Promise<SteerReply> | undefined;
@@ -129,6 +130,10 @@ describe("arbitrated pre-turn_end steer preserves a child job_wait selection", (
           push();
           controller?.abort();
         });
+      } else if (phase === "turn_start") {
+        // Queue after finishTurn; abort the provisional reentry before prepareRequest can commit.
+        api.on("agent_before_settle", (_event, ctx) => { if (hasActiveJobWait(ctx.sessionManager.getSessionId())) push(); });
+        api.on("turn_start", () => { if (attempt) controller!.abort(); });
       } else {
         api.on("turn_end", (event) => { if (waitTurn(event.toolResults)) push(); });
       }
@@ -165,6 +170,7 @@ describe("arbitrated pre-turn_end steer preserves a child job_wait selection", (
     expect(h.requests).toHaveLength(3);
     expect(requestText(h, 2)).toContain("SAW_A");
     expect(requestText(h, 2)).toContain("SAW_C");
+    expect(requestText(h, 2)).not.toContain("SWITCH");
     expect(hasActiveJobWait(childId)).toBe(false);
     expect(receiptIds(h, ids).sort()).toEqual([0, 1]);
     expect(reminderCount(h)).toBe(0);

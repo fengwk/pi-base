@@ -137,6 +137,23 @@ for (const hook of ["pre", "post"] as const) {
   });
 }
 
+it("keeps a later hook's veto when the first starter grant derives job tools", async () => {
+  // Intent: initial derivation may fill an empty baseline, but never reverse a later, explicit removal.
+  const h = await setup([{ text: "grant" }, { text: "again" }], api => {
+    api.on("before_agent_start", ({ systemPromptOptions }) => {
+      if (!api.getActiveTools().includes("shell")) systemPromptOptions.selectedTools = ["shell"];
+    });
+    piBase(api);
+    api.on("before_agent_start", ({ systemPromptOptions }) => {
+      systemPromptOptions.selectedTools = systemPromptOptions.selectedTools.filter(name => name !== "job_cancel");
+    });
+  }, "tui");
+  h.session.setActiveToolsByName(["read"]);
+  await h.session.prompt("first");
+  await h.session.prompt("again");
+  expect(h.requests.map(request => jobNames(declared(request)))).toEqual([["job_list", "job_wait"], ["job_list", "job_wait"]]);
+});
+
 it.each([{ selection: ["shell"] }, { selection: ["shell", "job_list"] }])("derives jobs on a first starter grant: $selection", async ({ selection }) => {
   // Intent: from a host baseline without a starter, a new shell grants default jobs unless explicitly narrowed.
   const h = await setup([{ text: "granted" }], api => {
