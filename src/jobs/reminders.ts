@@ -118,7 +118,7 @@ function compactedResultsText(branch: SessionEntry[], compactionIndex: number, m
   if (compaction?.type !== "compaction") return;
   // After a working response, leave this history to the conversation, not every later request.
   if (branch.slice(compactionIndex + 1).some(entry => entry.type === "message" && entry.message.role === "assistant"
-    && entry.message.stopReason !== "aborted" && entry.message.stopReason !== "error")) return;
+    && entry.message.stopReason !== "aborted" && entry.message.stopReason !== "error" && entry.message.stopReason !== "length")) return;
 
   // Only the gap between the previous and current retained tails was cut this time.
   const end = keptIndex(branch, compactionIndex, compaction.firstKeptEntryId);
