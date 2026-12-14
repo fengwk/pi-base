@@ -6,7 +6,7 @@ import {
   type AssistantMessage, type TranscriptContext,
 } from "@earendil-works/pi-ai";
 import {
-  createAgentSession, DefaultResourceLoader, initTheme, ModelRuntime, SessionManager, SettingsManager,
+  createAgentSession, createCodemodeExtension, DefaultResourceLoader, initTheme, ModelRuntime, SessionManager, SettingsManager,
   type AgentSession, type ExtensionAPI, type ExtensionFactory,
 } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
@@ -191,6 +191,30 @@ it("rolls back a real model change and persisted Agent selection", async () => {
   const reopened = SessionManager.open(sm.getSessionFile()!);
   expect(reopened.getBranch().filter((e) => e.type === "custom" && e.customType === AGENT_STATE_ENTRY).at(-1))
     .toMatchObject({ data: { name: "default" } });
+  await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
+});
+
+it("shows the session turn budget when codemode is the only tool declared to the model", async () => {
+  // Codemode builds its own catalog from registered definitions, not the direct tool loadout.
+  const { session, requests, pi } = await setup([{ text: "ok" }], (api) => {
+    api.on("session_start", async (_, ctx) => {
+      const dir = join(ctx.cwd, "..", "agent", "agents");
+      await mkdir(dir);
+      await writeFile(join(dir, "child.md"), "---\nname: child\ntools: [read]\n---\nChild");
+      await writeFile(join(dir, "parent.md"), "---\nname: parent\ntools: [codemode]\nsubagents: [child]\n---\nParent");
+      await mkdir(join(ctx.cwd, ".pi"));
+      await writeFile(join(ctx.cwd, ".pi", "pi-base.json"), JSON.stringify({ subagent: { maxTurns: 137 } }));
+    });
+    createCodemodeExtension({ mode: "only" })(api);
+    piBaseExtension(api);
+  }, "tui");
+  await session.prompt("/agent parent");
+  await session.prompt("list");
+  const messages = requests[0].messages;
+  expect(pi.getActiveTools()).toContain("task");
+  expect(getCurrentTools(messages).map(({ name }) => name)).toEqual(["codemode"]);
+  expect(getCurrentSystemMessage(messages)?.sections?.codemode)
+    .toContain("Default `max_turns` on dispatch or resume: 137.");
   await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
 });
 

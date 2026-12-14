@@ -12,7 +12,7 @@ import {
 import {
   createAssistantMessageEventStream,
   getCurrentSystemMessage,
-  getSystemMessageText,
+  getCurrentTools,
   type AssistantMessage,
   type ToolCall,
   type TranscriptContext,
@@ -420,7 +420,9 @@ describe("runtime settings", () => {
         await session.prompt("run first turn");
         const firstSystem = getCurrentSystemMessage(primaryRequests[0]!.messages);
         expect(firstSystem?.sections?.model).toBeUndefined();
-        expect(getSystemMessageText(firstSystem!)).toContain("17");
+        const task = getCurrentTools(primaryRequests[0]!.messages).find(({ name }) => name === "task");
+        expect(task?.description).toContain("Default `max_turns` on dispatch or resume: 17.");
+        expect(firstSystem?.sections?.subagents).not.toContain("max_turns");
 
         const firstToolResults = primaryRequests[2]!.messages.filter((m) => m.role === "toolResult");
         const readDenied = firstToolResults.find((m) => m.toolName === "read");

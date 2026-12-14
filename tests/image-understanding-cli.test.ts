@@ -311,9 +311,10 @@ raise SystemExit(module.main())
       const corruptTiff = join(root, "corrupt.tiff");
       await writeFile(corruptTiff, "not a real tiff image");
 
-      // 1. Missing converter (empty PATH, no PIL).
+      // 1. Hide both Pillow and external converters, regardless of the host installation.
       const noConverter = await runPython(
         `import shutil
+sys.modules["PIL"] = None
 shutil.which = lambda _name: None
 sys.argv = [cli_path, "--prompt", "hi", "--image", os.environ["CORRUPT"]]
 raise SystemExit(module.main())

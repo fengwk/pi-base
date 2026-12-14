@@ -270,18 +270,23 @@ function renderFinalResult(
  */
 export function registerSubagentTaskTool(pi: Pick<ExtensionAPI, "registerTool">, deps: SubagentTaskToolDeps): void {
   const description = loadToolDescription(TASK_TOOL_NAME);
+  const sessionDescription = () => {
+    const cwd = deps.getSessionCwd?.();
+    if (cwd === undefined) return;
+    return `${description}\n- Default \`max_turns\` on dispatch or resume: ${deps.getMaxTurns(cwd)}.`;
+  };
   const tool = defineTool({
     name: TASK_TOOL_NAME,
     label: "Task",
-    description,
+    // Codemode reads the registered definition via getAllTools(), while direct calls use
+    // a wrapped tool whose description Pi may have copied before the session started.
+    get description() {
+      return sessionDescription() ?? description;
+    },
     prepareLoadout() {
-      const cwd = deps.getSessionCwd?.();
-      if (cwd === undefined) return;
-      return {
-        descriptions: {
-          [TASK_TOOL_NAME]: `${description}\n- Default \`max_turns\` on dispatch or resume: ${deps.getMaxTurns(cwd)}.`,
-        },
-      };
+      const current = sessionDescription();
+      if (current === undefined) return;
+      return { descriptions: { [TASK_TOOL_NAME]: current } };
     },
     promptSnippet: TASK_PROMPT_SNIPPET,
     parameters: taskSchema,
