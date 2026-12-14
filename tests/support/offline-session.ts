@@ -19,7 +19,7 @@ export type StepToolCall = {
 };
 
 export type Step =
-  | { text: string; wait?: Promise<void> }
+  | { text: string; stopReason?: "length"; wait?: Promise<void> }
   | { toolCall: string; args?: ToolCall["arguments"]; getArgs?: () => ToolCall["arguments"]; text?: string; wait?: Promise<void> }
   /** Never answers until the request is aborted. */
   | { block: true };
@@ -119,7 +119,7 @@ export async function setup(
       }
       const resolveArgs = (call: { args?: ToolCall["arguments"]; getArgs?: () => ToolCall["arguments"] }): ToolCall["arguments"] =>
         call.getArgs ? call.getArgs() : (call.args ?? {});
-      const message: AssistantMessage = "toolCalls" in step
+      const message = ("toolCalls" in step
         ? {
           ...base, stopReason: "toolUse", timestamp: Date.now(),
           content: [
@@ -140,9 +140,9 @@ export async function setup(
               { type: "toolCall", id: `call-${requests.length}`, name: step.toolCall, arguments: resolveArgs(step) },
             ],
           }
-          : { ...base, stopReason: "stop", timestamp: Date.now(), content: [{ type: "text", text: step.text }] };
+          : { ...base, stopReason: step.stopReason ?? "stop", timestamp: Date.now(), content: [{ type: "text", text: step.text }] }) satisfies AssistantMessage;
       stream.push({ type: "start", partial: message });
-      const finish = () => stream.push({ type: "done", reason: message.stopReason === "toolUse" ? "toolUse" : "stop", message });
+      const finish = () => stream.push({ type: "done", reason: message.stopReason, message });
       if ("wait" in step && step.wait) void step.wait.then(finish);
       else finish();
       return stream;

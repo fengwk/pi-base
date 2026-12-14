@@ -434,6 +434,39 @@ describe("background job reminders with a real offline Pi session", () => {
     expect(second).not.toMatch(/jb_duplicate|jb_fail|jb_retained shell|VISIBLE_OUTPUT|jb_sibling/);
   });
 
+  it("retries the compacted receipt digest after a truncated working response", async () => {
+    // Intent: a truncated response leaves the digest eligible until a successful response.
+    const h = await setup([
+      { text: "Started" }, { text: "Summary" }, { text: "Partial answer", stopReason: "length" },
+      { text: "Handled" }, { text: "Next answer" },
+    ], registerJobSupport, "tui");
+    await h.session.prompt("start work");
+    await h.session.sendCustomMessage({
+      customType: JOB_RESULT_MESSAGE, content: "Old receipt", display: true,
+      details: { endedJobIds: ["jb_done"], jobs: [{ id: "jb_done", kind: "shell", outcome: "completed", summary: "finished" }] },
+    });
+    await h.session.sendCustomMessage({ customType: JOB_RESULT_MESSAGE, content: "Retained receipt", display: true });
+    await h.session.compact();
+
+    const header = "Job results removed by the latest compaction";
+    const expectDigest = (index: number) => {
+      const request = JSON.stringify(h.requests[index]);
+      expect(request).toContain(header);
+      expect(request).toContain("jb_done shell, completed");
+    };
+    await h.session.prompt("continue after compaction");
+    expectDigest(2);
+    expect(h.session.sessionManager.getBranch().at(-1)).toMatchObject({
+      type: "message", message: { role: "assistant", stopReason: "length" },
+    });
+
+    await h.session.prompt("retry after truncation");
+    expectDigest(3);
+    await h.session.prompt("continue after success");
+    expect(h.requests).toHaveLength(5);
+    expect(JSON.stringify(h.requests[4])).not.toContain(header);
+  });
+
   it("uses the detached-only compaction snapshot without a Jobs section", async () => {
     // Intent: a tracked detached process alone produces the detached-specific snapshot and omits the empty Jobs section.
     const seeds: StartSeed[] = [{ name: "detached-only", kind: "detached", summary: "npm run dev", trackedDetached: true }];
