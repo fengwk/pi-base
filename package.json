@@ -1,6 +1,6 @@
 {
   "name": "pi-base",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "description": "Pi baseline extension with local tools, LSP, runtime controls, and agent switching",
   "type": "module",
   "exports": {
