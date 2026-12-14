@@ -59,9 +59,10 @@ beforeEach(() => {
   }));
 });
 
-function launch(mode: "print" | "json" | "rpc" | "tui", scenario = "hold") {
+function launch(mode: "print" | "json" | "rpc" | "tui", scenario = "hold", tuiMode?: "regular" | "fullscreen") {
   const args = [process.execPath, cli, "--offline", "--no-extensions", "--no-mcp", "--approve",
     "-e", extension, "-e", provider, "--model", "jobs-local/fixture", "--session", session];
+  if (tuiMode) args.push("--tui-mode", tuiMode);
   if (scenario === "tui-task") args.push("--agent", "parent");
   if (mode === "rpc" || mode === "json") args.push("--mode", mode);
   if (mode === "print") args.push("--print");
@@ -123,6 +124,96 @@ function records(kind: "shell" | "detached" = "shell") {
   const assistants = branch.filter(e => e.type === "message" && e.message.role === "assistant");
   return { job: job!, id: job!.id, assistants, results: custom.filter(e => e.customType === "pi-base-job-result"),
     reminders: custom.filter(e => e.customType === "pi-base-job-reminder") };
+}
+
+function jobStarts() {
+  return SessionManager.open(session).getBranch()
+    .filter(e => e.type === "message" && e.message.role === "toolResult" && e.message.toolName === "shell")
+    .map(e => e.type === "message" && e.message.role === "toolResult" ? readJobStart(e.message.details)?.id : undefined)
+    .filter((id): id is string => !!id);
+}
+
+function receiptIds() {
+  return SessionManager.open(session).getBranch()
+    .filter(e => e.type === "custom_message" && e.customType === "pi-base-job-result")
+    .flatMap(e => e.type === "custom_message" ? ((e.details as { endedJobIds?: string[] })?.endedJobIds ?? []) : []);
+}
+
+async function quietReceipt(id: string, otherId: string) {
+  await wait(`quiet receipt for ${id}`, () => receiptIds().filter(ended => ended === id).length === 1);
+  expect(receiptIds().filter(ended => ended === id)).toHaveLength(1);
+  expect(receiptIds()).not.toContain(otherId);
+  expect(existsSync(file("request-3"))).toBe(false);
+  expect(existsSync(file("request-4"))).toBe(false);
+}
+
+type WaitTwoMode = "print" | "json" | "rpc" | "tui";
+
+function waitTwoStarts() {
+  const starts = jobStarts();
+  expect(starts).toHaveLength(2);
+  expect(new Set(starts).size).toBe(2);
+  return [starts[0]!, starts[1]!] as const;
+}
+
+function waitTwoFinalChecks() {
+  const starts = waitTwoStarts();
+  expect([...receiptIds()].sort()).toEqual([...starts].sort());
+  const request = readFileSync(file("request-3"), "utf8");
+  expect(request).toContain("WORKER_A_FINISHED");
+  expect(request).toContain("WORKER_B_FINISHED");
+  expect(existsSync(file("request-4"))).toBe(false);
+  expect(alive(worker("b")!)).toBe(false);
+  expect(output).toContain("FINAL_WAIT_ANSWER");
+  const assistants = SessionManager.open(session).getBranch().filter(e => e.type === "message" && e.message.role === "assistant");
+  expect(assistants.at(-1)).toMatchObject({ message: { content: [{ text: "FINAL_WAIT_ANSWER" }] } });
+}
+
+async function runWaitTwo(mode: WaitTwoMode, tuiMode?: "regular" | "fullscreen") {
+  const finite = mode === "print" || mode === "json";
+  launch(mode, "wait-two", tuiMode);
+  if (mode === "rpc") await response("prompt");
+  if (finite) {
+    // The fixture writes this only after the finite hold installs its signal listeners.
+    await wait("holding-wait and both workers", () => existsSync(file("holding-wait")) && !!worker("a") && !!worker("b"));
+  } else {
+    // Interactive job_wait settles the current run first; that settlement is the hold barrier.
+    await wait("settled job_wait run and both workers", () => existsSync(file("settled-2")) && !!worker("a") && !!worker("b"));
+  }
+  expect(alive(worker("a")!)).toBe(true);
+  expect(alive(worker("b")!)).toBe(true);
+  const [aId, bId] = waitTwoStarts();
+
+  // Release non-target A first -> no third model request while the host keeps holding on B.
+  writeFileSync(file("release-a"), "");
+  await wait("worker a exit", () => !alive(worker("a")!));
+  expect(closed).toBe(false);
+  expect(existsSync(file("request-3"))).toBe(false);
+  expect(existsSync(file("request-4"))).toBe(false);
+  expect(alive(worker("b")!)).toBe(true);
+  if (!finite) {
+    // The quiet A receipt is committed once while B is still alive and no model turn starts.
+    await quietReceipt(aId, bId);
+    expect(alive(worker("b")!)).toBe(true);
+    if (mode === "tui") {
+      await wait("A receipt painted", () => output.includes("[completed ·") && output.includes(aId.slice(-6)));
+      expect(output).not.toContain("MISSING_RESULTS");
+    }
+  }
+
+  // Release target B -> one wake with both receipts, then read request-3 only after completion.
+  writeFileSync(file("release-b"), "");
+  if (finite) {
+    await exit(0, null);
+  } else {
+    await wait("final settlement", () => existsSync(file("settled-3")));
+    if (mode === "tui") {
+      await wait("final answer", () => output.includes("FINAL_WAIT_ANSWER"));
+      child.stdin.write("\x04");
+    } else child.stdin.end();
+    await exit();
+  }
+  waitTwoFinalChecks();
 }
 
 async function cancelled(reason: string, cause: string) {
@@ -221,41 +312,16 @@ describe.skipIf(process.platform === "win32")("Pi CLI managed jobs", () => {
     expect(alive(worker()!)).toBe(false);
   }, timeout);
 
-  // Intent: T12 — real CLI finite modes hold on job_wait([B]), record non-target A quietly without an extra turn,
-  // and wake once on B with both receipts and a real final answer.
-  it.each(["print", "json"] as const)("%s job_wait holds strictly on target B and delivers both receipts on wake", async mode => {
-    launch(mode, "wait-two");
-    await wait("holding-wait and both workers", () => existsSync(file("holding-wait")) && !!worker("a") && !!worker("b"));
-    expect(alive(worker("a")!)).toBe(true);
-    expect(alive(worker("b")!)).toBe(true);
-
-    // Release non-target A first -> exits quietly with NO third model request while CLI keeps holding on B.
-    writeFileSync(file("release-a"), "");
-    await wait("worker a exit", () => !alive(worker("a")!));
-    await delay(120);
-    expect(closed).toBe(false);
-    expect(existsSync(file("request-3"))).toBe(false);
-    expect(alive(worker("b")!)).toBe(true);
-
-    // Release target B -> wakes once into request-3 seeing both A and B, outputs FINAL_WAIT_ANSWER, exits 0.
-    writeFileSync(file("release-b"), "");
-    await exit(0, null);
-    expect(output).toContain("FINAL_WAIT_ANSWER");
-    expect(existsSync(file("request-3"))).toBe(true);
-    expect(existsSync(file("request-4"))).toBe(false);
-    expect(alive(worker("b")!)).toBe(false);
-
-    const branch = SessionManager.open(session).getBranch();
-    const starts = branch
-      .filter(e => e.type === "message" && e.message.role === "toolResult" && e.message.toolName === "shell")
-      .map(e => e.type === "message" && e.message.role === "toolResult" ? readJobStart(e.message.details)?.id : undefined)
-      .filter((id): id is string => !!id);
-    expect(starts).toHaveLength(2);
-    const resultEntries = branch.filter(e => e.type === "custom_message" && e.customType === "pi-base-job-result");
-    const endedIds = resultEntries.flatMap(e => e.type === "custom_message" ? ((e.details as { endedJobIds?: string[] })?.endedJobIds ?? []) : []);
-    expect(endedIds.sort()).toEqual([...starts].sort());
-    const assistants = branch.filter(e => e.type === "message" && e.message.role === "assistant");
-    expect(assistants.at(-1)).toMatchObject({ message: { content: [{ text: "FINAL_WAIT_ANSWER" }] } });
+  // Intent: T12 — one real CLI handshake per mode: hold on target B, keep A quiet without a wake,
+  // then wake once with both receipts and a real final answer.
+  it.each([
+    ["print", "print", undefined],
+    ["json", "json", undefined],
+    ["RPC", "rpc", undefined],
+    ["TUI regular", "tui", "regular"],
+    ["TUI fullscreen", "tui", "fullscreen"],
+  ] as const)("%s job_wait holds strictly on target B and delivers both receipts on wake", async (_name, mode, tuiMode) => {
+    await runWaitTwo(mode, tuiMode);
   }, timeout);
 
   // Intent: actual signals during hold release the CLI without another model turn.
