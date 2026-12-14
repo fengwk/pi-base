@@ -46,12 +46,7 @@ export interface JobEndDetails {
 }
 
 /** Why a lost job will not report here; `unknown` covers missing or contradictory legacy evidence. */
-export type LostProvenance = "fork" | "untracked" | "unknown";
-
-/** `details` of a lost-job reminder. Legacy reminders lack `provenance` and stay unknown. */
-export interface JobReminderDetails extends JobEndDetails {
-  provenance?: Exclude<LostProvenance, "unknown">;
-}
+type LostProvenance = "fork" | "untracked" | "unknown";
 
 export interface JobResultSummary {
   id: string;

@@ -3,7 +3,7 @@ import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import {
   AgentSessionRuntime, createAgentSessionFromServices, createAgentSessionServices, initTheme,
-  type AgentSession, type SessionEntry,
+  type AgentSession,
 } from "@earendil-works/pi-coding-agent";
 import { describe, expect, it } from "vitest";
 import piBase from "../index.js";
@@ -14,12 +14,12 @@ import { cleanups, customEntries, setup, type Harness } from "./support/offline-
 
 initTheme("dark", false);
 
-function appendStart(session: AgentSession, id: string, summary = "echo not inherited") {
-  session.sessionManager.appendMessage({
+function appendStart(session: AgentSession, id: string, summary = "echo not inherited"): string {
+  return session.sessionManager.appendMessage({
     role: "toolResult", toolName: "shell", toolCallId: `start-${id}`, timestamp: Date.now(), isError: false,
     content: [{ type: "text", text: "started" }],
     details: { job: { id, kind: "shell", summary, outputPath: `/tmp/${id}.log` } },
-  } as never);
+  });
 }
 
 function appendLegacyCancel(session: AgentSession, id: string) {
@@ -27,24 +27,15 @@ function appendLegacyCancel(session: AgentSession, id: string) {
     role: "toolResult", toolName: "jobs", toolCallId: `cancel-${id}`, timestamp: Date.now(), isError: false,
     content: [{ type: "text", text: `- ${id}: cancelled. Shutdown confirmed. No separate result.` }],
     details: { endedJobIds: [id], outcomes: { [id]: "cancelled" } },
-  } as never);
+  });
 }
 
-function appendLegacyReminder(session: AgentSession, id: string) {
+function appendLostReminder(session: AgentSession, id: string, provenance?: "fork" | "untracked") {
   session.sessionManager.appendCustomMessageEntry(
     JOB_REMINDER_MESSAGE,
     `<system_reminder>\nThis conversation was forked from another session.\nJobs:\n- ${id} shell, not inherited: \`echo not inherited\`\n</system_reminder>`,
     true,
-    { endedJobIds: [id] },
-  );
-}
-
-function appendForkReminder(session: AgentSession, id: string) {
-  session.sessionManager.appendCustomMessageEntry(
-    JOB_REMINDER_MESSAGE,
-    `<system_reminder>\nThis conversation was forked from another session.\nJobs:\n- ${id} shell, not inherited: \`echo not inherited\`\n</system_reminder>`,
-    true,
-    { endedJobIds: [id], provenance: "fork" },
+    { endedJobIds: [id], ...(provenance ? { provenance } : {}) },
   );
 }
 
@@ -82,25 +73,6 @@ function toolResult(session: AgentSession, toolName: string) {
     | undefined;
 }
 
-function resultText(result: { content: unknown } | undefined): string {
-  if (!result) return "";
-  return typeof result.content === "string"
-    ? result.content
-    : Array.isArray(result.content)
-      ? result.content.map((part) => part && typeof part === "object" && "text" in part ? String(part.text) : "").join("\n")
-      : JSON.stringify(result.content);
-}
-
-function startEntry(session: AgentSession, id: string): SessionEntry {
-  const entry = session.sessionManager.getBranch().find((candidate) => {
-    if (candidate.type !== "message" || candidate.message.role !== "toolResult") return false;
-    const details = candidate.message.details as { job?: { id?: string } } | undefined;
-    return details?.job?.id === id;
-  });
-  if (!entry) throw new Error("Test start record missing.");
-  return entry;
-}
-
 const waitSteps = (id: string) => [
   { text: "seed" },
   { toolCall: "job_wait" as const, args: { ids: [id] } },
@@ -123,7 +95,7 @@ describe("job history provenance", () => {
     appendStart(h.session, id);
     await h.session.extensionRunner.emit({ type: "session_start", reason: "resume" });
     await h.session.prompt("check");
-    const text = resultText(toolResult(h.session, "job_wait"));
+    const text = JSON.stringify(toolResult(h.session, "job_wait")?.content ?? "");
     expect(text).toContain("untracked");
     expect(text).not.toContain("not inherited");
   });
@@ -136,7 +108,7 @@ describe("job history provenance", () => {
     appendStart(h.session, id);
     await reopen(h.session);
     await h.session.prompt("wait");
-    expect(resultText(toolResult(h.session, "job_wait"))).toContain("untracked");
+    expect(JSON.stringify(toolResult(h.session, "job_wait")?.content ?? "")).toContain("untracked");
     expect(h.session.sessionManager.getBranch().filter((entry) =>
       entry.type === "custom_message" && entry.customType === JOB_REMINDER_MESSAGE).at(-1)).toMatchObject({
       details: { endedJobIds: [id], provenance: "untracked" },
@@ -148,10 +120,10 @@ describe("job history provenance", () => {
     const id = newJobId();
     const h = await setup(waitSteps(id), piBase, "tui", { persistedSession: true });
     await h.session.prompt("seed");
-    appendStart(h.session, id);
-    const forked = await forkAt(h, startEntry(h.session, id).id);
+    const startId = appendStart(h.session, id);
+    const forked = await forkAt(h, startId);
     await forked.prompt("wait");
-    const text = resultText(toolResult(forked, "job_wait"));
+    const text = JSON.stringify(toolResult(forked, "job_wait")?.content ?? "");
     expect(text).toContain("not inherited");
     expect(text).not.toContain("untracked");
     expect(forked.sessionManager.getBranch().filter((entry) =>
@@ -161,10 +133,10 @@ describe("job history provenance", () => {
   });
 
   it.each([
-    ["legacy-only", (session: AgentSession, id: string) => appendLegacyReminder(session, id)],
+    ["legacy-only", (session: AgentSession, id: string) => appendLostReminder(session, id)],
     ["mixed with structured fork", (session: AgentSession, id: string) => {
-      appendLegacyReminder(session, id);
-      appendForkReminder(session, id);
+      appendLostReminder(session, id);
+      appendLostReminder(session, id, "fork");
     }],
   ])("treats %s evidence as untracked", async (_name, seed) => {
     // Intent: old reminders have no provenance; contradictory structured evidence must not be promoted to a fork.
@@ -175,7 +147,7 @@ describe("job history provenance", () => {
     seed(h.session, id);
     await reopen(h.session);
     await h.session.prompt("wait");
-    const text = resultText(toolResult(h.session, "job_wait"));
+    const text = JSON.stringify(toolResult(h.session, "job_wait")?.content ?? "");
     expect(text).toContain("untracked");
     expect(text).not.toContain("not inherited");
   });
@@ -194,14 +166,14 @@ describe("job history provenance", () => {
 
     const before = h.session.sessionManager.getBranch();
     await h.session.prompt("wait");
-    const waitText = resultText(toolResult(h.session, "job_wait"));
+    const waitText = JSON.stringify(toolResult(h.session, "job_wait")?.content ?? "");
     expect(waitText).toContain("cancelled");
     expect(waitText).toContain("recorded in this session");
     expect(waitText).not.toContain("Wait requested");
 
     await h.session.prompt("cancel");
     const cancel = toolResult(h.session, "job_cancel");
-    expect(resultText(cancel)).toContain("already cancelled");
+    expect(JSON.stringify(cancel?.content ?? "")).toContain("already cancelled");
     expect(cancel?.details).toMatchObject({ endedJobIds: [] });
 
     const after = h.session.sessionManager.getBranch();
