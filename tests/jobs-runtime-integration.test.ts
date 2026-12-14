@@ -1,4 +1,4 @@
-import { mkdir, writeFile } from "node:fs/promises";
+import { mkdir, readdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { getCurrentSystemMessage, getCurrentTools } from "@earendil-works/pi-ai";
 import { initTheme, type AgentSession } from "@earendil-works/pi-coding-agent";
@@ -7,7 +7,8 @@ import piBaseExtension from "../index.js";
 import { finishJob, startJob } from "../src/jobs/control.js";
 import { newJobId } from "../src/jobs/ids.js";
 import { lspManager } from "../src/lsp/client.js";
-import { setup } from "./support/offline-session.js";
+import { JOB_RESULT_MESSAGE, readBranchJobRecords } from "../src/jobs/records.js";
+import { customEntries, setup } from "./support/offline-session.js";
 
 initTheme("dark", false);
 
@@ -21,6 +22,31 @@ function startBackgroundJob(session: AgentSession) {
     content: [{ type: "text", text: "started" }], details: { job }, isError: false });
   return job;
 }
+
+it("requires SDK receipt binding only for background shell", async () => {
+  // Intent: Reject unbound background shell before launch without blocking foreground or detached commands.
+  const background = { name: "shell", args: { command: "printf BACKGROUND > marker", background: true } };
+  const { session, requests } = await setup([
+    { toolCalls: [background, { name: "shell", args: { command: "printf FOREGROUND" } },
+      { name: "shell", args: { command: "printf DETACHED", detach: true } }] },
+    { text: "unbound" }, { toolCalls: [background] }, { text: "bound" }, { text: "receipt" },
+  ], piBaseExtension, "print", { skipBind: true });
+  await session.prompt("unbound");
+  const manager = session.sessionManager;
+  expect(readBranchJobRecords(manager.getBranch()).starts.size).toBe(0);
+  expect(await readdir(manager.getCwd())).not.toContain("marker");
+  const replies = requests[1]!.messages.filter(message => message.role === "toolResult");
+  expect(replies.map(reply => JSON.stringify(reply.content))).toEqual([
+    expect.stringContaining("bindExtensions"), expect.stringContaining("FOREGROUND"), expect.stringContaining("DETACHED"),
+  ]);
+
+  await session.bindExtensions({ mode: "print" });
+  await session.prompt("bound");
+  await session.waitForIdle();
+  expect(readBranchJobRecords(manager.getBranch()).starts.size).toBe(1);
+  expect(customEntries(session, JOB_RESULT_MESSAGE)).toHaveLength(1);
+  expect(await readdir(manager.getCwd())).toContain("marker");
+});
 
 it("waits for the last job before desktop completion", async () => {
   // Intent: exercise the actual pi-base registration order and the deferred wake, not a stubbed job predicate.

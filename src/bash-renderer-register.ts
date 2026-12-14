@@ -18,6 +18,7 @@ import { onSessionClose } from "./pi-session.js";
 import { BACKGROUND_TIMEOUT_SECONDS, parseTimeoutSeconds, SHELL_TIMEOUT_SECONDS } from "./timeout.js";
 import { withPiBaseErrorMarker } from "./tool-error-marker.js";
 import { getShellEnv } from "./internal/pi-coding-agent-utils.js";
+import { missingJobReceiptBinding } from "./jobs/delivery.js";
 import { isNestedCall, shortId } from "./jobs/ids.js";
 import { readJobStart } from "./jobs/records.js";
 import { startBackgroundShell, startDetachedShell } from "./jobs/shell-jobs.js";
@@ -183,6 +184,10 @@ export function registerBashRendererTool(
         if (params.background && params.detach) return errorResult("background and detach are mutually exclusive.");
         if (params.detach && params.timeout_seconds !== undefined) return errorResult("timeout_seconds does not apply to detach: a detached process has no time limit.");
         if (params.background && isNestedCall(toolCallId)) return errorResult("background is not available in nested tool calls such as code mode.");
+        if (params.background) {
+          const reason = missingJobReceiptBinding(pi, ctx);
+          if (reason) return errorResult(reason);
+        }
         timeoutSeconds = parseTimeoutSeconds(params.timeout_seconds, "timeout_seconds", params.background ? BACKGROUND_TIMEOUT_SECONDS : SHELL_TIMEOUT_SECONDS);
         const { cwd } = resolveToolWorkdir(params.workdir, ctx.cwd ?? process.cwd());
         if (params.background || params.detach) {

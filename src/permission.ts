@@ -569,7 +569,7 @@ export function registerPermissionGuard(
   });
 
   pi.on("tool_call", async (event, ctx) => {
-    if (isSessionDisposed(pi)) return undefined;
+    if (isSessionDisposed(pi)) return { block: true, reason: "Session has been disposed." };
     const signal = ctx.signal;
     const loaded = loadSettings(ctx.cwd, ctx);
     const yoloEnabled = isYoloEnabled(ctx.cwd, ctx);

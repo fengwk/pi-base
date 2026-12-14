@@ -1002,7 +1002,7 @@ export function registerAgentSupport(
   pi.on("turn_end", (_event, ctx) => { syncRunTurnTools(ctx); });
 
   pi.on("tool_call", (event, ctx) => {
-    if (isSessionDisposed(pi)) return;
+    if (isSessionDisposed(pi)) return { block: true, reason: "Session has been disposed." };
     // These policies run independently of permission checks, even in YOLO mode or nested calls.
     ensurePersistedRoleRestored(ctx);
     const agent = resolveActiveAgent();

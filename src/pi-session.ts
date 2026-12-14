@@ -429,6 +429,33 @@ function disposeSessionBinding(binding: SessionBinding): void {
   binding.onQueuedCustom = undefined;
 }
 
+type QuietAppendSession = {
+  _appendCustomMessage?: (message: CustomMessagePayload) => void;
+};
+
+/** Recheck only our close fallbacks at Pi's safe append point, after boundary drafts commit. */
+export function guardQuietCustomAppends(
+  ctx: SessionContext,
+  fallbacks: Map<unknown, () => CustomMessagePayload | undefined>,
+): void {
+  const session = getBinding(ctx)?.session as unknown as QuietAppendSession | undefined;
+  const append = session?._appendCustomMessage;
+  if (!session || typeof append !== "function" || !fallbacks.size) return;
+  const hadOwn = Object.hasOwn(session, "_appendCustomMessage");
+  const wrapped: typeof append = function (this: QuietAppendSession, message) {
+    const recheck = fallbacks.get(message.details);
+    if (!recheck) return append.call(this, message);
+    fallbacks.delete(message.details);
+    if (!fallbacks.size && session._appendCustomMessage === wrapped) {
+      if (hadOwn) session._appendCustomMessage = append;
+      else delete session._appendCustomMessage;
+    }
+    const pending = recheck();
+    if (pending) append.call(this, { ...message, ...pending });
+  };
+  session._appendCustomMessage = wrapped;
+}
+
 type BoundaryCommitSession = {
   _commitBoundaryDrafts?: (drafts: readonly CustomMessageEntryDraft[]) => void;
 };

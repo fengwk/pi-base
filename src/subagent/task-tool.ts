@@ -3,6 +3,7 @@ import { defineTool, type AgentToolUpdateCallback, type ExtensionAPI, type Exten
 import { Container, Spacer, Text } from "@earendil-works/pi-tui";
 import { TASK_TOOL_NAME } from "./constants.js";
 import { readDepth, readRootSessionId } from "./depth.js";
+import { missingJobReceiptBinding } from "../jobs/delivery.js";
 import { jobRegistry, type SubagentJob } from "../jobs/registry.js";
 import { isJobId, isNestedCall, parseSessionRef, sessionRef, shortId } from "../jobs/ids.js";
 import { expandHint, plainText } from "../jobs/ui/format.js";
@@ -347,6 +348,10 @@ export function registerSubagentTaskTool(pi: Pick<ExtensionAPI, "registerTool">,
         return errorResult((error as Error).message);
       }
 
+      if (!nested) {
+        const reason = missingJobReceiptBinding(pi, ctx);
+        if (reason) return errorResult(reason);
+      }
       const rootSessionId = readRootSessionId(ctx) || parentSessionId;
       const maxTurns = requestedMaxTurns ?? deps.getMaxTurns(ctx.cwd);
       try {

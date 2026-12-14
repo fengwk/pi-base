@@ -4,6 +4,7 @@ import type {
 import {
   commitCustomMessageDrafts,
   getDeliverySession,
+  guardQuietCustomAppends,
   isSessionDisposed,
   observeAgentSettled,
   onCompactionInterrupt,
@@ -101,6 +102,16 @@ function handleRunAbort(b: Binding): void {
 function ensureRunAbortObserver(b: Binding): void {
   if (b.offRunAbort || !b.ctx || (!finite(b) && !child(b))) return;
   b.offRunAbort = onSessionAbort(b.ctx, () => handleRunAbort(b));
+}
+
+export function missingJobReceiptBinding(pi: Pick<ExtensionAPI, "registerTool">, ctx: Pick<ExtensionContext, "sessionManager">): string | undefined {
+  if (!ctx.sessionManager) return;
+  const sdk = getDeliverySession(ctx);
+  // Only enforce this SDK lifecycle requirement on observed sessions, not partial contexts.
+  if (!sdk) return;
+  const binding = sessions.get(ctx.sessionManager.getSessionId());
+  if (binding?.sdk === sdk && binding.pi === pi && !binding.closing) return;
+  return "Call await session.bindExtensions(...) before starting jobs that deliver asynchronous results.";
 }
 
 export function attachSession(id: string, pi: ExtensionAPI, mode: ExtensionContext["mode"]): void {
@@ -378,11 +389,27 @@ function send(b: Binding, item: Receipt, triggerTurn: boolean): Promise<void> {
 // Queue ready receipts onto Pi's streaming pending list without claiming synchronous persistence
 // or falsely reporting "shutdown before commit" when Pi defers the write until turn_end/finally.
 function queueQuietReceiptsOnClose(b: Binding): Promise<unknown> {
-  const items = batch(b);
+  // An offer isn't a commit, even if this was the last ordinary retry.
+  reconcile(b);
+  const items = b.outbox;
   if (!items.length) return Promise.resolve();
-  offer(b, items);
-  const sends = items.map((item) => {
-    const payload = message(item);
+  const manager = b.ctx?.sessionManager;
+  const payloads = items.map(message);
+  if (b.ctx && manager) {
+    const fallbacks = new Map(payloads.flatMap((payload, index) => {
+      const item = items[index]!;
+      if (!payload.details.endedJobIds.length) return [];
+      return [[payload.details, () => {
+        const { ended } = readBranchJobRecords(manager.getBranch());
+        const ids = payload.details.endedJobIds.filter(id => !ended.has(id));
+        if (!ids.length) return;
+        if (ids.length === payload.details.endedJobIds.length || !item.select) return payload;
+        return message({ ...item, input: item.select(new Set(ids)) });
+      }] as const];
+    }));
+    guardQuietCustomAppends(b.ctx, fallbacks);
+  }
+  const sends = payloads.map((payload) => {
     if (!b.sdk) {
       b.pi.sendMessage(payload, { triggerTurn: false });
       return Promise.resolve();
