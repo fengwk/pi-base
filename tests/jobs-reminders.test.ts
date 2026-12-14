@@ -4,7 +4,9 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { stopJobs, startJob } from "../src/jobs/control.js";
 import { newJobId } from "../src/jobs/ids.js";
 import { registerJobSupport } from "../src/jobs/index.js";
-import { JOB_REMINDER_MESSAGE, JOB_RESULT_MESSAGE, JOB_SNAPSHOT_ENTRY, type JobRecordKind } from "../src/jobs/records.js";
+import {
+  JOB_REMINDER_MESSAGE, JOB_RESULT_MESSAGE, JOB_SNAPSHOT_ENTRY, readBranchJobRecords, type JobRecordKind, type JobResultSummary,
+} from "../src/jobs/records.js";
 import { jobRegistry } from "../src/jobs/registry.js";
 import { observePiSessions } from "../src/pi-session.js";
 import { DEPTH_ENTRY } from "../src/subagent/depth.js";
@@ -358,6 +360,78 @@ describe("background job reminders with a real offline Pi session", () => {
     expect(summaryIndex).toBeGreaterThanOrEqual(0);
     expect(serialized[summaryIndex + 1]).toContain("This session's history was compacted.");
     expect(serialized[summaryIndex + 1]).toContain("npm run e2e");
+  });
+
+  it("projects only newly compacted terminal receipts on the first working request", async () => {
+    // Intent: an offline working request sees bounded receipt metadata even without an active snapshot.
+    const h = await setup([
+      { toolCalls: [{ name: "shell" }, { name: "task" }] }, { text: "Started" },
+      { text: "First summary" }, { text: "Handled" }, { text: "Next answer" },
+      { text: "Second summary" }, { text: "Handled again" },
+    ], pi => {
+      registerJobSupport(pi);
+      registerStarts(pi, [
+        { name: `< &${"p".repeat(260)}`, kind: "shell", summary: "shell label" },
+        { name: "receipt-agent", kind: "subagent", summary: "agent label" },
+      ]);
+    }, "tui");
+    const manager = h.session.sessionManager;
+    h.session.settingsManager.applyOverrides({ compaction: { enabled: false, keepRecentTokens: 1 } });
+    await h.session.prompt("launch jobs");
+    const [shell, agent] = [...readBranchJobRecords(manager.getBranch()).starts.values()];
+    const complete = (id: string): JobResultSummary => ({ id, kind: "shell", outcome: "completed", summary: id });
+    const details = (jobs: JobResultSummary[]) => ({ jobs, endedJobIds: jobs.map(job => job.id) });
+    const send = (content: string, ...jobs: JobResultSummary[]) => h.session.sendCustomMessage({
+      customType: JOB_RESULT_MESSAGE, content, display: true, details: details(jobs),
+    });
+    const leafId = manager.getLeafId()!;
+    manager.appendCustomMessageEntry(JOB_RESULT_MESSAGE, "SIBLING_OUTPUT", true, details([complete("jb_sibling")]));
+    manager.branch(leafId);
+
+    await send("OLD_LARGE_OUTPUT" + "z".repeat(48_000),
+      { id: shell!.id, kind: "shell", outcome: "cancelled", cleanup: "unconfirmed", summary: "\x1b[31m<risk>\n& " + "🌍".repeat(90) },
+      { id: agent!.id, kind: "subagent", outcome: "timed_out", summary: "agent timed out" },
+      { ...complete("jb_fail"), outcome: "failed" }, complete("jb_visible"), complete("jb_duplicate"));
+    for (let i = 0; i < 8; i++) await send(`OUTPUT_${i}`, complete(`jb_recent_${i}`));
+    await send("DUPLICATE_OUTPUT", complete("jb_duplicate"));
+    await send("<shell_result job_id=\"jb_body_only\" />");
+    await send("VISIBLE_OUTPUT jb_visible", complete("jb_visible"));
+    const storedResults = customEntries(h.session, JOB_RESULT_MESSAGE);
+    await h.session.compact();
+    expect(customEntries(h.session, JOB_RESULT_MESSAGE)).toEqual(storedResults);
+    expect(manager.getBranch().some(entry => entry.type === "custom" && entry.customType === JOB_SNAPSHOT_ENTRY)).toBe(false);
+    expect(h.requests).toHaveLength(3);
+
+    await h.session.prompt("continue after compaction");
+    const header = "Job results removed by the latest compaction";
+    const work = h.requests[3]!.messages.map(message => typeof message.content === "string"
+      ? message.content : message.content.flatMap(block => "text" in block ? block.text : []).join("\n"));
+    const summaryIndex = work.findIndex(text => text.includes("First summary"));
+    expect(summaryIndex).toBeGreaterThanOrEqual(0);
+    const note = work[summaryIndex + 1]!;
+    expect(note).toContain(header);
+    const lines = note.split("\n").filter(line => line.startsWith("- "));
+    expect(lines.map(line => line.split(" ")[1])).toEqual([
+      shell!.id, agent!.id, "jb_fail", "jb_duplicate", "jb_recent_7", "jb_recent_6", "jb_recent_5", "jb_recent_4",
+    ]);
+    expect(lines[0]).toContain(`cleanup unconfirmed: "&lt;risk&gt; &amp; ${"🌍".repeat(70)}…"`);
+    expect(lines[0]).toContain(`log "/tmp/jobs/&lt; &amp;${"p".repeat(226)}…"`);
+    expect(lines[1]).toContain('timed_out: "agent timed out"; session "se_child-receipt-agent"');
+    expect(note).toContain("Additional compacted job results omitted: 4.");
+    expect(work.filter(text => text.includes("jb_visible"))).toEqual(["VISIBLE_OUTPUT jb_visible"]);
+    expect(work.join("\n")).not.toMatch(/OLD_LARGE_OUTPUT|DUPLICATE_OUTPUT|jb_sibling|jb_body_only/);
+    expect(branchReminderText(h)).toEqual([]);
+    expect(customEntries(h.session, JOB_RESULT_MESSAGE)).toEqual(storedResults);
+
+    await h.session.prompt("another working request");
+    expect(JSON.stringify(h.requests[4])).not.toContain(header);
+    await send("NEW_RETAINED_OUTPUT", complete("jb_retained"));
+    await h.session.compact();
+    await h.session.prompt("continue after second compaction");
+    const second = JSON.stringify(h.requests[6]);
+    expect(second).toContain("jb_visible shell, completed");
+    expect(second).toContain("NEW_RETAINED_OUTPUT");
+    expect(second).not.toMatch(/jb_duplicate|jb_fail|jb_retained shell|VISIBLE_OUTPUT|jb_sibling/);
   });
 
   it("uses the detached-only compaction snapshot without a Jobs section", async () => {
