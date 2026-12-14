@@ -4,8 +4,10 @@ import { createAssistantMessageEventStream } from "@earendil-works/pi-ai";
 export default function fixture(pi) {
   const scenario = process.env.JOBS_SCENARIO;
   let calls = 0;
-  if (scenario.startsWith("tui")) pi.on("session_start", (_event, ctx) => {
-    ctx.ui.onTerminalInput(data => {
+  let hostMode;
+  pi.on("session_start", (_event, ctx) => {
+    hostMode = ctx.mode;
+    if (scenario.startsWith("tui")) ctx.ui.onTerminalInput(data => {
       if (data === "\x1b") writeFileSync(calls === 2 ? "escape" : "active-escape", "");
     });
   });
@@ -40,15 +42,17 @@ export default function fixture(pi) {
           const ids = [...request.matchAll(/jb_[a-zA-Z0-9_-]+/g)].map(m => m[0]);
           const uniqueIds = [...new Set(ids)];
           const targetId = uniqueIds[1];
-          // Wait strictly on worker B so worker A's earlier exit records quietly without waking the model.
-          const signals = ["SIGTERM", "SIGHUP"];
-          const before = signals.map(signal => process.listenerCount(signal));
-          const timer = setInterval(() => {
-            if (signals.every((signal, i) => process.listenerCount(signal) > before[i])) {
-              clearInterval(timer);
-              writeFileSync("holding-wait", "");
-            }
-          }, 10).unref();
+          // The finite hold is the only host that installs these listeners; the marker proves it.
+          if (hostMode === "print" || hostMode === "json") {
+            const signals = ["SIGTERM", "SIGHUP"];
+            const before = signals.map(signal => process.listenerCount(signal));
+            const timer = setInterval(() => {
+              if (signals.every((signal, i) => process.listenerCount(signal) > before[i])) {
+                clearInterval(timer);
+                writeFileSync("holding-wait", "");
+              }
+            }, 10).unref();
+          }
           message = {
             role: "assistant", api: model.api, provider: model.provider, model: model.id, timestamp: Date.now(),
             usage: { input: 10, output: 10, cacheRead: 0, cacheWrite: 0, totalTokens: 20,
