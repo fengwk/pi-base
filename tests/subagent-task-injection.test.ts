@@ -106,9 +106,10 @@ describe("task tool injection", () => {
   });
 
   it("injects task instructions and available subagents into the system prompt when delegating", async () => {
-    // Intent: expose delegation priorities only with active `task` and valid subagents;
-    // keep turn-ending and automatic result delivery guidance in the runtime rules.
-    const { root } = await setupAgents();
+    // Intent: expose the two-part policy only when delegation is available;
+    // keep automatic result delivery guidance in the runtime rules.
+    const { root, globalPath } = await setupAgents();
+    await writeFile(globalPath, JSON.stringify({ subagent: { maxTurns: 9 } }), "utf8");
     await writeProjectSettings(root, { subagent: { maxTurns: 7 } });
     const registry = createToolRegistry({ model: defaultModel, models: [defaultModel] });
     registry.pi.on("before_agent_start", (event: any) => {
@@ -135,7 +136,6 @@ describe("task tool injection", () => {
       { cwd: root },
     );
     const prompt = String(result?.systemPrompt ?? "");
-    const normalizedPrompt = prompt.replace(/\s+/g, " ");
     const sections = buildSystemPromptSections(result.systemPromptOptions);
     expect(sections.preamble).toBe("Orchestrate.");
     expect(sections.subagents).toMatch(/^<subagents>\n[\s\S]*<available_subagents>[\s\S]*<\/subagents>$/);
@@ -148,27 +148,39 @@ describe("task tool injection", () => {
     expect(result.buildSystemPrompt()).toBe(prompt);
     expect(rawOptions.sections).toEqual({ existing_extension: "Existing extension." });
     const policy = sections.subagents.split("<available_subagents>")[0];
-    expect(policy).toContain("Choose subagents by their descriptions, not their names");
-    expect(policy).not.toMatch(/\b(jiji|helper|executor|coder|builds|tests|conversation)\b/i);
-    expect(policy).toMatch(/no available subagent fits[^.]+cost more/i);
-    expect(policy).toMatch(/personally when the user asks/i);
-    expect(policy).toMatch(/critical work[^.]*distort the user's intent[^.]*even if delegation would be faster/i);
-    expect(policy).toMatch(/split it further only[^.]*context transfer[^.]*coordination and integration/i);
-    expect(policy).toContain("A new subagent session does not inherit your session history");
-    expect(policy).toMatch(/working directory[^.]*paths[^.]*read or change[^.]*side effects/i);
-    expect(policy).toContain("Dispatch all ready, independent tasks in the same turn");
-    expect(policy).toMatch(/do not duplicate[^.]*investigation or execution[^.]*delegate the same work again/i);
-    expect(policy).toContain("Prefer delegating all work that meets the above delegation criteria rather than keeping a task for yourself to do in parallel.");
-    expect(policy).toContain("After dispatch, focus on decisions, review and integration. Apply the same delegation criteria to any remaining or newly available work.");
-    expect(policy).not.toMatch(/end the current turn|resume the session/i);
-    expect(policy).toContain("check the evidence against the assignment");
-    expect(policy).toContain("Dispatch newly ready work without waiting for unrelated results");
-    expect(policy).toContain("Reuse `session_id` while its context remains useful");
-    expect(policy).toContain("responsible for decisions, verification, integration and the overall outcome");
-    expect(normalizedPrompt).toContain("not a hard stop or a guaranteed report");
+    expect(policy.match(/^#+ .+$/gm)).toEqual(["## Delegation principles", "## When to delegate"]);
+    const [principles, judgment] = policy.split("## When to delegate");
+    expect(policy).not.toMatch(/\b(jiji|helper|executor|coder|builds|tests|coordinator|worker|session_id|steer|max_turns|poll)\b/i);
+    expect(principles).toMatch(/context window.*limited/);
+    expect(principles).toMatch(/complete task[^.]*independently[^.]*intermediate[^.]*session[^.]*verifiable result/);
+    expect(principles).toMatch(/sooner[^.]*parallel/);
+    expect(principles).toMatch(/description[^.]*not its name[^.]*tools and permissions/);
+    expect(principles).toMatch(/Split it further only[^.]*briefing[^.]*investigation[^.]*coordination[^.]*integration/);
+    expect(principles).toContain("A new subagent session does not inherit your session history");
+    expect(principles).toMatch(/working directory[^.]*paths[^.]*read or change[^.]*side effects/);
+    expect(principles).toMatch(/Reuse a session[^.]*send only new information or direction/);
+    expect(principles).toMatch(/Dispatch all ready, independent tasks in the same turn unless dependencies, conflicts, or capacity/);
+    expect(principles).toMatch(/Do not duplicate or reassign work in progress, even to verify it/);
+    expect(principles).toMatch(/each report[^.]*evidence against the assignment[^.]*newly ready work[^.]*without waiting for unrelated results/);
+    expect(principles).toMatch(/decisions[^.]*coordination[^.]*review[^.]*integration/);
+    expect(principles).toMatch(/You remain responsible[^.]*final outcome/);
+    expect(judgment).toMatch(/Before starting substantive work[^.]*complete unit of work[^.]*not the next tool call/);
+    const directWorkCriteria = judgment.match(/^- .+$/gm);
+    expect(directWorkCriteria).toEqual(expect.arrayContaining([
+      expect.stringMatching(/usually[^.]*simple work[^.]*few .*?calls/i),
+      expect.stringMatching(/user asks you[^.]*no subagent[^.]*tools[^.]*permissions/),
+      expect.stringMatching(/key intent[^.]*constraints[^.]*decisions[^.]*only the affected part.*rest separately/),
+      expect.stringMatching(/cost of handoff[^.]*coordination[^.]*review[^.]*outweighs.*not what a subagent can find/),
+    ]));
+    expect(judgment).toMatch(/delegating all suitable work[^.]*single task with no parallel benefit/);
+    expect(judgment).toMatch(/reassess[^.]*complexity changes/i);
+    expect(judgment).toMatch(/after dispatch[^.]*remaining and newly ready work[^.]*same criteria/i);
+    expect(judgment).toMatch(/need a pending result[^.]*no meaningful independent work[^.]*report progress[^.]*end the turn/);
+    expect(policy).not.toMatch(/resume the session|Maximize parallel delegation/i);
     expect(sections.rules).toMatch(/Asynchronous results can resume the session at eligible boundaries/);
-    expect(normalizedPrompt).toContain("Dispatch or resume defaults to `7`");
-    expect(normalizedPrompt).not.toContain("Maximize parallel delegation.");
+    expect(sections.subagents).not.toContain("max_turns");
+    expect(registry.getTool("task").prepareLoadout().descriptions.task)
+      .toContain("Default `max_turns` on dispatch or resume: 7.");
     expect(prompt).toContain("<available_subagents>");
     expect(prompt).toContain("</available_subagents>");
     expect(prompt).toContain("<name>worker</name>");
@@ -182,7 +194,7 @@ describe("task tool injection", () => {
       { cwd: root },
     );
     expect(String(workerResult?.systemPrompt ?? "")).not.toContain("<available_subagents>");
-    expect(workerResult.systemPrompt).not.toContain("Choose subagents");
+    expect(workerResult.systemPrompt).not.toContain("## Delegation principles");
     expect(workerResult.systemPrompt).not.toContain("Managed job results can resume the session automatically.");
     expect(buildSystemPromptSections(workerResult.systemPromptOptions).subagents).toBeUndefined();
     expect(workerResult.systemPromptOptions.selectedTools).toEqual(["read"]);
@@ -218,27 +230,36 @@ describe("task tool injection", () => {
     const leaf = await section();
     for (const reportOnly of [depthLimited, leaf]) {
       expect(reportOnly).toMatch(/^<subagents>\nOnce your work and managed background jobs finish[^.]*report to the delegating agent/);
-      expect(reportOnly).not.toContain("Prefer delegating all work");
+      expect(reportOnly).not.toContain("## Delegation principles");
       expect(reportOnly).not.toContain("<available_subagents>");
     }
   });
 
-  it("uses the global maxTurns setting when the project does not override it", async () => {
-    // Intent: the prompt's dynamically injected default must follow the same global-plus-project
-    // settings resolution as task execution, including the global-only fallback.
+  it("refreshes the task description on reload and keeps session workspaces separate", async () => {
     const { root, globalPath } = await setupAgents();
     await writeFile(globalPath, JSON.stringify({ subagent: { maxTurns: 9 } }), "utf8");
     const registry = createToolRegistry({ model: defaultModel, models: [defaultModel] });
     piBaseExtension(registry.pi as never);
+    const tool = registry.getTool("task");
     await registry.emit("session_start", { reason: "startup" }, { cwd: root });
-    await registry.runCommand("agent", "orchestrator", { cwd: root });
+    expect(tool.prepareLoadout().descriptions.task).toContain("on dispatch or resume: 9.");
 
-    const result = await registry.emit(
-      "before_agent_start",
-      { systemPromptOptions: { cwd: root, selectedTools: registry.getActiveTools() } },
-      { cwd: root },
-    );
-    expect(String(result?.systemPrompt ?? "")).toContain("Dispatch or resume defaults to `9`");
+    await writeProjectSettings(root, { subagent: { maxTurns: 11 } });
+    await registry.emit("session_start", { reason: "reload" }, { cwd: root });
+    expect(tool.prepareLoadout().descriptions.task).toContain("on dispatch or resume: 11.");
+
+    // An SDK session may receive before_agent_start without a preceding session_start.
+    const otherRoot = await createTempWorkspace();
+    await writeProjectSettings(otherRoot, { subagent: { maxTurns: 13 } });
+    const other = createToolRegistry({ model: defaultModel, models: [defaultModel] });
+    piBaseExtension(other.pi as never);
+    const otherTool = other.getTool("task");
+    expect(otherTool.prepareLoadout()).toBeUndefined();
+    await other.emit("before_agent_start", {
+      systemPromptOptions: { cwd: otherRoot, selectedTools: other.getActiveTools() },
+    }, { cwd: otherRoot });
+    expect(otherTool.prepareLoadout().descriptions.task).toContain("on dispatch or resume: 13.");
+    expect(tool.prepareLoadout().descriptions.task).toContain("on dispatch or resume: 11.");
   });
 
   it("omits delegation sections at maxDepth and escapes subagent descriptions when enabled again", async () => {

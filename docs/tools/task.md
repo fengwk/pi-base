@@ -32,7 +32,7 @@ The injection logic lives in [`src/agent-support.ts`](../../src/agent-support.ts
 
 Dispatch and resume each set a new job summary. A steer never renames the current job. The `job_list` output, receipt titles, job tree widget, `/jobs` panel and saved summaries use this label. The child session and report retain the original `prompt`.
 
-On dispatch or resume, omitting `max_turns` uses `subagent.maxTurns` from the calling session's workspace; when steering, omitting `max_turns` keeps the current budget and specifying it updates the budget. The static [tool schema](../../src/subagent/schema.ts) is registered without reading project settings.
+On dispatch or resume, omitting `max_turns` uses `subagent.maxTurns` from the calling session's workspace; when steering, omitting `max_turns` keeps the current budget and specifying it updates the budget. Once the session's working directory is known, the model-facing `task` description shows the effective dispatch/resume default. The delegation policy and static tool summary omit the number. The static [tool schema](../../src/subagent/schema.ts) is registered without reading project settings.
 
 ## Session behavior
 

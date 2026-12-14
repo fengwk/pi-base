@@ -43,6 +43,7 @@ export interface SubagentTaskToolDeps {
   getMaxTotalConcurrency: (cwd: string) => number | undefined;
   getIdleTimeoutMs: (cwd: string) => number | undefined;
   getMaxTurns: (cwd: string) => number;
+  getSessionCwd?: () => string | undefined;
   getCollapsedResultLines?: CollapsedResultLinesResolver;
   getCollapsedResultMaxChars?: CollapsedResultMaxCharsResolver;
   factory: SubagentSessionFactory;
@@ -268,10 +269,20 @@ function renderFinalResult(
  * subagents allowlist -> steer or reserve a slot for a new run.
  */
 export function registerSubagentTaskTool(pi: Pick<ExtensionAPI, "registerTool">, deps: SubagentTaskToolDeps): void {
+  const description = loadToolDescription(TASK_TOOL_NAME);
   const tool = defineTool({
     name: TASK_TOOL_NAME,
     label: "Task",
-    description: loadToolDescription(TASK_TOOL_NAME),
+    description,
+    prepareLoadout() {
+      const cwd = deps.getSessionCwd?.();
+      if (cwd === undefined) return;
+      return {
+        descriptions: {
+          [TASK_TOOL_NAME]: `${description}\n- Default \`max_turns\` on dispatch or resume: ${deps.getMaxTurns(cwd)}.`,
+        },
+      };
+    },
     promptSnippet: TASK_PROMPT_SNIPPET,
     parameters: taskSchema,
     executionMode: "parallel",

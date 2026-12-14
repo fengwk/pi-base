@@ -32,7 +32,7 @@
 
 派发和恢复时分别生成新任务的摘要，steer 不改变当前任务的摘要。`job_list` 输出、回执标题、任务树组件、`/jobs` 面板和保存的摘要都使用这一标题。子会话和报告中的任务正文仍是原始 `prompt`。
 
-派发或恢复时，省略 `max_turns` 会按发起调用的会话工作目录读取 `subagent.maxTurns`；steer 时省略 `max_turns` 沿用当前预算，显式指定则更新预算。注册[工具 Schema](../../src/subagent/schema.ts) 时不读取项目配置。
+派发或恢复时，省略 `max_turns` 会按发起调用的会话工作目录读取 `subagent.maxTurns`；steer 时省略 `max_turns` 沿用当前预算，显式指定则更新预算。会话工作目录确定后，模型看到的 `task` 工具说明会显示派发或恢复时实际使用的默认值；委派策略和静态工具摘要不包含该数值。注册静态[工具 Schema](../../src/subagent/schema.ts) 时不读取项目配置。
 
 ## 会话行为
 

@@ -80,7 +80,7 @@ describe("native agent tool policy", () => {
     let depth = 1;
     const { registry, register, start, call, handle } = harness({
       runtimeOwnedToolNames: ["job_list", "job_cancel"],
-      subagentControls: { taskToolName: "task", getMaxDepth: () => 2, getMaxTurns: () => 5, readDepth: () => depth },
+      subagentControls: { taskToolName: "task", getMaxDepth: () => 2, readDepth: () => depth },
       getToolModels: () => ({ shell: shell ? ["openai/*"] : [], task: task ? ["openai/*"] : [] }),
     });
     for (const name of ["shell", "task", "job_list", "job_cancel"]) register(name);
@@ -390,7 +390,7 @@ describe("native agent tool policy", () => {
     let depth = 0;
     const { registry, register, call, start } = harness({
       subagentControls: {
-        taskToolName: "task", getMaxDepth: () => 1, getMaxTurns: () => 10, readDepth: () => depth,
+        taskToolName: "task", getMaxDepth: () => 1, readDepth: () => depth,
       },
     });
     for (const name of ["read", "task"]) register(name);

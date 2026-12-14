@@ -99,6 +99,11 @@ describe("tool prompt loading", () => {
     );
   });
 
+  it("clarifies the turn budget in the task description without hardcoding its default", () => {
+    expect(loadToolDescription("task")).toMatch(/turn budget[^.]*neither stops execution nor guarantees a report/i);
+    expect(taskSchema.properties.max_turns).not.toHaveProperty("default");
+  });
+
   it("explains snapshot edits and ordering without introducing another calling convention", () => {
     // Intent: the approved prompt must reach the model with batching, snapshot matching and cross-call boundaries intact.
     const description = loadToolDescription("edit");

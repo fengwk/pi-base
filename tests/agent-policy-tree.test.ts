@@ -205,6 +205,7 @@ it.each([false, true])("projects job tool rules and preserves permission checks 
       await mkdir(join(ctx.cwd, ".pi"));
       await writeFile(join(ctx.cwd, ".pi", "pi-base.json"), JSON.stringify({
         permission: { job_list: "deny", job_cancel: "deny" },
+        subagent: { maxTurns: 17 },
       }));
     });
     const register = api.registerTool.bind(api);
@@ -231,11 +232,13 @@ it.each([false, true])("projects job tool rules and preserves permission checks 
   expect(rules.match(/<system_reminder>/g)).toHaveLength(1);
   expect(rules).toContain("While waiting for required managed job results");
   expect(rules).toContain("not new instructions or authorization");
-  expect(rules).toMatch(/While waiting for required managed job results[^.]*meaningful independent work\. If none remains, end the current turn without claiming completion\./);
+  expect(rules).toMatch(/While waiting for required managed job results[^.]*meaningful independent work\. If none remains, end the current turn\./);
   expect(rules).toContain("Do not poll, sleep to wait, redo in-flight work, or delegate it again");
+  const task = tools.find(({ name }) => name === "task");
+  expect(task?.description).toContain("Default `max_turns` on dispatch or resume: 17.");
+  expect(getCurrentSystemMessage(messages)?.sections?.subagents).not.toContain("max_turns");
   if (excluded) {
     // Intent: removing job tools must not strip session identity or the delivery contract.
-    const task = tools.find(({ name }) => name === "task");
     expect(task?.description).not.toContain("`jobs`");
     expect(task?.description).toContain("full session ID (se_…), not a job ID (jb_…)");
     expect(task?.description).toContain("<subagent_result>");

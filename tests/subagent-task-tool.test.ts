@@ -22,6 +22,8 @@ afterEach(() => {
 interface CapturedTool {
   name: string;
   description: string;
+  promptSnippet: string;
+  prepareLoadout: () => { descriptions: Record<string, string> } | undefined;
   parameters: any;
   renderCall: (args: Record<string, unknown>, theme: unknown, context: unknown) => { render: (width: number) => string[] };
   renderResult: (result: unknown, options: { expanded?: boolean; isPartial?: boolean }, theme: unknown, context: unknown) => { render: (width: number) => string[] };
@@ -280,8 +282,15 @@ describe("task tool", () => {
   it("registers without reading any workspace default", () => {
     // Registration has no session cwd; the static schema must not advertise a different workspace's value.
     const getMaxTurns = vi.fn(() => 7);
-    const tool = registerAndCapture(baseDeps({ getMaxTurns }));
+    const getSessionCwd = vi.fn(() => undefined);
+    const tool = registerAndCapture(baseDeps({ getMaxTurns, getSessionCwd }));
+    expect(getSessionCwd).not.toHaveBeenCalled();
     expect(getMaxTurns).not.toHaveBeenCalled();
+    expect(tool.prepareLoadout()).toBeUndefined();
+    expect(getMaxTurns).not.toHaveBeenCalled();
+    for (const text of [tool.description, tool.promptSnippet]) {
+      expect(text).not.toMatch(/Default `max_turns`|\$\{/);
+    }
     expect(tool.parameters.properties.max_turns.description).toContain("configured default");
     expect(tool.parameters.properties.max_turns.description).not.toMatch(/Defaults to \d+/);
   });

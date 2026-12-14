@@ -208,6 +208,7 @@ export default function piBaseExtension(pi: ExtensionAPI, options: PiBaseExtensi
   observePiSessions();
   const contextFilePolicy = (ctx: ExtensionContext) => getContextFilePolicy(ctx) ?? options.contextFilePolicy;
   let sessionAgentDir: string | undefined = options.contextFilePolicy?.agentDir;
+  let sessionCwd: string | undefined;
   const syncSessionAgentDir = (ctx: ExtensionContext, resetWhenMissing = false): string | undefined => {
     const agentDir = contextFilePolicy(ctx)?.agentDir;
     if (agentDir !== undefined || resetWhenMissing) {
@@ -241,6 +242,7 @@ export default function piBaseExtension(pi: ExtensionAPI, options: PiBaseExtensi
     void lspManager.syncFileIfOpen(absolutePath).catch(() => undefined);
   };
   pi.on("session_start", async (event, ctx) => {
+    sessionCwd = ctx.cwd;
     markSessionStartSeen(ctx);
     const agentDir = syncSessionAgentDir(ctx, true);
     if (event.reason === "reload") {
@@ -252,9 +254,10 @@ export default function piBaseExtension(pi: ExtensionAPI, options: PiBaseExtensi
     }
     reportRuntimeSettingsWarnings(ctx.cwd, (message) => reportRuntimeWarning(ctx, message), agentDir);
   });
-  // Keep sessionAgentDir synchronized even on unbound SDK sessions before downstream hooks read cwd-only settings callbacks.
+  // Sync settings context even on unbound SDK sessions, before the SDK prepares the tool loadout.
   const syncFromEventContext = (_event: unknown, ctx: ExtensionContext) => {
     if (isSessionDisposed(pi)) return;
+    sessionCwd = ctx.cwd;
     syncSessionAgentDir(ctx);
   };
   pi.on("before_agent_start", syncFromEventContext);
@@ -292,7 +295,6 @@ export default function piBaseExtension(pi: ExtensionAPI, options: PiBaseExtensi
   const subagentControls = {
     taskToolName: TASK_TOOL_NAME,
     getMaxDepth: (cwd: string) => resolveSubagentConfig(loadSettings(cwd)).maxDepth,
-    getMaxTurns: (cwd: string) => resolveSubagentConfig(loadSettings(cwd)).maxTurns,
     readDepth,
   };
   pi.registerFlag("agent", {
@@ -348,6 +350,7 @@ export default function piBaseExtension(pi: ExtensionAPI, options: PiBaseExtensi
     getMaxTotalConcurrency: (cwd: string) => resolveSubagentConfig(loadSettings(cwd)).maxTotalConcurrency,
     getIdleTimeoutMs: (cwd: string) => resolveSubagentConfig(loadSettings(cwd)).idleTimeoutMs,
     getMaxTurns: (cwd: string) => resolveSubagentConfig(loadSettings(cwd)).maxTurns,
+    getSessionCwd: () => sessionCwd,
     getCollapsedResultLines,
     getCollapsedResultMaxChars,
     factory: createRealSubagentFactory({
