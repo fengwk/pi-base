@@ -807,6 +807,7 @@ describe("background job delivery with a real Pi session", () => {
     ["agent_before_settle", false],
     ["agent_before_settle", true],
   ] as const)("commits one receipt on raw dispose during %s (discard drafts: %s)", async (phase, discard) => {
+    // Intent: Disposal during a boundary preserves exactly one receipt after the tool result, even if a later hook drops the draft.
     const entered = gate(), release = gate();
     cleanups.push(release.open);
     let tool!: ReturnType<typeof jobTool>;

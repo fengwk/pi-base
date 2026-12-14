@@ -269,6 +269,7 @@ describe("offline real-session async subagent integration", () => {
   });
 
   it("refuses unbound SDK task before reserving or spawning a subagent", async () => {
+    // Intent: Require receipt binding before a direct task reserves a slot or spawns a subagent.
     const spawn = vi.fn(async () => { throw Error("unexpected spawn"); });
     const reserve = vi.spyOn(jobRegistry, "reserve");
     try {

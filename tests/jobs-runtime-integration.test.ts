@@ -24,6 +24,7 @@ function startBackgroundJob(session: AgentSession) {
 }
 
 it("requires SDK receipt binding only for background shell", async () => {
+  // Intent: Reject unbound background shell before launch without blocking foreground or detached commands.
   const background = { name: "shell", args: { command: "printf BACKGROUND > marker", background: true } };
   const { session, requests } = await setup([
     { toolCalls: [background, { name: "shell", args: { command: "printf FOREGROUND" } },
