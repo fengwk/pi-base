@@ -296,7 +296,6 @@ describe("arbitrated pre-turn_end steer preserves a child job_wait selection", (
       const result = await run;
       expect(result.state).toBe("completed");
       expect(result.report).toBe("AFTER_JOBS");
-      // `different` is expected red until wait-result compares call arguments with details.waitFor.
       expect(recovery).toContain("turn budget");
       expect(reminderCount(h)).toBe(1);
       jobRegistry.removeForRoot(rootId);
@@ -314,7 +313,7 @@ describe("shared job_wait step matching", () => {
   it("accepts one matching non-error call with identical call/result target sets", () => {
     expect(parseJobWaitStep(assistant([{ type: "text", text: "waiting" }, call]), [result()]))
       .toEqual({ callId: "call-1", waitFor: ["jb_1"] });
-    const twoTargets = { ...call, id: "call-2", arguments: { ids: ["jb_1", "jb_2"] } };
+    const twoTargets = { ...call, id: "call-2", arguments: { ids: ["jb_1", "jb_1", "jb_2"] } };
     expect(parseJobWaitStep(assistant([twoTargets]), [result({ waitFor: ["jb_1", "jb_2"] }, { toolCallId: "call-2" })]))
       .toEqual({ callId: "call-2", waitFor: ["jb_1", "jb_2"] });
   });
@@ -333,7 +332,7 @@ describe("shared job_wait step matching", () => {
   });
 
   it("rejects call arguments that differ from the result targets", () => {
-    // Expected red until wait-result matches call.arguments.ids against details.waitFor.
+    // Intent: a matching call ID cannot legitimize targets substituted by a later hook.
     expect(parseJobWaitStep(assistant([call]), [result({ waitFor: ["jb_1", "jb_2"] })])).toBeUndefined();
     expect(parseJobWaitStep(assistant([call]), [result({ waitFor: ["jb_2"] })])).toBeUndefined();
   });
