@@ -487,7 +487,7 @@ it("restores the implicit host baseline on /tree to a branch without any system 
   await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
 });
 
-it("respects pre-extension selectedTools edits, preserves job narrowing, and keeps turn_start/prompts consistent", async () => {
+it("respects pre-extension selectedTools edits, derives jobs after filtering, and keeps turn_start/prompts consistent", async () => {
   // Intent: runtimeOwned.size must not clobber a pre-extension's selectedTools edit on an implicit agent,
   // turn_start must not re-add filtered toolModels tools across steps, and all prompt sections must match declarations.
   const root = await mkdtemp(join(tmpdir(), "pi-agent-pre-ext-"));
@@ -545,15 +545,13 @@ it("respects pre-extension selectedTools edits, preserves job narrowing, and kee
     expect(sections?.skills).toContain("Use the read tool");
   }
 
-  // Step 2: Pre-ext picks ["shell"] from an already-populated snapshot -> removing every management
-  // tool is a narrowing just like a post-hook; shell stays without jobs and rules omit job_wait.
+  // Step 2: Pre-ext picks ["shell"] -> job tools are derived after effective selection, and skills uses indirect hint.
   nextSelection = ["shell"];
   await session.prompt("shell only");
   const shellReq = requests[2];
-  expect(getCurrentTools(shellReq.messages).map((t) => t.name)).toEqual(["shell"]);
+  expect(getCurrentTools(shellReq.messages).map((t) => t.name).sort()).toEqual(["job_cancel", "job_list", "job_wait", "shell"]);
   const shellSections = getCurrentSystemMessage(shellReq.messages)?.sections;
-  expect(shellSections?.rules ?? "").not.toContain("job_wait");
-  expect(shellSections?.rules ?? "").toContain("end your turn");
+  expect(shellSections?.rules).toContain("job_wait");
   expect(shellSections?.skills).toContain("Load a skill's file when the task matches its description.");
 
   // Step 3: Pre-ext picks ["read", "job_list", "job_cancel", "job_wait"] (no shell/task) -> orphaned job tools are stripped.

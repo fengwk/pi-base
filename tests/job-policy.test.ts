@@ -1,304 +1,151 @@
-import { it, expect, vi } from "vitest";
+import { expect, it, vi } from "vitest";
 import { getCurrentSystemMessage, getCurrentTools, type TranscriptContext } from "@earendil-works/pi-ai";
-import { initTheme, type AgentSession, type ExtensionAPI, type ToolCallEventResult } from "@earendil-works/pi-coding-agent";
+import { initTheme, type ToolCallEventResult } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import piBase from "../index.js";
-import { setup, cleanups } from "./support/offline-session.js";
-import { newJobId } from "../src/jobs/ids.js";
-import { jobRegistry } from "../src/jobs/registry.js";
 import { startJob, stopJobs } from "../src/jobs/control.js";
 import { detachSession } from "../src/jobs/delivery.js";
+import { newJobId } from "../src/jobs/ids.js";
+import { jobRegistry } from "../src/jobs/registry.js";
+import { JOB_TOOL_NAMES, type JobToolName } from "../src/schemas/jobs.js";
+import { makeShellJob } from "./support/managed-jobs.js";
+import { cleanups, setup } from "./support/offline-session.js";
 
 initTheme("dark", false);
 
-const JOB_TOOLS = ["job_list", "job_cancel", "job_wait"] as const;
-type JobTool = (typeof JOB_TOOLS)[number];
-const isJobTool = (name: string): name is JobTool => (JOB_TOOLS as readonly string[]).includes(name);
+const declared = (request: TranscriptContext) => getCurrentTools(request.messages).map(tool => tool.name);
+const rules = (request: TranscriptContext) => getCurrentSystemMessage(request.messages)?.sections?.rules ?? "";
+const jobNames = (names: readonly string[]) => JOB_TOOL_NAMES.filter(name => names.includes(name));
+const args = (tool: JobToolName, id: string): Record<string, string[]> => tool === "job_list" ? {} : { ids: [id] };
 
-const declaredNames = (request: TranscriptContext) =>
-  getCurrentTools(request.messages).map((tool) => tool.name);
-const requestRules = (request: TranscriptContext) =>
-  getCurrentSystemMessage(request.messages)?.sections?.rules ?? "";
-const shellDefinition = (request: TranscriptContext) =>
-  getCurrentTools(request.messages).find((tool) => tool.name === "shell");
-
-function toolArgs(tool: JobTool, id: string): { ids?: string[] } {
-  if (tool === "job_list") return {};
-  return { ids: tool === "job_cancel" ? [id] : ["jb_absent"] };
-}
-
-let sessionRef: AgentSession | undefined;
-function registerGuardProbe(
-  api: ExtensionAPI,
-  tool: JobTool,
-  id: string,
-  onResult: (direct: ToolCallEventResult | undefined, nested: { isError: boolean; text: string }) => void,
-): void {
-  api.registerTool({
-    name: "guard_probe",
-    label: "guard_probe",
-    description: "Probe direct and nested execution guards during the Run",
-    parameters: Type.Object({}),
-    async execute(_id, _params, _signal, _update, ctx) {
-      const direct = await sessionRef!.extensionRunner.emitToolCall({
-        type: "tool_call",
-        toolName: tool,
-        toolCallId: "guard-direct",
-        input: toolArgs(tool, id),
-      });
-      let nested: { isError: boolean; text: string };
-      try {
-        const result = await ctx.executeTool(tool, toolArgs(tool, id));
-        nested = { isError: result.isError === true, text: JSON.stringify(result.result.content) };
-      } catch (error) {
-        nested = { isError: true, text: error instanceof Error ? error.message : String(error) };
-      }
-      onResult(direct, nested);
-      return { content: [{ type: "text", text: "probed" }], details: {} };
-    },
-  });
-}
-
-function startControlledJob(owner: string, id: string, onStop: () => void): void {
-  const job = { id, kind: "shell" as const, summary: "controlled" };
-  startJob({
-    ...job, ownerSessionId: owner, rootSessionId: owner, state: "running",
-    command: "controlled", workdir: ".", startedAt: 1, deadlineAt: 0,
-    outputPath: "controlled", pid: 11,
-  }, { stop: async () => { onStop(); return "stopped"; } });
-  sessionRef!.sessionManager.appendMessage({
-    role: "toolResult", toolName: "shell", toolCallId: "controlled",
-    timestamp: Date.now(), content: [{ type: "text", text: id }],
-    isError: false, details: { job },
-  });
-  sessionRef!.refreshContext();
-}
+// Cover single removals, removal of the whole family and removal of the last host-available tool.
+const selections = [
+  ...JOB_TOOL_NAMES.map(tool => ({ tool, remove: [tool], available: JOB_TOOL_NAMES })),
+  { tool: "job_cancel" as const, remove: JOB_TOOL_NAMES, available: JOB_TOOL_NAMES },
+  ...JOB_TOOL_NAMES.map(tool => ({ tool, remove: JOB_TOOL_NAMES, available: [tool] })),
+];
 
 for (const hook of ["pre", "post"] as const) {
-  it.each(JOB_TOOLS)(`repeated ${hook}-hook %s removal stays excluded on every Run`, async (tool) => {
-    // Intent: repeated removal of one job tool never re-derives it, even when live no longer has it.
-    const id = newJobId();
-    let stopped = 0;
-    let guardDirect: ToolCallEventResult | undefined;
-    let nestedGuard: { isError: boolean; text: string } | undefined;
-    const hookInputs: string[][] = [];
-    const h = await setup(
-      [
-        { text: "ok" },
-        { toolCall: "guard_probe" },
-        { toolCall: tool, args: toolArgs(tool, id) },
-        { text: "after call" },
-        { text: "last" },
-      ],
-      (api) => {
-        sessionRef = undefined;
-        registerGuardProbe(api, tool, id, (direct, nested) => { guardDirect = direct; nestedGuard = nested; });
-        const onSubmit = (event: { systemPromptOptions: { selectedTools: string[] } }) => {
-          hookInputs.push([...event.systemPromptOptions.selectedTools]);
-          event.systemPromptOptions.selectedTools =
-            event.systemPromptOptions.selectedTools.filter((name) => name !== tool);
-        };
-        if (hook === "pre") api.on("before_agent_start", onSubmit);
-        piBase(api);
-        if (hook === "post") api.on("before_agent_start", onSubmit);
-      },
-      "tui",
-    );
-    sessionRef = h.session;
-    const owner = h.session.sessionManager.getSessionId();
-    cleanups.unshift(async () => {
-      detachSession(owner);
-      await stopJobs([id], "model");
-      jobRegistry.removeForRoot(owner);
-    });
-
-    await h.session.prompt("first");
-    startControlledJob(owner, id, () => { stopped++; });
-    await h.session.prompt("second");
-    await h.session.prompt("third");
-
-    expect(h.requests.length).toBeGreaterThanOrEqual(3);
-    expect(hookInputs).toHaveLength(3);
-    for (const input of hookInputs) expect(input).toContain(tool);
-    for (const request of h.requests) {
-      expect(declaredNames(request)).not.toContain(tool);
-      expect(declaredNames(request).filter(isJobTool).sort())
-        .toEqual(JOB_TOOLS.filter((name) => name !== tool).sort());
-      const rules = requestRules(request);
-      expect(rules).not.toContain(tool);
-      if (tool === "job_wait") {
-        expect(rules).toContain("When nothing else can progress until outstanding jobs report, end your turn.");
-        expect(rules).not.toContain("use job_wait as your only tool call");
-      }
-      const shell = shellDefinition(request);
-      if (tool === "job_cancel") {
-        expect(shell?.description).toContain("Job cancellation is unavailable in this session.");
-        expect(shell?.description).not.toContain("`job_cancel`");
-      } else {
-        expect(shell?.description).toContain("`job_cancel`");
-      }
-    }
-    expect(h.session.getActiveToolNames()).not.toContain(tool);
-
-    const attempted = h.session.messages.find((message) =>
-      message.role === "toolResult" && message.toolName === tool);
-    expect(attempted?.role).toBe("toolResult");
-    if (attempted?.role === "toolResult") expect(attempted.isError).toBe(true);
-    expect(guardDirect).toMatchObject({ block: true });
-    expect(guardDirect?.reason).toContain("not allowed to call tool");
-    expect(nestedGuard?.isError).toBe(true);
-    expect(nestedGuard?.text).toMatch(/not allowed|not found|blocked/i);
-    expect(stopped).toBe(0);
-    expect(jobRegistry.get(id)?.state).toBe("running");
-  });
-
-  it.each(JOB_TOOLS)(`${hook}-hook %s removal survives silence and unrelated edits, then restores`, async (tool) => {
-    // Intent: silence and an unrelated selectedTools edit preserve a live narrowing; only an explicit
-    // setActiveTools restore brings the job tool back.
-    let mode: "filter" | "silent" | "unrelated" | "restore" = "filter";
-    let restored: string[] = [];
-    const h = await setup(
-      [{ text: "run one" }, { text: "run two" }, { text: "run three" }, { text: "run four" }],
-      (api) => {
-        const onSubmit = (event: { systemPromptOptions: { selectedTools: string[] } }) => {
-          if (mode === "filter") {
-            event.systemPromptOptions.selectedTools =
-              event.systemPromptOptions.selectedTools.filter((name) => name !== tool);
-          } else if (mode === "unrelated") {
-            event.systemPromptOptions.selectedTools =
-              event.systemPromptOptions.selectedTools.filter((name) => name !== "grep");
-          } else if (mode === "restore") {
-            api.setActiveTools(restored);
-          }
-        };
-        if (hook === "pre") api.on("before_agent_start", onSubmit);
-        piBase(api);
-        if (hook === "post") api.on("before_agent_start", onSubmit);
-      },
-      "tui",
-    );
-    restored = [...h.session.getActiveToolNames()];
-    expect(restored).toContain(tool);
-
-    await h.session.prompt("first");
-    expect(declaredNames(h.requests[0]!)).not.toContain(tool);
-    expect(h.session.getActiveToolNames()).not.toContain(tool);
-
-    mode = "silent";
-    await h.session.prompt("second");
-    expect(declaredNames(h.requests[1]!)).not.toContain(tool);
-
-    mode = "unrelated";
-    await h.session.prompt("third");
-    expect(declaredNames(h.requests[2]!)).not.toContain("grep");
-    expect(declaredNames(h.requests[2]!)).not.toContain(tool);
-    expect(h.session.getActiveToolNames()).not.toContain(tool);
-
-    mode = "restore";
-    await h.session.prompt("fourth");
-    expect(declaredNames(h.requests[3]!)).toContain(tool);
-    expect(h.session.getActiveToolNames()).toContain(tool);
-    if (tool === "job_wait") expect(requestRules(h.requests[3]!)).toContain("use job_wait as your only tool call");
-  });
-}
-
-const HOST_EXCLUSIONS = [
-  [],
-  ["job_list", "job_cancel"],
-  ["job_list", "job_wait"],
-  ["job_cancel", "job_wait"],
-] as const;
-
-for (const hook of ["pre", "post"] as const) {
-  for (const hostExcluded of HOST_EXCLUSIONS) {
-    it(`${hook}-hook respects removing every available job tool (host excluded: ${hostExcluded.join(", ") || "none"})`, async () => {
-      // Intent: removing all management tools is a narrowing even when live contains only one of them,
-      // and even when the selection that remains is only a starter. No job tool may be declared,
-      // mentioned in the rules, or execute (including job_cancel's stop callback).
+  for (const { tool, remove, available } of selections) {
+    it(`respects repeated ${hook}-hook removal of ${remove} from ${available}`, async () => {
+      // Intent: a stale settings snapshot must not restore a previously removed job tool,
+      // either in declarations or in the execution path (including nested cancellation).
       const id = newJobId();
-      const remaining = JOB_TOOLS.find((name) => !(hostExcluded as readonly string[]).includes(name))!;
-      let stopped = 0;
-      let guardDirect: ToolCallEventResult | undefined;
-      let nestedGuard: { isError: boolean; text: string } | undefined;
-      const h = await setup(
-        [
-          { text: "ok" },
-          { toolCall: "guard_probe" },
-          { toolCall: "job_cancel", args: { ids: [id] } },
-          { text: "after call" },
-          { text: "last" },
-        ],
-        (api) => {
-          registerGuardProbe(api, remaining, id, (direct, nested) => { guardDirect = direct; nestedGuard = nested; });
-          const onSubmit = (event: { systemPromptOptions: { selectedTools: string[] } }) => {
-            event.systemPromptOptions.selectedTools =
-              event.systemPromptOptions.selectedTools.filter((name) => !isJobTool(name));
-          };
-          if (hook === "pre") api.on("before_agent_start", onSubmit);
-          const register = api.registerTool.bind(api);
-          const spy = vi.spyOn(api, "registerTool").mockImplementation((definition) => {
-            if (!(hostExcluded as readonly string[]).includes(definition.name)) register(definition);
-          });
-          piBase(api);
-          spy.mockRestore();
-          if (hook === "post") api.on("before_agent_start", onSubmit);
-        },
-        "tui",
-      );
-      sessionRef = h.session;
-      const owner = h.session.sessionManager.getSessionId();
+      const stopped = vi.fn(async () => "stopped");
+      const expected = available.filter(name => !remove.includes(name));
+      let direct: ToolCallEventResult | undefined;
+      let nested: { isError: boolean; text: string } | undefined;
+      let hookCalls = 0;
+      const h = await setup([
+        { text: "one" }, { toolCall: "guard_probe" }, { toolCall: tool, args: args(tool, id) },
+        { text: "two" }, { text: "three" },
+      ], api => {
+        api.registerTool({
+          name: "guard_probe", label: "Probe", description: "Check active tool guards", parameters: Type.Object({}),
+          async execute(_id, _params, _signal, _update, ctx) {
+            const input = args(tool, id);
+            direct = await h.session.extensionRunner.emitToolCall({
+              type: "tool_call", toolName: tool, toolCallId: "direct", input,
+            });
+            try {
+              const result = await ctx.executeTool(tool, input);
+              nested = { isError: result.isError === true, text: JSON.stringify(result.result.content) };
+            } catch (error) {
+              nested = { isError: true, text: String(error) };
+            }
+            return { content: [{ type: "text", text: "probed" }], details: {} };
+          },
+        });
+        const install = () => api.on("before_agent_start", ({ systemPromptOptions: options }) => {
+          hookCalls++;
+          options.selectedTools = options.selectedTools.filter(name => !remove.some(removed => name === removed));
+        });
+        if (hook === "pre") install();
+        const register = api.registerTool.bind(api);
+        const excluded = JOB_TOOL_NAMES.filter(name => !available.includes(name));
+        const spy = vi.spyOn(api, "registerTool").mockImplementation(definition => {
+          if (!excluded.some(name => name === definition.name)) register(definition);
+        });
+        try { piBase(api); } finally { spy.mockRestore(); }
+        if (hook === "post") install();
+      }, "tui");
+      const { session } = h;
+      const owner = session.sessionManager.getSessionId();
       cleanups.unshift(async () => {
         detachSession(owner);
         await stopJobs([id], "model");
         jobRegistry.removeForRoot(owner);
       });
+      await session.prompt("first");
+      const job = makeShellJob(owner, owner, id, "controlled");
+      startJob(job, { stop: stopped });
+      session.sessionManager.appendMessage({
+        role: "toolResult", toolName: "shell", toolCallId: "controlled", timestamp: Date.now(), isError: false,
+        content: [{ type: "text", text: id }], details: { job: { id, kind: job.kind, summary: job.summary } },
+      });
+      session.refreshContext();
+      await session.prompt("second");
+      await session.prompt("third");
 
-      await h.session.prompt("first");
-      startControlledJob(owner, id, () => { stopped++; });
-      await h.session.prompt("second");
-      await h.session.prompt("third");
-
+      expect(hookCalls).toBe(3);
+      expect(h.requests).toHaveLength(5);
       for (const request of h.requests) {
-        expect(declaredNames(request).filter(isJobTool)).toEqual([]);
-        expect(declaredNames(request)).toContain("shell");
-        const rules = requestRules(request);
-        expect(rules).not.toContain("job_wait");
-        expect(rules).toContain("When nothing else can progress until outstanding jobs report, end your turn.");
-        expect(shellDefinition(request)?.description).toContain("Job cancellation is unavailable in this session.");
-        expect(shellDefinition(request)?.description).not.toContain("`job_cancel`");
+        expect(jobNames(declared(request))).toEqual(expected);
+        expect(declared(request)).toContain("shell");
+        if (expected.includes("job_wait")) expect(rules(request)).toContain("use job_wait as your only tool call");
+        else {
+          expect(rules(request)).not.toContain("job_wait");
+          expect(rules(request)).toContain("until outstanding jobs report, end your turn.");
+        }
+        const shell = getCurrentTools(request.messages).find(t => t.name === "shell")!;
+        expect(shell.description.includes("`job_cancel`")).toBe(expected.includes("job_cancel"));
+        if (!expected.includes("job_cancel")) expect(shell.description).toContain("Job cancellation is unavailable");
       }
-      expect(h.session.getActiveToolNames().filter(isJobTool)).toEqual([]);
-
-      const attempted = h.session.messages.find((message) =>
-        message.role === "toolResult" && message.toolName === "job_cancel");
-      expect(attempted?.role).toBe("toolResult");
-      if (attempted?.role === "toolResult") expect(attempted.isError).toBe(true);
-      expect(guardDirect).toMatchObject({ block: true });
-      expect(guardDirect?.reason).toContain("not allowed to call tool");
-      expect(nestedGuard?.isError).toBe(true);
-      expect(nestedGuard?.text).toMatch(/not allowed|not found|blocked/i);
-      expect(stopped).toBe(0);
+      expect(jobNames(session.getActiveToolNames())).toEqual(expected);
+      expect(session.messages.find(m => m.role === "toolResult" && m.toolName === tool)).toMatchObject({ isError: true });
+      expect(direct).toMatchObject({ block: true, reason: expect.stringContaining("not allowed to call tool") });
+      expect(nested).toMatchObject({ isError: true, text: expect.stringMatching(/not allowed|not found|blocked/i) });
+      expect(stopped).not.toHaveBeenCalled();
       expect(jobRegistry.get(id)?.state).toBe("running");
     });
   }
+
+  it.each(JOB_TOOL_NAMES)(`${hook}-hook %s removal survives silence and unrelated edits until explicit restoration`, async tool => {
+    // Intent: only an explicit setActiveTools restore revives this job tool on an existing starter.
+    let action = "remove";
+    const h = await setup(Array.from({ length: 4 }, () => ({ text: "ok" })), api => {
+      const install = () => api.on("before_agent_start", ({ systemPromptOptions: options }) => {
+        if (action === "restore") api.setActiveTools(original);
+        else if (action !== "silent") {
+          options.selectedTools = options.selectedTools.filter(name => name !== (action === "remove" ? tool : "grep"));
+        }
+      });
+      if (hook === "pre") install();
+      piBase(api);
+      if (hook === "post") install();
+    }, "tui");
+    const original = [...h.session.getActiveToolNames()];
+    expect(original).toContain(tool);
+    for (action of ["remove", "silent", "unrelated", "restore"]) {
+      await h.session.prompt(action);
+      const request = h.requests.at(-1)!;
+      expect(declared(request).includes(tool)).toBe(action === "restore");
+      expect(h.session.getActiveToolNames().includes(tool)).toBe(action === "restore");
+      if (action === "unrelated") expect(declared(request)).not.toContain("grep");
+      if (tool === "job_wait") expect(rules(request).includes("use job_wait as your only tool call")).toBe(action === "restore");
+    }
+  });
 }
 
-it("derives the job family when a pre-hook genuinely grants a starter from a narrowed baseline", async () => {
-  // Intent: selecting shell from a snapshot/live baseline that never had shell is a new grant, not
-  // a narrowing of management tools, so pi-base derives the family. Agent frontmatter shell/task
-  // roles use the same apply-mode derivation and remain covered by the existing agent tests.
-  const h = await setup(
-    [{ text: "granted" }],
-    (api) => {
-      api.on("before_agent_start", (event) => {
-        event.systemPromptOptions.selectedTools = ["shell"];
-      });
-      piBase(api);
-    },
-    "tui",
-  );
+it.each([{ selection: ["shell"] }, { selection: ["shell", "job_list"] }])("derives jobs on a first starter grant: $selection", async ({ selection }) => {
+  // Intent: from a host baseline without a starter, a new shell grants default jobs unless explicitly narrowed.
+  const h = await setup([{ text: "granted" }], api => {
+    api.on("before_agent_start", event => { event.systemPromptOptions.selectedTools = [...selection]; });
+    piBase(api);
+  }, "tui");
   h.session.setActiveToolsByName(["read"]);
   await h.session.prompt("grant shell");
-  expect(declaredNames(h.requests[0]!).sort()).toEqual(["job_cancel", "job_list", "job_wait", "shell"]);
-  expect(requestRules(h.requests[0]!)).toContain("use job_wait as your only tool call");
+  expect(declared(h.requests[0]).sort()).toEqual(selection.length === 1
+    ? ["job_cancel", "job_list", "job_wait", "shell"] : ["job_list", "shell"]);
+  expect(rules(h.requests[0]).includes("use job_wait as your only tool call")).toBe(selection.length === 1);
 });
