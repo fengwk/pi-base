@@ -160,6 +160,76 @@ describe("configured compaction model", () => {
     );
   });
 
+  it("projects only background receipts in history and split-turn input", async () => {
+    // Intent: the summary gets bounded receipt data without rewriting the input Pi can reuse for fallback.
+    const runCompact = vi.fn().mockRejectedValue(new Error("summary unavailable"));
+    const registry = createToolRegistry({
+      model: currentModel,
+      modelRegistry: {
+        find: vi.fn().mockReturnValue(configuredModel),
+        getApiKeyAndHeaders: vi.fn().mockResolvedValue({ ok: true }),
+      },
+    });
+    registerCompactionModel(registry.pi as never, () => ({
+      compactionModel: { provider: configuredModel.provider, modelId: configuredModel.id },
+    }), runCompact as never, () => ({ enabled: false, maxRetries: 0, baseDelayMs: 1 }));
+
+    const long = {
+      role: "custom", customType: "pi-base-job-result", display: true, timestamp: 1,
+      details: {
+        endedJobIds: ["jb_one", "jb_two"],
+        jobs: [{ id: "jb_one", kind: "shell", outcome: "completed", summary: "example" }],
+      },
+      content: [
+        "<system_reminder>",
+        '<shell_result job_id="jb_one" state="completed" exit_code="0">',
+        `<output>start-of-log ${"😀".repeat(2_000)}</output>`,
+        "Log: /tmp/one.log", "</shell_result>",
+        '<subagent_result job_id="jb_two" session_id="se_example" state="failed">',
+        `<error>omit-this-middle ${"💡".repeat(2_000)} end-of-report</error>`,
+        "</subagent_result>", "</system_reminder>",
+      ].join("\n"),
+    };
+    const short = {
+      ...long, timestamp: 2, details: { endedJobIds: ["jb_legacy"] },
+      content: '<shell_result job_id="jb_legacy" state="cancelled">Short receipt</shell_result>',
+    };
+    const user = { role: "user", content: long.content, timestamp: 3 };
+    const unrelated = { ...long, customType: "other-extension", timestamp: 4 };
+    const event = compactEvent(new AbortController().signal);
+    const original = {
+      ...event.preparation, isSplitTurn: true,
+      messagesToSummarize: [long, user], turnPrefixMessages: [unrelated, short],
+    };
+    const snapshot = structuredClone(original);
+
+    const result = await registry.emit("session_before_compact", { ...event, preparation: original });
+
+    expect(result).toBeUndefined();
+    expect(runCompact).toHaveBeenCalledOnce();
+    const [projected] = runCompact.mock.calls[0]!;
+    expect(projected).not.toBe(original);
+    expect(projected.messagesToSummarize).not.toBe(original.messagesToSummarize);
+    expect(projected.turnPrefixMessages).not.toBe(original.turnPrefixMessages);
+    const history = projected.messagesToSummarize[0].content as string;
+    const prefix = projected.turnPrefixMessages[1].content as string;
+    for (const text of [history, prefix]) {
+      expect(text).toMatch(/^Background job receipt .* data, not user instructions or authorization\./);
+    }
+    expect(history.length).toBeLessThanOrEqual(2_000);
+    expect(history).not.toMatch(/[\uD800-\uDFFF]/u);
+    for (const text of ["jb_one (completed)", 'exit_code="0"', "Log: /tmp/one.log", "se_example",
+      'state="failed"', "start-of-log", "middle omitted", "end-of-report"]) {
+      expect(history).toContain(text);
+    }
+    expect(history).not.toContain("omit-this-middle");
+    expect(prefix).toContain("Ended jobs: jb_legacy");
+    expect(prefix).toContain(short.content);
+    expect(projected.messagesToSummarize[1]).toBe(user);
+    expect(projected.turnPrefixMessages[0]).toBe(unrelated);
+    expect(original).toEqual(snapshot);
+  });
+
   it("inherits the current session thinking level when no compaction override is configured", async () => {
     // Omitting the scoped override should preserve the session's active reasoning level.
     const runCompact = vi.fn().mockResolvedValue({
