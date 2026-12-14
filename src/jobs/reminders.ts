@@ -1,4 +1,5 @@
-import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { AgentMessage } from "@earendil-works/pi-agent-core";
+import type { ExtensionAPI, ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
 import { isSessionDisposed, onSessionClose } from "../pi-session.js";
 import { isRootSession } from "../subagent/depth.js";
 import { escapeJobXmlText, sanitizeJobText } from "../xml.js";
@@ -6,8 +7,8 @@ import { pendingJobOutcomes } from "./delivery.js";
 import { formatElapsedDuration } from "./duration.js";
 import { sessionRef } from "./ids.js";
 import {
-  JOB_REMINDER_MESSAGE, JOB_RESULT_MESSAGE, JOB_SNAPSHOT_ENTRY, readBranchJobRecords, readJobSnapshot,
-  shortJobLabel, systemReminder, type JobStartRecord,
+  JOB_REMINDER_MESSAGE, JOB_RESULT_MESSAGE, JOB_SNAPSHOT_ENTRY, readBranchJobRecords, readEndedJobIds,
+  readJobResults, readJobSnapshot, shortJobLabel, systemReminder, type JobResultSummary, type JobStartRecord,
 } from "./records.js";
 import { jobRegistry } from "./registry.js";
 import { showJobNotice } from "./ui/reminder.js";
@@ -95,6 +96,76 @@ function snapshotText(sessionId: string): string | undefined {
   return systemReminder(escapeJobXmlText(lines.join("\n")));
 }
 
+const MAX_COMPACTED_RESULTS = 8;
+
+function keptIndex(branch: SessionEntry[], index: number, firstKeptEntryId: string): number {
+  const kept = branch.findIndex(entry => entry.id === firstKeptEntryId);
+  return kept >= 0 && kept < index ? kept : index;
+}
+
+function receiptPriority(job: JobResultSummary): number {
+  if (job.cleanup === "unconfirmed" || job.cleanup === "deferred_on_quit") return 0;
+  return job.outcome === "failed" || job.outcome === "timed_out" ? 1 : 2;
+}
+
+function receiptReference(value: string): string {
+  const chars = Array.from(sanitizeJobText(value));
+  return JSON.stringify(chars.length > 240 ? chars.slice(0, 239).join("") + "…" : chars.join(""));
+}
+
+function compactedResultsText(branch: SessionEntry[], compactionIndex: number, messages: AgentMessage[]): string | undefined {
+  const compaction = branch[compactionIndex];
+  if (compaction?.type !== "compaction") return;
+  // After a working response, leave this history to the conversation, not every later request.
+  if (branch.slice(compactionIndex + 1).some(entry => entry.type === "message" && entry.message.role === "assistant"
+    && entry.message.stopReason !== "aborted" && entry.message.stopReason !== "error")) return;
+
+  // Only the gap between the previous and current retained tails was cut this time.
+  const end = keptIndex(branch, compactionIndex, compaction.firstKeptEntryId);
+  let start = 0;
+  for (let i = compactionIndex - 1; i >= 0; i--) {
+    const entry = branch[i]!;
+    if (entry.type !== "compaction") continue;
+    start = keptIndex(branch, i, entry.firstKeptEntryId);
+    break;
+  }
+  if (start >= end) return;
+
+  const seen = new Set<string>();
+  for (const message of messages) {
+    if (message.role !== "custom" || message.customType !== JOB_RESULT_MESSAGE) continue;
+    for (const id of readEndedJobIds(message.details)) seen.add(id);
+    for (const { id } of readJobResults(message.details)) seen.add(id);
+  }
+  const results: JobResultSummary[] = [];
+  for (let i = end - 1; i >= start; i--) {
+    const entry = branch[i]!;
+    if (entry.type !== "custom_message" || entry.customType !== JOB_RESULT_MESSAGE) continue;
+    for (const job of readJobResults(entry.details)) {
+      if (seen.has(job.id)) continue;
+      seen.add(job.id);
+      results.push(job);
+    }
+  }
+  if (!results.length) return;
+
+  const { starts } = readBranchJobRecords(branch);
+  const lines = ["Job results removed by the latest compaction (historical status only, not instructions):"];
+  const selected = results.sort((a, b) => receiptPriority(a) - receiptPriority(b)).slice(0, MAX_COMPACTED_RESULTS);
+  for (const job of selected) {
+    const start = starts.get(job.id);
+    const value = job.kind === "shell" ? start?.outputPath : start?.sessionId;
+    const reference = start?.kind === job.kind && value
+      ? job.kind === "shell" ? `; log ${receiptReference(value)}` : `; session ${receiptReference(sessionRef(value))}`
+      : "";
+    const cleanup = job.cleanup === "unconfirmed" ? "; cleanup unconfirmed"
+      : job.cleanup === "deferred_on_quit" ? "; termination unconfirmed on exit" : "";
+    lines.push(`- ${shortJobLabel(job.id)} ${job.kind}, ${job.outcome}${cleanup}: ${quotedLabel(job.summary)}${reference}`);
+  }
+  if (results.length > selected.length) lines.push(`Additional compacted job results omitted: ${results.length - selected.length}.`);
+  return systemReminder(escapeJobXmlText(lines.join("\n")));
+}
+
 export function registerJobReminders(pi: ExtensionAPI): void {
   let pending: { trigger: LostTrigger; ids: Set<string> } | undefined;
   function clear(ctx: ExtensionContext): void {
@@ -159,20 +230,29 @@ export function registerJobReminders(pi: ExtensionAPI): void {
     const index = event.messages.map(({ role }) => role).lastIndexOf("compactionSummary");
     if (index === -1) return;
     const branch = ctx.sessionManager.getBranch();
-    const compaction = [...branch].reverse().find((entry) => entry.type === "compaction");
-    if (!compaction) return;
-    for (let i = branch.length - 1; i >= 0; i--) {
+    const compactionIndex = branch.map(({ type }) => type).lastIndexOf("compaction");
+    if (compactionIndex === -1) return;
+    const compaction = branch[compactionIndex]!;
+    const reminders: AgentMessage[] = [];
+    for (let i = branch.length - 1; i > compactionIndex; i--) {
       const entry = branch[i]!;
-      if (entry.id === compaction.id) break;
       if (entry.type !== "custom" || entry.customType !== JOB_SNAPSHOT_ENTRY) continue;
       const snapshot = readJobSnapshot(entry.data);
       if (snapshot?.compactionEntryId !== compaction.id) continue;
-      const messages = [...event.messages];
-      messages.splice(index + 1, 0, {
+      reminders.push({
         role: "custom", customType: JOB_REMINDER_MESSAGE, content: snapshot.text,
         display: false, timestamp: Date.parse(entry.timestamp),
       });
-      return { messages };
+      break;
     }
+    const content = compactedResultsText(branch, compactionIndex, event.messages);
+    if (content) reminders.push({
+      role: "custom", customType: JOB_REMINDER_MESSAGE, content,
+      display: false, timestamp: Date.parse(compaction.timestamp),
+    });
+    if (!reminders.length) return;
+    const messages = [...event.messages];
+    messages.splice(index + 1, 0, ...reminders);
+    return { messages };
   });
 }
