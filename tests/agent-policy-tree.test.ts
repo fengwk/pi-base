@@ -638,145 +638,150 @@ it("keeps post-extension selectedTools filtering consistent across multi-step tu
   expect(errors).toEqual([]);
 });
 
-it.each(["pre", "post"] as const)("matches pure Pi cross-Run selectedTools semantics with %s-extension across runs, roles, dynamic tools, and reopen", async (position) => {
-  // Intent: pure Pi applies selectedTools to live session tools while leaving _baseSystemPromptOptions untouched;
-  // a silent second Run keeps the narrowed live loadout, explicit setActiveTools restores, and re-narrowing/roles/reopen match native semantics.
-  async function runSequence(withPiBase: boolean) {
-    const root = await mkdtemp(join(tmpdir(), `pi-agent-crossrun-${position}-${withPiBase ? "base" : "native"}-`));
-    extraRoots.add(root);
-    const cwd = join(root, "project");
-    const agentDir = join(root, "agent");
-    await mkdir(cwd, { recursive: true });
-    await mkdir(join(agentDir, "agents"), { recursive: true });
-    await writeFile(join(cwd, "note.txt"), "cross-run note\n");
-    await writeFile(join(agentDir, "agents", "reader.md"), "---\nname: reader\ntools: [read]\n---\nREADER\n");
+async function runCrossRunSelectedToolsSequence(position: "pre" | "post", withPiBase: boolean) {
+  const root = await mkdtemp(join(tmpdir(), `pi-agent-crossrun-${position}-${withPiBase ? "base" : "native"}-`));
+  extraRoots.add(root);
+  const cwd = join(root, "project");
+  const agentDir = join(root, "agent");
+  await mkdir(cwd, { recursive: true });
+  await mkdir(join(agentDir, "agents"), { recursive: true });
+  await writeFile(join(cwd, "note.txt"), "cross-run note\n");
+  await writeFile(join(agentDir, "agents", "reader.md"), "---\nname: reader\ntools: [read]\n---\nREADER\n");
 
-    const hookInputs: string[][] = [];
-    let mode: "narrow" | "silent" | "restore" | "narrow2" | "register" = "narrow";
-    let savedFull: string[] = [];
-    const extFactory: ExtensionFactory = (api) => {
-      api.on("before_agent_start", (event) => {
-        hookInputs.push([...event.systemPromptOptions.selectedTools]);
-        if (mode === "narrow") event.systemPromptOptions.selectedTools = ["read"];
-        else if (mode === "restore") api.setActiveTools(savedFull);
-        else if (mode === "narrow2") event.systemPromptOptions.selectedTools = ["read", "edit"];
-        else if (mode === "register") {
-          api.registerTool({
-            name: "dynamic_ext_tool", label: "Dynamic", description: "Registered dynamically",
-            parameters: Type.Object({}),
-            execute: async () => ({ content: [{ type: "text", text: "dyn ok" }], details: {} }),
-          });
-        }
-      });
-    };
-    const factories = withPiBase
-      ? (position === "pre"
-        ? [{ name: "ext", factory: extFactory }, { name: "pi-base", factory: piBaseExtension }]
-        : [{ name: "pi-base", factory: piBaseExtension }, { name: "ext", factory: extFactory }])
-      : [{ name: "ext", factory: extFactory }];
-
-    const ctx = await openCustomSession({
-      root,
-      extensionFactories: factories,
-      steps: [
-        { toolCall: "read", args: { path: "note.txt" } },
-        { text: "r1 done" },
-        { text: "r2 done" },
-        { text: "r3 done" },
-        { text: "r4 done" },
-        { text: "r5 done" },
-      ],
+  const hookInputs: string[][] = [];
+  let mode: "narrow" | "silent" | "restore" | "narrow2" | "register" = "narrow";
+  let savedFull: string[] = [];
+  const extFactory: ExtensionFactory = (api) => {
+    api.on("before_agent_start", (event) => {
+      hookInputs.push([...event.systemPromptOptions.selectedTools]);
+      if (mode === "narrow") event.systemPromptOptions.selectedTools = ["read"];
+      else if (mode === "restore") api.setActiveTools(savedFull);
+      else if (mode === "narrow2") event.systemPromptOptions.selectedTools = ["read", "edit"];
+      else if (mode === "register") {
+        api.registerTool({
+          name: "dynamic_ext_tool", label: "Dynamic", description: "Registered dynamically",
+          parameters: Type.Object({}),
+          execute: async () => ({ content: [{ type: "text", text: "dyn ok" }], details: {} }),
+        });
+      }
     });
-    savedFull = [...ctx.session.getActiveToolNames()];
+  };
+  const factories = withPiBase
+    ? (position === "pre"
+      ? [{ name: "ext", factory: extFactory }, { name: "pi-base", factory: piBaseExtension }]
+      : [{ name: "pi-base", factory: piBaseExtension }, { name: "ext", factory: extFactory }])
+    : [{ name: "ext", factory: extFactory }];
 
-    // Run 1: multi-step narrow to ["read"].
-    mode = "narrow";
-    await ctx.session.prompt("run 1");
-    const r1Step1 = getCurrentTools(ctx.requests[0].messages).map((t) => t.name);
-    const r1Step2 = getCurrentTools(ctx.requests[1].messages).map((t) => t.name);
-    const r1Live = [...ctx.session.getActiveToolNames()];
+  const ctx = await openCustomSession({
+    root,
+    extensionFactories: factories,
+    steps: [
+      { toolCall: "read", args: { path: "note.txt" } },
+      { text: "r1 done" },
+      { text: "r2 done" },
+      { text: "r3 done" },
+      { text: "r4 done" },
+      { text: "r5 done" },
+    ],
+  });
+  savedFull = [...ctx.session.getActiveToolNames()];
 
-    // Run 2: silent -> live and provider declarations stay ["read"].
-    mode = "silent";
-    await ctx.session.prompt("run 2");
-    const r2Declared = getCurrentTools(ctx.requests[2].messages).map((t) => t.name);
-    const r2Live = [...ctx.session.getActiveToolNames()];
+  // Run 1: multi-step narrow to ["read"].
+  mode = "narrow";
+  await ctx.session.prompt("run 1");
+  const r1Step1 = getCurrentTools(ctx.requests[0].messages).map((t) => t.name);
+  const r1Step2 = getCurrentTools(ctx.requests[1].messages).map((t) => t.name);
+  const r1Live = [...ctx.session.getActiveToolNames()];
 
-    // Run 3: explicit setActiveTools restores full set.
-    mode = "restore";
-    await ctx.session.prompt("run 3");
-    const r3Declared = getCurrentTools(ctx.requests[3].messages).map((t) => t.name);
-    const r3Live = [...ctx.session.getActiveToolNames()];
+  // Run 2: silent -> live and provider declarations stay ["read"].
+  mode = "silent";
+  await ctx.session.prompt("run 2");
+  const r2Declared = getCurrentTools(ctx.requests[2].messages).map((t) => t.name);
+  const r2Live = [...ctx.session.getActiveToolNames()];
 
-    // Run 4: re-narrow to ["read", "edit"].
-    mode = "narrow2";
-    await ctx.session.prompt("run 4");
-    const r4Declared = getCurrentTools(ctx.requests[4].messages).map((t) => t.name);
-    const r4Live = [...ctx.session.getActiveToolNames()];
+  // Run 3: explicit setActiveTools restores full set.
+  mode = "restore";
+  await ctx.session.prompt("run 3");
+  const r3Declared = getCurrentTools(ctx.requests[3].messages).map((t) => t.name);
+  const r3Live = [...ctx.session.getActiveToolNames()];
 
-    // Run 5: dynamic tool registration while silent -> new tool joins live loadout without expanding back to full set.
-    mode = "register";
-    await ctx.session.prompt("run 5");
-    const r5Declared = getCurrentTools(ctx.requests[5].messages).map((t) => t.name);
+  // Run 4: re-narrow to ["read", "edit"].
+  mode = "narrow2";
+  await ctx.session.prompt("run 4");
+  const r4Declared = getCurrentTools(ctx.requests[4].messages).map((t) => t.name);
+  const r4Live = [...ctx.session.getActiveToolNames()];
 
-    // Cross-role switch (pi-base only): preserves live implicit loadout across reader -> default, and persists across JSONL reopen.
-    let afterRoleSwitch: string[] | undefined;
-    let afterReopen: string[] | undefined;
-    if (withPiBase) {
-      await ctx.session.prompt("/agent reader");
-      expect(ctx.session.getActiveToolNames()).toEqual(["read"]);
-      await ctx.session.prompt("/agent default");
-      afterRoleSwitch = [...ctx.session.getActiveToolNames()].sort();
-    }
-    const sessionFile = ctx.session.sessionFile!;
-    await ctx.session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
-    ctx.session.dispose();
-    extraSessions.delete(ctx.session);
+  // Run 5: dynamic tool registration while silent -> new tool joins live loadout without expanding back to full set.
+  mode = "register";
+  await ctx.session.prompt("run 5");
+  const r5Declared = getCurrentTools(ctx.requests[5].messages).map((t) => t.name);
 
-    // Reopen JSONL without re-registering dynamic_ext_tool: restored active tools match ["edit", "read"] (no privilege escalation).
-    const reopened = await openCustomSession({
-      root,
-      sessionManager: SessionManager.open(sessionFile),
-      extensionFactories: withPiBase ? [{ name: "pi-base", factory: piBaseExtension }] : [],
-    });
-    afterReopen = [...reopened.session.getActiveToolNames()].sort();
-
-    return {
-      savedFull,
-      hookInputs,
-      r1Step1, r1Step2, r1Live,
-      r2Declared, r2Live,
-      r3Declared, r3Live,
-      r4Declared, r4Live,
-      r5Declared,
-      afterRoleSwitch,
-      afterReopen,
-      errors: [...ctx.errors, ...reopened.errors],
-    };
+  // Cross-role switch (pi-base only): preserves live implicit loadout across reader -> default, and persists across JSONL reopen.
+  let afterRoleSwitch: string[] | undefined;
+  let afterReopen: string[] | undefined;
+  if (withPiBase) {
+    await ctx.session.prompt("/agent reader");
+    expect(ctx.session.getActiveToolNames()).toEqual(["read"]);
+    await ctx.session.prompt("/agent default");
+    afterRoleSwitch = [...ctx.session.getActiveToolNames()].sort();
   }
+  const sessionFile = ctx.session.sessionFile!;
+  await ctx.session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
+  ctx.session.dispose();
+  extraSessions.delete(ctx.session);
 
-  const native = await runSequence(false);
-  const piBase = await runSequence(true);
+  // Reopen JSONL without re-registering dynamic_ext_tool: restored active tools match ["edit", "read"] (no privilege escalation).
+  const reopened = await openCustomSession({
+    root,
+    sessionManager: SessionManager.open(sessionFile),
+    extensionFactories: withPiBase ? [{ name: "pi-base", factory: piBaseExtension }] : [],
+  });
+  afterReopen = [...reopened.session.getActiveToolNames()].sort();
 
-  expect(native.errors).toEqual([]);
-  expect(piBase.errors).toEqual([]);
+  return {
+    savedFull,
+    hookInputs,
+    r1Step1, r1Step2, r1Live,
+    r2Declared, r2Live,
+    r3Declared, r3Live,
+    r4Declared, r4Live,
+    r5Declared,
+    afterRoleSwitch,
+    afterReopen,
+    errors: [...ctx.errors, ...reopened.errors],
+  };
+}
 
-  for (const result of [native, piBase]) {
-    // Run 2 hook input still sees initial base options, yet live and declared stay ["read"].
-    expect(result.hookInputs[1]).toEqual(result.hookInputs[0]);
-    expect(result.r1Step1).toEqual(["read"]);
-    expect(result.r1Step2).toEqual(["read"]);
-    expect(result.r1Live).toEqual(["read"]);
-    expect(result.r2Declared).toEqual(["read"]);
-    expect(result.r2Live).toEqual(["read"]);
-    expect(result.r3Declared.sort()).toEqual([...result.savedFull].sort());
-    expect(result.r3Live.sort()).toEqual([...result.savedFull].sort());
-    expect(result.r4Declared.sort()).toEqual(["edit", "read"]);
-    expect(result.r4Live.sort()).toEqual(["edit", "read"]);
-    expect(result.r5Declared.sort()).toEqual(["dynamic_ext_tool", "edit", "read"]);
-    expect(result.afterReopen).toEqual(["edit", "read"]);
-  }
+function assertCrossRunSelectedToolsResult(result: Awaited<ReturnType<typeof runCrossRunSelectedToolsSequence>>): void {
+  expect(result.errors).toEqual([]);
+  // Run 2 hook input still sees initial base options, yet live and declared stay ["read"].
+  expect(result.hookInputs[1]).toEqual(result.hookInputs[0]);
+  expect(result.r1Step1).toEqual(["read"]);
+  expect(result.r1Step2).toEqual(["read"]);
+  expect(result.r1Live).toEqual(["read"]);
+  expect(result.r2Declared).toEqual(["read"]);
+  expect(result.r2Live).toEqual(["read"]);
+  expect(result.r3Declared.sort()).toEqual([...result.savedFull].sort());
+  expect(result.r3Live.sort()).toEqual([...result.savedFull].sort());
+  expect(result.r4Declared.sort()).toEqual(["edit", "read"]);
+  expect(result.r4Live.sort()).toEqual(["edit", "read"]);
+  expect(result.r5Declared.sort()).toEqual(["dynamic_ext_tool", "edit", "read"]);
+  expect(result.afterReopen).toEqual(["edit", "read"]);
+}
+
+it.each(["pre", "post"] as const)("preserves cross-Run selectedTools semantics with pi-base and %s-extension across runs, roles, dynamic tools, and reopen", async (position) => {
+  // Intent: pi-base preserves narrowed live loadouts across silent Runs, restores only on explicit setActiveTools,
+  // admits newly registered tools without re-expanding, and keeps ["edit", "read"] across role switch and JSONL reopen.
+  const piBase = await runCrossRunSelectedToolsSequence(position, true);
+  assertCrossRunSelectedToolsResult(piBase);
   expect(piBase.afterRoleSwitch).toEqual(["dynamic_ext_tool", "edit", "read"]);
+});
+
+it.each(["pre", "post"] as const)("pure Pi control: preserves cross-Run selectedTools semantics with %s-extension across runs, dynamic tools, and reopen", async (position) => {
+  // Intent: isolate pure Pi host semantics from pi-base assertions so host-version reopen differences
+  // (such as Pi 1.2.0) never mask pi-base's own cross-Run and reopen coverage.
+  const native = await runCrossRunSelectedToolsSequence(position, false);
+  assertCrossRunSelectedToolsResult(native);
 });
 
 it("handles model switch reentrancy, three failure modes, requestedThinkingLevel diagnostics, and owner-checked hook cleanup", async () => {

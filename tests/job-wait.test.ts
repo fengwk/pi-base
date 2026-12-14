@@ -1322,27 +1322,56 @@ describe("T11: lifecycle (/tree, reload, shutdown) clears wait cleanly without l
   });
 
   it("isolates an active wait across a real reload and shutdown, leaving the other session waiting", async () => {
-    // Intent: T11 — real session reload/shutdown must clear only the selected wait of that session,
-    // stop its owned job, and never deliver stale wake receipts into another waiting session.
+    // Intent: T11 — real session reload/shutdown on the full pi-base extension must clear only
+    // the selected wait of that session, stop its owned job, re-attach cleanly across Pi 1.2+,
+    // and never deliver stale wake receipts into another waiting session.
+    const gateDir = await mkdtemp(join(tmpdir(), "pi-job-wait-t11-"));
+    extraDirs.push(gateDir);
+    const gateFileB = join(gateDir, "release-b");
     const startedA: string[] = [];
     const startedB: string[] = [];
-    const hA = await setup([
-      { toolCall: "shell", args: { label: "A1" } },
-      { toolCall: "job_wait", getArgs: () => ({ ids: [startedA[0]!] }) },
-      { toolCall: "shell", args: { label: "A2" } },
-      { toolCall: "job_wait", getArgs: () => ({ ids: [startedA[1]!] }) },
-    ], (api) => registerManagedJobHarness(api, startedA), "tui", { persistedSession: true });
-    const hB = await setup([
-      { toolCall: "shell", args: { label: "B1" } },
-      { toolCall: "job_wait", getArgs: () => ({ ids: [startedB[0]!] }) },
-      { text: "B_WOKE" },
-    ], (api) => registerManagedJobHarness(api, startedB), "tui");
+    const ownerIds = new Set<string>();
+    const cleanupJobs = async () => {
+      const ids = [...ownerIds].flatMap((owner) => jobRegistry.owned(owner).map((job) => job.id));
+      if (ids.length) await stopJobs(ids, "model");
+    };
+    cleanups.unshift(cleanupJobs);
 
-    const ownerA = hA.session.sessionManager.getSessionId();
-    const ownerB = hB.session.sessionManager.getSessionId();
+    let ownerA = "";
+    let ownerB = "";
+    const captureNewest = (owner: string, bucket: string[]): string => {
+      const next = jobRegistry.owned(owner).find((job) => !bucket.includes(job.id));
+      if (!next) throw new Error(`Expected active shell job for ${owner}`);
+      bucket.push(next.id);
+      return next.id;
+    };
+
+    const sleepCmd = `${JSON.stringify(process.execPath)} -e ${JSON.stringify("setTimeout(() => {}, 30000)")}`;
+    const waitGateCmd = `${JSON.stringify(process.execPath)} -e ${JSON.stringify(
+      `const fs = require("node:fs"); const p = ${JSON.stringify(gateFileB)}; const t = setInterval(() => { if (fs.existsSync(p)) { console.log("B_RESULT"); clearInterval(t); } }, 15);`,
+    )}`;
+
+    const hA = await setup([
+      { toolCall: "shell", args: { command: sleepCmd, background: true } },
+      { toolCall: "job_wait", getArgs: () => ({ ids: [captureNewest(ownerA, startedA)] }) },
+      { toolCall: "shell", args: { command: sleepCmd, background: true } },
+      { toolCall: "job_wait", getArgs: () => ({ ids: [captureNewest(ownerA, startedA)] }) },
+    ], piBaseExtension, "tui", { persistedSession: true });
+    const hB = await setup([
+      { toolCall: "shell", args: { command: waitGateCmd, background: true } },
+      { toolCall: "job_wait", getArgs: () => ({ ids: [captureNewest(ownerB, startedB)] }) },
+      { text: "B_WOKE" },
+    ], piBaseExtension, "tui");
+
+    ownerA = hA.session.sessionManager.getSessionId();
+    ownerB = hB.session.sessionManager.getSessionId();
+    ownerIds.add(ownerA);
+    ownerIds.add(ownerB);
     await hA.session.prompt("A start");
     await hB.session.prompt("B start");
     await expect.poll(() => hasActiveJobWait(ownerA) && hasActiveJobWait(ownerB)).toBe(true);
+    expect(startedA).toHaveLength(1);
+    expect(startedB).toHaveLength(1);
     expect(hA.requests).toHaveLength(2);
     expect(hB.requests).toHaveLength(2);
 
@@ -1364,6 +1393,7 @@ describe("T11: lifecycle (/tree, reload, shutdown) clears wait cleanly without l
     // A fresh selected wait after reload is independent of the old branch and old job.
     await hA.session.prompt("A restart");
     expect(hasActiveJobWait(ownerA)).toBe(true);
+    expect(startedA).toHaveLength(2);
     expect(jobRegistry.get(startedA[1]!)).toBeDefined();
     expect(hA.requests).toHaveLength(4);
 
@@ -1377,10 +1407,10 @@ describe("T11: lifecycle (/tree, reload, shutdown) clears wait cleanly without l
       expect.objectContaining({ details: expect.objectContaining({ endedJobIds: [startedA[1]], cause: "quit" }) }),
     );
 
-    // B's still-live job wakes B exactly once; A's stale callbacks made no request.
-    finishJob(startedB[0]!, "completed", `<shell_result job_id="${startedB[0]}" state="completed"><output>B_RESULT</output></shell_result>`);
-    await expect.poll(() => hB.requests.length).toBe(3);
-    await expect.poll(() => hB.session.isIdle).toBe(true);
+    // B's still-live real shell job wakes B exactly once; A's stale callbacks made no request.
+    await writeFile(gateFileB, "go\n");
+    await expect.poll(() => hB.requests.length, { timeout: 10_000 }).toBe(3);
+    await expect.poll(() => hB.session.isIdle, { timeout: 10_000 }).toBe(true);
     expect(hasActiveJobWait(ownerB)).toBe(false);
     expect(requestText(hB.requests[2]!)).toContain("B_RESULT");
     expect(hA.requests).toHaveLength(4);
