@@ -92,7 +92,7 @@ describe("tool prompt loading", () => {
       "Self-contained instructions for a new session, or new input for the session identified by session_id.",
     );
     expect(descriptionOf(taskSchema.properties.max_turns)).toBe(
-      "Soft turn budget for requesting a phase report; omit to use the configured default. A delivered steer restarts the count.",
+      "Soft turn budget for requesting a phase report, set only at dispatch or resume; omit to use the configured default. A delivered steer restarts the count without changing the budget.",
     );
     expect(descriptionOf(taskSchema.properties.session_id)).toBe(
       "Full subagent session ID (se_…) from the dispatch confirmation or <subagent_result>. Steers a running job or resumes an idle session.",

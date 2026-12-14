@@ -48,7 +48,8 @@ export function monitor(handle: SubagentSession, args: RunSubagentArgs, job: Sub
   const active = new Map<string, string>();
   let timer: NodeJS.Timeout | undefined;
   let waiting = jobRegistry.isWaiting(id);
-  let turns = 0, tools = 0, base = 0, limit = args.maxTurns;
+  let turns = 0, tools = 0, base = 0;
+  const limit = args.maxTurns;
   let nextReminderAt = limit && limit > 0 ? limit : undefined;
   let reminded = false;
   let terminal: { error: string; aborted: boolean } | undefined;
@@ -113,10 +114,9 @@ export function monitor(handle: SubagentSession, args: RunSubagentArgs, job: Sub
   return {
     get terminal() { return terminal; }, get partial() { return partial; }, get needsResponse() { return needsResponse; },
     withdrawn() { if (terminal?.aborted) terminal = undefined; },
-    restart(next: number) {
+    restart() {
       base = turns;
-      limit = next;
-      nextReminderAt = next > 0 ? next : undefined;
+      nextReminderAt = limit && limit > 0 ? limit : undefined;
       reminded = false;
     },
     reminder() {

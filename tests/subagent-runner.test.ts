@@ -704,7 +704,7 @@ describe("runSubagent", () => {
         pid: 999, outputPath: "/tmp/slow.log", deadlineAt: Date.now() + 60_000,
       };
       startJob(leaf, { stop: () => new Promise<string>(resolve => { releaseLeaf = () => resolve("leaf-stopped"); }) });
-      const steer = getSteerQueue(job.id)!.enqueue("extra", undefined, 50);
+      const steer = getSteerQueue(job.id)!.enqueue("extra", undefined);
 
       const stop = stopSelectedJobs([job.id], "session_closed", "quit");
       // Parent is aborted and its queued steer is rejected immediately while the slow leaf is still stopping.
@@ -1265,7 +1265,7 @@ describe("runSubagent", () => {
       { spawn: async () => noSwitchChild, resume: async () => noSwitchChild },
     );
     await vi.waitFor(() => expect(job1).toBeDefined());
-    const steer1 = getSteerQueue(job1.id)!.enqueue("switch me", "other", 5);
+    const steer1 = getSteerQueue(job1.id)!.enqueue("switch me", "other");
     release1();
     expect(await steer1).toMatchObject({ delivered: false, reason: "failed", error: expect.stringContaining("Agent switching unavailable") });
     expect(await run1).toMatchObject({ state: "completed", report: "kept original" });
@@ -1286,7 +1286,7 @@ describe("runSubagent", () => {
       { spawn: async () => throwingSwitchChild, resume: async () => throwingSwitchChild },
     );
     await vi.waitFor(() => expect(job2).toBeDefined());
-    const steer2 = getSteerQueue(job2.id)!.enqueue("switch me", "other", 5);
+    const steer2 = getSteerQueue(job2.id)!.enqueue("switch me", "other");
     release2();
     expect(await steer2).toMatchObject({ delivered: false, reason: "failed", error: expect.stringContaining("unexpected switch throw") });
     expect(await run2).toMatchObject({ state: "error", error: expect.stringContaining("unexpected switch throw") });
