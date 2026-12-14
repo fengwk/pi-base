@@ -58,7 +58,7 @@ Agent 示例使用以下模型：
 
 这些角色名只是示例，不是框架内置名称。`jiji` 和 `coder` 都可以把步骤明确的工作委派给 [`executor`](agents/executor.md)。角色改名时，请同步更新引用它的 `subagents` 列表。
 
-模型存在且已配置认证时，Agent 会切换到表中的 model 和 thinking level；否则保留当前 session model 并产生警告。可以在各 Agent 文件的 frontmatter 中替换 `model` 和 `thinkingLevel`。
+在主会话选择角色时，能启用表中的模型就切换到该模型和思考档位，否则保留当前模型并警告。子代理仅在未指定模型时继承调用方会话的模型；显式指定的模型不存在或未配置认证时，拒绝启动。可以在各 Agent 文件的 frontmatter 中替换 `model` 和 `thinkingLevel`。
 
 ## 按需添加的配置
 

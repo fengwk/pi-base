@@ -45,7 +45,7 @@ The Markdown body after the frontmatter sets the Agent's preamble. If it is empt
 |-------|----------|-------------|
 | `name` | Yes | Agent name; files without a non-empty name are ignored with a warning |
 | `description` | No | Summary shown in the `/agent` selector and the Subagent list |
-| `model` | No | `provider/model` format; when the model is not found, the current session model is kept and a warning is issued |
+| `model` | No | `provider/model` format; see model selection behavior below |
 | `thinkingLevel` | No | `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, or `max` |
 | `tools` | No | Array of tool names available to the current Agent |
 | `skills` | No | Array of skill names or `*` wildcard patterns visible to the model |
@@ -142,7 +142,7 @@ When selecting a startup Agent, explicit CLI values take precedence over the Age
 - Unknown tool: keep the allowlist name for later dynamic registration. An explicit `/agent` switch warns about tools that are still unavailable.
 - Unknown skill or skill pattern matching no available skill: stay hidden and warn.
 - Unknown subagent: remove from the allowlist and warn.
-- Model missing or cannot be activated: keep the current session model.
+- When selecting an Agent in the main session, if its model cannot be activated, keep the current model and warn. A subagent inherits the calling session's model only if its Agent specifies none; if the specified model is missing or has no configured authentication, the subagent does not start.
 
 ## Related implementation and tests
 

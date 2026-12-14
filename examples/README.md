@@ -58,7 +58,7 @@ The example Agents use the following models:
 
 These are example roles, not built-in names. Both `jiji` and `coder` can delegate well-defined procedures to [`executor`](agents/executor.md). If you rename a role, update the `subagents` lists that refer to it.
 
-When the model exists and authentication is configured, the Agent switches to the model and thinking level in the table; otherwise it keeps the current session model and issues a warning. You can replace `model` and `thinkingLevel` in the frontmatter of each Agent file.
+When you select a role in the main session, it uses the model and thinking level in the table if the model can be activated; otherwise it keeps the current model and warns. A subagent inherits the calling session's model only if no model is specified; it will not start if the specified model is missing or has no configured authentication. You can replace `model` and `thinkingLevel` in the frontmatter of each Agent file.
 
 ## Configuration to add as needed
 

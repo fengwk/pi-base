@@ -220,6 +220,7 @@ describe("edit batches", () => {
   });
 
   it("rejects an unpaired low surrogate without applying any edit in the batch", async () => {
+    // Intent: reject malformed UTF-16 before writing even the valid replacement in the batch.
     const root = await createTempWorkspace();
     const file = join(root, "example.txt");
     const original = Buffer.from("alpha\r\nomega\n");
