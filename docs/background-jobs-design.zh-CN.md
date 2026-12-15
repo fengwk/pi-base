@@ -97,7 +97,7 @@ A 只接收 J1 和 J2 的回执。J3 的原始输出留在 B，B 负责把相关
 3. 最终声明包含 `shell` 或 `task` 时，按固定顺序（`job_list` → `job_cancel`）分别派生每个未被宿主或扩展排除的可用工具。显式列出它们不单独授予能力，Agent `tools` 中的旧名 `jobs` 会产生迁移告警并被忽略；配置 `toolModels.jobs` / `toolModels.job_list` / `toolModels.job_cancel` 均报错。宿主排除任一项时，扩展按缺失项告警，工具描述以实际声明为准。
 4. `tool_call` 再校验执行权限，包括封装工具发起的嵌套调用。随后按 `permission.shell`、`permission.task`、`permission.job_list`、`permission.job_cancel` 等规则决定允许、询问或拒绝；配置旧键 `permission.jobs`（含与新键混用）直接报错。YOLO 只跳过这一步的操作确认与限制，不绕过 Agent、模型、所有权或分支授权。
 
-`/agent` 补全和选择器只读取候选定义。取消、目标不存在或工具切换失败时，当前 Agent 的工具策略保持不变。`/tree` 依据目标分支的 Agent 记录重新选择；定义无效时报告诊断，指定角色不存在时明确提示回退到 `default`。
+`/agent` 补全和选择器只读取候选定义。取消、目标不存在或工具切换失败时，当前 Agent 的工具策略保持不变。`/tree` 依据目标分支保存的 Agent，使用当前配置重新计算基础工具。恢复或导航时，如果保存的 Agent 缺失或无效，暂停工具并提示用 `/agent` 选择有效角色，不自动回退到 `default`。
 
 **委派时重新授权。** `task` 校验时从磁盘重新加载 Agent 定义。当前 Agent 缺失或无效时拒绝委派，保留它已生效的工具限制。steer 排队及提交前均检查委派资格；只有所属会话可追加输入。省略类型时检查实际处理该输入的角色，切换时同时检查来源和目标类型。父代理切换角色本身不终止已派发的 Job。
 

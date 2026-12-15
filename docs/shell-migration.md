@@ -28,8 +28,6 @@ Update tool calls, prompts and host tool filters too. Do **not** rename the Bash
 - `toolModels.jobs`, `toolModels.job_list`, and `toolModels.job_cancel` are rejected, even as `[]`. Move model restrictions to `toolModels.shell` and/or `toolModels.task` as appropriate. To restrict calls without hiding the tools, use `permission.job_list` and `permission.job_cancel` instead.
 - Restart Pi and check the active Agent and model. Try a harmless command such as `pwd` and verify that your expected permission decision still applies. Use `/reload` after further configuration edits.
 
-Leave session files intact. Historical `bash` calls still render and retain error handling; compression uses the `shell` policy for them. Resuming or navigating with `/tree` does not make `bash` callable again.
-
-On resume, for an Agent without a tool allowlist, pi-base keeps the host-activated `shell` if the branch still has `bash` selected and has not recorded the newer tool. If the previous migration bug already recorded the removal of `bash`, reopen once with `pi --session <session-id> --tools +shell` to restore the command tool.
+Leave session files intact. Historical `bash` calls still render and retain error handling; compression uses the `shell` policy for them. On resume, pi-base selects base tools from the current configuration and Agent allowlist, not from recorded tool additions or removals. An old session can use `shell` if allowed by the current configuration; `bash` is not re-enabled.
 
 See [shell modes](tools/shell.md), [job management](tools/jobs.md) and [delegation](tools/task.md).

@@ -1,6 +1,6 @@
 import { readFileSync } from "node:fs";
 import type { Api, Model } from "@earendil-works/pi-ai";
-import { formatSkillsForPrompt, parseArgs, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { formatSkillsForPrompt, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import {
   DEFAULT_AGENT_NAME,
@@ -17,19 +17,16 @@ import {
   findUnknownAllowlistEntries,
   getAvailableTools,
   getDeclarableToolNames,
-  inspectBranchToolHistory,
   isToolAllowedForModel,
-  matchesNamePattern,
   sameOrderedTools,
   sameTools,
   skillsRenderableInPrompt,
-  type BranchHistoryEntry,
   type RegisteredToolInfo,
   type ToolPolicyOptions,
 } from "./agent-tool-policy.js";
 import { reportRuntimeError, reportRuntimeWarning } from "./runtime-diagnostics.js";
 import {
-  getDeliverySession,
+  getHostToolConfiguration,
   getSessionRunner,
   getStartSelectedTools,
   getStartToolGuidelines,
@@ -140,7 +137,8 @@ export function registerAgentSupport(
   const runtimeOwned = new Set(options.runtimeOwnedToolNames);
   if (subagentControls) runtimeOwned.add(subagentControls.taskToolName);
   let implicitOrigin: readonly string[] | undefined;
-  let sessionHostOrigin: readonly string[] | undefined;
+  const defaultToolNames = new Set(options.defaultToolNames);
+  let disabledTools: ReadonlySet<string> = new Set();
   let sessionStarted = false;
   let attemptedLazyRestore = false;
   const warnedMissingJobTools = new Set<string>();
@@ -226,7 +224,8 @@ export function registerAgentSupport(
     reportRuntimeWarning(ctx, message, `pi-base agent warning: ${message}`);
   };
 
-  const availableTools = () => getAvailableTools(pi.getAllTools(), options.isToolActivatable);
+  const availableTools = () => getAvailableTools(pi.getAllTools(), (tool) =>
+    !disabledTools.has(tool.name) && (options.isToolActivatable?.(tool) ?? true));
   const allRegisteredToolNames = () => availableTools().map((tool) => tool.name);
 
   const updateStatus = (ctx: ExtensionContext, agentName: string): void => {
@@ -243,6 +242,17 @@ export function registerAgentSupport(
 
   const resolveAgent = (name: string): AgentDefinition | undefined => catalog.byName.get(name);
   const resolveActiveAgent = (): AgentDefinition | undefined => resolveAgent(activeAgentName);
+
+  const clearActiveTools = (): void => {
+    if (pi.getActiveTools().length) pi.setActiveTools([]);
+  };
+
+  const suspendMissingAgent = (ctx: ExtensionContext, name: string): void => {
+    activeAgentName = name;
+    modelHiddenTools.clear();
+    clearActiveTools();
+    updateStatus(ctx, name);
+  };
 
   const toolPolicy = (
     agent: AgentDefinition,
@@ -322,13 +332,35 @@ export function registerAgentSupport(
 
   const registeredDeclarableNames = (): string[] => getDeclarableToolNames(availableTools());
 
-  // Restricted host default when a resumed/navigated branch has no known or verified implicit baseline.
   const defaultImplicitOrigin = (): readonly string[] => options.defaultToolNames ?? registeredDeclarableNames();
+
+  const configuredImplicitOrigin = (
+    ctx: ExtensionContext,
+    explicitRole: boolean,
+    liveSelection?: readonly string[],
+  ): string[] | undefined => {
+    const host = getHostToolConfiguration(ctx);
+    if (!host || !options.defaultToolNames) return undefined;
+    disabledTools = host.disabled;
+    const declarable = registeredDeclarableNames();
+    const declarableSet = new Set(declarable);
+    const defaults = new Set(declarable.filter(host.isDefaultActive));
+    const selected = liveSelection ? new Set(liveSelection) : undefined;
+    const keep = (name: string): boolean => declarableSet.has(name) && (!selected || selected.has(name));
+    // Rebuild the base loadout; separately keep native opt-ins selected by the host
+    // (for example, tools loaded by native discovery), unless they belong to an explicit role.
+    const base = options.defaultToolNames.filter((name) => defaults.has(name) && keep(name));
+    const nativeDefaults = declarable.filter((name) => !defaultToolNames.has(name) && defaults.has(name) && keep(name));
+    const nativeOptIns = explicitRole ? [] : pi.getActiveTools().filter((name) =>
+      !defaultToolNames.has(name) && !defaults.has(name) && keep(name));
+    return [...base, ...nativeDefaults, ...nativeOptIns];
+  };
 
   // Remember the host's implicit selection across an explicit role, not that role's allowlist.
   const switchOrigin = (): readonly string[] => {
     const current = pi.getActiveTools();
-    if (resolveActiveAgent()?.tools === undefined && (current.length || implicitOrigin !== undefined)) {
+    const agent = resolveActiveAgent();
+    if (agent && agent.tools === undefined && (current.length || implicitOrigin !== undefined)) {
       implicitOrigin = current;
     }
     if (implicitOrigin !== undefined) return implicitOrigin;
@@ -659,8 +691,8 @@ export function registerAgentSupport(
     if (catalog.byName.has(requestedName)) {
       return { name: requestedName, persisted: true };
     }
-    warnAgentFallback(ctx, `Agent "${requestedName}" (from session entry) not found; using the default agent.`);
-    return { name: DEFAULT_AGENT_NAME, persisted: true };
+    warnAgentFallback(ctx, `Agent "${requestedName}" (from session entry) not found; tools are disabled until you select an agent with /agent.`);
+    return { name: requestedName, persisted: true };
   };
 
   const selectAgent = async (ctx: ExtensionContext, agents: AgentDefinition[]): Promise<string | undefined> => {
@@ -830,8 +862,11 @@ export function registerAgentSupport(
     catalog = readCatalog(ctx);
     const requested = pickAgentFromEntries(ctx);
     if (!requested.persisted || requested.name === activeAgentName) return;
-    const target = resolveAgent(requested.name) ?? resolveAgent(DEFAULT_AGENT_NAME);
-    if (!target) return;
+    const target = resolveAgent(requested.name);
+    if (!target) {
+      suspendMissingAgent(ctx, requested.name);
+      return;
+    }
     activeAgentName = target.name;
     knownRegisteredTools = new Set(allRegisteredToolNames());
     // Restoring a persisted role on an unbound headless session constrains the host's live selection
@@ -854,66 +889,39 @@ export function registerAgentSupport(
     const previousAgent = resolveActiveAgent();
     catalog = readCatalog(ctx);
     const requested = pickAgentFromEntries(ctx);
-    const branchEntries = (ctx.sessionManager.getBranch?.() ?? ctx.sessionManager.getEntries()) as BranchHistoryEntry[];
-    const branch = inspectBranchToolHistory(
-      branchEntries,
-      catalog,
-      AGENT_STATE_ENTRY,
-    );
+    const branchEntries = ctx.sessionManager.getBranch?.() ?? ctx.sessionManager.getEntries();
     const hasBranchMessages = branchEntries.some((entry) => entry.type === "message");
-    const active = pi.getActiveTools();
+    const hasRecordedLoadout = branchEntries.some((entry) =>
+      entry.type === "message" && entry.message?.role === "system");
+    const targetAgent = resolveAgent(requested.name);
+    const missing = !targetAgent;
+    const explicitRole = missing || targetAgent.tools !== undefined
+      || (event.reason === "reload" && previousAgent?.tools !== undefined);
+    // Pi restores a recorded loadout only from system messages, and reload keeps the live tools.
+    // Otherwise the live active set is the host selection (including pre-extension session_start narrowing).
+    const preserveHostSelection = event.reason !== "reload" && !hasRecordedLoadout;
+    const configured = configuredImplicitOrigin(ctx, explicitRole, preserveHostSelection ? pi.getActiveTools() : undefined);
     const available = new Set(allRegisteredToolNames());
     knownRegisteredTools = available;
-    const usable = active.filter((name) => available.has(name));
-    const hasBoundSession = getSessionRunner(ctx) !== undefined;
-    const unitFallback = !hasBoundSession && !branch.hasSystemMessage && options.defaultToolNames
-      && (!active.length || (usable.length === 1 && usable[0] === subagentControls?.taskToolName));
-    const targetAgent = requested.persisted ? resolveAgent(requested.name) : undefined;
-
-    if (event.reason === "reload") {
-      // On reload, Pi preserves live active tools across extensions rather than replaying the transcript.
-      // Never write an explicit role's active loadout into implicitOrigin.
-      const reloadingExplicit = previousAgent?.tools !== undefined || targetAgent?.tools !== undefined;
-      if (!reloadingExplicit) {
-        const nextImplicit = unitFallback ? options.defaultToolNames! : usable;
-        implicitOrigin = nextImplicit;
-        if (!branch.hasSystemMessage) sessionHostOrigin = nextImplicit;
-      } else if (implicitOrigin === undefined && branch.verifiedImplicitTools !== undefined) {
-        implicitOrigin = branch.verifiedImplicitTools;
-      }
-    } else if (!branch.hasSystemMessage) {
-      // Fresh branch without recorded system declarations: Pi's active list is the true host selection.
-      const hostSelection = unitFallback ? options.defaultToolNames! : usable;
-      sessionHostOrigin = hostSelection;
-      implicitOrigin = hostSelection;
-    } else if (targetAgent?.tools === undefined && branch.lastSystemVerifiedImplicit) {
-      // Resumed implicit branch whose latest system declaration was also verified implicit.
-      // Intersect with usable unless explicit --tools/tools overrides are active (Pi 1.2.0 does not auto-restore).
-      sessionHostOrigin = undefined;
-      if (branch.verifiedImplicitTools !== undefined) {
-        const override = getImplicitReopenOverride(ctx, available);
-        if (override.kind === "replace") {
-          implicitOrigin = usable;
-        } else {
-          const verified = new Set(branch.verifiedImplicitTools);
-          // Keep the renamed command tool only when the host already activated it.
-          if (branch.canMigrateLegacyBash) verified.add("shell");
-          implicitOrigin = usable.filter((name) =>
-            verified.has(name) || (override.kind === "add" && override.patterns.some((pattern) => matchesNamePattern(pattern, name))));
-        }
-      } else {
-        implicitOrigin = usable;
-      }
-    } else {
-      // Resumed explicit/unverified branch: never use Pi's explicit-transcript restore as implicitOrigin.
-      sessionHostOrigin = undefined;
-      implicitOrigin = branch.verifiedImplicitTools;
+    if (configured !== undefined) {
+      implicitOrigin = configured;
+    } else if (!explicitRole) {
+      // Embedded hosts without a bound Pi session own their live selection.
+      const active = pi.getActiveTools();
+      const usable = active.filter((name) => available.has(name));
+      const unitFallback = !getSessionRunner(ctx) && !hasBranchMessages && options.defaultToolNames
+        && (!active.length || (usable.length === 1 && usable[0] === subagentControls?.taskToolName));
+      implicitOrigin = unitFallback ? options.defaultToolNames : usable;
     }
     sessionStarted = true;
+    if (missing) {
+      suspendMissingAgent(ctx, requested.name);
+      return;
+    }
 
     if (!requested.persisted) {
       const isFreshSession = event.reason === "new"
-        || (event.reason === "startup" && !branch.hasSystemMessage && !hasBranchMessages);
+        || (event.reason === "startup" && !hasBranchMessages);
       const startupName = event.reason === "startup" ? options.getStartupAgentName?.()?.trim() : undefined;
       const defaultAgentName = isFreshSession ? options.getConfiguredDefaultAgentName?.(ctx.cwd)?.trim() : undefined;
       const agentName = startupName || defaultAgentName;
@@ -947,33 +955,19 @@ export function registerAgentSupport(
   pi.on("session_tree", (_, ctx) => {
     if (isSessionDisposed(pi)) return;
     runExcludedJobTools = undefined;
-    knownRegisteredTools = new Set(allRegisteredToolNames());
     catalog = readCatalog(ctx);
     activeAgentName = pickAgentFromEntries(ctx).name;
-    updateStatus(ctx, activeAgentName);
     const targetAgent = resolveActiveAgent();
-    if (!targetAgent) return;
-    const branch = inspectBranchToolHistory(
-      (ctx.sessionManager.getBranch?.() ?? ctx.sessionManager.getEntries()) as BranchHistoryEntry[],
-      catalog,
-      AGENT_STATE_ENTRY,
-    );
-    if (targetAgent.tools !== undefined) {
-      if (sessionStarted) {
-        implicitOrigin = branch.verifiedImplicitTools ?? sessionHostOrigin;
-      }
-      synchronizeTools(ctx, targetAgent, ctx.model, branch.hasSystemMessage ? pi.getActiveTools() : []);
+    const explicitRole = !targetAgent || targetAgent.tools !== undefined;
+    implicitOrigin = configuredImplicitOrigin(ctx, explicitRole) ?? implicitOrigin;
+    knownRegisteredTools = new Set(allRegisteredToolNames());
+    if (!targetAgent) {
+      suspendMissingAgent(ctx, activeAgentName);
       return;
     }
-    if (!branch.hasSystemMessage) {
-      synchronizeTools(ctx, targetAgent, ctx.model, sessionHostOrigin ?? implicitOrigin ?? defaultImplicitOrigin());
-      return;
-    }
-    if (branch.lastSystemVerifiedImplicit) {
-      synchronizeTools(ctx, targetAgent, ctx.model, pi.getActiveTools());
-      return;
-    }
-    synchronizeTools(ctx, targetAgent, ctx.model, branch.verifiedImplicitTools ?? sessionHostOrigin ?? implicitOrigin ?? defaultImplicitOrigin());
+    updateStatus(ctx, activeAgentName);
+    synchronizeTools(ctx, targetAgent, ctx.model,
+      explicitRole ? pi.getActiveTools() : (implicitOrigin ?? defaultImplicitOrigin()));
   });
 
   pi.on("model_select", (event, ctx) => {
@@ -998,6 +992,10 @@ export function registerAgentSupport(
     ensurePersistedRoleRestored(ctx);
     const activeAgent = resolveActiveAgent();
     const newlyRegistered = consumeNewlyRegisteredTools();
+    if (!activeAgent) {
+      clearActiveTools();
+      return;
+    }
     const admit = newlyAdmittedTools(activeAgent, ctx, newlyRegistered);
     synchronizeTools(ctx, activeAgent, ctx.model, pi.getActiveTools(), {
       mode: "constrain",
@@ -1134,7 +1132,13 @@ export function registerAgentSupport(
         }
       });
     } else {
-      effectiveTools = pi.getActiveTools();
+      clearActiveTools();
+      effectiveTools = [];
+      promptOptions.selectedTools = [];
+      setStartToolsClamp(ctx, (finalOptions) => {
+        finalOptions.selectedTools = [];
+        clearActiveTools();
+      });
       recordRunExcludedJobTools(effectiveTools);
     }
 
@@ -1341,39 +1345,6 @@ function truncateDisplayWidth(value: string, maxColumns: number): string {
 function sameModel(left: Model<Api> | undefined, right: Model<Api> | undefined): boolean {
   if (left === right) return true;
   return !!left && !!right && left.provider === right.provider && left.id === right.id;
-}
-
-type ImplicitReopenOverride =
-  | { kind: "none" }
-  | { kind: "replace" }
-  | { kind: "add"; patterns: readonly string[] };
-
-function getImplicitReopenOverride(ctx: ExtensionContext, available: ReadonlySet<string>): ImplicitReopenOverride {
-  const session = getDeliverySession(ctx) as {
-    _usesDefaultTools?: boolean;
-    _allowedTools?: unknown;
-    _defaultToolModifiers?: readonly string[];
-  } | undefined;
-  if (session && "_usesDefaultTools" in session) {
-    if (!session._usesDefaultTools || session._allowedTools !== undefined) return { kind: "replace" };
-    const added = Array.isArray(session._defaultToolModifiers)
-      ? session._defaultToolModifiers.filter((entry) => entry.startsWith("+")).map((entry) => entry.slice(1))
-      : [];
-    return added.length > 0 ? { kind: "add", patterns: added } : { kind: "none" };
-  }
-  try {
-    const { tools } = parseArgs(process.argv.slice(2));
-    if (tools?.length) {
-      if (tools.some((entry) => !entry.startsWith("+") && !entry.startsWith("-") && (available.has(entry) || entry.includes("*")))) {
-        return { kind: "replace" };
-      }
-      const added = tools.filter((entry) => entry.startsWith("+")).map((entry) => entry.slice(1));
-      if (added.length > 0) return { kind: "add", patterns: added };
-    }
-  } catch {
-    // Ignore unparseable host argv in synthetic or embedded environments.
-  }
-  return { kind: "none" };
 }
 
 function hasLiveModelProperty(ctx: ExtensionContext): boolean {

@@ -55,7 +55,7 @@ Frontmatter 之后的 Markdown 正文作为 Agent 的开场提示。正文为空
 
 ## Tool allowlist
 
-- 省略 `tools`：继承默认工具策略，不设置 Agent 白名单。
+- 省略 `tools`：使用 pi-base 当前的基础工具和宿主启用的扩展工具，不设置 Agent 白名单。恢复、派生、`/tree` 和 `/reload` 时按当前配置重新计算基础工具，不沿用会话记录里的工具名单。本次宿主启动参数仍然生效；运行中临时收窄工具也不会在下一轮被自动撤销。
 - 显式数组：未由 `toolModels` 管理的工具按此**执行白名单**授权，由 pi-base Markdown Agent guard 执行，不是官方 SDK `tools` 选项的通用保证。
 - 空数组（`tools: []`）：Agent 白名单不授权工具，模型规则和 runtime hook 仍然生效。
 - [`toolModels`](configuration.zh-CN.md#toolmodels) 直接控制其中列出的普通工具。模型匹配时无需在 `tools:` 里重复填写；不匹配时，即使 Agent 列了该工具也不能调用。
@@ -125,7 +125,7 @@ pi --agent reviewer
 /agent
 ```
 
-无参数 `/agent` 在交互式 UI 中打开选择器。补全和选择器显示最新定义，但取消选择或切换失败不会改变当前 Agent 的工具策略。恢复已有 session 时，持久化的 Agent 优先于 `--agent`；恢复 Agent 不会改变 Pi 选定的模型和 thinking level。
+无参数 `/agent` 在交互式 UI 中打开选择器。补全和选择器显示最新定义，但取消选择或切换失败不会改变当前 Agent 的工具策略。恢复已有 session 时，持久化的 Agent 优先于 `--agent`；恢复 Agent 不会改变 Pi 选定的模型和 thinking level。如果保存的 Agent 已缺失或无效，工具暂停，直到用 `/agent` 选择有效角色。
 
 ## 模型与思考强度的优先级
 

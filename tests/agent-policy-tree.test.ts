@@ -42,6 +42,11 @@ const USAGE = {
   input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0,
   cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
 };
+const SORTED_BASE_TOOLS = [
+  "edit", "find", "grep", "job_cancel", "job_list", "lsp_goto_definition", "lsp_java_decompile",
+  "lsp_workspace_symbols", "read", "shell", "write",
+];
+const BASE_WITHOUT_SHELL = SORTED_BASE_TOOLS.filter((name) => !["shell", "job_cancel", "job_list"].includes(name));
 
 async function openCustomSession(options: {
   root?: string;
@@ -50,6 +55,7 @@ async function openCustomSession(options: {
   extensionFactories: Array<{ name: string; factory: ExtensionFactory }>;
   tools?: string[];
   excludeTools?: string[];
+  noTools?: "all";
   noSkills?: boolean;
 }) {
   const root = options.root ?? await mkdtemp(join(tmpdir(), "pi-agent-policy-"));
@@ -107,6 +113,7 @@ async function openCustomSession(options: {
     model: runtime.getModel("contract", "fake")!, sessionManager,
     ...(options.tools ? { tools: options.tools } : {}),
     ...(options.excludeTools ? { excludeTools: options.excludeTools } : {}),
+    ...(options.noTools ? { noTools: options.noTools } : {}),
   });
   extraSessions.add(session);
   settingsManager.applyOverrides({ retry: { enabled: false }, compaction: { enabled: false } });
@@ -426,9 +433,8 @@ it("restores the restricted host default policy after reopening an explicit-role
   expect(allowlisted.session.getActiveToolNames().sort()).toEqual(["grep", "read"]);
 });
 
-it("preserves a verified implicit branch record when reopening an explicit-role JSONL session", async () => {
-  // Intent: if the branch previously ran an implicit turn with manual tool restrictions before switching to
-  // an explicit role, reopening and returning to default must restore that verified implicit baseline.
+it("uses current base defaults after reopening an explicit-role JSONL session and switching to default", async () => {
+  // The old implicit loadout is not configuration. The restored reader still uses its current allowlist.
   const root = await mkdtemp(join(tmpdir(), "pi-agent-implicit-branch-"));
   extraRoots.add(root);
   const agentDir = join(root, "agent");
@@ -456,9 +462,9 @@ it("preserves a verified implicit branch record when reopening an explicit-role 
   });
   expect(reopened.session.getActiveToolNames()).toEqual(["read"]);
   await reopened.session.prompt("/agent default");
-  expect(reopened.session.getActiveToolNames().sort()).toEqual(["grep", "read"]);
+  expect(reopened.session.getActiveToolNames().sort()).toEqual(SORTED_BASE_TOOLS);
   await reopened.session.prompt("after default");
-  expect(getCurrentTools(reopened.requests[0].messages).map((t) => t.name).sort()).toEqual(["grep", "read"]);
+  expect(getCurrentTools(reopened.requests[0].messages).map((t) => t.name).sort()).toEqual(SORTED_BASE_TOOLS);
 });
 
 it("restores the implicit host baseline on /tree to a branch without any system message", async () => {
@@ -737,7 +743,7 @@ async function runCrossRunSelectedToolsSequence(position: "pre" | "post", withPi
   await ctx.session.prompt("run 5");
   const r5Declared = getCurrentTools(ctx.requests[5].messages).map((t) => t.name);
 
-  // Cross-role switch (pi-base only): preserves live implicit loadout across reader -> default, and persists across JSONL reopen.
+  // A role switch within the live session preserves its implicit selection.
   let afterRoleSwitch: string[] | undefined;
   let afterReopen: string[] | undefined;
   if (withPiBase) {
@@ -751,7 +757,7 @@ async function runCrossRunSelectedToolsSequence(position: "pre" | "post", withPi
   ctx.session.dispose();
   extraSessions.delete(ctx.session);
 
-  // Reopen JSONL without re-registering dynamic_ext_tool: restored active tools match ["edit", "read"] (no privilege escalation).
+  // A new session runtime does not inherit an earlier temporary pi-base loadout.
   const reopened = await openCustomSession({
     root,
     sessionManager: SessionManager.open(sessionFile),
@@ -787,15 +793,13 @@ function assertCrossRunSelectedToolsResult(result: Awaited<ReturnType<typeof run
   expect(result.r4Declared.sort()).toEqual(["edit", "read"]);
   expect(result.r4Live.sort()).toEqual(["edit", "read"]);
   expect(result.r5Declared.sort()).toEqual(["dynamic_ext_tool", "edit", "read"]);
-  expect(result.afterReopen).toEqual(["edit", "read"]);
 }
 
-it.each(["pre", "post"] as const)("preserves cross-Run selectedTools semantics with pi-base and %s-extension across runs, roles, dynamic tools, and reopen", async (position) => {
-  // Intent: pi-base preserves narrowed live loadouts across silent Runs, restores only on explicit setActiveTools,
-  // admits newly registered tools without re-expanding, and keeps ["edit", "read"] across role switch and JSONL reopen.
+it.each(["pre", "post"] as const)("preserves live narrowing with pi-base and a %s-extension but uses current defaults on reopen", async (position) => {
   const piBase = await runCrossRunSelectedToolsSequence(position, true);
   assertCrossRunSelectedToolsResult(piBase);
   expect(piBase.afterRoleSwitch).toEqual(["dynamic_ext_tool", "edit", "read"]);
+  expect(piBase.afterReopen).toEqual(SORTED_BASE_TOOLS);
 });
 
 it.each(["pre", "post"] as const)("pure Pi control: preserves cross-Run selectedTools semantics with %s-extension across runs, dynamic tools, and reopen", async (position) => {
@@ -803,6 +807,7 @@ it.each(["pre", "post"] as const)("pure Pi control: preserves cross-Run selected
   // (such as Pi 1.2.0) never mask pi-base's own cross-Run and reopen coverage.
   const native = await runCrossRunSelectedToolsSequence(position, false);
   assertCrossRunSelectedToolsResult(native);
+  expect(native.afterReopen).toEqual(["edit", "read"]);
 });
 
 it("handles model switch reentrancy, three failure modes, requestedThinkingLevel diagnostics, and owner-checked hook cleanup", async () => {
@@ -1192,127 +1197,69 @@ it("treats explicit agent.tools as an authorization ceiling for pre-extension ed
   expect(postSession.errors).toEqual([]);
 });
 
-it("restores verified implicit tools on reopen even when host leaves default tools active (Pi 1.2.0 compat) without breaking --tools/--exclude-tools", async () => {
-  // Intent: P0-4c — Pi 1.2.0 does not auto-restore tools from system messages on createAgentSession;
-  // pi-base must intersect verifiedImplicitTools with usable unless explicit --tools/tools override is active.
-  const root = await mkdtemp(join(tmpdir(), "pi-agent-p04c-"));
-  extraRoots.add(root);
-
-  const baseFactories = [{ name: "pi-base", factory: piBaseExtension }];
-  const first = await openCustomSession({ root, extensionFactories: baseFactories, steps: [{ text: "t1" }] });
-  first.session.setActiveToolsByName(["read", "edit"]);
-  await first.session.prompt("narrow implicit");
-  expect(getCurrentTools(first.requests[0].messages).map((t) => t.name).sort()).toEqual(["edit", "read"]);
-  const sessionFile = first.session.sessionFile!;
-  await first.session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
-  first.session.dispose();
-  extraSessions.delete(first.session);
-
-  // Simulate Pi 1.2.0 failing to restore transcript tools before pi-base's session_start runs.
-  const simulatePi120NonRestore: ExtensionFactory = (api) => {
-    api.on("session_start", () => {
-      api.setActiveTools(api.getAllTools().map((t) => t.name));
-    });
-  };
-  const pi120Reopen = await openCustomSession({
-    root,
-    sessionManager: SessionManager.open(sessionFile),
-    extensionFactories: [
-      { name: "sim-pi-1-2-0", factory: simulatePi120NonRestore },
-      { name: "pi-base", factory: piBaseExtension },
-    ],
-    steps: [{ text: "reopened" }],
-  });
-  expect(pi120Reopen.session.getActiveToolNames().sort()).toEqual(["edit", "read"]);
-  await pi120Reopen.session.prompt("after pi 1.2.0 reopen");
-  expect(getCurrentTools(pi120Reopen.requests[0].messages).map((t) => t.name).sort()).toEqual(["edit", "read"]);
-
-  // Simulated Pi 1.2.0 + --exclude-tools edit -> only ["read"].
-  const pi120Excluded = await openCustomSession({
-    root,
-    sessionManager: SessionManager.open(sessionFile),
-    excludeTools: ["edit"],
-    extensionFactories: [
-      { name: "sim-pi-1-2-0", factory: simulatePi120NonRestore },
-      { name: "pi-base", factory: piBaseExtension },
-    ],
-  });
-  expect(pi120Excluded.session.getActiveToolNames()).toEqual(["read"]);
-
-  // Pi 1.9.1+ explicit --tools read,grep override must NOT be intersected down to ["read"].
-  const explicitToolsReopen = await openCustomSession({
-    root,
-    sessionManager: SessionManager.open(sessionFile),
-    tools: ["read", "grep"],
-    extensionFactories: baseFactories,
-  });
-  expect(explicitToolsReopen.session.getActiveToolNames().sort()).toEqual(["grep", "read"]);
-
-  // Pi 1.9.1+ additive modifier --tools +grep must preserve grep alongside restored tools.
-  const additiveToolsReopen = await openCustomSession({
-    root,
-    sessionManager: SessionManager.open(sessionFile),
-    tools: ["+grep"],
-    extensionFactories: baseFactories,
-  });
-  expect(additiveToolsReopen.session.getActiveToolNames().sort()).toEqual(["edit", "grep", "read"]);
-});
-
 it.each<{
   scenario: string;
-  removed?: "bash" | "shell";
   tools?: string[];
-  readOnly?: boolean;
-  expectedShell: boolean;
+  excludeTools?: string[];
+  noTools?: "all";
+  roleTools?: string[];
+  expected: string[];
 }>([
-  { scenario: "keeps the replacement for an active legacy bash", expectedShell: true },
-  { scenario: "honors a recorded bash removal", removed: "bash", expectedShell: false },
-  { scenario: "honors a recorded shell removal", removed: "shell", expectedShell: false },
-  { scenario: "honors --tools -shell", tools: ["-shell"], expectedShell: false },
-  { scenario: "preserves a read-only role", readOnly: true, expectedShell: false },
-  { scenario: "allows explicit recovery with --tools +shell", removed: "bash", tools: ["+shell"], expectedShell: true },
-])("reopening a legacy command tool session $scenario", async ({ removed, tools, readOnly, expectedShell }) => {
-  const root = await mkdtemp(join(tmpdir(), "pi-agent-legacy-shell-"));
+  { scenario: "ignores historical removals of both bash and shell", expected: SORTED_BASE_TOOLS },
+  { scenario: "honors --tools -shell", tools: ["-shell"], expected: BASE_WITHOUT_SHELL },
+  { scenario: "honors --exclude-tools shell", excludeTools: ["shell"], expected: BASE_WITHOUT_SHELL },
+  { scenario: "honors --tools read,grep", tools: ["read", "grep"], expected: ["grep", "read"] },
+  { scenario: "honors --no-tools", noTools: "all", expected: [] },
+  { scenario: "applies the current read-only Agent", roleTools: ["read"], expected: ["read"] },
+  { scenario: "honors host opt-out even for an Agent that lists shell", tools: ["-shell"], roleTools: ["read", "shell"], expected: ["read"] },
+])("reopening a legacy base-tool session $scenario", async ({ tools, excludeTools, noTools, roleTools, expected }) => {
+  const root = await mkdtemp(join(tmpdir(), "pi-agent-legacy-base-"));
   extraRoots.add(root);
   const cwd = join(root, "project");
   await mkdir(cwd);
   const legacy = SessionManager.create(cwd, join(root, "sessions"));
-  const toolNames = removed === "shell" ? ["read", "bash", "shell"] : ["read", "bash"];
   legacy.appendMessage({
     role: "system", content: "", timestamp: 1,
-    toolsAdded: toolNames.map((name) => ({ name, description: name, parameters: Type.Object({}) })),
+    toolsAdded: ["read", "bash", "shell"].map((name) => ({ name, description: name, parameters: Type.Object({}) })),
   });
-  if (removed) {
-    legacy.appendMessage({ role: "system", content: "", timestamp: 2, toolsRemoved: [{ name: removed }] });
-  }
+  legacy.appendMessage({ role: "system", content: "", timestamp: 2, toolsRemoved: [{ name: "bash" }, { name: "shell" }] });
   legacy.appendMessage({ role: "user", content: "legacy turn", timestamp: 3 });
-  legacy.appendMessage({
+  const legacyTurn = legacy.appendMessage({
     role: "assistant", content: [{ type: "text", text: "legacy reply" }], timestamp: 4,
     api: "openai-completions", provider: "contract", model: "fake", stopReason: "stop", usage: USAGE,
   });
-  if (readOnly) {
+  if (roleTools) {
     const agents = join(root, "agent", "agents");
     await mkdir(agents, { recursive: true });
-    await writeFile(join(agents, "reader.md"), "---\nname: reader\ntools: [read]\n---\nREADER\n");
+    await writeFile(join(agents, "reader.md"), `---\nname: reader\ntools: ${JSON.stringify(roleTools)}\n---\nREADER\n`);
     legacy.appendCustomEntry(AGENT_STATE_ENTRY, { name: "reader" });
   }
 
-  const factories = [{ name: "pi-base", factory: piBaseExtension }];
-  if (removed === "shell") {
-    // Even if a host leaves the new tool active on startup, the recorded removal wins.
-    factories.unshift({ name: "host-active-shell", factory: (api: ExtensionAPI) => {
-      api.on("session_start", () => api.setActiveTools([...api.getActiveTools(), "shell"]));
-    } });
-  }
   const reopened = await openCustomSession({
-    root, sessionManager: SessionManager.open(legacy.getSessionFile()!),
-    extensionFactories: factories, tools,
+    root, sessionManager: SessionManager.open(legacy.getSessionFile()!), tools, excludeTools, noTools,
+    extensionFactories: [{ name: "pi-base", factory: piBaseExtension }],
   });
-  const expected = expectedShell ? ["job_cancel", "job_list", "read", "shell"] : ["read"];
   expect(reopened.session.getActiveToolNames().sort()).toEqual(expected);
   await reopened.session.prompt("resume");
   expect(getCurrentTools(reopened.requests[0].messages).map(({ name }) => name).sort()).toEqual(expected);
+  if (!roleTools) {
+    await reopened.session.navigateTree(legacyTurn);
+    expect(reopened.session.getActiveToolNames().sort()).toEqual(expected);
+  }
   expect(reopened.errors).toEqual([]);
+});
+
+it("recomputes pi-base defaults on reload when the host default modifiers change", async () => {
+  const h = await openCustomSession({ extensionFactories: [{ name: "pi-base", factory: piBaseExtension }] });
+  expect(h.session.getActiveToolNames().sort()).toEqual(SORTED_BASE_TOOLS);
+  const settingsFile = join(h.agentDir, "settings.json");
+  await writeFile(settingsFile, JSON.stringify({ defaultTools: ["-shell"] }));
+  await h.session.reload();
+  expect(h.session.getActiveToolNames().sort()).toEqual(BASE_WITHOUT_SHELL);
+  await writeFile(settingsFile, JSON.stringify({ defaultTools: [] }));
+  await h.session.reload();
+  expect(h.session.getActiveToolNames().sort()).toEqual(SORTED_BASE_TOOLS);
+  expect(h.errors).toEqual([]);
 });
 
 async function openMultiModelPolicySession(options: {

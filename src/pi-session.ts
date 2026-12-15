@@ -219,6 +219,38 @@ export function getSessionRunner(ctx: SessionContext): Runner | undefined {
   return getBinding(ctx)?.session.extensionRunner;
 }
 
+/** Read current host defaults and CLI selection, not the loadout restored from the transcript. */
+export function getHostToolConfiguration(ctx: SessionContext) {
+  const session = getBinding(ctx)?.session;
+  if (!session || typeof session.getToolDefinition !== "function") return undefined;
+  // Pi exposes settings and tool definitions, but not the SDK/CLI selection passed at creation.
+  const host = session as unknown as {
+    _usesDefaultTools?: boolean;
+    _allowedTools?: (name: string) => boolean;
+    _defaultToolModifiers?: readonly string[];
+  };
+  const settings = host._usesDefaultTools === false ? undefined : session.settingsManager.getSettings().defaultTools;
+  const selection = new Map<string, boolean>();
+  const names = new Set<string>();
+  for (const entry of [...(Array.isArray(settings) ? settings : []), ...(host._defaultToolModifiers ?? [])]) {
+    if (typeof entry !== "string") continue;
+    if (entry.startsWith("+") || entry.startsWith("-")) {
+      selection.set(entry.slice(1), entry.startsWith("+"));
+    } else {
+      names.add(entry);
+    }
+  }
+  return {
+    disabled: new Set([...selection].filter(([, enabled]) => !enabled).map(([name]) => name)),
+    isDefaultActive(name: string): boolean {
+      const definition = session.getToolDefinition(name);
+      if (!definition) return false;
+      if (typeof host._allowedTools === "function") return host._allowedTools(name);
+      return selection.get(name) ?? (names.has(name) || definition.defaultActive !== false);
+    },
+  };
+}
+
 export function getStartToolGuidelines(ctx: SessionContext): ToolGuidelines | undefined {
   const runner = getSessionRunner(ctx);
   return runner && sessionPrototype()[START_TOOL_GUIDELINES]?.get(runner);

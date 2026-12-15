@@ -55,7 +55,7 @@ Unknown fields invalidate the entire Agent file. String arrays are deduplicated;
 
 ## Tool allowlist
 
-- `tools` omitted: inherit the normal tool policy without an Agent allowlist.
+- `tools` omitted: use pi-base's current base tools and host-enabled extension tools without an Agent allowlist. Resume, fork, `/tree`, and `/reload` select base tools from current configuration, not the recorded tool loadout. Host startup restrictions still apply, and temporary runtime narrowing is not undone between turns.
 - Explicit array: an **Agent execution allowlist** for tools not managed by `toolModels`, enforced by the pi-base Markdown Agent guard, not a generic official SDK `tools` guarantee.
 - Empty array (`tools: []`): the Agent list grants no tools. Model rules and runtime hooks still apply.
 - [`toolModels`](configuration.md#toolmodels) controls each ordinary tool it names. A matching model can use the tool without listing it in `tools:`; a nonmatching model cannot use it even if the Agent lists it.
@@ -125,7 +125,7 @@ pi --agent reviewer
 /agent
 ```
 
-`/agent` without arguments opens the selector in the interactive UI. Completions and the selector show the latest definitions, but cancelling or failing to switch leaves the active policy unchanged. When resuming an existing session, the persisted Agent takes precedence over `--agent`; restoring the Agent does not change the model or thinking level selected by Pi.
+`/agent` without arguments opens the selector in the interactive UI. Completions and the selector show the latest definitions, but cancelling or failing to switch leaves the active policy unchanged. When resuming an existing session, the persisted Agent takes precedence over `--agent`; restoring the Agent does not change the model or thinking level selected by Pi. If the saved Agent is missing or invalid, tools are suspended until you select a valid Agent with `/agent`.
 
 ## Model and thinking precedence
 

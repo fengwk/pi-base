@@ -28,8 +28,6 @@
 - `toolModels.jobs`、`toolModels.job_list` 和 `toolModels.job_cancel` 都会导致配置报错，即使值为 `[]`。按需将模型限制移至 `toolModels.shell` 或 `toolModels.task`。若只想限制调用而不隐藏工具，请使用 `permission.job_list` 和 `permission.job_cancel`。
 - 重启 Pi，检查当前 Agent 和模型。试用 `pwd` 等无副作用的命令，确认权限判断符合预期。后续修改配置后执行 `/reload`。
 
-无需修改会话文件。历史 `bash` 调用仍可渲染和识别错误，压缩时按 `shell` 规则处理。恢复会话或通过 `/tree` 导航不会重新启用 `bash`。
-
-恢复未指定工具白名单的 Agent 时，若历史仍启用了 `bash`、未记录新版 `shell`，且宿主已启用 `shell`，pi-base 会保留新版命令工具。如果此前的兼容性问题已导致会话记录移除 `bash`，使用 `pi --session <会话 ID> --tools +shell` 重开一次以恢复命令工具。
+无需修改会话文件。历史 `bash` 调用仍可渲染和识别错误，压缩时按 `shell` 规则处理。恢复会话时，pi-base 按当前配置和 Agent 白名单选取基础工具，不读取历史里的工具增删记录。当前配置允许 `shell` 时，旧会话可以直接使用它；不会重新启用 `bash`。
 
 另见 [shell 模式](tools/shell.zh-CN.md)、[任务管理](tools/jobs.zh-CN.md)和[子代理委派](tools/task.zh-CN.md)。

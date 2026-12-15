@@ -1,6 +1,6 @@
-import { getCurrentTools, type Api, type Model, type SystemMessage } from "@earendil-works/pi-ai";
+import type { Api, Model } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, Skill } from "@earendil-works/pi-coding-agent";
-import { DEFAULT_AGENT_NAME, type AgentCatalog, type AgentDefinition } from "./agent-catalog.js";
+import type { AgentDefinition } from "./agent-catalog.js";
 import type { ToolModelsConfig } from "./config.js";
 import { JOB_TOOL_NAMES } from "./schemas/jobs.js";
 
@@ -54,20 +54,6 @@ export interface ToolPolicyResult {
   callable: (name: string, nested?: boolean) => boolean;
   rules: ToolModelsConfig | undefined;
   missingJobTools: string[];
-}
-
-export interface BranchToolHistory {
-  hasSystemMessage: boolean;
-  lastSystemVerifiedImplicit: boolean;
-  verifiedImplicitTools: readonly string[] | undefined;
-  canMigrateLegacyBash: boolean;
-}
-
-export interface BranchHistoryEntry {
-  type?: string;
-  customType?: string;
-  data?: { name?: unknown };
-  message?: { role?: string };
 }
 
 export function getAvailableTools(
@@ -188,44 +174,6 @@ export function sameTools(active: readonly string[], expected: readonly string[]
 
 export function sameOrderedTools(left: readonly string[], right: readonly string[]): boolean {
   return left.length === right.length && left.every((name, index) => name === right[index]);
-}
-
-export function inspectBranchToolHistory(
-  entries: readonly BranchHistoryEntry[],
-  catalog: Pick<AgentCatalog, "byName">,
-  agentStateEntry: string,
-): BranchToolHistory {
-  let branchAgentName = DEFAULT_AGENT_NAME;
-  const systemMessages: SystemMessage[] = [];
-  let lastSystemVerifiedImplicit = false;
-  let verifiedImplicitTools: string[] | undefined;
-
-  for (const entry of entries) {
-    if (entry.type === "custom" && entry.customType === agentStateEntry) {
-      const requestedName = typeof entry.data?.name === "string" ? entry.data.name.trim() : "";
-      branchAgentName = requestedName || DEFAULT_AGENT_NAME;
-      continue;
-    }
-    if (entry.type === "message" && entry.message?.role === "system") {
-      systemMessages.push(entry.message as SystemMessage);
-      const agent = catalog.byName.get(branchAgentName);
-      const verifiedImplicit = agent !== undefined && agent.tools === undefined;
-      lastSystemVerifiedImplicit = verifiedImplicit;
-      if (verifiedImplicit) {
-        verifiedImplicitTools = getCurrentTools(systemMessages).map((tool) => tool.name);
-      }
-    }
-  }
-  return {
-    hasSystemMessage: systemMessages.length > 0,
-    lastSystemVerifiedImplicit,
-    verifiedImplicitTools,
-    // Once the branch records `shell`, its own history takes precedence over legacy `bash`.
-    canMigrateLegacyBash: lastSystemVerifiedImplicit
-      && verifiedImplicitTools?.includes("bash") === true
-      && !systemMessages.some(({ toolsAdded, toolsRemoved }) =>
-        toolsAdded?.some(({ name }) => name === "shell") || toolsRemoved?.some(({ name }) => name === "shell")),
-  };
 }
 
 export function isToolAllowedForModel(

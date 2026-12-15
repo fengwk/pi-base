@@ -11,7 +11,6 @@ import {
   findUnknownAllowlistEntries,
   getAvailableTools,
   getDeclarableToolNames,
-  inspectBranchToolHistory,
   isToolAllowedForModel,
   matchesNamePattern,
   sameOrderedTools,
@@ -258,8 +257,8 @@ describe("agent-tool-policy", () => {
     expect(turnPolicy.missingJobTools).toEqual([]);
   });
 
-  it("evaluates model patterns, skill filters, allowlist diffs, tool comparisons, and branch tool history", () => {
-    // Intent: pure helper contracts for model patterns, skills, and transcript history remain independent of runtime wiring.
+  it("evaluates model patterns, skill filters, allowlist diffs, and tool comparisons", () => {
+    // Intent: pure helper contracts for model patterns, skills, and tools remain independent of runtime wiring.
     expect(matchesNamePattern("anthropic/*", "anthropic/claude-4")).toBe(true);
     expect(matchesNamePattern("openai/gpt-5", "anthropic/claude-4")).toBe(false);
     expect(isToolAllowedForModel({ special: ["openai/*"] }, "special", undefined)).toBe(false);
@@ -277,29 +276,5 @@ describe("agent-tool-policy", () => {
 
     expect(sameTools(["a", "b"], ["b", "a"])).toBe(true);
     expect(sameOrderedTools(["a", "b"], ["b", "a"])).toBe(false);
-
-    const catalog = {
-      byName: new Map([
-        [DEFAULT_AGENT_NAME, { name: DEFAULT_AGENT_NAME, filePath: "SYSTEM.md" }],
-        ["restricted", { name: "restricted", filePath: "restricted.md", tools: ["read"] }],
-      ]),
-    };
-    const history = inspectBranchToolHistory([
-      {
-        type: "message",
-        message: { role: "system", toolsAdded: [{ name: "read", description: "", parameters: {} }] } as never,
-      },
-      { type: "custom", customType: "pi-base-agent-state", data: { name: "restricted" } },
-      {
-        type: "message",
-        message: { role: "system", toolsAdded: [] } as never,
-      },
-    ], catalog, "pi-base-agent-state");
-    expect(history).toEqual({
-      hasSystemMessage: true,
-      lastSystemVerifiedImplicit: false,
-      verifiedImplicitTools: ["read"],
-      canMigrateLegacyBash: false,
-    });
   });
 });

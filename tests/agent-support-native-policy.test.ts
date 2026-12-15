@@ -148,14 +148,15 @@ describe("native agent tool policy", () => {
   });
 
   it("reports invalid definitions and a missing branch role on /tree", async () => {
-    // Intent: a navigation that falls back to the default policy must not do so silently.
+    // Intent: an invalidated branch role must not widen to the default tool policy.
     await writeAgent("reader", "tools: [read]");
     const { registry, register, handle } = harness();
     register("read");
     await registry.runCommand("agent", "reader");
     await writeAgent("reader", "toools: [read]");
     await registry.emit("session_tree", {});
-    expect(handle.getActiveAgentName()).toBe("default");
+    expect(handle.getActiveAgentName()).toBe("reader");
+    expect(registry.getActiveTools()).toEqual([]);
     const warnings = registry.getNotifications().filter(({ variant }) => variant === "warning").map(({ message }) => message);
     expect(warnings).toContainEqual(expect.stringContaining("unknown frontmatter field: toools"));
     expect(warnings).toContainEqual(expect.stringContaining('Agent "reader" (from session entry) not found'));

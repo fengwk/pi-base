@@ -581,16 +581,20 @@ You are the planner.
       expect(r3.getStatuses().get("00-pi-base-agent")).toContain("agent:default");
       expect(r3.getActiveTools()).not.toEqual(["read", "grep"]);
 
-      // Case 4: an invalid persisted session agent falls back to default and still warns at startup.
+      // Case 4: a missing persisted Agent cannot silently grant the default tools.
       const r4 = createToolRegistry({ model: defaultModel, models: [defaultModel, plannerModel] });
       piBaseExtension(r4.pi as any);
       r4.pi.appendEntry("pi-base-agent-state", { name: "deleted-agent" });
+      r4.pi.setActiveTools(["read", "shell"]);
       await r4.emit("session_start", { reason: "startup" }, { cwd: root });
-      expect(r4.getStatuses().get("00-pi-base-agent")).toContain("agent:default");
+      expect(r4.getStatuses().get("00-pi-base-agent")).toContain("agent:deleted-agent");
+      expect(r4.getActiveTools()).toEqual([]);
       expect(r4.getNotifications().at(-1)).toMatchObject({
         variant: "warning",
         message: expect.stringContaining('from session entry'),
       });
+      await r4.runCommand("agent", "default", { cwd: root });
+      expect(r4.getActiveTools()).toEqual(DEFAULT_AGENT_TOOL_NAMES);
     } finally {
       if (previousAgentDir === undefined) {
         delete process.env.PI_CODING_AGENT_DIR;
