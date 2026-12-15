@@ -1258,6 +1258,63 @@ it("restores verified implicit tools on reopen even when host leaves default too
   expect(additiveToolsReopen.session.getActiveToolNames().sort()).toEqual(["edit", "grep", "read"]);
 });
 
+it.each<{
+  scenario: string;
+  removed?: "bash" | "shell";
+  tools?: string[];
+  readOnly?: boolean;
+  expectedShell: boolean;
+}>([
+  { scenario: "keeps the replacement for an active legacy bash", expectedShell: true },
+  { scenario: "honors a recorded bash removal", removed: "bash", expectedShell: false },
+  { scenario: "honors a recorded shell removal", removed: "shell", expectedShell: false },
+  { scenario: "honors --tools -shell", tools: ["-shell"], expectedShell: false },
+  { scenario: "preserves a read-only role", readOnly: true, expectedShell: false },
+  { scenario: "allows explicit recovery with --tools +shell", removed: "bash", tools: ["+shell"], expectedShell: true },
+])("reopening a legacy command tool session $scenario", async ({ removed, tools, readOnly, expectedShell }) => {
+  const root = await mkdtemp(join(tmpdir(), "pi-agent-legacy-shell-"));
+  extraRoots.add(root);
+  const cwd = join(root, "project");
+  await mkdir(cwd);
+  const legacy = SessionManager.create(cwd, join(root, "sessions"));
+  const toolNames = removed === "shell" ? ["read", "bash", "shell"] : ["read", "bash"];
+  legacy.appendMessage({
+    role: "system", content: "", timestamp: 1,
+    toolsAdded: toolNames.map((name) => ({ name, description: name, parameters: Type.Object({}) })),
+  });
+  if (removed) {
+    legacy.appendMessage({ role: "system", content: "", timestamp: 2, toolsRemoved: [{ name: removed }] });
+  }
+  legacy.appendMessage({ role: "user", content: "legacy turn", timestamp: 3 });
+  legacy.appendMessage({
+    role: "assistant", content: [{ type: "text", text: "legacy reply" }], timestamp: 4,
+    api: "openai-completions", provider: "contract", model: "fake", stopReason: "stop", usage: USAGE,
+  });
+  if (readOnly) {
+    const agents = join(root, "agent", "agents");
+    await mkdir(agents, { recursive: true });
+    await writeFile(join(agents, "reader.md"), "---\nname: reader\ntools: [read]\n---\nREADER\n");
+    legacy.appendCustomEntry(AGENT_STATE_ENTRY, { name: "reader" });
+  }
+
+  const factories = [{ name: "pi-base", factory: piBaseExtension }];
+  if (removed === "shell") {
+    // Even if a host leaves the new tool active on startup, the recorded removal wins.
+    factories.unshift({ name: "host-active-shell", factory: (api: ExtensionAPI) => {
+      api.on("session_start", () => api.setActiveTools([...api.getActiveTools(), "shell"]));
+    } });
+  }
+  const reopened = await openCustomSession({
+    root, sessionManager: SessionManager.open(legacy.getSessionFile()!),
+    extensionFactories: factories, tools,
+  });
+  const expected = expectedShell ? ["job_cancel", "job_list", "read", "shell"] : ["read"];
+  expect(reopened.session.getActiveToolNames().sort()).toEqual(expected);
+  await reopened.session.prompt("resume");
+  expect(getCurrentTools(reopened.requests[0].messages).map(({ name }) => name).sort()).toEqual(expected);
+  expect(reopened.errors).toEqual([]);
+});
+
 async function openMultiModelPolicySession(options: {
   root?: string;
   base?: boolean;

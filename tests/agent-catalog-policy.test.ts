@@ -299,6 +299,7 @@ describe("agent-tool-policy", () => {
       hasSystemMessage: true,
       lastSystemVerifiedImplicit: false,
       verifiedImplicitTools: ["read"],
+      canMigrateLegacyBash: false,
     });
   });
 });

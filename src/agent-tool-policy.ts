@@ -60,6 +60,7 @@ export interface BranchToolHistory {
   hasSystemMessage: boolean;
   lastSystemVerifiedImplicit: boolean;
   verifiedImplicitTools: readonly string[] | undefined;
+  canMigrateLegacyBash: boolean;
 }
 
 export interface BranchHistoryEntry {
@@ -219,6 +220,11 @@ export function inspectBranchToolHistory(
     hasSystemMessage: systemMessages.length > 0,
     lastSystemVerifiedImplicit,
     verifiedImplicitTools,
+    // Once the branch records `shell`, its own history takes precedence over legacy `bash`.
+    canMigrateLegacyBash: lastSystemVerifiedImplicit
+      && verifiedImplicitTools?.includes("bash") === true
+      && !systemMessages.some(({ toolsAdded, toolsRemoved }) =>
+        toolsAdded?.some(({ name }) => name === "shell") || toolsRemoved?.some(({ name }) => name === "shell")),
   };
 }
 

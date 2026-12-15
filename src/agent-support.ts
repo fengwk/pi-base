@@ -896,6 +896,8 @@ export function registerAgentSupport(
           implicitOrigin = usable;
         } else {
           const verified = new Set(branch.verifiedImplicitTools);
+          // Keep the renamed command tool only when the host already activated it.
+          if (branch.canMigrateLegacyBash) verified.add("shell");
           implicitOrigin = usable.filter((name) =>
             verified.has(name) || (override.kind === "add" && override.patterns.some((pattern) => matchesNamePattern(pattern, name))));
         }

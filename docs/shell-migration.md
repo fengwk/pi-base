@@ -30,4 +30,6 @@ Update tool calls, prompts and host tool filters too. Do **not** rename the Bash
 
 Leave session files intact. Historical `bash` calls still render and retain error handling; compression uses the `shell` policy for them. Resuming or navigating with `/tree` does not make `bash` callable again.
 
+On resume, for an Agent without a tool allowlist, pi-base keeps the host-activated `shell` if the branch still has `bash` selected and has not recorded the newer tool. If the previous migration bug already recorded the removal of `bash`, reopen once with `pi --session <session-id> --tools +shell` to restore the command tool.
+
 See [shell modes](tools/shell.md), [job management](tools/jobs.md) and [delegation](tools/task.md).
