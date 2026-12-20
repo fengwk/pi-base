@@ -24,8 +24,13 @@ import { loadToolDescription, loadToolPromptSnippet } from "../tool-prompt.js";
 import {
   ERROR_RESULT_PREVIEW_LINES,
   ERROR_RESULT_PREVIEW_MAX_CHARS,
+  formatOptionalArgs,
   resolveCollapsedResultLines,
   resolveCollapsedResultMaxChars,
+  styleAccent,
+  styleMuted,
+  styleOutput,
+  styleToolTitle,
   type CollapsedResultLinesResolver,
   type CollapsedResultMaxCharsResolver,
 } from "../render.js";
@@ -93,13 +98,21 @@ function formatAvailableAgents(agentNames: string[]): string {
   return agentNames.length > 0 ? agentNames.join(" / ") : "no available agents";
 }
 
-function formatTaskCommand(params: Static<typeof taskSchema>, confirmedTarget?: string): string {
-  const agentType = readString(params?.subagent_type);
-  const maxTurns = params?.max_turns;
+function formatTaskHeader(params: Static<typeof taskSchema>, theme: Theme): string {
+  const agentType = plainText(readString(params?.subagent_type));
   const ref = readString(params?.session_id);
-  const session = !isJobId(ref) && validSessionId(parseSessionRef(ref)) ? sessionRef(ref) : "";
-  const target = confirmedTarget ?? ([agentType, session].filter(Boolean).join(" · ") || "<missing-subagent_type>");
-  return `task ${target}${typeof maxTurns === "number" && Number.isInteger(maxTurns) && maxTurns > 0 ? ` --max-turns ${maxTurns}` : ""}`;
+  const session = !isJobId(ref) && validSessionId(parseSessionRef(ref)) ? plainText(sessionRef(ref)) : "";
+  const titleLabel = shortJobLabel(readString(params?.title)) || undefined;
+  const maxTurns = typeof params?.max_turns === "number" && Number.isInteger(params.max_turns) && params.max_turns > 0
+    ? params.max_turns
+    : undefined;
+  const target = agentType || (session ? "" : "<missing-subagent_type>");
+  const suffix = formatOptionalArgs([
+    ["title", titleLabel],
+    ["max_turns", maxTurns],
+    ["session_id", session || undefined],
+  ]);
+  return `${styleToolTitle(theme, "task")}${target ? ` ${styleAccent(theme, target)}` : ""}${styleOutput(theme, suffix)}`;
 }
 
 function readOptionalPositiveInteger(value: unknown, name: string): number | undefined {
@@ -171,13 +184,18 @@ function extractRunResult(result: unknown): RunResult | undefined {
   return undefined;
 }
 
-function renderTaskCall(args: Static<typeof taskSchema>, theme: Theme, lastComponent: unknown, target?: string, label?: string) {
+function renderTaskCall(args: Static<typeof taskSchema>, theme: Theme, lastComponent: unknown, hidePrompt = false) {
   const text = lastComponent instanceof Text ? lastComponent : new Text("", 0, 0);
+  const header = formatTaskHeader(args, theme);
+  if (hidePrompt) {
+    text.setText(header);
+    return text;
+  }
   const prompt = displayString(args?.prompt);
   text.setText([
-    title(theme, plainText(formatTaskCommand(args, target))),
+    header,
     "",
-    dimBlock(label || plainText(prompt), theme),
+    dimBlock(plainText(prompt), theme),
   ].join("\n"));
   return text;
 }
@@ -296,26 +314,25 @@ export function registerSubagentTaskTool(pi: Pick<ExtensionAPI, "registerTool">,
     parameters: taskSchema,
     executionMode: "parallel",
     renderCall(args: Static<typeof taskSchema>, theme, context) {
-      // Until an action is confirmed, show the actual instructions, including during approval.
-      return renderTaskCall(args, theme, context.lastComponent, context.state?.confirmedTarget,
-        context.expanded ? undefined : context.state?.jobTitle);
+      // Until a titled dispatch or resume is confirmed, show the actual instructions, including during approval.
+      return renderTaskCall(args, theme, context.lastComponent, !context.expanded && Boolean(context.state?.hidePrompt));
     },
     renderResult(result, renderOptions, theme, context) {
       if (renderOptions.isPartial) return new Text("", 0, 0);
       const action = context.isError ? undefined : (result.details as TaskToolDetails | undefined)?.taskAction;
-      const target = action ? `${action.agentType} · ${sessionRef(action.sessionId)} · ${action.jobId}` : undefined;
-      // Only dispatch/resume has a job start record. Pi renders the call before the result.
-      const label = !context.isError && readJobStart(result.details)?.kind === "subagent"
-        ? shortJobLabel(readString(context.args?.title)) || undefined : undefined;
-      if (context.state && (context.state.confirmedTarget !== target || context.state.jobTitle !== label)) {
-        context.state.confirmedTarget = target;
-        context.state.jobTitle = label;
+      // Only dispatch/resume has a job start record. Pi renders the call before the result; hide the
+      // collapsed prompt once confirmed when the header already carries a non-empty title.
+      const hidePrompt = !context.isError
+        && readJobStart(result.details)?.kind === "subagent"
+        && Boolean(shortJobLabel(readString(context.args?.title)));
+      if (context.state && Boolean(context.state.hidePrompt) !== hidePrompt) {
+        context.state.hidePrompt = hidePrompt;
         queueMicrotask(() => context.invalidate?.());
       }
       if (action) {
-        const header = title(theme, plainText(actionLabel(action)));
+        const header = `${title(theme, plainText(actionLabel(action)))}${styleMuted(theme, plainText(` · ${sessionRef(action.sessionId)} · ${action.jobId}`))}`;
         const body = renderOptions.expanded
-          ? `\n\n${paint(theme, "muted", "Reply to agent")}\n${paint(theme, "toolOutput", plainText(textContent(result)))}`
+          ? `\n\n${styleMuted(theme, "Reply to agent")}\n${styleOutput(theme, plainText(textContent(result)))}`
           : "";
         return new Text(`\n${header}${body}`, 0, 0);
       }

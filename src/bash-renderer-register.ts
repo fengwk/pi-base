@@ -19,8 +19,7 @@ import { BACKGROUND_TIMEOUT_SECONDS, parseTimeoutSeconds, SHELL_TIMEOUT_SECONDS 
 import { withPiBaseErrorMarker } from "./tool-error-marker.js";
 import { getShellEnv } from "./internal/pi-coding-agent-utils.js";
 import { missingJobReceiptBinding } from "./jobs/delivery.js";
-import { isNestedCall, shortId } from "./jobs/ids.js";
-import { readJobStart } from "./jobs/records.js";
+import { isNestedCall } from "./jobs/ids.js";
 import { startBackgroundShell, startDetachedShell } from "./jobs/shell-jobs.js";
 import { readRootSessionId } from "./subagent/depth.js";
 
@@ -138,17 +137,9 @@ export function registerBashRendererTool(
         state.startedAt = Date.now();
         state.endedAt = undefined;
       }
-      return renderStreamingCallText(formatBashCall(args, theme, context?.cwd) + (state.jobMarker ?? ""), theme, context);
+      return renderStreamingCallText(formatBashCall(args, theme, context?.cwd), theme, context);
     },
     renderResult(result: any, renderOptions: any, theme: any, context: any) {
-      const job = readJobStart(result?.details);
-      const marker = job?.kind === "shell" ? `  ⟳ jb_${shortId(job.id)}`
-        : job?.kind === "detached" && job.pid !== undefined ? `  ⧉ PID ${job.pid}` : undefined;
-      if (marker && context?.state && context.state.jobMarker !== marker) {
-        context.state.jobMarker = marker;
-        // Pi renders the call first; redraw after the current result render completes.
-        queueMicrotask(() => context.invalidate?.());
-      }
       const built = buildBashRenderText(
         result,
         renderOptions,

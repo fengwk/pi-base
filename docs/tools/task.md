@@ -48,7 +48,7 @@ Use full IDs. A stopping job rejects new prompts; a queued steer never becomes a
 
 ## Inspecting a delegation in the TUI
 
-The `task` card shows the actual prompt until the action is confirmed. The header then shows the subagent role and full session (`se_…`) and job (`jb_…`) IDs. When collapsed, dispatch and resume show the supplied title, if any, while steers show the new input. The confirmation line shows only the action and role, for example `⟳ resumed explorer`. Press `Ctrl+O` to see the full prompt and the original **Reply to agent**.
+The `task` card header shows the call inputs — the role (if supplied) followed by optional `[title=..., max_turns=..., session_id=...]` — and wraps automatically on narrow terminals. Until a dispatch or resume with a `title` is confirmed (including during approval), the card shows the actual `prompt` below the header; once confirmed, a collapsed card omits the prompt body when `title` is already in the header, while titleless dispatches, titleless resumes, and all steers keep showing the prompt. The confirmation line shows the action, resolved role, and full session (`se_…`) and job (`jb_…`) IDs, for example `⟳ resumed explorer · se_… · jb_…`. Press `Ctrl+O` to see the full prompt and the original **Reply to agent**.
 
 The report appears separately in the delegating session. Its single-line title identifies the role, task and status. In full-screen mode, click the title to toggle just that report. Expand it for full job and session IDs, the original task, delivered steers in order, report or error, any incomplete result and tracked detached processes. Use `/subagent <session-id-or-unique-prefix>` to inspect the subagent session's history and tool calls. With no argument, `/subagent` opens `/jobs`.
 

@@ -29,7 +29,12 @@ export function formatBashCall(args: any, theme: any, cwd?: string): string {
   const workdir = usedDefault ? "" : `${styleMuted(theme, " in ")}${styleAccent(theme, shortenHomePath(rawWorkdir))}`;
   const timeoutSeconds = args?.timeout_seconds;
   const timeoutSuffix = timeoutSeconds ? styleMuted(theme, ` (timeout ${timeoutSeconds}s)`) : "";
-  return `${styleToolTitle(theme, `$ ${command}`)}${timeoutSuffix}${workdir}`;
+  const modeSuffix = args?.background === true && args?.detach !== true
+    ? styleMuted(theme, " ⟳")
+    : args?.detach === true && args?.background !== true
+      ? styleMuted(theme, " ⧉")
+      : "";
+  return `${styleToolTitle(theme, `$ ${command}`)}${timeoutSuffix}${workdir}${modeSuffix}`;
 }
 
 function formatDuration(ms: number): string {

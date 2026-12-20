@@ -117,10 +117,10 @@ describe("task tool", () => {
     expect(text(result)).toBe(`Dispatched to new subagent session se_spawned as job ${jobId}. Role: worker.\n${backgroundGuidance}`);
     // Intent: historical actions come from the result, not the current registry.
     expect(result).toMatchObject({ details: { taskAction: { action: "dispatch", sessionId: "spawned", agentType: "worker" } } });
-    // Intent: the confirmed card puts both IDs above the body and keeps the command's explicit budget.
+    // Intent: the call header shows only call inputs; the confirmation line carries the resolved role and full IDs.
     const history = { args, state: {} };
-    expect(render(tool.renderResult(result, {}, {}, history)).trim()).toBe("⟳ dispatched worker");
-    expect(render(tool.renderCall(args, {}, history)).replace(/ +$/gm, "")).toBe(`task worker · se_spawned · ${jobId} --max-turns 3\n\ngo`);
+    expect(render(tool.renderResult(result, {}, {}, history)).trim()).toBe(`⟳ dispatched worker · se_spawned · ${jobId}`);
+    expect(render(tool.renderCall(args, {}, history)).replace(/ +$/gm, "")).toBe("task worker [max_turns=3]\n\ngo");
     // Intent: expansion reveals the exact acknowledgment, not a reconstructed status or final report.
     const expanded = render(tool.renderResult(result, { expanded: true }, {}, {}));
     expect(expanded).toContain("Reply to agent");
@@ -128,8 +128,8 @@ describe("task tool", () => {
     expect(expanded).not.toContain("ctrl+o to expand");
   });
 
-  it("refreshes a replayed titleless resume with the saved role and full IDs", async () => {
-    // Intent: Pi renders the call before the result; only the saved confirmation knows the resolved role and job ID.
+  it("renders a replayed titleless resume with call args in the header and full IDs in the confirmation line", async () => {
+    // Intent: the call header stays on call inputs while the saved confirmation supplies the resolved role and full IDs.
     const sessionId = "019bdf01-2345-789a-bcde-f0123456789a";
     const factory = fakeFactory();
     const tool = registerAndCapture(baseDeps({ factory: {
@@ -147,17 +147,57 @@ describe("task tool", () => {
     const row = new ToolExecutionComponent("task", "resume", args, { showImages: false }, tool as never,
       { requestRender } as never, "/tmp/work");
     const lines = (width = 200) => row.render(width).map(line => stripVTControlCharacters(line).trim()).filter(Boolean);
-    expect(lines()).toEqual([`task se_${sessionId}`, "Continue", "with previous context"]);
+    expect(lines()).toEqual([`task [session_id=se_${sessionId}]`, "Continue", "with previous context"]);
     row.updateResult(JSON.parse(JSON.stringify(result)));
     await Promise.resolve();
-    expect(requestRender).toHaveBeenCalledOnce();
+    expect(requestRender).not.toHaveBeenCalled();
 
-    const header = `task worker · se_${sessionId} · ${jobId}`;
-    const collapsed = [header, "Continue", "with previous context", "⟳ resumed worker"];
+    const header = `task [session_id=se_${sessionId}]`;
+    const confirmation = `⟳ resumed worker · se_${sessionId} · ${jobId}`;
+    const collapsed = [header, "Continue", "with previous context", confirmation];
     expect(lines()).toEqual(collapsed);
     expect(lines(32).join("").replace(/\s/g, "")).toBe(collapsed.join("").replace(/\s/g, ""));
     row.setExpanded(true);
     expect(lines()).toEqual([...collapsed, "Reply to agent", ...text(result).split("\n")]);
+    row.setExpanded(false);
+    expect(lines()).toEqual(collapsed);
+    await Promise.resolve();
+    expect(requestRender).not.toHaveBeenCalled();
+  });
+
+  it("hides the collapsed prompt once a titled dispatch is confirmed and wraps long headers cleanly", async () => {
+    // Intent: title lives in the call header (matching other tools' [k=v] style) so a confirmed collapsed card
+    // omits the redundant body, while expansion restores the full prompt and reply.
+    const tool = registerAndCapture(baseDeps());
+    const args = {
+      subagent_type: "worker",
+      title: "核查 npx skills 官方能力与边界",
+      max_turns: 30,
+      prompt: "Inspect docs\nand verify limits",
+    };
+    const result = await tool.execute("dispatch-titled", args, undefined, undefined, ctx());
+    expect(result.isError).toBeFalsy();
+    const jobId = text(result).match(/jb_[\w-]+/)?.[0];
+    expect(jobId).toMatch(/^jb_/);
+    jobRegistry.removeForRoot("parent");
+
+    initTheme("dark", false);
+    const requestRender = vi.fn();
+    const row = new ToolExecutionComponent("task", "dispatch-titled", args, { showImages: false }, tool as never,
+      { requestRender } as never, "/tmp/work");
+    const lines = (width = 200) => row.render(width).map(line => stripVTControlCharacters(line).trim()).filter(Boolean);
+    const header = 'task worker [title="核查 npx skills 官方能力与边界", max_turns=30]';
+    const confirmation = `⟳ dispatched worker · se_spawned · ${jobId}`;
+    expect(lines()).toEqual([header, "Inspect docs", "and verify limits"]);
+    row.updateResult(JSON.parse(JSON.stringify(result)));
+    await Promise.resolve();
+    expect(requestRender).toHaveBeenCalledOnce();
+
+    const collapsed = [header, confirmation];
+    expect(lines()).toEqual(collapsed);
+    expect(lines(28).join("").replace(/\s/g, "")).toBe(collapsed.join("").replace(/\s/g, ""));
+    row.setExpanded(true);
+    expect(lines()).toEqual([header, "Inspect docs", "and verify limits", confirmation, "Reply to agent", ...text(result).split("\n")]);
     row.setExpanded(false);
     expect(lines()).toEqual(collapsed);
     await Promise.resolve();
@@ -183,7 +223,9 @@ describe("task tool", () => {
     expect(prompt).toHaveBeenCalledOnce();
     expect(prompt.mock.calls[0][0]).toBe(args.prompt);
     const context = { args, state: {} };
-    expect(render(tool.renderCall(args, {}, context))).toContain("Second line");
+    const beforeConfirm = render(tool.renderCall(args, {}, context));
+    expect(beforeConfirm).toContain("Second line");
+    if (summary !== "First line") expect(beforeConfirm).toContain(summary);
     tool.renderResult(result, {}, {}, context);
     const collapsed = render(tool.renderCall(args, {}, context));
     expect(collapsed).toContain(summary);
@@ -362,8 +404,8 @@ describe("task tool", () => {
         { lastComponent: undefined },
       ),
     );
-    expect(call).toContain("task worker");
-    expect(call).toContain("--max-turns 3");
+    expect(call).toContain("task worker [max_turns=3]");
+    expect(call).not.toContain("--max-turns");
     expect(call).not.toContain("--description");
     expect(call).toContain("line 1");
     expect(call).toContain("line 2");
@@ -634,7 +676,7 @@ describe("task tool", () => {
     expect(received).toEqual([expect.stringContaining("new direction")]);
     expect(result).toMatchObject({ details: { taskAction: { action: "steer", previousType: "worker", agentType: "other", jobId: job.id } } });
     expect(result).not.toHaveProperty("details.job");
-    expect(render(tool.renderResult(result, {}, {}, {})).trim()).toBe("↪ steered worker → other");
+    expect(render(tool.renderResult(result, {}, {}, {})).trim()).toBe(`↪ steered worker → other · se_steer-child · ${job.id}`);
     // Intent: distinguish a committed role switch from dispatching a second job.
     const expanded = render(tool.renderResult(result, { expanded: true }, {}, {}));
     expect(expanded).toContain("se_steer-child");
@@ -645,9 +687,9 @@ describe("task tool", () => {
     expect(job.summary).toBe("Initial label");
     const context = { args, state: {} };
     const call = () => render(tool.renderCall(args, {}, context)).replace(/ +$/gm, "");
-    expect(call()).toBe("task other · se_steer-child\n\nnew direction");
+    expect(call()).toBe('task other [title="Ignored label", session_id=se_steer-child]\n\nnew direction');
     tool.renderResult(result, {}, {}, context);
-    expect(call()).toBe(`task other · se_steer-child · ${job.id}\n\nnew direction`);
+    expect(call()).toBe('task other [title="Ignored label", session_id=se_steer-child]\n\nnew direction');
   });
 
   it("withdraws a queued steer when its caller is interrupted before delivery", async () => {
@@ -1019,7 +1061,9 @@ describe("task tool", () => {
       tool.renderResult(next, {}, {}, context);
       await Promise.resolve();
       expect(context.invalidate).toHaveBeenCalledOnce();
-      expect(render(tool.renderCall(args, {}, context))).toContain("New label");
+      const collapsedCall = render(tool.renderCall(args, {}, context));
+      expect(collapsedCall).toContain('title="New label"');
+      expect(collapsedCall).not.toContain("second");
       expect(render(tool.renderCall(args, {}, { ...context, expanded: true }))).toContain("second");
       expect(text(next)).toContain("Resumed");
       expect(resume).toHaveBeenCalledOnce();

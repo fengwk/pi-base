@@ -459,7 +459,7 @@ SDK 需要等待在途运行中止、执行关闭流程并记录停止回执时�
 
 ### 11.6 对话中的操作确认与结果
 
-`task` 调用卡在确认前显示实际提示。确认后，顶部显示子代理类型、完整会话 ID 和任务 ID；折叠确认行只显示动作和角色。派发和恢复可折叠为指定的标题，steer 始终显示追加的提示。展开显示完整提示和 `Reply to agent` 原文。最终回执另在发起会话中显示。每条回执、已写入的提醒或快照默认折叠为一行，不合并独立消息，也不拆分批量停止。折叠时不显示正文，普通工具的 `render.collapsedToolResultLines` 和 `render.collapsedToolResultMaxChars` 不控制异步回执。
+`task` 调用卡顶部按调用参数展示角色（如有）和可选的 `[title=..., max_turns=..., session_id=...]`；在带 `title` 的派发或恢复确认前显示实际提示，确认后折叠时隐藏正文避免与顶部 `title` 重复（未传 `title` 的派发/恢复以及所有 steer 仍显示实际提示）。下方确认行展示动作、实际生效角色以及完整会话 ID 和任务 ID；展开显示完整提示和 `Reply to agent` 原文。`shell` 调用卡在后台模式末尾标 `⟳`、`detach` 模式标 `⧉`，完整 Job ID、PID 与日志路径留在结果正文中。最终回执另在发起会话中显示。每条回执、已写入的提醒或快照默认折叠为一行，不合并独立消息，也不拆分批量停止。折叠时不显示正文，普通工具的 `render.collapsedToolResultLines` 和 `render.collapsedToolResultMaxChars` 不控制异步回执。
 
 | 消息 | 单行标题 | 原位展开 |
 |---|---|---|

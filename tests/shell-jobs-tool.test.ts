@@ -77,23 +77,25 @@ describe("shell jobs tool wiring", () => {
     expect(result.details).toBeUndefined();
   });
 
-  // Intent: renderResult stores the background-job marker in shared state so the subsequent renderCall can display it.
-  it("carries the job marker from result rendering into call rendering", () => {
+  // Intent: renderCall shows only the async/detach mode icon directly from call args without back-writing job IDs from renderResult.
+  it("marks background and detach shell calls with mode icons without mutating call state from result rendering", () => {
     const tool = registerShell({ createBuiltInBashTool: () => ({ execute: async () => ({ content: [{ type: "text", text: "unused" }] }) }) });
     const state: any = { startedAt: Date.now(), endedAt: Date.now() };
     const renderContext: any = { cwd: process.cwd(), args: { workdir: "." }, state, lastComponent: undefined };
     render(tool.renderResult(
       {
-        content: [{ type: "text", text: "Started background job." }],
+        content: [{ type: "text", text: "Started background shell job jb_12345678-1234-5678-9abc-123456abcdef." }],
         details: { job: { id: "jb_12345678-1234-5678-9abc-123456abcdef", kind: "shell", summary: "npm test", outputPath: "/tmp/job.log" } },
       },
       { expanded: false, isPartial: false },
       {} as any,
       renderContext,
     ));
-    const callRendered = render(tool.renderCall({ command: "npm test" }, {} as any, renderContext));
 
-    expect(state.jobMarker).toBe("  ⟳ jb_…abcdef");
-    expect(callRendered).toContain("jb_…abcdef");
+    expect(state.jobMarker).toBeUndefined();
+    expect(render(tool.renderCall({ command: "npm test" }, {} as any, renderContext)).trim()).toBe("$ npm test");
+    expect(render(tool.renderCall({ command: "npm test", timeout_seconds: 600, background: true }, {} as any, renderContext)).trim()).toBe("$ npm test (timeout 600s) ⟳");
+    expect(render(tool.renderCall({ command: "npm run dev", detach: true }, {} as any, renderContext)).trim()).toBe("$ npm run dev ⧉");
+    expect(render(tool.renderCall({ command: "npm test", background: true, detach: true }, {} as any, renderContext)).trim()).toBe("$ npm test");
   });
 });

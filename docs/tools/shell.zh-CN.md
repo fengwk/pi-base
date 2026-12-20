@@ -98,6 +98,7 @@ Analyzer 识别常规引号、普通重定向和标准独立 heredoc。`builtin`
 
 `shell` renderer：
 
+- 后台（`background`）调用在命令末尾标注 `⟳`，`detach` 调用标注 `⧉`，完整 job ID、PID 与日志路径保留在下方结果正文中。
 - 流式状态显示 elapsed time。
 - 完成状态显示 total duration。
 - 成功结果折叠时优先保留尾部输出。

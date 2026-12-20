@@ -98,6 +98,7 @@ For parsed segments:
 
 The `shell` renderer:
 
+- Appends `⟳` to the call header for `background` calls and `⧉` for `detach` calls, keeping full job IDs, PIDs, and log paths in the result body.
 - The streaming status shows elapsed time.
 - The completed status shows total duration.
 - Collapsed successful results keep trailing output first.
