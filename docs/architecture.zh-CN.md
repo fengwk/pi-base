@@ -88,10 +88,10 @@ Subagent session 携带自己的 depth、root session id 和 Agent state，不�
 
 pi-base 决定普通会话的默认提示词，沿用 Pi 的结构化渲染。Agent 模块原地更新 `event.systemPromptOptions`，不返回整段 `systemPrompt`：
 
-- 开场正文按顺序取当前 Agent 的 Markdown 正文、配置的提示词（`--system-prompt` 或 `SYSTEM.md`）、内置 [`prompts/system.md`](../prompts/system.md)。不再生成 Pi 的默认身份介绍、工具摘要、通用规则和文档链接。
-- `<tools>` 放使用指南，实际工具和参数单独声明。每次请求模型前，pi-base 根据最终工具声明和扩展提供的规则，刷新自己生成的 `<tools>`、`<rules>` 和 `<subagents>`。其他扩展显式提供的段落和强制提示词不受影响。
-- 只要可以使用 `task`，各层 Agent 的 `<subagents>` 就包含相同的[委派规则](../prompts/task-system.md)和当前角色的 `<available_subagents>`。子会话还会收到汇报要求，即使不能继续委派也一样。
-- `<rules>` 分开处理任务调度和消息来源。取消工具不可用时，由规则说明，不改写 `shell` 的工具描述。收缩工具集后，只要请求仍包含任务回执或提醒，就保留来源与信任规则。
+- 开场正文按顺序取当前 Agent 的 Markdown 正文、配置的提示词（`--system-prompt` 或 `SYSTEM.md`）、内置 [`prompts/default-system.md`](../prompts/default-system.md)。不再生成 Pi 的默认身份介绍、工具摘要、通用规则和文档链接。
+- [`prompts/base.md`](../prompts/base.md) 的内容有则原样追加到开场正文之后，不加标签；文件为空或不存在则不追加。该文件用于插件预留的包级基线提示（个人全局追加请使用 Pi 原生 `APPEND_SYSTEM.md` 或 `globalAgentsFile`，因为 `pi update` 会重置受管的包目录）。强制提示词不受影响。工具说明和参数在工具声明中，不再单独生成工具用法段。每次请求模型前，pi-base 根据最终工具声明和扩展提供的规则，刷新自己生成的 `<rules>` 和 `<subagents>`。其他扩展显式提供的段落和强制提示词不受影响。
+- 只要可以使用 `task`，各层 Agent 的 `<subagents>` 就包含相同的[委派规则](../prompts/task-system.md)和当前角色的 `<available_subagents>`。不能委派的 Agent 没有 `<subagents>` 段。
+- 任务等待指导写在 `shell` 和 `task` 的工具说明里；`<rules>` 负责消息来源与信任规则（[`prompts/job-messages.md`](../prompts/job-messages.md)），并在子会话（`depth > 1`）中附带一条“仅最终消息交付给委派方”的机制说明（[`prompts/subagent-report.md`](../prompts/subagent-report.md)），不强加报告格式模板。收缩工具集后，只要请求仍包含任务回执或提醒，就保留来源与信任规则。
 - pi-base 用[配置的全局规则](configuration.zh-CN.md#globalagentsfile)替换 Pi 的全局上下文文件。Pi 继续查找项目规则，并渲染合并后的上下文、追加指令和过滤后的 Skills。`<cwd>` 使用规范化并经过 XML 转义的路径。
 - 当 [`systemPrompt.includeModel`](configuration.zh-CN.md#systemprompt) 设为 `false` 时，pi-base 会在 `context_with_system` 阶段剥离 Pi 自动生成的 `<model>` 段落（以及切模型产生的仅含 `model` 的中段补丁消息），同时保留其他扩展显式设置的 `sections.model` 与 `forceSystemPrompt`。
 

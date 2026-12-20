@@ -296,12 +296,12 @@ describe("task tool", () => {
   });
 
   it("describes one call per independent delegation without repeating the system prompt", () => {
-    // Intent: the tool explains delivery, not scheduling policy.
+    // Intent: the tool explains delivery and how to wait for it; when to delegate stays in <subagents>.
     const tool = registerAndCapture(baseDeps());
     expect(tool.description).toContain("Delegate one task");
     expect(tool.description).toContain("return the result synchronously");
     expect(tool.description).toContain("A stopping job cannot accept steers");
-    expect(tool.description).not.toMatch(/same turn|poll|sleep/);
+    expect(tool.description).not.toMatch(/same turn|in parallel|prefer delegating/i);
   });
 
   it("uses task max_turns to override the configured budget", async () => {

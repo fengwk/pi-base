@@ -45,14 +45,3 @@ export function projectToolPromptSections(
   next[messages.lastIndexOf(lastSystem)] = { ...lastSystem, sections: { ...lastSystem.sections, ...changes } };
   return next;
 }
-
-/** In base.md each section's heading names the tool for that rule. */
-export function renderBaseToolGuide(toolNames: readonly string[]): string {
-  const available = new Set(toolNames);
-  const [heading = "", ...sections] = loadToolDescription("base").split(/\r?\n## /);
-  const rules = sections.flatMap((section) => {
-    const [tool = "", ...lines] = section.split(/\r?\n/);
-    return available.has(tool.trim()) ? [lines.join("\n").trim()] : [];
-  });
-  return rules.length > 0 ? `${heading.trim()}\n\n${rules.join("\n")}` : "";
-}

@@ -6,6 +6,7 @@ import piBaseExtension from "../index.js";
 import { DEPTH_ENTRY } from "../src/subagent/depth.js";
 import { loadToolDescription } from "../src/tool-prompt.js";
 import { buildSystemPromptSections, createTempWorkspace, createToolRegistry } from "./helpers.js";
+import { withBasePrompt } from "./support/base-prompt.js";
 
 async function writeAgentFile(agentDir: string, relativePath: string, content: string): Promise<void> {
   const absolutePath = join(agentDir, "agents", relativePath);
@@ -70,7 +71,7 @@ describe("task tool injection", () => {
     expect(description).toMatch(/dispatch confirmation[^.]*started[^.]*not[^.]*finished/i);
     expect(description).toMatch(/completion[^.]*failure[^.]*timeout[^.]*<subagent_result>[^.]*delegating session/i);
     expect(description).toMatch(/during a steer[^.]*permission for both roles/i);
-    expect(description).toMatch(/if the cancellation tool stops the job[^.]*reports the outcome directly instead/i);
+    expect(description).toMatch(/a job you cancel reports its outcome in the cancellation reply, not as an asynchronous result/i);
     expect(description).not.toContain("job_cancel");
     expect(description).toMatch(/calls nested inside another tool[^.]*synchronously/i);
   });
@@ -107,7 +108,7 @@ describe("task tool injection", () => {
 
   it("injects task instructions and available subagents into the system prompt when delegating", async () => {
     // Intent: expose the two-part policy only when delegation is available;
-    // keep automatic result delivery guidance in the runtime rules.
+    // keep turn-ending and automatic result delivery guidance in the tool descriptions.
     const { root, globalPath } = await setupAgents();
     await writeFile(globalPath, JSON.stringify({ subagent: { maxTurns: 9 } }), "utf8");
     await writeProjectSettings(root, { subagent: { maxTurns: 7 } });
@@ -137,7 +138,7 @@ describe("task tool injection", () => {
     );
     const prompt = String(result?.systemPrompt ?? "");
     const sections = buildSystemPromptSections(result.systemPromptOptions);
-    expect(sections.preamble).toBe("Orchestrate.");
+    expect(sections.preamble).toBe(withBasePrompt("Orchestrate."));
     expect(sections.subagents).toMatch(/^<subagents>\n[\s\S]*<available_subagents>[\s\S]*<\/subagents>$/);
     expect(prompt).not.toContain("<pi_base_subagents>");
     expect(result.systemPromptOptions.selectedTools).toEqual(["read", "grep", "task", "job_list", "job_cancel"]);
@@ -161,7 +162,9 @@ describe("task tool injection", () => {
     expect(principles).toMatch(/Reuse a session[^.]*send only new information or direction/);
     expect(principles).toMatch(/Dispatch all ready, independent tasks in the same turn unless dependencies, conflicts, or capacity/);
     expect(principles).toMatch(/Do not duplicate or reassign work in progress, even to verify it/);
-    expect(principles).toMatch(/each report[^.]*evidence against the assignment[^.]*newly ready work[^.]*without waiting for unrelated results/);
+    expect(principles).toMatch(/each report[^.]*evidence against the assignment/);
+    expect(principles).toMatch(/`completed` means the job ended normally[^.]*not that the work meets acceptance/);
+    expect(principles).toMatch(/newly ready work[^.]*without waiting for unrelated results/);
     expect(principles).toMatch(/decisions[^.]*coordination[^.]*review[^.]*integration/);
     expect(principles).toMatch(/You remain responsible[^.]*final outcome/);
     expect(judgment).toMatch(/Before starting substantive work[^.]*complete unit of work[^.]*not the next tool call/);
@@ -177,7 +180,8 @@ describe("task tool injection", () => {
     expect(judgment).toMatch(/after dispatch[^.]*remaining and newly ready work[^.]*same criteria/i);
     expect(judgment).toMatch(/need a pending result[^.]*no meaningful independent work[^.]*report progress[^.]*end the turn/);
     expect(policy).not.toMatch(/resume the session|Maximize parallel delegation/i);
-    expect(sections.rules).toMatch(/Asynchronous results can resume the session at eligible boundaries/);
+    expect(sections.rules).not.toMatch(/delivered automatically/);
+    expect(loadToolDescription("task")).toMatch(/Results are delivered automatically and can resume the session/);
     expect(sections.subagents).not.toContain("max_turns");
     expect(registry.getTool("task").prepareLoadout().descriptions.task)
       .toContain("Default `max_turns` on dispatch or resume: 7.");
@@ -198,40 +202,43 @@ describe("task tool injection", () => {
     expect(workerResult.systemPrompt).not.toContain("Managed job results can resume the session automatically.");
     expect(buildSystemPromptSections(workerResult.systemPromptOptions).subagents).toBeUndefined();
     expect(workerResult.systemPromptOptions.selectedTools).toEqual(["read"]);
-    expect(buildSystemPromptSections(workerResult.systemPromptOptions).preamble).toBe("Work.");
+    expect(buildSystemPromptSections(workerResult.systemPromptOptions).preamble).toBe(withBasePrompt("Work."));
   });
 
-  it("uses the same delegation policy in a subagent session and retains its reporting duty", async () => {
-    // Intent: children share the root policy when eligible and report even when delegation is unavailable.
+  it("uses the same delegation policy in a subagent session and injects the final-message rule in <rules>", async () => {
+    // Intent: children share the root delegation policy when eligible, get no <subagents> section
+    // otherwise, and receive the one-line final-message delivery note in <rules> at depth > 1.
     const { root } = await setupAgents();
     await writeProjectSettings(root, { subagent: { maxDepth: 3 } });
     const registry = createToolRegistry({ model: defaultModel, models: [defaultModel] });
     piBaseExtension(registry.pi as never);
     await registry.emit("session_start", { reason: "startup" }, { cwd: root });
     await registry.runCommand("agent", "orchestrator", { cwd: root });
-    const section = async () => {
+    const sections = async () => {
       const result = await registry.emit("before_agent_start", {
         systemPromptOptions: { cwd: root, selectedTools: registry.getActiveTools() },
       }, { cwd: root });
-      return buildSystemPromptSections(result.systemPromptOptions).subagents;
+      return buildSystemPromptSections(result.systemPromptOptions);
     };
-    const parent = await section();
+    const parent = await sections();
     registry.pi.appendEntry(DEPTH_ENTRY, { depth: 2 });
-    const child = await section();
-    expect(parent).toContain("<name>worker</name>");
-    expect(child).toContain(parent.replace(/\n<\/subagents>$/, ""));
-    expect(child).toMatch(/managed background jobs finish[^.]*report to the delegating agent/);
-    expect(parent).not.toContain("report to the delegating agent");
+    const child = await sections();
+    expect(parent.subagents).toContain("<name>worker</name>");
+    expect(child.subagents).toBe(parent.subagents);
+    expect(parent.rules ?? "").not.toContain("only text the delegating agent receives");
+    expect(child.rules).toContain("only text the delegating agent receives");
+    expect(child.subagents).not.toContain("only text the delegating agent receives");
 
     registry.pi.appendEntry(DEPTH_ENTRY, { depth: 3 });
-    const depthLimited = await section();
+    const depthLimited = await sections();
     registry.pi.appendEntry(DEPTH_ENTRY, { depth: 2 });
     await registry.runCommand("agent", "worker", { cwd: root });
-    const leaf = await section();
-    for (const reportOnly of [depthLimited, leaf]) {
-      expect(reportOnly).toMatch(/^<subagents>\nOnce your work and managed background jobs finish[^.]*report to the delegating agent/);
-      expect(reportOnly).not.toContain("## Delegation principles");
-      expect(reportOnly).not.toContain("<available_subagents>");
+    const leaf = await sections();
+    // Intent: an agent that cannot delegate gets no <subagents> section, but still learns the
+    // final-message delivery contract in <rules> while running as a subagent.
+    for (const subagent of [depthLimited, leaf]) {
+      expect(subagent.subagents).toBeUndefined();
+      expect(subagent.rules).toContain("only text the delegating agent receives");
     }
   });
 

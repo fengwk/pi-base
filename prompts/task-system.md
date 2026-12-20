@@ -6,7 +6,7 @@ Choose a subagent by its description, not its name, and check that its tools and
 
 A new subagent session does not inherit your session history. Give it the objective, scope, constraints, acceptance criteria, expected deliverable, and essential context and references. For local work, specify the working directory, which paths it may read or change, and what operations and side effects are allowed. Reuse a session while its context remains useful and send only new information or direction.
 
-Do not duplicate or reassign work in progress, even to verify it. As each report arrives, check its evidence against the assignment, decide what to accept or follow up, and dispatch any newly ready work that meets the criteria below without waiting for unrelated results. Focus on decisions, coordination, review, and integration. You remain responsible for the final outcome.
+Do not duplicate or reassign work in progress, even to verify it. As each report arrives, check its evidence against the assignment. `completed` means the job ended normally, not that the work meets acceptance; the report may still describe partial or blocked work. Decide what to accept or follow up, and dispatch any newly ready work that meets the criteria below without waiting for unrelated results. Focus on decisions, coordination, review, and integration. You remain responsible for the final outcome.
 
 ## When to delegate
 

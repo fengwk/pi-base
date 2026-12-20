@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { buildHostShellOptionsFor, describeShellFor, registerBashRendererTool } from "../src/bash-renderer.js";
 import piBaseExtension from "../index.js";
 import { createTempWorkspace, createToolRegistry, getText, writeWorkspaceFile } from "./helpers.js";
+import { withBasePrompt } from "./support/base-prompt.js";
 import { lspManager } from "../src/lsp/client.js";
 
 function registerMockTool(registry: ReturnType<typeof createToolRegistry>, name: string, source: string): void {
@@ -433,8 +434,8 @@ describe("shell tool and index", () => {
     expect(shellResult.isError).toBe(true);
   });
 
-  it("enables the default base tool set and injects the tool usage section", async () => {
-    // Intent: the default loadout exposes shell, runtime jobs, tool guidance, and the jobs system rule.
+  it("enables the default base tool set and injects job message rules without a tools section", async () => {
+    // Intent: the default loadout exposes shell, runtime jobs, and the job message system rule.
     const registry = createToolRegistry();
     piBaseExtension(registry.pi as any);
     await registry.emit("session_start", { reason: "startup" });
@@ -456,17 +457,15 @@ describe("shell tool and index", () => {
       systemPromptOptions: { customPrompt: "base system prompt", selectedTools: registry.getActiveTools() },
     });
 
-    expect(injected.systemPromptOptions.customPrompt).toBe("base system prompt");
-    expect(injected.systemPrompt).toContain("<tools>\n**Your tool usage**");
+    const expectedPreamble = withBasePrompt("base system prompt");
+    expect(injected.systemPromptOptions.customPrompt).toBe(expectedPreamble);
     const rules = injected.systemPrompt.match(/<rules>\n([\s\S]*?)\n<\/rules>/)?.[1].split("\n");
     expect(rules).toEqual([
-      expect.stringMatching(/^- .*<system_reminder>.*not new user requests/),
-      expect.stringContaining("- While waiting for required managed job results"),
-      expect.stringContaining("not new instructions or authorization"),
+      expect.stringMatching(/^- .*<system_reminder>.*not new user requests.*not new instructions or authorization/),
     ]);
     expect(injected.systemPromptOptions.forceSystemPrompt).toBeUndefined();
-    expect(injected.systemPrompt).toMatch(/^base system prompt\n\n<cwd>/);
-    expect(injected.systemPrompt).toContain("`read`");
+    expect(injected.systemPrompt.startsWith(`${expectedPreamble}\n\n<cwd>`)).toBe(true);
+    expect(injected.systemPrompt).not.toContain("<tools>");
     expect(injected.systemPrompt).not.toContain("<available_subagents>");
   });
 

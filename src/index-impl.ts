@@ -16,7 +16,7 @@ import { mapFilePathToPath } from "./tool-arg-aliases.js";
 import { canonicalizeAssistantToolCalls } from "./tool-call-canonicalization.js";
 import { findSchema } from "./schemas/find.js";
 import { inferToolResultIsError } from "./tool-result.js";
-import { loadToolDescription, loadToolPromptSnippet, renderBaseToolGuide } from "./tool-prompt.js";
+import { loadToolDescription, loadToolPromptSnippet } from "./tool-prompt.js";
 import { formatOptionalArgs, renderStreamingCallText, renderRawResult, resolveCollapsedResultLines, resolveCollapsedResultMaxChars, resolveToolPatternValue, shortenHomePath, styleAccent, styleMuted, styleOutput, styleToolTitle, type CollapsedResultLinesResolver, type CollapsedResultMaxCharsResolver } from "./render.js";
 import { applyContextCompressionToMessages, shouldApplyContextCompression } from "./context-compression.js";
 import { applyAnthropicCompressionBoundaryCacheMarker } from "./anthropic-cache-boundary.js";
@@ -304,7 +304,6 @@ export default function piBaseExtension(pi: ExtensionAPI, options: PiBaseExtensi
   registerGlobalAgentsFile(pi, contextFilePolicy);
   registerSystemPromptModelControl(pi, loadSettings);
   const agentHandle = registerAgentSupport(pi, {
-    baseToolGuide: renderBaseToolGuide,
     subagentControls,
     getStartupAgentName: () => {
       const value = pi.getFlag("agent");

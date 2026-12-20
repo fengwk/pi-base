@@ -84,9 +84,8 @@ describe("job tool policy", () => {
     expect(h.session.getActiveToolNames()).not.toContain("job_wait");
     const rules = getCurrentSystemMessage(messages)?.sections?.rules ?? "";
     expect(rules.includes("<system_reminder>")).toBe(hasStarter);
-    expect(rules.includes("While waiting for required managed job results")).toBe(hasStarter);
     expect(rules).not.toContain("job_wait");
-    expect(rules.includes("Job cancellation is unavailable in this session.")).toBe(hasStarter && excluded.includes("job_cancel"));
+    expect(rules).not.toContain("Job cancellation is unavailable");
     if (hasShell) expect(tools.find(tool => tool.name === "shell")!.description).not.toContain("`job_cancel`");
     await h.session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
   });

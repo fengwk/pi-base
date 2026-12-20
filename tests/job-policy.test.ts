@@ -92,8 +92,8 @@ for (const hook of ["pre", "post"] as const) {
       for (const request of h.requests) {
         expect(jobNames(declared(request))).toEqual(expected);
         expect(declared(request)).toContain("shell");
-        expect(rules(request)).toContain("While waiting for required managed job results");
-        expect(rules(request).includes("Job cancellation is unavailable")).toBe(!expected.includes("job_cancel"));
+        expect(rules(request)).toContain("not new user requests");
+        expect(rules(request)).not.toContain("Job cancellation is unavailable");
         const shell = getCurrentTools(request.messages).find(t => t.name === "shell")!;
         expect(shell.description).not.toContain("`job_cancel`");
       }
@@ -128,7 +128,7 @@ for (const hook of ["pre", "post"] as const) {
       expect(declared(request).includes(tool)).toBe(action === "restore");
       expect(h.session.getActiveToolNames().includes(tool)).toBe(action === "restore");
       if (action === "unrelated") expect(declared(request)).not.toContain("grep");
-      expect(rules(request)).toContain("While waiting for required managed job results");
+      expect(rules(request)).toContain("not new user requests");
     }
   });
 }
@@ -160,5 +160,5 @@ it.each([{ selection: ["shell"] }, { selection: ["shell", "job_list"] }])("deriv
   await h.session.prompt("grant shell");
   expect(declared(h.requests[0]).sort()).toEqual(selection.length === 1
     ? ["job_cancel", "job_list", "shell"] : ["job_list", "shell"]);
-  expect(rules(h.requests[0])).toContain("While waiting for required managed job results");
+  expect(rules(h.requests[0])).toContain("not new user requests");
 });

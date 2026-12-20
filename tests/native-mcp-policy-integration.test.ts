@@ -15,6 +15,7 @@ import { AGENT_STATE_ENTRY } from "../src/agent-support.js";
 import type { ToolModelsConfig } from "../src/config.js";
 import { loadRuntimePiBaseSettings, reloadRuntimePiBaseSettings } from "../src/runtime-settings.js";
 import manifest from "../package.json";
+import { withBasePrompt } from "./support/base-prompt.js";
 
 const nativeTool = "mcp__fixture__echo";
 const nestedTool = "fixture_nested";
@@ -277,11 +278,11 @@ describe("native MCP with the real pi-base agent and permission policy", () => {
     for (const request of requests) {
       const sections = getCurrentSystemMessage(request.messages)?.sections;
       expect(sections).toMatchObject({
-        preamble: "You are a coding assistant. Help the user work with code and verify the results.",
-        tools: expect.stringContaining("<tools>\n**Your tool usage**"),
+        preamble: withBasePrompt("You are a coding assistant. Help the user work with code and verify the results."),
       });
       expect(sections).not.toHaveProperty("docs");
       expect(sections).not.toHaveProperty("pi_base_tools");
+      expect(sections).not.toHaveProperty("tools");
       expect(toolDeclarations(request)).toEqual(expect.arrayContaining([
         expect.objectContaining({ name: "read", parameters: expect.objectContaining({ required: ["path"] }) }),
         expect.objectContaining({ name: nativeTool, parameters: expect.objectContaining({ required: ["text"] }) }),
@@ -298,7 +299,7 @@ describe("native MCP with the real pi-base agent and permission policy", () => {
     } });
     await session!.prompt("direct:allowed-by-model");
     const first = requests[0];
-    expect(getCurrentSystemMessage(first.messages)?.sections?.preamble).toBe("Local policy integration agent.");
+    expect(getCurrentSystemMessage(first.messages)?.sections?.preamble).toBe(withBasePrompt("Local policy integration agent."));
     expect(toolDeclarations(first).map((tool) => tool.name)).toEqual([nativeTool]);
     expect(latestToolResult().isError).toBe(false);
     expect(await serverCalls()).toEqual(["allowed-by-model"]);
@@ -311,7 +312,7 @@ describe("native MCP with the real pi-base agent and permission policy", () => {
     const { requests, extensionErrors } = await setup({ invalidProjectPermission: true });
     await session!.prompt("direct:invalid-permission");
     const sections = getCurrentSystemMessage(requests[0].messages)?.sections;
-    expect(sections?.preamble).toBe("You are a coding assistant. Help the user work with code and verify the results.");
+    expect(sections?.preamble).toBe(withBasePrompt("You are a coding assistant. Help the user work with code and verify the results."));
     expect(sections).not.toHaveProperty("docs");
     const permissionError = expect.stringContaining(`permission.${nativeTool}`);
     expect(extensionErrors).toContainEqual(expect.objectContaining({ event: "before_agent_start", error: permissionError }));
@@ -343,7 +344,6 @@ describe("native MCP with the real pi-base agent and permission policy", () => {
         expect(system?.sections).toBeUndefined();
       }
     } else {
-      expect(first?.sections?.tools).toContain("`read`");
       const initial = {
         default: "- Initial tool guideline.\n",
         override: "",
@@ -352,7 +352,6 @@ describe("native MCP with the real pi-base agent and permission policy", () => {
         "early-clear": "",
       }[mode];
       expect(first?.sections?.rules).toBe(`<rules>\n${initial}- Late extension guideline.\n</rules>`);
-      expect(second?.sections?.tools).toBeUndefined();
       const replacement = mode === "override" ? "- Explicit replacement guideline.\n"
         : mode === "early-clear" ? "" : "- Replacement tool guideline.\n";
       expect(second?.sections?.rules).toBe(`<rules>\n${replacement}- Late extension guideline.\n</rules>`);

@@ -269,10 +269,12 @@ async function run() {
   assert.match(childTools[0].description, /Echo fixture text/);
   assert.deepEqual(childTools[0].parameters.required, ["text"]);
   assert.deepEqual(childTools[0].parameters.properties, { text: { type: "string" } });
+  const basePrompt = (await readFile(new URL("../../prompts/base.md", import.meta.url), "utf8").catch(() => "")).trim();
+  const expectedWorkerPreamble = basePrompt ? `Worker delegation policy.\n\n${basePrompt}` : "Worker delegation policy.";
   assert.ok(childRequest.context.messages.some((message) =>
     message.role === "system" && getSystemMessageText(message).includes("Worker delegation policy.")));
   assert.ok(childRequest.context.messages.some((message) =>
-    message.role === "system" && message.sections?.preamble === "Worker delegation policy."));
+    message.role === "system" && message.sections?.preamble === expectedWorkerPreamble));
 
   const childFiles = await readdir(join(processAgentDir, "subagent-sessions"), { recursive: true });
   const childFile = childFiles.find((file) => file.endsWith(`${childId}.jsonl`));

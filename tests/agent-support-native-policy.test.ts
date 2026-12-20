@@ -28,9 +28,9 @@ describe("native agent tool policy", () => {
     await writeFile(join(agentDir, "agents", `${name}.md`), `---\nname: ${name}\n${fields}\n---\n${name} prompt.\n`);
   };
 
-  function harness(options: Omit<Parameters<typeof registerAgentSupport>[1], "baseToolGuide"> = {}) {
+  function harness(options: Parameters<typeof registerAgentSupport>[1] = {}) {
     const registry = createToolRegistry({ cwd: agentDir, model: { provider: "openai", id: "gpt-5" } });
-    const handle = registerAgentSupport(registry.pi as never, { baseToolGuide: () => "", ...options });
+    const handle = registerAgentSupport(registry.pi as never, options);
     const register = (name: string, exposure: ToolExposure = "direct") => {
       registry.pi.registerTool({ name, exposure, execute: async () => ({ content: [] }) });
       // Pi auto-activates newly registered direct/model-only tools, not codemode/deferred/hidden.

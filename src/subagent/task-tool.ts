@@ -273,7 +273,11 @@ export function registerSubagentTaskTool(pi: Pick<ExtensionAPI, "registerTool">,
   const sessionDescription = () => {
     const cwd = deps.getSessionCwd?.();
     if (cwd === undefined) return;
-    return `${description}\n- Default \`max_turns\` on dispatch or resume: ${deps.getMaxTurns(cwd)}.`;
+    try {
+      return `${description}\n- Default \`max_turns\` on dispatch or resume: ${deps.getMaxTurns(cwd)}.`;
+    } catch {
+      return undefined;
+    }
   };
   const tool = defineTool({
     name: TASK_TOOL_NAME,

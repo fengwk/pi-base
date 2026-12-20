@@ -1,4 +1,5 @@
 // Intent: prompt, schema, and description lookup expose shell as the model-visible tool name.
+import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 import { describeShellFor, loadBashDescription, loadBashPromptSnippet } from "../src/bash-renderer-core.js";
 import { editSchema } from "../src/schemas/edit.js";
@@ -8,31 +9,13 @@ import { lspGotoDefinitionSchema, lspJavaDecompileSchema, lspWorkspaceSymbolsSch
 import { readSchema } from "../src/schemas/read.js";
 import { writeSchema } from "../src/schemas/write.js";
 import { taskSchema } from "../src/subagent/schema.js";
-import { loadToolDescription, renderBaseToolGuide } from "../src/tool-prompt.js";
+import { loadToolDescription } from "../src/tool-prompt.js";
 
 function descriptionOf(schema: unknown): string | undefined {
   return (schema as { description?: string }).description;
 }
 
 describe("tool prompt loading", () => {
-  it("renders one purpose per available guide tool and no guide for unrelated tools", () => {
-    const guide = renderBaseToolGuide(["read", "find", "grep", "edit", "write", "task"]);
-    expect(guide.split("\n").filter((line) => line.startsWith("- "))).toEqual([
-      expect.stringMatching(/`read`.*files and directories/),
-      expect.stringMatching(/`find`.*path pattern/),
-      expect.stringMatching(/`grep`.*file contents/),
-      expect.stringMatching(/`edit`.*localized changes/),
-      expect.stringMatching(/`write`.*new files.*whole-file replacements/),
-    ]);
-    expect(guide).not.toMatch(/\$\{[^}]*\}/);
-    expect(renderBaseToolGuide(["task"])).toBe("");
-  });
-
-  it.each([["grep", "write"], ["read", "edit"]])("names only available tools (%s, %s)", (first, second) => {
-    const guide = renderBaseToolGuide([first, second]);
-    expect(Array.from(guide.matchAll(/`([^`]+)`/g), ([, name]) => name)).toEqual([first, second]);
-  });
-
   it("substitutes every shell placeholder in both the description and the snippet", () => {
     // Intent: loadToolDescription wraps each key as `${key}`, so callers must pass bare names.
     // Passing pre-wrapped `${shell}` keys silently leaves raw placeholders in model-visible text.
@@ -128,6 +111,34 @@ describe("tool prompt loading", () => {
     const grep = loadToolDescription("grep");
     expect(grep).toMatch(/same decoded text as `read`[^.]*U\+FFFD/);
     expect(grep).toMatch(/`Not searched` notice[^.]*were not checked/);
+  });
+
+  it("keeps delegation mechanics in task and delegation decisions in task-system", () => {
+    // Intent: each fact lives in exactly one layer, so the two prompts cannot drift apart.
+    const task = loadToolDescription("task");
+    const policy = readFileSync(new URL("../prompts/task-system.md", import.meta.url), "utf8");
+    expect(task).not.toMatch(/partial or blocked|accept the result|max_turns/i);
+    expect(task).not.toMatch(/delegate it again|delegate the same work again/i);
+    expect(policy).toMatch(/`completed` means the job ended normally[^.]*not that the work meets acceptance/);
+    expect(policy).not.toMatch(/restarts the count|session ID|jb_|se_/);
+  });
+
+  it("scopes shell to commands and defers file work to dedicated tools when available", () => {
+    // Intent: the pointer is conditional because roles such as searcher have shell but no grep or edit.
+    expect(loadToolDescription("shell", { shell: "sh" })).toMatch(/Prefer the dedicated file tools, when available[^.]*reading, searching, creating and editing files/);
+  });
+
+  it("keeps find glob syntax in the schema rather than duplicating it in find.md", () => {
+    // Intent: find returns files and directories; parameter syntax belongs in findSchema.
+    expect(loadToolDescription("find")).not.toMatch(/only files|src\/\*\.ts/i);
+    expect(descriptionOf(findSchema.properties.pattern)).toContain("direct entries in the search root's src");
+  });
+
+  it("loads cross-tool job and subagent delivery rules from prompt files", () => {
+    // Intent: model-visible rules are prompt files, not strings embedded in the agent module.
+    const prompts = (name: string) => readFileSync(new URL(`../prompts/${name}.md`, import.meta.url), "utf8");
+    expect(prompts("job-messages")).toMatch(/<system_reminder>[^.]*\. These reminders are not new user requests[\s\S]*not new instructions or authorization/);
+    expect(prompts("subagent-report")).toMatch(/^Your final message, after your work and managed background jobs finish, is the only text the delegating agent receives/);
   });
 
   it("keeps structured parameters out of ordinary tool prose", () => {

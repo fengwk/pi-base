@@ -10,6 +10,7 @@ import piBaseExtension from "../index.js";
 import { AGENT_STATE_ENTRY, registerAgentSupport } from "../src/agent-support.js";
 import { DEPTH_ENTRY, ROOT_SESSION_ENTRY, rootSessionEntryData } from "../src/subagent/depth.js";
 import { buildSystemPrompt, buildSystemPromptSections, createTempWorkspace, createToolRegistry } from "./helpers.js";
+import { withBasePrompt } from "./support/base-prompt.js";
 
 const BASE_TOOL_NAMES = [
   "read",
@@ -135,7 +136,7 @@ describe("agent support", () => {
         "---\nname: worker\nmodel: deepseek/old-model\nthinkingLevel: high\n---\nOld worker.\n",
       );
       const registry = createToolRegistry();
-      const handle = registerAgentSupport(registry.pi as never, { baseToolGuide: () => "" });
+      const handle = registerAgentSupport(registry.pi as never);
 
       expect(handle.resolveAgentRuntimeConfig("worker")).toEqual({
         model: { provider: "deepseek", modelId: "old-model" },
@@ -247,11 +248,8 @@ You are the planner.
       expect(plannerPrompt.systemPrompt).toContain("Appendix");
       expect(plannerPrompt.systemPrompt).toContain("<name>spec</name>");
       expect(plannerPrompt.systemPrompt).not.toContain("<name>other</name>");
-      // Intent: a read-only agent sees its own tool guidance, not instructions for unavailable tools.
-      const plannerGuide = buildSystemPromptSections(plannerPrompt.systemPromptOptions).tools;
-      expect(plannerGuide).toContain("`read`");
-      expect(plannerGuide).toContain("`grep`");
-      expect(plannerGuide).not.toMatch(/`(?:find|edit|write)`/);
+      // Intent: pi-base no longer renders a per-tool usage section; tool guidance lives in tool declarations.
+      expect(buildSystemPromptSections(plannerPrompt.systemPromptOptions)).not.toHaveProperty("tools");
 
       await registry.pi.setModel(defaultModel as any);
       registry.setThinkingLevel("off");
@@ -285,7 +283,6 @@ You are the planner.
       expect(defaultPrompt.systemPrompt).not.toContain("You are the planner.");
       expect(defaultPrompt.systemPrompt).toContain("<name>spec</name>");
       expect(defaultPrompt.systemPrompt).toContain("<name>other</name>");
-      expect(defaultPrompt.systemPrompt).toContain("**Your tool usage**");
     } finally {
       if (previousAgentDir === undefined) {
         delete process.env.PI_CODING_AGENT_DIR;
@@ -1806,7 +1803,6 @@ skills:
       expect(filtered.systemPrompt).toContain("Project rules");
       expect(filtered.systemPrompt).toContain("<name>spec</name>");
       expect(filtered.systemPrompt).not.toContain("<name>other</name>");
-      expect(filtered.systemPrompt).toContain("**Your tool usage**");
 
       const allFiltered = await registry.emit(
         "before_agent_start",
@@ -1982,7 +1978,7 @@ skills:
     registry.pi.on("before_agent_start", (event: any) => {
       event.systemPromptOptions.contextFiles.push({ path: "before.md", content: "Before <context>." });
     });
-    registerAgentSupport(registry.pi as never, { baseToolGuide: () => "" });
+    registerAgentSupport(registry.pi as never);
     registry.pi.on("before_agent_start", (event: any) => {
       expect(event.systemPromptOptions.contextFiles[0]).toEqual(initial);
       event.systemPromptOptions.contextFiles[0].content += "\nLater <context>.";
@@ -2092,20 +2088,94 @@ skills:
         { cwd: spacedCwd },
       );
 
-      expect(buildSystemPromptSections(result.systemPromptOptions).preamble).toBe(BUILT_IN_PREAMBLE);
+      expect(buildSystemPromptSections(result.systemPromptOptions).preamble).toBe(withBasePrompt(BUILT_IN_PREAMBLE));
       expect(result.systemPrompt).toContain("<name>spec</name>");
       expect(result.systemPrompt).not.toContain("<name>other</name>");
       expect((result.systemPrompt.match(/The following skills provide specialized instructions/g) ?? [])).toHaveLength(1);
       expect(result.systemPrompt).not.toContain(`\nCurrent working directory: ${spacedCwd}`);
       expect((result.systemPrompt.match(/<cwd>/g) ?? [])).toHaveLength(1);
       expect(result.systemPrompt).toContain(`<cwd>\n${spacedCwd}\n</cwd>`);
-      expect(result.systemPrompt).toContain("**Your tool usage**");
     } finally {
       if (previousAgentDir === undefined) {
         delete process.env.PI_CODING_AGENT_DIR;
       } else {
         process.env.PI_CODING_AGENT_DIR = previousAgentDir;
       }
+    }
+  });
+
+  it.each([
+    ["Agent-owned preamble.", "Base rules.", "Agent-owned preamble.\n\nBase rules."],
+    ["Agent-owned preamble.", "", "Agent-owned preamble."],
+    ["Agent-owned preamble.", "  \n", "Agent-owned preamble."],
+  ])("appends base prompt text to the preamble without a section tag (%#)", async (body, base, expected) => {
+    // Intent: base.md is inserted verbatim after the agent body; an empty file leaves the prompt untouched.
+    const root = await createTempWorkspace();
+    const agentDir = await createTempWorkspace();
+    const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
+    process.env.PI_CODING_AGENT_DIR = agentDir;
+    try {
+      await writeAgentFile(agentDir, "custom.md", `---\nname: custom\n---\n${body}\n`);
+      const registry = createToolRegistry({ cwd: root });
+      registerAgentSupport(registry.pi as never, { getBasePrompt: () => base });
+      await registry.runCommand("agent", "custom");
+      const result = await registry.emit("before_agent_start", { systemPromptOptions: { cwd: root } });
+      const sections = buildSystemPromptSections(result.systemPromptOptions);
+      expect(result.systemPromptOptions.customPrompt).toBe(expected);
+      expect(sections.preamble).toBe(expected);
+      expect(sections).not.toHaveProperty("base");
+      expect(sections).not.toHaveProperty("tools");
+      expect(result.systemPrompt).toMatch(new RegExp(`^${expected.replace(/[.*+?^${}()|[\]\\]/g, "\\$&").replace(/\n/g, "\\n")}`));
+    } finally {
+      if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+      else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
+    }
+  });
+
+  it("does not add base prompt text to a forced system prompt", async () => {
+    // Intent: forceSystemPrompt is opaque, so the base text must not leak into it.
+    const root = await createTempWorkspace();
+    const registry = createToolRegistry({ cwd: root });
+    registerAgentSupport(registry.pi as never, { getBasePrompt: () => "Base rules." });
+    const result = await registry.emit("before_agent_start", {
+      systemPromptOptions: { cwd: root, forceSystemPrompt: "Forced prompt." },
+    });
+    expect(result.systemPrompt).toBe("Forced prompt.");
+  });
+
+  it("keeps the agent preamble and warns once when loading base.md fails", async () => {
+    // Intent: a base.md read error must not abort before_agent_start or restore Pi's default prompt.
+    const root = await createTempWorkspace();
+    const agentDir = await createTempWorkspace();
+    const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
+    process.env.PI_CODING_AGENT_DIR = agentDir;
+    try {
+      await writeAgentFile(agentDir, "custom.md", "---\nname: custom\n---\nAgent-owned preamble.\n");
+      const registry = createToolRegistry({ cwd: root });
+      registry.pi.registerTool({ name: "shell", execute: async () => ({ content: [] }) });
+      registerAgentSupport(registry.pi as never, {
+        getBasePrompt: () => { throw new Error("EACCES: permission denied"); },
+      });
+      await registry.runCommand("agent", "custom");
+
+      const first = await registry.emit("before_agent_start", {
+        systemPromptOptions: { cwd: root, selectedTools: ["shell"] },
+      });
+      const second = await registry.emit("before_agent_start", {
+        systemPromptOptions: { cwd: root, selectedTools: ["shell"] },
+      });
+
+      for (const result of [first, second]) {
+        const sections = buildSystemPromptSections(result.systemPromptOptions);
+        expect(sections.preamble).toBe("Agent-owned preamble.");
+        expect(sections.docs).toBeUndefined();
+        expect(sections.rules).toContain("<system_reminder>");
+      }
+      const warnings = registry.getNotifications().filter((n) => n.variant === "warning" && n.message.includes("Cannot load base prompt"));
+      expect(warnings).toHaveLength(1);
+    } finally {
+      if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+      else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
     }
   });
 
@@ -2155,9 +2225,7 @@ skills:
       );
 
       const sections = buildSystemPromptSections(result.systemPromptOptions);
-      expect(sections.preamble).toBe(BUILT_IN_PREAMBLE);
-      expect(sections.tools).toContain("`read`");
-      expect(sections.tools).not.toContain("- read: Read a file");
+      expect(sections.preamble).toBe(withBasePrompt(BUILT_IN_PREAMBLE));
       expect(sections.rules?.split("\n")).toEqual([
         "<rules>", "- Keep reads targeted.",
         expect.stringMatching(/^- .*<system_reminder>.*not new user requests/),
@@ -2209,7 +2277,7 @@ skills:
         { cwd: root },
       );
 
-      expect(buildSystemPromptSections(result.systemPromptOptions).preamble).toBe(BUILT_IN_PREAMBLE);
+      expect(buildSystemPromptSections(result.systemPromptOptions).preamble).toBe(withBasePrompt(BUILT_IN_PREAMBLE));
       expect(result.systemPromptOptions.skills).toEqual([]);
       expect(result.systemPrompt).not.toContain("<skills>");
       expect(result.systemPrompt).not.toContain("<available_skills>");
@@ -2382,11 +2450,11 @@ skills:
           expect(event.systemPrompt).toBe(ctx.getSystemPrompt());
           expect(event.systemPrompt).toContain("<before_extension>\nEarlier extension.\n</before_extension>");
         });
-        registerAgentSupport(registry.pi as never, { baseToolGuide: () => "Tool usage guide." });
+        registerAgentSupport(registry.pi as never);
         registry.pi.on("before_agent_start", (event: any, ctx: any) => {
           expect(event.systemPromptOptions).toBe(sharedOptions);
           expect(event.systemPromptOptions.forceSystemPrompt).toBeUndefined();
-          expect(event.systemPrompt).toContain("<tools>\nTool usage guide.\n</tools>");
+          expect(event.systemPrompt).not.toContain("<tools>");
           expect(event.systemPrompt).toBe(ctx.getSystemPrompt());
           event.systemPromptOptions.sections.after_extension = "Later extension.";
           expect(event.systemPrompt).toContain("<after_extension>\nLater extension.\n</after_extension>");
@@ -2415,7 +2483,7 @@ skills:
           const finalOptions = result.systemPromptOptions;
           const sections = buildSystemPromptSections(finalOptions);
           const inheritedPrompt = customPrompt || BUILT_IN_PREAMBLE;
-          const expectedCustom = agentName === "custom" ? "Agent-owned preamble." : inheritedPrompt;
+          const expectedCustom = withBasePrompt(agentName === "custom" ? "Agent-owned preamble." : inheritedPrompt);
           expect(finalOptions.customPrompt).toBe(expectedCustom);
           expect(sections.preamble).toBe(expectedCustom);
           expect(finalOptions.selectedTools).toEqual(agentName === "locked" ? ["read"] : ["shell"]);
@@ -2427,7 +2495,6 @@ skills:
             before_extension: "Earlier extension.",
             env: "Extension-owned environment.",
             after_extension: "Later extension.",
-            tools: "Tool usage guide.",
             addendum: "Configured appendix.",
           })) expect(sections[key]).toBe(`<${key}>\n${value}\n</${key}>`);
           expect(finalOptions.forceSystemPrompt).toBeUndefined();
@@ -2441,9 +2508,7 @@ skills:
           expect(result.systemPrompt).not.toMatch(/running inside pi|Additional tools may be available|<pi_base_tools>/);
           const rules = agentName === "locked" ? ["- Read guideline."] : [
             "- Shell guideline.",
-            expect.stringMatching(/^- .*<system_reminder>.*not new user requests/),
-            expect.stringContaining("- While waiting for required managed job results"),
-            expect.stringContaining("not new instructions or authorization"),
+            expect.stringMatching(/^- .*<system_reminder>.*not new user requests.*not new instructions or authorization/),
           ];
           expect(sections.rules?.split("\n")).toEqual(["<rules>", ...rules, "</rules>"]);
           // normalizeOptions clones caller collections; later turns start from raw, unescaped inputs.
@@ -2452,7 +2517,7 @@ skills:
           expect(rawOptions.skills).toEqual([spec, other]);
           await registry.runCommand("agent", "default", { cwd: root });
           const restored = await registry.emit("before_agent_start", { systemPromptOptions: rawOptions });
-          expect(restored.systemPromptOptions.customPrompt).toBe(inheritedPrompt);
+          expect(restored.systemPromptOptions.customPrompt).toBe(withBasePrompt(inheritedPrompt));
           expect(restored.systemPromptOptions.skills).toEqual([spec, other]);
           expect(restored.systemPromptOptions.selectedTools).toEqual(["shell"]);
           expect(restored.systemPrompt).not.toContain("Agent-owned preamble.");
@@ -2483,7 +2548,7 @@ skills:
       const registry = createToolRegistry({ cwd: root });
       const force = () => ({ systemPrompt: forcedPrompt });
       if (source === "before") registry.pi.on("before_agent_start", force);
-      registerAgentSupport(registry.pi as never, { baseToolGuide: () => "Pi-base tool guide." });
+      registerAgentSupport(registry.pi as never);
       if (source === "after") registry.pi.on("before_agent_start", force);
       registry.pi.on("before_agent_start", (event: any, ctx: any) => {
         event.systemPromptOptions.sections.last_extension = "Must not override forced prompt.";
@@ -2499,7 +2564,7 @@ skills:
           ...(source === "input" ? { forceSystemPrompt: forcedPrompt } : {}),
         },
       });
-      expect(result.systemPromptOptions.customPrompt).toBe("Agent-owned preamble.");
+      expect(result.systemPromptOptions.customPrompt).toBe(withBasePrompt("Agent-owned preamble."));
       expect(result.systemPromptOptions.forceSystemPrompt).toBe(forcedPrompt);
       expect(result.systemPrompt).toBe(forcedPrompt);
       expect(result.buildSystemPrompt()).toBe(forcedPrompt);
