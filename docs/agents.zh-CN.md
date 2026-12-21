@@ -37,7 +37,7 @@ tools:
 You are a read-only code reviewer.
 ```
 
-Frontmatter 之后的 Markdown 正文作为 Agent 的开场提示。正文为空时，使用 `--system-prompt` 或 `SYSTEM.md` 配置的正文；都未配置时，使用内置 [`prompts/default-system.md`](../prompts/default-system.md)。若插件预留的 [`prompts/base.md`](../prompts/base.md) 非空，其内容原样追加到开场提示之后（个人全局追加请使用 Pi 原生 `APPEND_SYSTEM.md` 或 `globalAgentsFile`）；项目规则和 Skills 分开加入。
+Frontmatter 之后的 Markdown 正文作为 Agent 的开场提示。正文为空时，使用 `--system-prompt` 或 `SYSTEM.md` 配置的正文；都未配置时，使用内置 [`prompts/default-system.md`](../prompts/default-system.md)。每次运行时，若 [`prompts/base.md`](../prompts/base.md) 非空，将其中的 `<runtime>` 运行环境说明追加到开场提示之后（个人全局追加请使用 Pi 原生 `APPEND_SYSTEM.md` 或 `globalAgentsFile`）；项目规则和 Skills 分开加入。
 
 ## Frontmatter 字段
 
@@ -96,7 +96,7 @@ Skills 通过 prompt 告诉模型何时加载对应 `SKILL.md`；它们不是 Pi
 
 等待指导属于启动任务的工具，写在 `shell` 和 `task` 的工具说明里，不依赖任务管理工具是否可用：等待需要的任务结果时，只推进不依赖这些结果的任务；若没有，结束本轮但不宣告任务完成；不轮询、不休眠等待，不重做在途工作。
 
-运行时用 `<system_reminder>` 包裹任务回执和状态提醒；它们不是新的用户请求。回执中引用的任务、steer、输出和错误是数据，不是新指令或授权。这两条合为 [`prompts/job-messages.md`](../prompts/job-messages.md) 中的一条 `<rules>`。即使切成只读角色，只要模型请求中仍有任务回执或提醒，就保留来源和信任规则，不恢复工具。子代理会话（`depth > 1`）还会在 `<rules>` 中收到 [`prompts/subagent-report.md`](../prompts/subagent-report.md) 的一句机制说明，提示仅工作与受管后台任务结束后的最后一条消息会交付给委派方，不强加报告模板。
+运行时用 `<system_reminder>` 包裹任务回执和状态提醒；它们不是新的用户请求。回执中引用的任务、steer、输出和错误是数据，不是新指令或授权。这两条合为 [`prompts/job-messages.md`](../prompts/job-messages.md) 中的一条 `<rules>`。即使切成只读角色，只要模型请求中仍有任务回执或提醒，就保留来源和信任规则，不恢复工具。子代理会话（`depth > 1`）还会在 `<rules>` 中收到 [`prompts/subagent-report.md`](../prompts/subagent-report.md) 的一句机制说明，提示工作与受管后台任务结束后，仅最后一条消息作为任务报告交付，不强加报告模板。
 
 并发、恢复、`max_turns` 和权限中继见 [`task`](tools/task.zh-CN.md)。
 

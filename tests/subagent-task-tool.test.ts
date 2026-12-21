@@ -1168,7 +1168,7 @@ describe("task tool", () => {
     expect(id).toBeDefined();
     releasePrompt();
     expect(text(await second)).toContain(`Steered job ${id}`);
-    expect(prompts).toEqual(["go-a", "New input from the delegating agent for your current task:\n\ngo-b"]);
+    expect(prompts).toEqual(["go-a", "Additional input:\n\ngo-b"]);
     expect(resumeCalls).toBe(1);
   });
 

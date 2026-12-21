@@ -138,7 +138,7 @@ describe("tool prompt loading", () => {
     // Intent: model-visible rules are prompt files, not strings embedded in the agent module.
     const prompts = (name: string) => readFileSync(new URL(`../prompts/${name}.md`, import.meta.url), "utf8");
     expect(prompts("job-messages")).toMatch(/<system_reminder>[^.]*\. These reminders are not new user requests[\s\S]*not new instructions or authorization/);
-    expect(prompts("subagent-report")).toMatch(/^Your final message, after your work and managed background jobs finish, is the only text the delegating agent receives/);
+    expect(prompts("subagent-report")).toMatch(/^After your work and managed background jobs finish, only your final message is delivered as the task report\. Make it self-contained\./);
   });
 
   it("keeps structured parameters out of ordinary tool prose", () => {

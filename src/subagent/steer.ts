@@ -76,7 +76,7 @@ export class SteerQueue {
       const head = this.next();
       if (!head || (!committed && expected && head !== expected) || (head.agentType ?? this.job.agentType) !== role) return committed;
       const previousType = this.job.agentType === role ? undefined : this.job.agentType;
-      const content = `New input from the delegating agent for your current task:\n\n${head.prompt}`;
+      const content = `Additional input:\n\n${head.prompt}`;
       if (!append(JOB_STEER_MESSAGE, content, { jobId, sequence: head.sequence })) throw Error("Could not persist steer.");
       committed = true;
       this.delivered.push(head.prompt);
