@@ -663,10 +663,12 @@ describe("task tool", () => {
     expect(text(dispatched)).toContain("Dispatched to new subagent session se_steer-child");
     const job = jobRegistry.currentSubagentJob("steer-child")!;
     const queue = getSteerQueue(job.id)!;
-    const args = { subagent_type: "other", prompt: "new direction", session_id: "steer-child", title: "Ignored label" };
+    const args = { subagent_type: "other", prompt: "new direction", session_id: "steer-child", title: "Updated label" };
     const steer = tool.execute("steer", args, undefined, undefined, ctx());
     for (let i = 0; i < 20 && !queue.peek(); i++) await Promise.resolve();
     expect(queue.peek()).toBeDefined();
+    // Intent: a queued steer must not rename the running job until it actually commits.
+    expect(job.summary).toBe("Initial label");
     releaseInitial();
 
     const result = await steer;
@@ -674,7 +676,7 @@ describe("task tool", () => {
     expect(text(result)).toBe(`Steered job ${job.id}. Input delivered to session se_steer-child, now as other.\nThe original task and delivered steers share one report.`);
     expect(switched).toHaveBeenCalledExactlyOnceWith("other");
     expect(received).toEqual([expect.stringContaining("new direction")]);
-    expect(result).toMatchObject({ details: { taskAction: { action: "steer", previousType: "worker", agentType: "other", jobId: job.id } } });
+    expect(result).toMatchObject({ details: { taskAction: { action: "steer", previousType: "worker", agentType: "other", jobId: job.id, summary: "Updated label" } } });
     expect(result).not.toHaveProperty("details.job");
     expect(render(tool.renderResult(result, {}, {}, {})).trim()).toBe(`↪ steered worker → other · se_steer-child · ${job.id}`);
     // Intent: distinguish a committed role switch from dispatching a second job.
@@ -683,13 +685,98 @@ describe("task tool", () => {
     expect(expanded).toContain(`Steered job ${job.id}`);
     expect(expanded).toContain("now as other");
     expect(queue.delivered).toEqual(["new direction"]);
-    // Intent: even a role switch cannot rename the job or hide the actual steer.
-    expect(job.summary).toBe("Initial label");
+    // Intent: a committed steer with a non-empty title updates the job label without hiding the steer prompt.
+    expect(job.summary).toBe("Updated label");
     const context = { args, state: {} };
     const call = () => render(tool.renderCall(args, {}, context)).replace(/ +$/gm, "");
-    expect(call()).toBe('task other [title="Ignored label", session_id=se_steer-child]\n\nnew direction');
+    expect(call()).toBe('task other [title="Updated label", session_id=se_steer-child]\n\nnew direction');
     tool.renderResult(result, {}, {}, context);
-    expect(call()).toBe('task other [title="Ignored label", session_id=se_steer-child]\n\nnew direction');
+    expect(call()).toBe('task other [title="Updated label", session_id=se_steer-child]\n\nnew direction');
+  });
+
+  it("keeps the job title when steers omit or leave title blank, sanitizes updates, and publishes the latest title in the receipt", async () => {
+    // Intent: omitted/blank steers keep the current summary; committed non-empty titles sanitize/truncate
+    // via shortJobLabel, follow batch order, and appear in the final receipt without leaking into XML body.
+    const scheduled = vi.fn();
+    attachSession("parent", { sendMessage: scheduled } as unknown as ExtensionAPI, "tui");
+    let releaseInitial!: () => void;
+    const initialGate = new Promise<void>((resolve) => { releaseInitial = resolve; });
+    const received: string[] = [];
+    const factory: SubagentSessionFactory = {
+      spawn: async () => ({
+        sessionId: "steer-title-child",
+        prompt: async (_value, onEntered) => { onEntered(); await initialGate; },
+        reenter: async (_, commit) => { commit((_type, content) => String(received.push(content))); },
+        collect: () => ({ report: "done", toolCount: 0 }),
+        abort: vi.fn(),
+        dispose: vi.fn(),
+      }),
+      resume: async () => { throw new Error("unused"); },
+    };
+    const tool = registerAndCapture(baseDeps({ factory }));
+    try {
+      await tool.execute("dispatch", { subagent_type: "worker", prompt: "original", title: "Initial title" }, undefined, undefined, ctx());
+      const job = jobRegistry.currentSubagentJob("steer-title-child")!;
+      const queue = getSteerQueue(job.id)!;
+      const longTitle = `\x1b[31m  ${"字".repeat(85)}\nline2  \x1b[0m`;
+      const expectedLong = `${"字".repeat(79)}…`;
+
+      const s1 = tool.execute("steer-1", { prompt: "first", session_id: "steer-title-child", title: "Early phase" }, undefined, undefined, ctx());
+      const s2 = tool.execute("steer-2", { prompt: "second", session_id: "steer-title-child", title: longTitle }, undefined, undefined, ctx());
+      const s3 = tool.execute("steer-3", { prompt: "third", session_id: "steer-title-child" }, undefined, undefined, ctx());
+      const s4 = tool.execute("steer-4", { prompt: "fourth", session_id: "steer-title-child", title: "   \t\x1b[32m  " }, undefined, undefined, ctx());
+      for (let i = 0; i < 20 && !queue.peek(); i++) await Promise.resolve();
+      expect(job.summary).toBe("Initial title");
+      releaseInitial();
+
+      const [r1, r2, r3, r4] = await Promise.all([s1, s2, s3, s4]);
+      expect(r1).toMatchObject({ details: { taskAction: { action: "steer", summary: "Early phase" } } });
+      expect(r2).toMatchObject({ details: { taskAction: { action: "steer", summary: expectedLong } } });
+      expect(r3).not.toHaveProperty("details.taskAction.summary");
+      expect(r4).not.toHaveProperty("details.taskAction.summary");
+      expect(job.summary).toBe(expectedLong);
+
+      await vi.waitFor(() => expect(scheduled).toHaveBeenCalledOnce());
+      expect(scheduled.mock.calls[0][0].details.jobs[0].summary).toBe(expectedLong);
+      expect(scheduled.mock.calls[0][0].content).not.toContain(expectedLong);
+    } finally {
+      detachSession("parent");
+    }
+  });
+
+  it("does not update the job title when a steer fails during role switch rollback", async () => {
+    // Intent: a rejected role switch must leave both the active role and the job summary unchanged.
+    let releaseInitial!: () => void;
+    const initialGate = new Promise<void>((resolve) => { releaseInitial = resolve; });
+    const factory: SubagentSessionFactory = {
+      spawn: async () => ({
+        sessionId: "rollback-title-child",
+        prompt: async (_value, onEntered) => { onEntered(); await initialGate; },
+        switchAgent: async () => ({ ok: false, error: "switch rejected", rollback: "confirmed" }),
+        reenter: async () => { throw new Error("should not reenter after rollback"); },
+        collect: () => ({ report: "done", toolCount: 0 }),
+        abort: vi.fn(),
+        dispose: vi.fn(),
+      }),
+      resume: async () => { throw new Error("unused"); },
+    };
+    const tool = registerAndCapture(baseDeps({
+      getActiveAgentSubagents: () => ["worker", "other"],
+      factory,
+    }));
+
+    await tool.execute("dispatch", { subagent_type: "worker", prompt: "original", title: "Keep me" }, undefined, undefined, ctx());
+    const job = jobRegistry.currentSubagentJob("rollback-title-child")!;
+    const queue = getSteerQueue(job.id)!;
+    const steer = tool.execute("steer", { subagent_type: "other", prompt: "switch", session_id: "rollback-title-child", title: "Should not apply" }, undefined, undefined, ctx());
+    for (let i = 0; i < 20 && !queue.peek(); i++) await Promise.resolve();
+    releaseInitial();
+
+    const result = await steer;
+    expect(result.isError).toBe(true);
+    expect(text(result)).toContain("switch rejected");
+    expect(job.agentType).toBe("worker");
+    expect(job.summary).toBe("Keep me");
   });
 
   it("withdraws a queued steer when its caller is interrupted before delivery", async () => {
@@ -707,11 +794,11 @@ describe("task tool", () => {
       resume: async () => { throw new Error("unused"); },
     };
     const tool = registerAndCapture(baseDeps({ factory }));
-    await tool.execute("dispatch", { subagent_type: "worker", prompt: "original" }, undefined, undefined, ctx());
+    await tool.execute("dispatch", { subagent_type: "worker", prompt: "original", title: "Initial title" }, undefined, undefined, ctx());
     const job = jobRegistry.currentSubagentJob("withdraw-child")!;
     const queue = getSteerQueue(job.id)!;
     const controller = new AbortController();
-    const steer = tool.execute("steer", { subagent_type: "worker", prompt: "withdraw me", session_id: "withdraw-child" }, controller.signal, undefined, ctx());
+    const steer = tool.execute("steer", { subagent_type: "worker", prompt: "withdraw me", session_id: "withdraw-child", title: "Withdrawn title" }, controller.signal, undefined, ctx());
     for (let i = 0; i < 20 && !queue.peek(); i++) await Promise.resolve();
     controller.abort();
     const result = await steer;
@@ -719,6 +806,7 @@ describe("task tool", () => {
     releaseInitial();
     expect(text(result)).toBe("Not delivered: the steer was interrupted.");
     expect(job.state).toBe("running");
+    expect(job.summary).toBe("Initial title");
     expect(queue.delivered).toEqual([]);
   });
 

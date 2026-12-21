@@ -74,6 +74,9 @@ describe("tool prompt loading", () => {
     expect(descriptionOf(taskSchema.properties.prompt)).toBe(
       "Self-contained instructions for a new session, or new input for the session identified by session_id.",
     );
+    expect(descriptionOf(taskSchema.properties.title)).toBe(
+      "Short, clear one-line title for the task. Provide one on dispatch or resume; when steering, update it if the task changes, or omit to keep the current title.",
+    );
     expect(descriptionOf(taskSchema.properties.max_turns)).toBe(
       "Soft turn budget for requesting a phase report; omit to use the configured default on dispatch or resume, or to keep the current budget when steering. A delivered steer restarts the count.",
     );

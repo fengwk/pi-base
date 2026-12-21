@@ -169,9 +169,13 @@ describe("JobRegistry", () => {
     expect(table.get(sub.id)).toMatchObject({ turns: 2, lastActivity: "reading" });
     expect(table.isWaiting("child")).toBe(true);
 
+    table.updateSubagent(sub.id, { summary: "Updated summary" });
+    expect(sub.summary).toBe("Updated summary");
+
     table.markEnded(sub.id, "completed");
-    table.updateSubagent(sub.id, { turns: 9 });
+    table.updateSubagent(sub.id, { turns: 9, summary: "Late summary" });
     expect(sub.turns).toBe(2);
+    expect(sub.summary).toBe("Updated summary");
 
     table.removeForRoot("root");
     expect(table.get(sub.id)).toBeUndefined();
@@ -219,6 +223,31 @@ describe("job session records", () => {
     const { starts, ended } = readBranchJobRecords(branch);
     expect([...starts.keys()]).toEqual(["jb_a", "jb_b"]);
     expect([...ended]).toEqual(["jb_a", "jb_c", "jb_d"]);
+  });
+
+  it("applies committed steer summary updates when replaying branch job records", () => {
+    // Intent: lost-job and compaction history must reflect the latest committed steer title without
+    // creating start records or trusting errors, unknown tools, blank titles, or post-end steers.
+    const branch = [
+      { type: "message", message: { role: "toolResult", toolName: "shell", details: { job: { id: "jb_sh", kind: "shell", summary: "npm test" } } } },
+      { type: "message", message: { role: "toolResult", toolName: "task", details: { job: { id: "jb_sub", kind: "subagent", summary: "Initial", sessionId: "s1", agentType: "worker" } } } },
+      { type: "message", message: { role: "toolResult", toolName: "task", details: { taskAction: { action: "steer", jobId: "jb_sub", sessionId: "s1", agentType: "worker" } } } },
+      { type: "message", message: { role: "toolResult", toolName: "task", details: { taskAction: { action: "steer", jobId: "jb_sub", sessionId: "s1", agentType: "worker", summary: "  Phase 2\nwork  " } } } },
+      { type: "message", message: { role: "toolResult", toolName: "task", details: { taskAction: { action: "steer", jobId: "jb_sub", sessionId: "s1", agentType: "worker", summary: "   " } } } },
+      { type: "message", message: { role: "toolResult", toolName: "task", isError: true, details: { taskAction: { action: "steer", jobId: "jb_sub", sessionId: "s1", agentType: "worker", summary: "From error" } } } },
+      { type: "message", message: { role: "toolResult", toolName: "other", details: { taskAction: { action: "steer", jobId: "jb_sub", sessionId: "s1", agentType: "worker", summary: "From other tool" } } } },
+      { type: "message", message: { role: "toolResult", toolName: "task", details: { taskAction: { action: "steer", jobId: "jb_sh", sessionId: "s1", agentType: "worker", summary: "Not for shell" } } } },
+      { type: "message", message: { role: "toolResult", toolName: "task", details: { taskAction: { action: "steer", jobId: "jb_missing", sessionId: "s2", agentType: "worker", summary: "No start" } } } },
+      { type: "message", message: { role: "toolResult", toolName: "task", details: { job: { id: "jb_done", kind: "subagent", summary: "Before end", sessionId: "s3", agentType: "worker" } } } },
+      { type: "custom_message", customType: "pi-base-job-result", details: { endedJobIds: ["jb_done"] } },
+      { type: "message", message: { role: "toolResult", toolName: "task", details: { taskAction: { action: "steer", jobId: "jb_done", sessionId: "s3", agentType: "worker", summary: "After end" } } } },
+    ] as unknown as SessionEntry[];
+
+    const { starts } = readBranchJobRecords(branch);
+    expect([...starts.keys()]).toEqual(["jb_sh", "jb_sub", "jb_done"]);
+    expect(starts.get("jb_sh")?.summary).toBe("npm test");
+    expect(starts.get("jb_sub")?.summary).toBe("Phase 2 work");
+    expect(starts.get("jb_done")?.summary).toBe("Before end");
   });
 
   it("tracks unfinished work in JobRegistry as direct managed jobs or openings, excluding detached services", () => {

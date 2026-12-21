@@ -1,6 +1,6 @@
 import { wakeSession } from "../jobs/delivery.js";
-import { JOB_STEER_MESSAGE, type TaskAction } from "../jobs/records.js";
-import { jobRegistry, type SubagentJob } from "../jobs/registry.js";
+import { JOB_STEER_MESSAGE, shortJobLabel, type TaskAction } from "../jobs/records.js";
+import { jobRegistry, type SubagentJob, type SubagentProgress } from "../jobs/registry.js";
 
 export type Rejection = "interrupted" | "failed" | "cancelled" | "stopped";
 type Reply = { delivered: true; action: TaskAction } | { delivered: false; reason: Rejection; error?: string };
@@ -10,6 +10,7 @@ interface Steer {
   sequence: number;
   prompt: string;
   agentType?: string;
+  summary?: string;
   maxTurns?: number;
   signal?: AbortSignal;
   authorize?: (source: string) => void;
@@ -29,10 +30,11 @@ export class SteerQueue {
   }
 
   enqueue(prompt: string, agentType: string | undefined, maxTurns?: number, signal?: AbortSignal,
-    authorize?: Steer["authorize"]): Promise<Reply> {
+    authorize?: Steer["authorize"], title?: string): Promise<Reply> {
+    const summary = title ? shortJobLabel(title) || undefined : undefined;
     return new Promise(resolve => {
       const withdraw = () => steer.finish({ delivered: false, reason: "interrupted" });
-      const steer: Steer = { prompt, agentType, maxTurns, signal, authorize, sequence: ++this.sequence,
+      const steer: Steer = { prompt, agentType, summary, maxTurns, signal, authorize, sequence: ++this.sequence,
         finish: reply => {
           const index = this.pending.indexOf(steer);
           if (index >= 0) this.pending.splice(index, 1);
@@ -81,8 +83,15 @@ export class SteerQueue {
       committed = true;
       this.delivered.push(head.prompt);
       this.restartBudget(head.maxTurns);
-      head.finish({ delivered: true, action: { action: "steer", jobId, sessionId, agentType: role, previousType } });
-      if (previousType) jobRegistry.updateSubagent(jobId, { agentType: role });
+      const summary = head.summary;
+      const patch: SubagentProgress = {};
+      if (previousType) patch.agentType = role;
+      if (summary && summary !== this.job.summary) patch.summary = summary;
+      head.finish({
+        delivered: true,
+        action: { action: "steer", jobId, sessionId, agentType: role, previousType, ...(summary ? { summary } : {}) },
+      });
+      if (patch.agentType !== undefined || patch.summary !== undefined) jobRegistry.updateSubagent(jobId, patch);
     }
   }
 

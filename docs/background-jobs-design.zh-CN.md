@@ -123,7 +123,7 @@ A 只接收 J1 和 J2 的回执。J3 的原始输出留在 B，B 负责把相关
 
 [`task` 参数](../src/subagent/schema.ts)中的 `prompt` 必填。新建时还需 `subagent_type`。传入 `session_id` 时可省略类型以沿用该会话的角色，或指定新的授权类型。`max_turns` 是正整数，控制本次工作的汇报提醒。
 
-可选的 `title` 只用于显示。长度不作为参数校验条件。生成展示摘要时去掉首尾空白、合并连续空白，超过 80 个 Unicode 码点时显示前 79 个码点和省略号。省略或留空时取 `prompt` 首行。派发和 resume 各生成新 Job 的摘要，steer 不改原摘要。`job_list` 输出、回执标题、任务树组件、`/jobs` 面板和保存的摘要使用同一标题，子会话和报告保留原始 `prompt`。
+可选的 `title` 用于展示与任务标识。长度不作为参数校验条件。生成展示摘要时去掉首尾空白、合并连续空白，超过 80 个 Unicode 码点时显示前 79 个码点和省略号。派发和 resume 各生成新 Job 的摘要（省略或留空时取 `prompt` 首行）；steer 仅在提交且传入非空 `title` 时更新当前 Job 的摘要，省略、留空或未提交则保持原摘要。`job_list` 输出、回执标题、任务树组件、`/jobs` 面板和保存的摘要使用同一标题，子会话和报告保留原始 `prompt`。
 
 | 调用时的事实 | 路由 | 成功返回点 |
 |---|---|---|
@@ -495,7 +495,7 @@ SDK 需要等待在途运行中止、执行关闭流程并记录停止回执时�
 | 条目 | 关键字段 | 用途 |
 |---|---|---|
 | `shell` / `task` 的工具结果 | `details.job`：`id`、`kind`、`summary`，按类型附 `sessionId`、`agentType`、`outputPath`、`pid` | 记录启动，`kind` 为 `shell`、`subagent` 或 `detached` |
-| `task` 的操作确认 | `details.taskAction`：动作、Job ID、会话 ID、角色和可选的切换前角色 | 区分 `dispatch`、`resume`、`steer`；steer 不增加启动记录 |
+| `task` 的操作确认 | `details.taskAction`：动作、Job ID、会话 ID、角色、可选的切换前角色与可选的更新后摘要 `summary` | 区分 `dispatch`、`resume`、`steer`；steer 不增加启动记录，带 `summary` 时在回放中覆盖对应活动 Job 的摘要 |
 | `pi-base-job-result` 自定义消息 | `details.endedJobIds`、`details.jobs[]`，取消时可附 `reason`、`cause`，连带停止可附原始触发来源 `origin`；清理异常、退出移交或退出时已确认清理时附 `cleanup`（`unconfirmed`、`deferred_on_quit` 或退出时的 `confirmed`） | 确认回执，保存各项结果、摘要、时长和最终角色 |
 | `job_cancel`（及只读历史 `jobs` 取消）工具结果 | `details.endedJobIds`、`outcomes` | 记录本次取消取得的结束事实，结束 ID 可包含递归停止的后代 |
 | `pi-base-job-end` 内部条目 | `data.endedJobIds`、`reason: "model"`、`outcomes` | 持久化嵌套取消，不展示给模型 |
