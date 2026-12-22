@@ -148,6 +148,17 @@ async function runTwoJobs(mode: Parameters<typeof launch>[0], tuiMode?: "regular
   const aId = starts.find(start => start.call === "launch-a")!.id;
   const bId = starts.find(start => start.call === "launch-b")!.id;
   expect(aId).not.toBe(bId);
+  if (mode === "rpc") {
+    await wait("RPC jobs status", () => output.split("\n").some(line => {
+      try {
+        const event = JSON.parse(line);
+        if (event.type !== "extension_ui_request" || event.method !== "setStatus" || event.statusKey !== "pi-base:jobs" || !event.statusText) return false;
+        const status = JSON.parse(event.statusText);
+        return status.v === 1 && status.jobs.some((job: { id: string }) => job.id === aId)
+          && status.jobs.some((job: { id: string }) => job.id === bId);
+      } catch { return false; }
+    }));
+  }
   const receiptPainted = (id: string) => output.split("\n").some(line =>
     line.includes("[completed ·") && line.includes(`jb_…${id.slice(-6)}]`));
   const bothAlive = () => {
@@ -202,6 +213,15 @@ async function runTwoJobs(mode: Parameters<typeof launch>[0], tuiMode?: "regular
     } else child.stdin.end();
   }
   await exit();
+  if (mode === "rpc") {
+    expect(output.split("\n").some(line => {
+      try {
+        const event = JSON.parse(line);
+        return event.type === "extension_ui_request" && event.method === "setStatus"
+          && event.statusKey === "pi-base:jobs" && event.statusText === undefined;
+      } catch { return false; }
+    })).toBe(true);
+  }
   expect(alive(worker("b")!)).toBe(false);
   expect(output).toContain("ANSWER_B");
   const bRequest = readFileSync(file(`request-${bCall}`), "utf8");

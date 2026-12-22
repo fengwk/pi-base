@@ -32,6 +32,7 @@ import { registerNotifySupport, type RegisterNotifySupportOptions } from "./noti
 import { hasUnfinishedJobs } from "./jobs/registry.js";
 import { hasPendingJobWake } from "./jobs/delivery.js";
 import { registerJobSupport } from "./jobs/index.js";
+import { registerJobsStatus } from "./jobs/rpc-status.js";
 import { registerJobsTools } from "./jobs/jobs-tool.js";
 import { cleanJobLogsOnce } from "./jobs/shell-jobs.js";
 import { registerAgentSupport } from "./agent-support.js";
@@ -327,6 +328,7 @@ export default function piBaseExtension(pi: ExtensionAPI, options: PiBaseExtensi
     if (kept.length !== messages.length) return { messages: kept };
   });
   registerJobSupport(pi);
+  registerJobsStatus(pi);
   // Stop jobs before awaiting shared LSP shutdown; a late result must not wake the outgoing session.
   onSessionClose(pi, (ctx) => {
     const root = isRootSession(ctx);

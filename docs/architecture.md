@@ -4,6 +4,16 @@
 
 # Architecture
 
+## RPC job status
+
+In `ctx.mode === "rpc"`, the root session publishes `ctx.ui.setStatus("pi-base:jobs", json)` through Pi's `extension_ui_request` / `setStatus` event. The JSON contract is:
+
+```json
+{"v":1,"jobs":[{"id":"jb_example","kind":"subagent","status":"running","turns":3,"toolCalls":7,"activity":"read","model":"provider/model"}]}
+```
+
+Only running session-managed jobs in the current session's delegation tree appear; detached processes are excluded. `kind` is `shell` or `subagent`. Counters, activity and model are optional. Activity reuses the widget's live tool name (single line, at most 200 characters), without raw arguments or stale monitor previews; shell activity is omitted. Updates are deduplicated and throttled to one per second. The UTF-8 JSON is limited to 8 KiB: activity is removed first, then newest jobs are omitted. When all jobs finish, the status is cleared immediately with `undefined`; session close clears it and releases the unreferenced timer and subscription. TUI, print, JSON and child sessions do not publish this key.
+
 ## Extension entry point
 
 The package entry is [`index.ts`](../index.ts); the actual initialization is done by `piBaseExtension` in [`src/index-impl.ts`](../src/index-impl.ts).
