@@ -27,7 +27,7 @@ Finds files and directories with `fd` by glob.
 | `limit` | no | `1000` | Maximum number of results |
 | `timeout_seconds` | no | none | Optional timeout |
 
-`path` has no implicit default. Pass `"."` to search the current directory. A blank path or a lone `@` is rejected. Leading and trailing spaces in a directory name are preserved.
+`path` has no implicit default. Pass `"."` to search the current directory. A blank path is rejected. `@` names a literal directory. Leading and trailing spaces in a directory name are preserved.
 
 ## Glob scope
 

@@ -190,7 +190,7 @@ Path-based tools support:
 
 - Relative paths, based on `workdir` or the current session cwd.
 - Absolute paths.
-- One optional leading `@` in `path` or `workdir`. To name a directory that literally starts with `@`, use `./@team` or `@@team`.
+- A leading `@` in `path` or `workdir` is literal. Use `@team` directly, not `@@team`.
 - `~/`, `$HOME/`, `${HOME}/`.
 - When `path` is absent, exactly one of `file`, `filePath`, or `file_path` can supply it.
 
