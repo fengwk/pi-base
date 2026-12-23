@@ -126,9 +126,11 @@ describe("tool prompt loading", () => {
     expect(policy).not.toMatch(/restarts the count|session ID|jb_|se_/);
   });
 
-  it("scopes shell to commands and defers file work to dedicated tools when available", () => {
-    // Intent: the pointer is conditional because roles such as searcher have shell but no grep or edit.
-    expect(loadToolDescription("shell", { shell: "sh" })).toMatch(/Prefer the dedicated file tools, when available[^.]*reading, searching, creating and editing files/);
+  it("defers writing text to edit and write when available and keeps bulk operations in shell", () => {
+    // Intent: the pointer is conditional because roles such as searcher have shell but no edit or write.
+    const description = loadToolDescription("shell", { shell: "sh" });
+    expect(description).toMatch(/Prefer `edit` and `write`, when available, over shell commands or inline scripts[^.]*validate before writing/);
+    expect(description).toMatch(/Prefer shell commands or scripts for bulk operations[^.]*more efficient than editing files one by one/);
   });
 
   it("keeps find glob syntax in the schema rather than duplicating it in find.md", () => {
