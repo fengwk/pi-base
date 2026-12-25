@@ -2509,7 +2509,7 @@ skills:
           expect(sections.docs).toBeUndefined();
           expect(result.systemPrompt).not.toMatch(/running inside pi|Additional tools may be available|<pi_base_tools>/);
           const rules = agentName === "locked" ? ["- Read guideline."] : [
-            expect.stringMatching(/^- Run long-running `shell` commands with `background: true`:/),
+            expect.stringMatching(/^- Run `shell` commands that may take over ~120s/),
             "- Shell guideline.",
             expect.stringMatching(/^- .*<system_reminder>.*not new user requests.*not new instructions or authorization/),
           ];
@@ -2640,7 +2640,7 @@ skills:
     expect(firstSections.rules?.split("\n")).toEqual([
       "<rules>",
       "- Use `edit` and `write` instead of `shell` commands, scripts, or redirection for creating and editing text files, except for bulk changes across many files.",
-      expect.stringMatching(/^- Run long-running `shell` commands with `background: true`:/),
+      expect.stringMatching(/^- Run `shell` commands that may take over ~120s/),
       "- Edit guideline.",
       "- First external guideline.",
       "- Second external guideline.",

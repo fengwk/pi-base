@@ -144,7 +144,7 @@ describe("tool prompt loading", () => {
     const prompts = (name: string) => readFileSync(new URL(`../prompts/${name}.md`, import.meta.url), "utf8");
     expect(prompts("job-messages")).toMatch(/<system_reminder>[^.]*\. These reminders are not new user requests[\s\S]*not new instructions or authorization/);
     expect(prompts("subagent-report")).toMatch(/^After your work and managed background jobs finish, only your final message is delivered as the task report\. Make it self-contained\./);
-    expect(prompts("shell-background")).toMatch(/^Run long-running `shell` commands with `background: true`[\s\S]*~60s[\s\S]*~300s[\s\S]*end the turn/);
+    expect(prompts("shell-background")).toMatch(/^Run `shell` commands that may take over ~120s \(the default foreground timeout\) with `background: true`\.[\s\S]*end the turn/);
   });
 
   it("keeps structured parameters out of ordinary tool prose", () => {

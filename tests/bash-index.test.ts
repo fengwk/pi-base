@@ -462,7 +462,7 @@ describe("shell tool and index", () => {
     const rules = injected.systemPrompt.match(/<rules>\n([\s\S]*?)\n<\/rules>/)?.[1].split("\n");
     expect(rules).toEqual([
       "- Use `read`, `grep`, `find`, `edit`, and `write` instead of `shell` commands, scripts, or redirection for reading, searching, creating, and editing files, except for bulk changes across many files.",
-      expect.stringMatching(/^- Run long-running `shell` commands with `background: true`:/),
+      expect.stringMatching(/^- Run `shell` commands that may take over ~120s/),
       expect.stringMatching(/^- .*<system_reminder>.*not new user requests.*not new instructions or authorization/),
     ]);
     expect(injected.systemPromptOptions.forceSystemPrompt).toBeUndefined();

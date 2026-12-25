@@ -1,1 +1,1 @@
-Run long-running `shell` commands with `background: true`: over ~60s, prefer background when independent work can proceed; over ~300s, use background unless there is a specific reason to run in the foreground—even if no independent work remains, end the turn so the user can interact or cancel.
+Run `shell` commands that may take over ~120s (the default foreground timeout) with `background: true`. If no independent work remains, end the turn so the user can interact or cancel.

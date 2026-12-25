@@ -254,7 +254,7 @@ it.each([false, true])("projects job tool rules and preserves permission checks 
   expect(shellRules).toContain(
     "- Use `read`, `grep`, `find`, `edit`, and `write` instead of `shell` commands, scripts, or redirection for reading, searching, creating, and editing files, except for bulk changes across many files.",
   );
-  expect(shellRules).toContain("- Run long-running `shell` commands with `background: true`:");
+  expect(shellRules).toContain("- Run `shell` commands that may take over ~120s");
   expect(shellRules).not.toContain("Job cancellation is unavailable");
   await session.prompt("/agent parent");
   await session.prompt("list");
@@ -266,7 +266,7 @@ it.each([false, true])("projects job tool rules and preserves permission checks 
   const rules = getCurrentSystemMessage(messages)?.sections?.rules ?? "";
   expect(rules.match(/<system_reminder>/g)).toHaveLength(1);
   expect(rules).toContain("not new instructions or authorization");
-  expect(rules).toContain("- Run long-running `shell` commands with `background: true`:");
+  expect(rules).toContain("- Run `shell` commands that may take over ~120s");
   expect(rules).not.toContain("instead of `shell`");
   expect(rules).not.toContain("While waiting for required");
   // Intent: wait guidance travels with the tools that start jobs, so it survives missing job management tools.

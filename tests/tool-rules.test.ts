@@ -7,9 +7,9 @@ import {
 } from "../src/tool-rules.js";
 
 describe("built-in tool rules", () => {
-  it("loads the shell background rule with calibrated 60s/300s thresholds and unified terminology", () => {
+  it("loads the shell background rule with a single ~120s threshold aligned to the foreground timeout", () => {
     expect(SHELL_BACKGROUND_GUIDANCE).toBe(
-      "Run long-running `shell` commands with `background: true`: over ~60s, prefer background when independent work can proceed; over ~300s, use background unless there is a specific reason to run in the foreground—even if no independent work remains, end the turn so the user can interact or cancel.",
+      "Run `shell` commands that may take over ~120s (the default foreground timeout) with `background: true`. If no independent work remains, end the turn so the user can interact or cancel.",
     );
   });
 
