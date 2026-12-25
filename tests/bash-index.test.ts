@@ -434,8 +434,8 @@ describe("shell tool and index", () => {
     expect(shellResult.isError).toBe(true);
   });
 
-  it("enables the default base tool set and injects job message rules without a tools section", async () => {
-    // Intent: the default loadout exposes shell, runtime jobs, and the job message system rule.
+  it("enables the default base tool set and injects tool and job message rules without a tools section", async () => {
+    // Intent: the default loadout exposes shell, runtime jobs, built-in tool rules, and the job message system rule.
     const registry = createToolRegistry();
     piBaseExtension(registry.pi as any);
     await registry.emit("session_start", { reason: "startup" });
@@ -461,6 +461,8 @@ describe("shell tool and index", () => {
     expect(injected.systemPromptOptions.customPrompt).toBe(expectedPreamble);
     const rules = injected.systemPrompt.match(/<rules>\n([\s\S]*?)\n<\/rules>/)?.[1].split("\n");
     expect(rules).toEqual([
+      "- Use `read`, `grep`, `find`, `edit`, and `write` instead of `shell` commands, scripts, or redirection for reading, searching, creating, and editing files.",
+      expect.stringMatching(/^- Run long-running `shell` commands with `background: true`:/),
       expect.stringMatching(/^- .*<system_reminder>.*not new user requests.*not new instructions or authorization/),
     ]);
     expect(injected.systemPromptOptions.forceSystemPrompt).toBeUndefined();

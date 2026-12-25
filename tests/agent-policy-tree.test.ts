@@ -248,8 +248,13 @@ it.each([false, true])("projects job tool rules and preserves permission checks 
   }, "tui");
   await session.prompt("list");
   const shellRules = getCurrentSystemMessage(requests[0].messages)?.sections?.rules ?? "";
-  // Intent: automatic result guidance still applies when the host suppresses job management tools.
+  // Intent: automatic result guidance still applies when the host suppresses job management tools,
+  // and default loadouts include both dedicated file-tool and shell-background rules.
   expect(shellRules.match(/<system_reminder>/g)).toHaveLength(1);
+  expect(shellRules).toContain(
+    "- Use `read`, `grep`, `find`, `edit`, and `write` instead of `shell` commands, scripts, or redirection for reading, searching, creating, and editing files.",
+  );
+  expect(shellRules).toContain("- Run long-running `shell` commands with `background: true`:");
   expect(shellRules).not.toContain("Job cancellation is unavailable");
   await session.prompt("/agent parent");
   await session.prompt("list");
@@ -261,6 +266,8 @@ it.each([false, true])("projects job tool rules and preserves permission checks 
   const rules = getCurrentSystemMessage(messages)?.sections?.rules ?? "";
   expect(rules.match(/<system_reminder>/g)).toHaveLength(1);
   expect(rules).toContain("not new instructions or authorization");
+  expect(rules).toContain("- Run long-running `shell` commands with `background: true`:");
+  expect(rules).not.toContain("instead of `shell`");
   expect(rules).not.toContain("While waiting for required");
   // Intent: wait guidance travels with the tools that start jobs, so it survives missing job management tools.
   for (const name of ["shell", "task"]) {
@@ -1815,6 +1822,41 @@ it.each(DERIVED_JOBS_MATRIX)(
     }
   },
 );
+
+it("omits shell-background guidance when codemode:only hides shell and keeps <rules> stable across reordered runs", async () => {
+  // Intent: nested codemode calls reject background:true, so hidden shell must not emit background guidance,
+  // while reordering the same direct tool set across runs must keep <rules> unchanged with no system patch.
+  const { session, requests } = await setup([{ text: "ok" }], (api) => {
+    createCodemodeExtension({ mode: "only" })(api);
+    piBaseExtension(api);
+  }, "tui");
+  session.setActiveToolsByName([...session.getActiveToolNames(), "codemode"]);
+  await session.prompt("hidden shell");
+  const hiddenSections = getCurrentSystemMessage(requests[0].messages)?.sections;
+  expect(getCurrentTools(requests[0].messages).map(({ name }) => name)).toEqual(["codemode"]);
+  expect(hiddenSections?.rules ?? "").not.toContain("background: true");
+  expect(hiddenSections?.rules ?? "").not.toContain("instead of `shell`");
+  expect(hiddenSections?.codemode).toContain("Prefer the dedicated file tools, when available, over shell commands");
+  await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
+
+  const direct = await openCustomSession({
+    extensionFactories: [{ name: "pi-base", factory: piBaseExtension }],
+    steps: [{ text: "r1" }, { text: "r2" }],
+  });
+  direct.session.setActiveToolsByName(["write", "shell", "edit", "read"]);
+  await direct.session.prompt("first");
+  direct.session.setActiveToolsByName(["read", "edit", "write", "shell"]);
+  await direct.session.prompt("second");
+  expect(direct.errors).toEqual([]);
+  const firstRules = getCurrentSystemMessage(direct.requests[0].messages)?.sections?.rules;
+  const secondRules = getCurrentSystemMessage(direct.requests[1].messages)?.sections?.rules;
+  expect(firstRules).toBe(secondRules);
+  expect(firstRules).toContain(
+    "- Use `read`, `edit`, and `write` instead of `shell` commands, scripts, or redirection for reading, creating, and editing files.",
+  );
+  // No section diff means no mid-conversation system patch message was appended between runs.
+  expect(direct.requests[1].messages.filter((m) => m.role === "system")).toHaveLength(1);
+});
 
 it("preserves host tool narrowing on unbound headless default sessions when toolModels allows startup tools", async () => {
   // Intent: self-audit finding — when bindExtensions() was not called (no session_start),

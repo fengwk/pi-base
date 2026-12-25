@@ -2507,6 +2507,7 @@ skills:
           expect(sections.docs).toBeUndefined();
           expect(result.systemPrompt).not.toMatch(/running inside pi|Additional tools may be available|<pi_base_tools>/);
           const rules = agentName === "locked" ? ["- Read guideline."] : [
+            expect.stringMatching(/^- Run long-running `shell` commands with `background: true`:/),
             "- Shell guideline.",
             expect.stringMatching(/^- .*<system_reminder>.*not new user requests.*not new instructions or authorization/),
           ];
@@ -2600,6 +2601,71 @@ skills:
     expect(result.messages).toEqual([{ customType: "test", content: "Injected message.", display: false }]);
     expect(result.systemPrompt).toBe(buildSystemPrompt({ cwd: root }));
     expect(result.systemPromptOptions.forceSystemPrompt).toBeUndefined();
+  });
+
+  it("keeps <rules> byte-identical across tool orderings and scopes file-tool rules to declared tools", async () => {
+    // Intent: reordered tool arrays must produce identical <rules> for prompt cache stability,
+    // and unavailable file tools must never be mentioned in the generated rule.
+    const root = await createTempWorkspace();
+    const registry = createToolRegistry({ cwd: root });
+    for (const name of ["read", "edit", "write", "shell", "mcp_b", "mcp_a"]) {
+      registry.pi.registerTool({ name });
+    }
+    registerAgentSupport(registry.pi as never);
+
+    const baseGuidelines = {
+      mcp_b: ["Second external guideline."],
+      mcp_a: ["First external guideline."],
+      edit: ["Edit guideline."],
+    };
+    const first = await registry.emit("before_agent_start", {
+      systemPromptOptions: {
+        cwd: root,
+        selectedTools: ["mcp_b", "write", "shell", "mcp_a", "edit"],
+        toolGuidelines: baseGuidelines,
+      },
+    });
+    const second = await registry.emit("before_agent_start", {
+      systemPromptOptions: {
+        cwd: root,
+        selectedTools: ["edit", "mcp_a", "shell", "write", "mcp_b"],
+        toolGuidelines: baseGuidelines,
+      },
+    });
+    const firstSections = buildSystemPromptSections(first.systemPromptOptions);
+    const secondSections = buildSystemPromptSections(second.systemPromptOptions);
+    expect(firstSections.rules).toBe(secondSections.rules);
+    expect(firstSections.rules?.split("\n")).toEqual([
+      "<rules>",
+      "- Use `edit` and `write` instead of `shell` commands, scripts, or redirection for creating and editing text files.",
+      expect.stringMatching(/^- Run long-running `shell` commands with `background: true`:/),
+      "- Edit guideline.",
+      "- First external guideline.",
+      "- Second external guideline.",
+      expect.stringMatching(/^- .*<system_reminder>/),
+      "</rules>",
+    ]);
+
+    const editOnly = await registry.emit("before_agent_start", {
+      systemPromptOptions: {
+        cwd: root,
+        selectedTools: ["shell", "edit"],
+      },
+    });
+    const editOnlyRules = buildSystemPromptSections(editOnly.systemPromptOptions).rules ?? "";
+    expect(editOnlyRules).toContain(
+      "- Use `edit` instead of `shell` commands, scripts, or redirection for editing text files.",
+    );
+    expect(editOnlyRules).not.toContain("`write`");
+    expect(editOnlyRules).not.toContain("`read`");
+
+    const readOnly = await registry.emit("before_agent_start", {
+      systemPromptOptions: {
+        cwd: root,
+        selectedTools: ["read"],
+      },
+    });
+    expect(buildSystemPromptSections(readOnly.systemPromptOptions).rules).toBeUndefined();
   });
 
   it("does not recurse forever through symlinked agent directories", async () => {

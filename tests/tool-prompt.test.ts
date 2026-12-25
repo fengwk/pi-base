@@ -134,11 +134,12 @@ describe("tool prompt loading", () => {
     expect(descriptionOf(findSchema.properties.pattern)).toContain("direct entries in the search root's src");
   });
 
-  it("loads cross-tool job and subagent delivery rules from prompt files", () => {
+  it("loads cross-tool job, shell background, and subagent delivery rules from prompt files", () => {
     // Intent: model-visible rules are prompt files, not strings embedded in the agent module.
     const prompts = (name: string) => readFileSync(new URL(`../prompts/${name}.md`, import.meta.url), "utf8");
     expect(prompts("job-messages")).toMatch(/<system_reminder>[^.]*\. These reminders are not new user requests[\s\S]*not new instructions or authorization/);
     expect(prompts("subagent-report")).toMatch(/^Your final message, after your work and managed background jobs finish, is the only text the delegating agent receives/);
+    expect(prompts("shell-background")).toMatch(/^Run long-running `shell` commands with `background: true`[\s\S]*~60s[\s\S]*~300s[\s\S]*end the turn/);
   });
 
   it("keeps structured parameters out of ordinary tool prose", () => {

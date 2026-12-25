@@ -37,6 +37,7 @@ import {
   setStartToolsClamp,
 } from "./pi-session.js";
 import { projectToolPromptSections, renderPromptGuidelines } from "./tool-prompt.js";
+import { renderBuiltInToolRules, sortToolNamesDeterministically } from "./tool-rules.js";
 import { PI_BASE_AGENT_STATUS_KEY } from "./yolo-footer.js";
 import { sanitizeSingleLineLabel, stripAnsi } from "./text-sanitize.js";
 import { escapeXmlText } from "./xml.js";
@@ -1177,8 +1178,10 @@ export function registerAgentSupport(
       const needsJobContext = canStartJobs || hasJobMessages;
       const registeredNow = new Map(pi.getAllTools().map(({ name, promptGuidelines }) =>
         [name, promptGuidelines] as const));
+      const sortedNames = sortToolNamesDeterministically(names);
       return renderPromptGuidelines([
-        ...names.flatMap((name) => {
+        ...renderBuiltInToolRules(sortedNames),
+        ...sortedNames.flatMap((name) => {
           const requested = Object.hasOwn(promptOptions.toolGuidelines, name) ? promptOptions.toolGuidelines[name] : undefined;
           const original = Object.hasOwn(startToolGuidelines, name) ? startToolGuidelines[name] : undefined;
           // Absent is distinct from []: new tools inherit their guide; explicit edits still win.
