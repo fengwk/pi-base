@@ -7,10 +7,6 @@ export function pathApiForPlatform(platform?: NodeJS.Platform): typeof posix | t
   return platform === "win32" ? win32 : posix;
 }
 
-export function stripAtPrefix(value: string): string {
-  return value.startsWith("@") ? value.slice(1) : value;
-}
-
 export function normalizeSlashes(value: string): string {
   return value.replace(/\\/g, "/");
 }
@@ -37,13 +33,12 @@ export function isHomeShortcutPath(value: string): boolean {
     || value.startsWith("${HOME}\\");
 }
 
-/** Consume one optional @ marker. Keep the unprefixed spelling for messages, and use the absolute path for I/O. */
+/** Keep the literal spelling (including a leading @) for messages, and use the absolute path for I/O. */
 export function resolveToolPath(
-  input: string,
+  rawPath: string,
   cwd: string,
   platform?: NodeJS.Platform,
 ): { rawPath: string; absolutePath: string } {
-  const rawPath = stripAtPrefix(input);
   const expanded = expandHomePath(normalizeSlashes(rawPath));
   return { rawPath, absolutePath: pathApiForPlatform(platform).resolve(cwd, expanded) };
 }
@@ -92,7 +87,7 @@ export interface ResolvedToolWorkdir {
 
 export function describeToolWorkdirForDisplay(workdir: unknown, cwd?: string): { rawWorkdir: string; usedDefault: boolean } {
   if (workdir === undefined || workdir === null) return { rawWorkdir: cwd ?? ".", usedDefault: true };
-  const rawWorkdir = stripAtPrefix(String(workdir));
+  const rawWorkdir = String(workdir);
   if (rawWorkdir.trim().length === 0) return { rawWorkdir: "<invalid-workdir>", usedDefault: false };
   return { rawWorkdir, usedDefault: false };
 }

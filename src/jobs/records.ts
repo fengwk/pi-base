@@ -15,6 +15,7 @@ export interface TaskAction {
   sessionId: string;
   agentType: string;
   previousType?: string;
+  summary?: string;
 }
 /** Lost-job, compaction or request-only active job reminder (§10.7). */
 export const JOB_REMINDER_MESSAGE = "pi-base-job-reminder";
@@ -105,6 +106,15 @@ export function readEndedJobIds(details: unknown): string[] {
   return details.endedJobIds.filter((id): id is string => typeof id === "string");
 }
 
+/** The steer summary update in a `task` tool result's `details`, if any. */
+function readSteerSummaryUpdate(details: unknown): { jobId: string; summary: string } | undefined {
+  if (!isRecord(details) || !isRecord(details.taskAction)) return undefined;
+  const { action, jobId, summary } = details.taskAction;
+  if (action !== "steer" || typeof jobId !== "string" || typeof summary !== "string") return undefined;
+  const normalized = shortJobLabel(summary);
+  return normalized ? { jobId, summary: normalized } : undefined;
+}
+
 /** Third-party tools and unrelated custom entries may use the same details keys. */
 export function readBranchJobRecords(branch: readonly SessionEntry[]) {
   const starts = new Map<string, JobStartRecord>();
@@ -120,7 +130,15 @@ export function readBranchJobRecords(branch: readonly SessionEntry[]) {
       details = entry.message.details;
       if (toolName !== "job_cancel" && toolName !== "jobs") {
         const start = readJobStart(details);
-        if (start && toolName === (start.kind === "subagent" ? "task" : "shell") && !starts.has(start.id)) starts.set(start.id, start);
+        if (start) {
+          if (toolName === (start.kind === "subagent" ? "task" : "shell") && !starts.has(start.id)) starts.set(start.id, start);
+        } else if (toolName === "task" && entry.message.isError !== true) {
+          const update = readSteerSummaryUpdate(details);
+          if (update && !ended.has(update.jobId)) {
+            const existing = starts.get(update.jobId);
+            if (existing?.kind === "subagent") starts.set(update.jobId, { ...existing, summary: update.summary });
+          }
+        }
         continue;
       }
       fallback = "cancelled";

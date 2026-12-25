@@ -904,7 +904,7 @@ describe("runSubagent", () => {
 
     const ok = await runCase(false);
     expect(ok.steer).toHaveBeenCalledTimes(1);
-    expect(ok.steer).toHaveBeenCalledWith(expect.stringContaining("delegated task turn budget"));
+    expect(ok.steer).toHaveBeenCalledWith(expect.stringContaining("turn budget for this task"));
     expect(ok.steer).toHaveBeenCalledWith(expect.stringContaining("phase report"));
     expect(ok.child.abort).toHaveBeenCalledTimes(0);
     expect(ok.result).toMatchObject({ sessionId: "child-turn-limit", state: "completed", report: "final answer" });
@@ -1006,7 +1006,7 @@ describe("runSubagent", () => {
     );
 
     expect(steer).toHaveBeenCalledTimes(2);
-    expect(steer).toHaveBeenNthCalledWith(1, expect.stringContaining("delegated task turn budget"));
+    expect(steer).toHaveBeenNthCalledWith(1, expect.stringContaining("turn budget for this task"));
     expect(steer).toHaveBeenNthCalledWith(2, expect.stringContaining("updated phase report"));
     expect(progress).toContain("turn budget reached (2/2); asking subagent for a phase report");
     expect(progress).toContain("turn budget still exceeded (7/2); asking subagent for an updated phase report");

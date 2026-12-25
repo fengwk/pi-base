@@ -75,7 +75,8 @@ export function renderFileToolsOverShellRule(declaredTools: ReadonlySet<string>)
   const toolList = formatOxfordList(present.map((name) => `\`${name}\``));
   const shellAlternative = hasMutate ? "`shell` commands, scripts, or redirection" : "`shell` commands";
   const target = hasInspect ? "files" : "text files";
-  return `Use ${toolList} instead of ${shellAlternative} for ${formatOxfordList(actions)} ${target}.`;
+  const bulkException = hasMutate ? ", except for bulk changes across many files" : "";
+  return `Use ${toolList} instead of ${shellAlternative} for ${formatOxfordList(actions)} ${target}${bulkException}.`;
 }
 
 /**

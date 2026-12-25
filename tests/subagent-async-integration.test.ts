@@ -107,7 +107,7 @@ describe("offline real-session async subagent integration", () => {
     expect(child.requests).toHaveLength(2);
     const request = JSON.stringify(child.requests[1]);
     expect(request.split("UNIQUE-INPUT")).toHaveLength(count + 1);
-    expect(request.includes("delegated task turn budget")).toBe(!count);
+    expect(request.includes("turn budget for this task")).toBe(!count);
     if (count) expect(request.indexOf("noop ok")).toBeLessThan(request.indexOf("UNIQUE-INPUT"));
     if (mode === "switch") {
       expect(request.indexOf("NEW-ROLE")).toBeGreaterThan(0);
@@ -152,7 +152,7 @@ describe("offline real-session async subagent integration", () => {
     release.open();
     const result = await run;
     expect((await Promise.all(pending)).every(reply => reply.delivered)).toBe(true);
-    expect(child.requests.map(r => JSON.stringify(r).includes("delegated task turn budget"))).toEqual([false, false, false, true]);
+    expect(child.requests.map(r => JSON.stringify(r).includes("turn budget for this task"))).toEqual([false, false, false, true]);
     expect(result.block!.split("<steer>")).toHaveLength(3);
     expect(result.block).not.toContain("turn budget");
   });
@@ -368,7 +368,7 @@ describe("offline real-session async subagent integration", () => {
     await expect.poll(() => job.outcome).toBe("completed");
     expect(getMaxTurns).not.toHaveBeenCalled();
     expect(customEntries(child.session, "pi-base-job-steer")).toHaveLength(1);
-    expect(child.requests.map(request => JSON.stringify(request).includes("delegated task turn budget")))
+    expect(child.requests.map(request => JSON.stringify(request).includes("turn budget for this task")))
       .toEqual([...Array.from({ length: expectedBudget + 1 }, () => false), true]);
   });
 

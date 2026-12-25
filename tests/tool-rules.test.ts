@@ -16,27 +16,27 @@ describe("built-in tool rules", () => {
   it.each([
     [
       ["read", "grep", "find", "edit", "write", "shell"],
-      "Use `read`, `grep`, `find`, `edit`, and `write` instead of `shell` commands, scripts, or redirection for reading, searching, creating, and editing files.",
+      "Use `read`, `grep`, `find`, `edit`, and `write` instead of `shell` commands, scripts, or redirection for reading, searching, creating, and editing files, except for bulk changes across many files.",
     ],
     [
       ["edit", "write", "shell"],
-      "Use `edit` and `write` instead of `shell` commands, scripts, or redirection for creating and editing text files.",
+      "Use `edit` and `write` instead of `shell` commands, scripts, or redirection for creating and editing text files, except for bulk changes across many files.",
     ],
     [
       ["edit", "shell"],
-      "Use `edit` instead of `shell` commands, scripts, or redirection for editing text files.",
+      "Use `edit` instead of `shell` commands, scripts, or redirection for editing text files, except for bulk changes across many files.",
     ],
     [
       ["write", "shell"],
-      "Use `write` instead of `shell` commands, scripts, or redirection for creating or overwriting text files.",
+      "Use `write` instead of `shell` commands, scripts, or redirection for creating or overwriting text files, except for bulk changes across many files.",
     ],
     [
       ["read", "edit", "shell"],
-      "Use `read` and `edit` instead of `shell` commands, scripts, or redirection for reading and editing files.",
+      "Use `read` and `edit` instead of `shell` commands, scripts, or redirection for reading and editing files, except for bulk changes across many files.",
     ],
     [
       ["read", "write", "shell"],
-      "Use `read` and `write` instead of `shell` commands, scripts, or redirection for reading and writing files.",
+      "Use `read` and `write` instead of `shell` commands, scripts, or redirection for reading and writing files, except for bulk changes across many files.",
     ],
     [
       ["read", "grep", "find", "shell"],
@@ -80,7 +80,7 @@ describe("built-in tool rules", () => {
     const second = renderBuiltInToolRules(["read", "grep", "find", "edit", "write", "shell"]);
     expect(first).toEqual(second);
     expect(first).toEqual([
-      "Use `read`, `grep`, `find`, `edit`, and `write` instead of `shell` commands, scripts, or redirection for reading, searching, creating, and editing files.",
+      "Use `read`, `grep`, `find`, `edit`, and `write` instead of `shell` commands, scripts, or redirection for reading, searching, creating, and editing files, except for bulk changes across many files.",
       SHELL_BACKGROUND_GUIDANCE,
     ]);
   });

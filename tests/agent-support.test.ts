@@ -2106,9 +2106,10 @@ skills:
 
   it.each([
     ["Agent-owned preamble.", "Base rules.", "Agent-owned preamble.\n\nBase rules."],
+    ["Agent-owned preamble.", "<runtime>\nAgent Loop\n</runtime>\n", "Agent-owned preamble.\n\n<runtime>\nAgent Loop\n</runtime>"],
     ["Agent-owned preamble.", "", "Agent-owned preamble."],
     ["Agent-owned preamble.", "  \n", "Agent-owned preamble."],
-  ])("appends base prompt text to the preamble without a section tag (%#)", async (body, base, expected) => {
+  ])("keeps base prompt text and its tags in the preamble without an extra section (%#)", async (body, base, expected) => {
     // Intent: base.md is inserted verbatim after the agent body; an empty file leaves the prompt untouched.
     const root = await createTempWorkspace();
     const agentDir = await createTempWorkspace();
@@ -2124,6 +2125,7 @@ skills:
       expect(result.systemPromptOptions.customPrompt).toBe(expected);
       expect(sections.preamble).toBe(expected);
       expect(sections).not.toHaveProperty("base");
+      expect(sections).not.toHaveProperty("runtime");
       expect(sections).not.toHaveProperty("tools");
       expect(result.systemPrompt).toMatch(new RegExp(`^${expected.replace(/[.*+?^${}()|[\]\\]/g, "\\$&").replace(/\n/g, "\\n")}`));
     } finally {
@@ -2637,7 +2639,7 @@ skills:
     expect(firstSections.rules).toBe(secondSections.rules);
     expect(firstSections.rules?.split("\n")).toEqual([
       "<rules>",
-      "- Use `edit` and `write` instead of `shell` commands, scripts, or redirection for creating and editing text files.",
+      "- Use `edit` and `write` instead of `shell` commands, scripts, or redirection for creating and editing text files, except for bulk changes across many files.",
       expect.stringMatching(/^- Run long-running `shell` commands with `background: true`:/),
       "- Edit guideline.",
       "- First external guideline.",
@@ -2654,7 +2656,7 @@ skills:
     });
     const editOnlyRules = buildSystemPromptSections(editOnly.systemPromptOptions).rules ?? "";
     expect(editOnlyRules).toContain(
-      "- Use `edit` instead of `shell` commands, scripts, or redirection for editing text files.",
+      "- Use `edit` instead of `shell` commands, scripts, or redirection for editing text files, except for bulk changes across many files.",
     );
     expect(editOnlyRules).not.toContain("`write`");
     expect(editOnlyRules).not.toContain("`read`");

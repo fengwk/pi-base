@@ -11,7 +11,6 @@ interface JobBase {
   readonly ownerSessionId: string;
   readonly rootSessionId: string;
   readonly startedAt: number;
-  readonly summary: string;
   state: JobState;
   control?: JobControl;
   ending?: { intent: EndIntent; done: Promise<JobEnd> };
@@ -20,6 +19,7 @@ interface JobBase {
 
 export interface ShellJob extends JobBase {
   readonly kind: "shell";
+  readonly summary: string;
   readonly command: string;
   readonly workdir: string;
   readonly pid: number;
@@ -31,6 +31,7 @@ export interface SubagentJob extends JobBase {
   readonly kind: "subagent";
   /** Raw Pi session ID, without se_. */
   readonly sessionId: string;
+  summary: string;
   agentType: string;
   turns: number;
   toolCount: number;
@@ -52,7 +53,7 @@ export interface DetachedProcess {
   cleanupError?: string;
 }
 
-export type SubagentProgress = Partial<Pick<SubagentJob, "agentType" | "turns" | "toolCount" | "lastActivity">>;
+export type SubagentProgress = Partial<Pick<SubagentJob, "agentType" | "summary" | "turns" | "toolCount" | "lastActivity">>;
 
 interface Ownership {
   readonly sessions: readonly string[];

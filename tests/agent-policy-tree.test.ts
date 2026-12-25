@@ -252,7 +252,7 @@ it.each([false, true])("projects job tool rules and preserves permission checks 
   // and default loadouts include both dedicated file-tool and shell-background rules.
   expect(shellRules.match(/<system_reminder>/g)).toHaveLength(1);
   expect(shellRules).toContain(
-    "- Use `read`, `grep`, `find`, `edit`, and `write` instead of `shell` commands, scripts, or redirection for reading, searching, creating, and editing files.",
+    "- Use `read`, `grep`, `find`, `edit`, and `write` instead of `shell` commands, scripts, or redirection for reading, searching, creating, and editing files, except for bulk changes across many files.",
   );
   expect(shellRules).toContain("- Run long-running `shell` commands with `background: true`:");
   expect(shellRules).not.toContain("Job cancellation is unavailable");
@@ -1836,7 +1836,7 @@ it("omits shell-background guidance when codemode:only hides shell and keeps <ru
   expect(getCurrentTools(requests[0].messages).map(({ name }) => name)).toEqual(["codemode"]);
   expect(hiddenSections?.rules ?? "").not.toContain("background: true");
   expect(hiddenSections?.rules ?? "").not.toContain("instead of `shell`");
-  expect(hiddenSections?.codemode).toContain("Prefer the dedicated file tools, when available, over shell commands");
+  expect(hiddenSections?.codemode).toContain("Prefer `edit` and `write`, when available, over shell commands or inline scripts");
   await session.extensionRunner.emit({ type: "session_shutdown", reason: "quit" });
 
   const direct = await openCustomSession({
@@ -1852,7 +1852,7 @@ it("omits shell-background guidance when codemode:only hides shell and keeps <ru
   const secondRules = getCurrentSystemMessage(direct.requests[1].messages)?.sections?.rules;
   expect(firstRules).toBe(secondRules);
   expect(firstRules).toContain(
-    "- Use `read`, `edit`, and `write` instead of `shell` commands, scripts, or redirection for reading, creating, and editing files.",
+    "- Use `read`, `edit`, and `write` instead of `shell` commands, scripts, or redirection for reading, creating, and editing files, except for bulk changes across many files.",
   );
   // No section diff means no mid-conversation system patch message was appended between runs.
   expect(direct.requests[1].messages.filter((m) => m.role === "system")).toHaveLength(1);

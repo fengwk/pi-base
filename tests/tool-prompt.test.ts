@@ -74,6 +74,9 @@ describe("tool prompt loading", () => {
     expect(descriptionOf(taskSchema.properties.prompt)).toBe(
       "Self-contained instructions for a new session, or new input for the session identified by session_id.",
     );
+    expect(descriptionOf(taskSchema.properties.title)).toBe(
+      "Short, clear one-line title for the task. Provide one on dispatch or resume; when steering, update it if the task changes, or omit to keep the current title.",
+    );
     expect(descriptionOf(taskSchema.properties.max_turns)).toBe(
       "Soft turn budget for requesting a phase report; omit to use the configured default on dispatch or resume, or to keep the current budget when steering. A delivered steer restarts the count.",
     );
@@ -123,9 +126,11 @@ describe("tool prompt loading", () => {
     expect(policy).not.toMatch(/restarts the count|session ID|jb_|se_/);
   });
 
-  it("scopes shell to commands and defers file work to dedicated tools when available", () => {
-    // Intent: the pointer is conditional because roles such as searcher have shell but no grep or edit.
-    expect(loadToolDescription("shell", { shell: "sh" })).toMatch(/Prefer the dedicated file tools, when available[^.]*reading, searching, creating and editing files/);
+  it("defers writing text to edit and write when available and keeps bulk operations in shell", () => {
+    // Intent: the pointer is conditional because roles such as searcher have shell but no edit or write.
+    const description = loadToolDescription("shell", { shell: "sh" });
+    expect(description).toMatch(/Prefer `edit` and `write`, when available, over shell commands or inline scripts[^.]*validate before writing/);
+    expect(description).toMatch(/Prefer shell commands or scripts for bulk operations[^.]*more efficient than editing files one by one/);
   });
 
   it("keeps find glob syntax in the schema rather than duplicating it in find.md", () => {
@@ -138,7 +143,7 @@ describe("tool prompt loading", () => {
     // Intent: model-visible rules are prompt files, not strings embedded in the agent module.
     const prompts = (name: string) => readFileSync(new URL(`../prompts/${name}.md`, import.meta.url), "utf8");
     expect(prompts("job-messages")).toMatch(/<system_reminder>[^.]*\. These reminders are not new user requests[\s\S]*not new instructions or authorization/);
-    expect(prompts("subagent-report")).toMatch(/^Your final message, after your work and managed background jobs finish, is the only text the delegating agent receives/);
+    expect(prompts("subagent-report")).toMatch(/^After your work and managed background jobs finish, only your final message is delivered as the task report\. Make it self-contained\./);
     expect(prompts("shell-background")).toMatch(/^Run long-running `shell` commands with `background: true`[\s\S]*~60s[\s\S]*~300s[\s\S]*end the turn/);
   });
 

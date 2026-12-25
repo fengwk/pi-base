@@ -26,11 +26,11 @@ The injection logic lives in [`src/agent-support.ts`](../../src/agent-support.ts
 |------|------|------|------|
 | `subagent_type` | for a new session | — | A name from `<available_subagents>`. With `session_id`, omit it to keep the current role or specify another allowed role to switch. |
 | `prompt` | yes | — | Self-contained instructions for a new session, or new input for an existing session. For local work, specify the working directory, allowed paths, operations and side effects. |
-| `title` | no | First line of `prompt` | A short, one-line label. The 80 Unicode code point limit applies only to display. Longer titles are accepted on dispatch and resume. A blank title uses the default. |
+| `title` | no | dispatch/resume: first line of `prompt`; steer: current title | Short, clear one-line title for the task. Provide one on dispatch or resume; when steering, pass a non-empty title to update the current job's label, or omit/leave blank to keep it. Long titles are shortened to 80 Unicode code points for display. |
 | `session_id` | no | — | Full subagent session ID (`se_…`), from the dispatch confirmation or `<subagent_result>`. Do not pass a job ID (`jb_…`). |
 | `max_turns` | no | dispatch/resume: configured value (default 50); steer: current budget | Soft reminder budget, not a hard stop. |
 
-Dispatch and resume each set a new job summary. A steer never renames the current job. The `job_list` output, receipt titles, job tree widget, `/jobs` panel and saved summaries use this label. The child session and report retain the original `prompt`.
+Dispatch and resume each set a new job summary. A committed steer with a non-empty `title` updates the current job's summary (omitted, blank, withdrawn, or failed steers keep the current summary). The `job_list` output, receipt titles, job tree widget, `/jobs` panel and saved summaries use this label. The child session and report retain the original `prompt`.
 
 On dispatch or resume, omitting `max_turns` uses `subagent.maxTurns` from the calling session's workspace; when steering, omitting `max_turns` keeps the current budget and specifying it updates the budget. Once the session's working directory is known, the model-facing `task` description shows the effective dispatch/resume default. The delegation policy and static tool summary omit the number. The static [tool schema](../../src/subagent/schema.ts) is registered without reading project settings.
 

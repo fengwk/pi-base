@@ -84,7 +84,7 @@ it.each(["switch", "missing", "withdraw", "withdraw after tool"])("applies the r
     expect(result).toMatchObject({ state: "completed", report: "original result" });
     expect(initial).toHaveLength(2);
     expect(JSON.stringify(initial[1])).toContain("noop ok");
-    expect(JSON.stringify(initial[1])).toContain("delegated task turn budget");
+    expect(JSON.stringify(initial[1])).toContain("turn budget for this task");
     expect(JSON.stringify(initial[1])).not.toContain("INPUT-1");
     expect(getCurrentTools(initial[1].messages)).toEqual(getCurrentTools(initial[0].messages));
   } else expect(initial).toHaveLength(1);
@@ -232,7 +232,7 @@ it("preserves original turn budget reminder on unread tool results when a switch
   expect(result).toMatchObject({ state: "completed", report: "wrapped up after reminder" });
   expect(requests).toHaveLength(2);
   expect(JSON.stringify(requests[1])).toContain("noop ok");
-  expect(JSON.stringify(requests[1])).toContain("delegated task turn budget");
+  expect(JSON.stringify(requests[1])).toContain("turn budget for this task");
   expect(JSON.stringify(requests[1])).not.toContain("RESET-ATTEMPT");
   jobRegistry.removeForRoot("parent-rb-budget");
 });

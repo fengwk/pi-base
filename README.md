@@ -39,7 +39,7 @@ See the [tool documentation](docs/tools/README.md) for parameters and usage boun
 
 Upgrading from `bash`? [Migrate configuration and Agent allowlists](docs/shell-migration.md) with the installation, not while the old version is running.
 
-Requires [Pi](https://github.com/earendil-works/pi) `^1.2.0` (1.x, starting with 1.2.0). Development dependencies and compatibility tests target Pi `1.9.1`.
+Requires [Pi](https://github.com/earendil-works/pi) `^1.2.0` (1.x, starting with 1.2.0). Development dependencies and compatibility tests target Pi `1.11.0`.
 
 ```bash
 pi install git:github.com/fengwk/pi-base
