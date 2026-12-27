@@ -1,12 +1,13 @@
 import { dirname, join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { getCurrentTools, getSystemMessageText } from "@earendil-works/pi-ai";
-import { createAgentSession, DefaultResourceLoader, ModelRuntime, SessionManager, SettingsManager, type ContextEvent } from "@earendil-works/pi-coding-agent";
+import { createAgentSession, CustomEditor, DefaultResourceLoader, ModelRuntime, SessionManager, SettingsManager, type ContextEvent } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import {
   observeAgentSettled,
   observePiSessions,
   onCompactionInterrupt,
+  onIdleEditorEscape,
   onSessionAbort,
   setRequestPromptProjection,
 } from "../src/pi-session.js";
@@ -741,6 +742,79 @@ describe("Pi boundary contract for background jobs", () => {
       expect(oldProjCalls).toBe(0);
     } finally {
       replacement.session.dispose();
+    }
+  });
+
+  it("onIdleEditorEscape isolates TUI sessions, skips overlay/edit Esc and restores CustomEditor", async () => {
+    const originalHandleInput = CustomEditor.prototype.handleInput;
+    const makeInput = () => {
+      let emit: (data: string) => unknown = () => {};
+      const ui = {
+        onTerminalInput: (handler: (data: string) => unknown) => {
+          emit = handler;
+          return () => {};
+        },
+      };
+      return { ui, emit: (data: string) => { void emit(data); } };
+    };
+    const a = makeInput(), b = makeInput();
+    const calls: string[] = [];
+    const offA = onIdleEditorEscape({ ui: a.ui } as never, () => calls.push("a"))!;
+    const offB = onIdleEditorEscape({ ui: b.ui } as never, () => calls.push("b"))!;
+    try {
+      let focused = true, autocomplete = false, text = "", nativeEscapes = 0;
+      const editor = Object.create(CustomEditor.prototype, {
+        focused: { get: () => focused },
+        onExtensionShortcut: { value: undefined },
+        keybindings: { value: { matches: (data: string, id: string) => data === "\x1b" && id === "app.interrupt" } },
+        onEscape: { value: () => { nativeEscapes++; } },
+        isShowingAutocomplete: { value: () => autocomplete },
+        getText: { value: () => text },
+      }) as CustomEditor;
+
+      a.emit("\x1b");
+      editor.handleInput("\x1b");
+      expect(nativeEscapes).toBe(1);
+      expect(calls).toEqual(["a"]);
+
+      await Promise.resolve(); // clear the correlated terminal-input token
+      editor.handleInput("\x1b");
+      expect(calls).toEqual(["a"]);
+
+      focused = false;
+      a.emit("\x1b");
+      editor.handleInput("\x1b");
+      focused = true; text = "!";
+      a.emit("\x1b");
+      editor.handleInput("\x1b");
+      text = ""; autocomplete = true;
+      a.emit("\x1b");
+      editor.handleInput("\x1b");
+      expect(nativeEscapes).toBe(4); // native handling (including autocomplete Esc) is never consumed
+      expect(calls).toEqual(["a"]);
+    } finally {
+      offA();
+      expect(CustomEditor.prototype.handleInput).not.toBe(originalHandleInput);
+      offB();
+      expect(CustomEditor.prototype.handleInput).toBe(originalHandleInput);
+    }
+  });
+
+  it("marks only compact's internal initial abort as duringCompact", async () => {
+    let sessionCtx!: Parameters<typeof onSessionAbort>[0];
+    const h = await setup([], (pi) => {
+      pi.on("session_start", (_event, ctx) => { sessionCtx = { sessionManager: ctx.sessionManager }; });
+    });
+    const infos: boolean[] = [];
+    const offAbort = onSessionAbort(sessionCtx, info => infos.push(info.duringCompact))!;
+    const offCompact = onCompactionInterrupt(sessionCtx, () => {})!;
+    try {
+      await h.session.compact().catch(() => undefined);
+      await h.session.abort();
+      expect(infos).toEqual([true, false]);
+    } finally {
+      offCompact();
+      offAbort();
     }
   });
 });

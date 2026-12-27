@@ -143,6 +143,16 @@ describe("job stop control", () => {
     await stopJobs([workerJob.id], "user", "jobs_panel");
     expect(workerSend).toHaveBeenCalledWith(expect.any(Object), { triggerTurn: true });
 
+    // If the subagent owner enters stopping while a user-stop cleanup is still in flight, record quietly.
+    const lateShell = f.shell(worker);
+    let releaseLate!: () => void;
+    startJob(lateShell, { stop: () => new Promise<string>(resolve => { releaseLate = () => resolve("late stopped"); }) });
+    const lateStop = stopJobs([lateShell.id], "user", "jobs_panel");
+    jobRegistry.markStopping(parent.id);
+    releaseLate();
+    await lateStop;
+    expect(workerSend).toHaveBeenLastCalledWith(expect.any(Object), { triggerTurn: false });
+
     const quiet = f.shell();
     startJob(quiet, { stop: async () => "quiet stop" });
     const before = rootSend.mock.calls.length;

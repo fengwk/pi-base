@@ -8,6 +8,7 @@ import { viewportDelta, type ViewportKeybindings } from "./overlay.js";
 export interface JobsStopActions {
   stopJobs(ids: string[]): Promise<unknown>;
   stopDetached(id: string): Promise<unknown>;
+  pauseWake?(rootId: string): void;
 }
 
 type Entry = Job | DetachedEntry;
@@ -50,6 +51,7 @@ export function createJobsPanel(options: PanelOptions): Disposable {
         if (!rows.length) return;
         const message = `Stop ${rows.length} background job${rows.length === 1 ? "" : "s"}? Detached processes are not affected.`;
         if (!await options.ui.confirm("Stop all jobs?", message, { signal }) || signal.aborted) return;
+        options.pauseWake?.(options.rootId);
         const ids = rows.filter(({ job }) => job.state === "running" && jobRegistry.get(job.id) === job).map(({ job }) => job.id);
         if (ids.length) await options.stopJobs(ids);
       } else if (!entry.kind) {

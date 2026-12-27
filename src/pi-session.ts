@@ -1,8 +1,9 @@
 import type { RetryPolicy } from "@earendil-works/pi-ai";
 import {
-  AgentSession, DefaultResourceLoader, type ContextWithSystemEvent, type CustomMessageEntryDraft,
+  AgentSession, CustomEditor, DefaultResourceLoader, type ContextWithSystemEvent, type CustomMessageEntryDraft,
   type ExtensionAPI, type ExtensionContext, type SessionShutdownEvent,
 } from "@earendil-works/pi-coding-agent";
+import { matchesKey } from "@earendil-works/pi-tui";
 
 import { PI_BASE_MODULE_INSTANCE_MARKER, TASK_TOOL_NAME } from "./subagent/constants.js";
 
@@ -263,9 +264,82 @@ export function getStartSelectedTools(ctx: SessionContext): StartSelectedTools |
 
 /** Only public SDK operations missing from ExtensionContext, scoped to its bound session. */
 export function getDeliverySession(ctx: SessionContext): Pick<AgentSession,
-  "isStreaming" | "isCompacting" | "waitForIdle" | "subscribe" | "sendCustomMessage" | "abort">
-  & { agent: Pick<AgentSession["agent"], "hasQueuedMessages"> } | undefined {
+  "isStreaming" | "isCompacting" | "isBashRunning" | "waitForIdle" | "subscribe" | "sendCustomMessage" | "abort">
+  & { agent: Pick<AgentSession["agent"], "hasQueuedMessages" | "peekQueuedMessages"> } | undefined {
   return getBinding(ctx)?.session;
+}
+
+const manualCompactDepth = new WeakMap<AgentSession, number>();
+
+export interface SessionAbortInfo {
+  /** True only while compact() synchronously enters its initial session.abort(). */
+  readonly duringCompact: boolean;
+}
+
+interface IdleEscapeEntry {
+  pending: boolean;
+  listener: () => void;
+}
+
+const IDLE_EDITOR_ESCAPE = Symbol.for("pi-base.idle-editor-escape");
+type EditorPrototype = CustomEditor & {
+  [IDLE_EDITOR_ESCAPE]?: { listeners: Map<symbol, IdleEscapeEntry>; restore: () => void };
+};
+
+/**
+ * Notify only when an Esc handled by Pi's main editor interrupt binding is delivered, after the
+ * editor and focused component have had a chance to decline it (overlays/dialogs never focus it).
+ * Raw terminal input correlation keeps separate TUI sessions from receiving each other's keys.
+ */
+export function onIdleEditorEscape(ctx: Pick<ExtensionContext, "ui">, listener: () => void): (() => void) | undefined {
+  if (typeof ctx.ui?.onTerminalInput !== "function") return undefined;
+  const proto = CustomEditor.prototype as EditorPrototype;
+  let state = proto[IDLE_EDITOR_ESCAPE];
+  if (!state) {
+    const original = proto.handleInput;
+    const listeners = new Map<symbol, IdleEscapeEntry>();
+    const wrapped: typeof proto.handleInput = function (this: CustomEditor, data) {
+      const keybindings = (this as unknown as { keybindings: { matches(data: string, id: string): boolean } }).keybindings;
+      const candidate = this.focused === true
+        && Object.getPrototypeOf(this) === CustomEditor.prototype
+        && !this.isShowingAutocomplete()
+        && !this.getText().trim()
+        && matchesKey(data, "escape")
+        && keybindings.matches(data, "app.interrupt");
+      original.call(this, data);
+      if (candidate) {
+        for (const entry of listeners.values()) {
+          if (entry.pending) entry.listener();
+        }
+      }
+    };
+    proto.handleInput = wrapped;
+    state = {
+      listeners,
+      restore: () => {
+        if (proto.handleInput === wrapped) proto.handleInput = original;
+      },
+    };
+    Object.defineProperty(proto, IDLE_EDITOR_ESCAPE, { configurable: true, value: state });
+  }
+  const shared = state;
+  const key = Symbol();
+  const entry: IdleEscapeEntry = { pending: false, listener };
+  shared.listeners.set(key, entry);
+  const offTerminal = ctx.ui.onTerminalInput((data) => {
+    if (!matchesKey(data, "escape")) return undefined;
+    entry.pending = true;
+    queueMicrotask(() => { entry.pending = false; });
+    return undefined;
+  });
+  return () => {
+    offTerminal();
+    shared.listeners.delete(key);
+    if (!shared.listeners.size) {
+      shared.restore();
+      if (proto[IDLE_EDITOR_ESCAPE] === shared) delete proto[IDLE_EDITOR_ESCAPE];
+    }
+  };
 }
 
 /** Pi's manual compact() aborts the active Run *before* publishing compaction_start.
@@ -284,7 +358,17 @@ export function onCompactionInterrupt(
     if (!active) return original.apply(this, args);
     // An earlier Esc/RPC/before-settle abort may still be unwinding. Compact did not initiate it.
     const interruptsRun = session.isStreaming && !session.agent.signal?.aborted && !wasAlreadyAborted?.();
-    const operation = original.apply(this, args);
+    // compact() calls session.abort() synchronously before its first await; mark only that entry so
+    // an idle manual compact's internal abort is not mistaken for an idle RPC/user abort.
+    manualCompactDepth.set(session, (manualCompactDepth.get(session) ?? 0) + 1);
+    let operation: ReturnType<typeof original>;
+    try {
+      operation = original.apply(this, args);
+    } catch (error) {
+      manualCompactDepth.set(session, Math.max(0, (manualCompactDepth.get(session) ?? 1) - 1));
+      throw error;
+    }
+    manualCompactDepth.set(session, Math.max(0, (manualCompactDepth.get(session) ?? 1) - 1));
     if (interruptsRun) listener(operation);
     return operation;
   };
@@ -304,7 +388,7 @@ export function onCompactionInterrupt(
  * Used per-Run while agent_before_settle lacks a host AbortSignal so abort()/dispose()
  * can exit a held wait instead of deadlocking on waitForIdle().
  */
-export function onSessionAbort(ctx: SessionContext, listener: () => void): (() => void) | undefined {
+export function onSessionAbort(ctx: SessionContext, listener: (info: SessionAbortInfo) => void): (() => void) | undefined {
   const session = getBinding(ctx)?.session;
   if (!session || typeof session.abort !== "function") return undefined;
   const hadOwn = Object.hasOwn(session, "abort");
@@ -316,7 +400,7 @@ export function onSessionAbort(ctx: SessionContext, listener: () => void): (() =
     const notify = () => {
       if (notified) return;
       notified = true;
-      listener();
+      listener({ duringCompact: (manualCompactDepth.get(this) ?? 0) > 0 });
     };
     try {
       const operation = original.apply(this, args);

@@ -49,6 +49,7 @@ import {
 } from "./subagent/permission-host.js";
 import { createRealSubagentFactory, getLiveSubagentView } from "./subagent/runner.js";
 import { stopJobs } from "./jobs/control.js";
+import { pauseJobWake } from "./jobs/delivery.js";
 import { stopDetached } from "./jobs/shell-jobs.js";
 import { registerJobsCommand } from "./jobs/ui/command.js";
 import { mountJobsWidget } from "./jobs/ui/widget.js";
@@ -382,6 +383,7 @@ export default function piBaseExtension(pi: ExtensionAPI, options: PiBaseExtensi
   const openJobs = registerJobsCommand(pi, {
     stopJobs: (ids) => stopJobs(ids, "user", "jobs_panel"),
     stopDetached,
+    pauseWake: pauseJobWake,
   });
   registerSubagentCommand(pi, openJobs);
   registerJobMessageRenderers(pi);

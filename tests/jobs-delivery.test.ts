@@ -5,7 +5,7 @@ import { rm, writeFile } from "node:fs/promises";
 import { setImmediate as nextTask } from "node:timers/promises";
 import { AgentSessionRuntime, createAgentSession, createAgentSessionFromServices, createAgentSessionServices, runPrintMode, SessionManager, type AgentBeforeSettleEvent, type ExtensionAPI, type ExtensionContext, type TurnEndEvent } from "@earendil-works/pi-coding-agent";
 import piBaseExtension from "../index.js";
-import { beginJobShutdown, setPendingInput, continueWithJobResults, detachSession, hasPendingJobWake, isJobWakePaused, pendingJobOutcomes, registerJobDelivery, sendToSession, wakeSession } from "../src/jobs/delivery.js";
+import { beginJobShutdown, setPendingInput, continueWithJobResults, detachSession, hasPendingJobWake, isJobWakePaused, pauseJobWake, pendingJobOutcomes, registerJobDelivery, sendToSession, wakeSession } from "../src/jobs/delivery.js";
 import { finishJob, startJob, stopJobs, type JobControl } from "../src/jobs/control.js";
 import { newJobId } from "../src/jobs/ids.js";
 import { registerJobSupport } from "../src/jobs/index.js";
@@ -606,6 +606,62 @@ describe("background job delivery with a real Pi session", () => {
       ]);
     });
   }
+
+  it.each(["tui", "rpc"] as const)("pauses on idle %s root abort without stopping jobs or re-arming on custom turns", async mode => {
+    let tool!: ReturnType<typeof jobTool>;
+    const h = await setup(
+      [{ toolCall: "shell" }, { text: "waiting" }, { text: "custom reply" }, { text: "user reply" }],
+      (pi) => { registerDeliveryProbe(pi); tool = jobTool(pi); },
+      mode,
+    );
+    const id = sessionId(h);
+    await h.session.prompt("go");
+    expect(isJobWakePaused(id)).toBe(false);
+
+    await h.session.abort();
+    expect(isJobWakePaused(id)).toBe(true);
+    expect(tool.job.state).toBe("running");
+    expect(tool.stopReasons).toEqual([]);
+
+    await h.session.sendCustomMessage({ customType: "other", content: "custom ping", display: false }, { triggerTurn: true });
+    expect(isJobWakePaused(id)).toBe(true);
+
+    expect(finishJob(tool.job.id, "completed", "QUIET AFTER IDLE ABORT")).toBe(true);
+    await h.session.waitForIdle();
+    expect(h.requests).toHaveLength(3);
+    expect(customEntries(h.session, JOB_RESULT_MESSAGE)).toEqual([
+      expect.objectContaining({ content: expect.stringContaining("QUIET AFTER IDLE ABORT") }),
+    ]);
+
+    await h.session.prompt("resume");
+    expect(isJobWakePaused(id)).toBe(false);
+    expect(h.requests).toHaveLength(4);
+    expect(JSON.stringify(h.requests[3])).toContain("QUIET AFTER IDLE ABORT");
+  });
+
+  it("does not treat a user message queued before pause as fresh input when delivered later", async () => {
+    const h = await setup([{ block: true }, { text: "custom answered" }, { text: "fresh answered" }], pi => {
+      registerDeliveryProbe(pi);
+    }, "tui");
+    const id = sessionId(h);
+    const run = h.session.prompt("go");
+    await expect.poll(() => h.requests.length).toBe(1);
+    await h.session.steer("QUEUED BEFORE PAUSE");
+    expect(h.session.agent.hasQueuedMessages()).toBe(true);
+
+    pauseJobWake(id);
+    expect(isJobWakePaused(id)).toBe(true);
+    await Promise.all([h.session.abort(), run]);
+    expect(isJobWakePaused(id)).toBe(true);
+
+    // An unrelated run drains the pre-pause steering queue; its old user message must not unlock wake.
+    await h.session.sendCustomMessage({ customType: "other", content: "CUSTOM RUN", display: false }, { triggerTurn: true });
+    expect(h.session.agent.hasQueuedMessages()).toBe(false);
+    expect(isJobWakePaused(id)).toBe(true);
+
+    await h.session.prompt("fresh user");
+    expect(isJobWakePaused(id)).toBe(false);
+  });
 
   it("releases a before-settle hold on synchronous SDK disposal and reports late stop failures", async () => {
     // Intent: raw dispose skips session.abort() and session_shutdown. A late

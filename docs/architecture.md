@@ -106,7 +106,7 @@ Synchronize the Agent's tool selection with current registrations at
 
 ### Background jobs
 
-The session that starts a background shell command or directly delegates a Subagent owns the job across Pi runs. Results are routed to the owner subject to delivery and branch checks. Interrupting the root run pauses automatic wake-ups but leaves dispatched jobs running. Explicit stops apply recursively to managed children. Detached processes live outside the job tree.
+The session that starts a background shell command or directly delegates a Subagent owns the job across Pi runs. Results are routed to the owner subject to delivery and branch checks. Interrupting the root run, pressing Esc on the idle main editor, calling RPC `abort` while idle, or confirming Stop all in `/jobs` pauses automatic root wake-ups while receipts continue to be recorded quietly; stop-all also stops managed jobs, whereas interruption never stops already dispatched jobs. Only fresh delivered user input re-arms automatic wake-ups. Explicit stops apply recursively to managed children. Detached processes live outside the job tree.
 
 [Background job architecture](background-jobs-design.zh-CN.md) (in Chinese) covers [Subagent scheduling](background-jobs-design.zh-CN.md#6-子代理调度), [delivery and wake-ups](background-jobs-design.zh-CN.md#7-回执送达与唤醒), [stops and session lifecycle](background-jobs-design.zh-CN.md#8-停止与会话生命周期), and [branch reconciliation and compaction](background-jobs-design.zh-CN.md#9-分支对账与压缩).
 

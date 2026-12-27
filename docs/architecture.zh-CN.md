@@ -106,7 +106,7 @@ pi-base 决定普通会话的默认提示词，沿用 Pi 的结构化渲染。Ag
 
 ### 后台任务
 
-后台 Shell 和直接委派的 Subagent 由发起会话管理，可以跨越多次 Pi 运行。任务结束后，回执按送达条件与分支校验交给所属会话。中断根会话的本次运行只暂停回执自动唤醒，已派发的任务继续执行。显式停止会递归清理受管子任务。detach 进程独立于任务树。
+后台 Shell 和直接委派的 Subagent 由发起会话管理，可以跨越多次 Pi 运行。任务结束后，回执按送达条件与分支校验交给所属会话。中断根会话运行、在空闲主输入框按 Esc、空闲时调用 RPC `abort`，或在 `/jobs` 确认全部停止，都会暂停根会话自动唤醒，回执仍静默写入；其中全部停止会同时停止受管任务，中断运行则不停已派发任务。只有新送达的用户输入恢复自动唤醒。显式停止会递归清理受管子任务。detach 进程独立于任务树。
 
 [后台任务架构设计](background-jobs-design.zh-CN.md)说明[子代理调度](background-jobs-design.zh-CN.md#6-子代理调度)、[回执送达与唤醒](background-jobs-design.zh-CN.md#7-回执送达与唤醒)、[停止与会话生命周期](background-jobs-design.zh-CN.md#8-停止与会话生命周期)和[分支对账与压缩](background-jobs-design.zh-CN.md#9-分支对账与压缩)。
 
