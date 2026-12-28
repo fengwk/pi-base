@@ -204,6 +204,11 @@ describe("job session records", () => {
         { id: "jb_2", kind: "shell", outcome: "exploded", summary: "x" },
       ],
     })).toEqual([{ id: "jb_1", kind: "shell", outcome: "failed", summary: "npm test" }]);
+    // Unknown cancellation outcome survives replay and keeps unconfirmed cleanup even without explicit cleanup.
+    expect(readJobResults({
+      reason: "user",
+      jobs: [{ id: "jb_u", kind: "shell", outcome: "unknown", summary: "npm test" }],
+    })).toEqual([{ id: "jb_u", kind: "shell", outcome: "unknown", summary: "npm test", cleanup: "unconfirmed" }]);
     expect(systemReminder("body")).toBe("<system_reminder>\nbody\n</system_reminder>");
   });
 

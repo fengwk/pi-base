@@ -634,6 +634,31 @@ it("identifies the saved task and expands the original task and each steer in de
   expect(full).not.toMatch(/system_reminder|subagent_result|<steer>|to expand/);
 });
 
+it("renders an unknown unconfirmed stop receipt and command detail without reporting failure", () => {
+  // Intent: XML state=unknown and details.outcome=unknown agree; collapsed/expanded UI says stop unconfirmed.
+  const job = shell({ id: "jb_unknown-123456", summary: "test" });
+  const block = `<shell_result job_id="${job.id}" state="unknown">\n<command>npm test</command>\n<output>\npartial\n</output>\n<error>Stop unconfirmed. still alive</error>\n</shell_result>`;
+  const details = { reason: "user", cause: "jobs_panel", jobs: [{ ...job, outcome: "unknown", cleanup: "unconfirmed" }] };
+  expect(receiptView(block, details)).toBe("▸ Shell test  [stop unconfirmed · jb_…123456]");
+  const full = receiptView(block, details, true);
+  expect(full).toContain("stop unconfirmed");
+  expect(full).toContain("Stop unconfirmed. still alive");
+  expect(full).not.toContain("shell_result");
+  expect(full).not.toMatch(/\[failed/);
+});
+
+it("shows stop unconfirmed in the open command panel after unknown completion", () => {
+  vi.useFakeTimers();
+  const job = shell({ id: "jb_unknown_panel" });
+  jobRegistry.add(job);
+  const ui = harness();
+  try {
+    ui.press("\r");
+    jobRegistry.markEnded(job.id, "unknown");
+    expect(ui.render()).toContain("· stop unconfirmed ");
+  } finally { ui.close(); }
+});
+
 it("shows shell output, exit status and timeout information without opening the log", () => {
   // Intent: timeout and exit status stay visible without previewing the output.
   const job = shell({ id: "jb_full-123456" });

@@ -1,9 +1,16 @@
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, SessionEntry } from "@earendil-works/pi-coding-agent";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { attachSession, detachSession } from "../src/jobs/delivery.js";
 import { finishJob, finishJobAfter, startJob, stopJobs, stopOwnedJobs, stopSelectedJobs } from "../src/jobs/control.js";
-import { JOB_RESULT_MESSAGE, readJobResults } from "../src/jobs/records.js";
+import { JOB_RESULT_MESSAGE, readBranchJobRecords, readJobResults } from "../src/jobs/records.js";
+import { validateJobCancelArgs } from "../src/schemas/jobs.js";
 import { jobRegistry, type ShellJob, type StopCause, type StopReason, type SubagentJob } from "../src/jobs/registry.js";
+
+const naturalOutcomes: readonly Parameters<typeof finishJobAfter>[1][] = ["completed", "failed", "timed_out"];
+void naturalOutcomes;
+// @ts-expect-error unknown is an outcome record, never a natural completion or model stop action
+const unknownNatural: Parameters<typeof finishJobAfter>[1] = "unknown";
+void unknownNatural;
 
 let fixtureNumber = 0;
 const attached: string[] = [];
@@ -302,6 +309,63 @@ describe("job stop control", () => {
         expect.objectContaining({ outcome: "cancelled" }),
       ] }),
     }), { triggerTurn: false });
+  });
+
+  it("keeps user unconfirmed cancellation unknown with intent and owner-scoped delivery", async () => {
+    // Intent: unknown outcome + unconfirmed cleanup + cancel intent stay consistent; root never wakes,
+    // a still-running direct subagent owner may process it, and non-user cleanup failure stays failed.
+    const f = fixture();
+    const parentSession = `${f.root}-parent-session`;
+    const rootSend = f.owner(f.root), childOwnerSend = f.owner(parentSession);
+    const rootJob = f.shell();
+    const parentJob = f.subagent(f.root, parentSession);
+    const childJob = f.shell(parentSession);
+    startJob(rootJob, { stop: async () => ({ block: "ignored", cleanup: "unconfirmed", error: "still alive" }) });
+    startJob(parentJob, { stop: async () => "parent running" });
+    startJob(childJob, { stop: async () => ({ block: "ignored", cleanup: "unconfirmed", error: "child still alive" }) });
+
+    const [rootEnd] = await stopSelectedJobs([rootJob.id], "user", "jobs_panel");
+    expect(rootEnd).toMatchObject({
+      outcome: "unknown", cleanup: "unconfirmed",
+      intent: { kind: "cancel", by: "user", cause: "jobs_panel" },
+      error: expect.stringContaining("Stop unconfirmed"),
+    });
+    expect(rootSend).toHaveBeenLastCalledWith(expect.objectContaining({
+      content: expect.stringContaining('state="unknown"'),
+      details: expect.objectContaining({
+        reason: "user", cause: "jobs_panel",
+        jobs: [expect.objectContaining({ outcome: "unknown", cleanup: "unconfirmed" })],
+      }),
+    }), { triggerTurn: false });
+    expect(rootSend.mock.calls.at(-1)![0].content).not.toContain('state="failed"');
+
+    const rootDetails = rootSend.mock.calls.at(-1)![0].details;
+    expect(readJobResults(rootDetails)).toEqual([
+      expect.objectContaining({ id: rootJob.id, outcome: "unknown", cleanup: "unconfirmed" }),
+    ]);
+    const branch = [
+      { type: "message", message: { role: "toolResult", toolName: "shell", details: { job: { id: rootJob.id, kind: "shell", summary: rootJob.summary } } } },
+      { type: "custom_message", customType: JOB_RESULT_MESSAGE, details: rootDetails },
+    ] as unknown as SessionEntry[];
+    const records = readBranchJobRecords(branch);
+    expect(records.ended.has(rootJob.id)).toBe(true);
+    expect(records.outcomes.get(rootJob.id)).toBe("unknown");
+    expect(records.cleanup.get(rootJob.id)).toBe("unconfirmed");
+
+    await stopSelectedJobs([childJob.id], "user", "jobs_panel");
+    expect(childOwnerSend).toHaveBeenLastCalledWith(expect.objectContaining({
+      details: expect.objectContaining({
+        reason: "user",
+        jobs: [expect.objectContaining({ outcome: "unknown", cleanup: "unconfirmed" })],
+      }),
+    }), { triggerTurn: true });
+    expect(rootSend).toHaveBeenCalledTimes(1);
+
+    const modelJob = f.shell();
+    startJob(modelJob, { stop: async () => { throw new Error("model stop unconfirmed"); } });
+    const [modelEnd] = await stopSelectedJobs([modelJob.id], "model");
+    expect(modelEnd).toMatchObject({ intent: { kind: "cancel", by: "model" }, outcome: "failed", cleanup: "unconfirmed" });
+    expect(() => validateJobCancelArgs({ ids: [modelJob.id], outcome: "unknown" })).toThrow(/unexpected parameter/);
   });
 
   it.each(["timed_out", "completed"] as const)("preserves %s during asynchronous cleanup", async (outcome) => {

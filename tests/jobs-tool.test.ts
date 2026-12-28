@@ -286,6 +286,26 @@ describe("jobs tool", () => {
     expect(stopDetached).not.toHaveBeenCalled();
   });
 
+  // Intent: unknown user-cancellation outcome in committed history stays unconfirmed, never "already failed".
+  it("reports a committed unknown user cancellation as stop unconfirmed", async () => {
+    const root = makeRoot();
+    const job = shell(root, root, "jb_user_unknown");
+    const branch = [
+      { type: "message", message: { role: "toolResult", toolName: "shell", details: { job: { id: job.id, kind: "shell", summary: job.summary, outputPath: job.outputPath } } } },
+      {
+        type: "custom_message", customType: JOB_RESULT_MESSAGE,
+        details: {
+          endedJobIds: [job.id], reason: "user", cause: "jobs_panel",
+          jobs: [{ id: job.id, kind: "shell", summary: job.summary, outcome: "unknown", cleanup: "unconfirmed" }],
+        },
+      },
+    ];
+    const result = await execCancel([job.id], root, branch);
+    expect(result.content[0].text).toBe(`- ${job.id}: stop unconfirmed. No further result is expected.`);
+    expect(result.isError).toBe(true);
+    expect(result.content[0].text).not.toContain("failed");
+  });
+
   // Intent: historical cancellation cannot turn a quit request or a failed stop into proof of exit.
   it("distinguishes legacy quit, failed stop and unconfirmed timeout in history", async () => {
     const root = makeRoot();

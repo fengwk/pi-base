@@ -311,6 +311,8 @@ job_cancel({ ids: ["jb_…", "jb_…"] })
 
 例如 A 委派 B，B 委派 C。用户只停 C 时，回执交给 B，仍在运行的 B 可处理它；用户停 B 时，A 收到 B 的停止回执，B 留下 C 的连带停止记录供恢复后读取。两条记录都不会单独唤醒接收方。
 
+用户主动取消（`intent.by === "user"`）若清理未确认，`outcome` 记为 `unknown` 而非 `failed`，同时保留 `intent` / `details.reason: "user"`、`cause: "jobs_panel"`、`cleanup: "unconfirmed"` 和 `Stop unconfirmed` 文案，结果块 XML 的 `state` 同步为 `unknown` 且不附带误导性的 `exit_code`。根会话只写 Entry 不唤醒；直接上级为仍在运行的子代理 Job 时仍可唤醒该上级处理。`model` 自取消、`owner_stopped`、`session_closed`、超时等**非用户主动取消**的未确认清理仍记 `outcome: "failed"` + `cleanup: "unconfirmed"`。`unknown` 只属于 `JobOutcome` 与历史结果读取，不属于 `NaturalOutcome`、`StopOrigin` 或 `StopReason`，`job_cancel` 参数与 `finishJobAfter` 均不接受它。
+
 ### 8.3 会话事件
 
 | 事件 | 受管工作 | 根会话唤醒与记录 |
@@ -399,7 +401,7 @@ SDK 需要等待在途运行中止、执行关闭流程并记录停止回执时�
 
 ### 10.6 回执
 
-每个结果块有 `job_id` 和 `state`。`state` 取 `completed`、`failed`、`timed_out` 或 `cancelled`。正常结束时只报告该 Job；同一批停止操作可为同一接收方合并多个块，导语说明停止来源或清理风险。
+每个结果块有 `job_id` 和 `state`。`state` 取 `completed`、`failed`、`timed_out`、`cancelled` 或 `unknown`（仅用户主动取消未确认清理）。正常结束时只报告该 Job；同一批停止操作可为同一接收方合并多个块，导语说明停止来源或清理风险。
 
 | 结果块 | 内容 |
 |---|---|
@@ -490,7 +492,7 @@ SDK 需要等待在途运行中止、执行关闭流程并记录停止回执时�
 | `Binding` | 本次绑定的 Pi 会话、发件箱、等待回调和唤醒状态；解绑时释放 |
 | `JobEnd` | `intent` 记录最先确认的原因，连带停止另保留已知触发来源，`outcome` 记录对外结果，`cleanup` 记录清理证据，另含停止的后代 ID 和错误 |
 
-`cleanup` 可为 `not_required`、`confirmed`、`deferred_on_quit` 或 `unconfirmed`。例如，超时已锁定但无法确认进程组退出时，`intent.kind` 为 `timed_out`，`outcome` 为 `failed`，`cleanup` 为 `unconfirmed`。等待超时不是停止成功。
+`cleanup` 可为 `not_required`、`confirmed`、`deferred_on_quit` 或 `unconfirmed`。例如，超时已锁定但无法确认进程组退出时，`intent.kind` 为 `timed_out`，`outcome` 为 `failed`，`cleanup` 为 `unconfirmed`；用户主动取消但清理未确认时，`intent.kind` 为 `cancel`、`by` 为 `user`，`outcome` 为 `unknown`，`cleanup` 为 `unconfirmed`。等待超时不是停止成功，取消未确认也不证明任务已失败。
 
 ### 12.2 会话条目
 

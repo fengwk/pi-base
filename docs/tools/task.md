@@ -69,7 +69,7 @@ A dispatched subagent's report arrives as a `<subagent_result>` system reminder 
 
 The `<subagent_result>` receipt is a record, not an instruction. `completed` means the job ended normally, not that the work passed acceptance. The report may describe partial or blocked work. Check it against the requirements and resolve any gaps before answering the user. Model cancellation requests recursive cleanup and reports directly through [`job_cancel`](jobs.md), not a second receipt.
 
-`max_turns` is not a timeout. If `subagent.idleTimeoutMs` is configured, an active subagent can time out after a period without progress. The timer pauses during tool execution and while waiting for child jobs. The receipt reports `timed_out` after confirmed cleanup or `failed` if cleanup could not be confirmed.
+`max_turns` is not a timeout. If `subagent.idleTimeoutMs` is configured, an active subagent can time out after a period without progress. The timer pauses during tool execution and while waiting for child jobs. The receipt reports `timed_out` after confirmed cleanup or `failed` if cleanup could not be confirmed. When a user-initiated stop cannot confirm cleanup, the receipt instead uses `state="unknown"` with unconfirmed cleanup and the user stop reason, without asserting task failure; timeout cleanup stays `failed`.
 
 Partial reports are capped at 4,000 characters; truncation is marked. Tool-calling turns and tool output are excluded. The full transcript remains in the persisted subagent session.
 

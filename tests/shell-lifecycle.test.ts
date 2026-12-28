@@ -162,6 +162,37 @@ describe.skipIf(process.platform === "win32")("shell lifecycle", () => {
     }
   }, 7500);
 
+  it("reports unconfirmed user cancellation on shell as state=unknown XML without exit code", async () => {
+    const send = vi.spyOn(delivery, "sendToSession");
+    const { details: { job } } = await startBackgroundShell({ ...options(), command: "exec sleep 30" });
+    const record = jobRegistry.get(job.id);
+    if (record?.kind !== "shell") throw new Error("missing shell");
+    const original = process.kill;
+    const kill = vi.spyOn(process, "kill").mockImplementation((target, signal) => {
+      if (target === -record.pid) throw Object.assign(new Error("permission denied"), { code: "EPERM" });
+      return original(target, signal);
+    });
+    try {
+      const [end] = await stopSelectedJobs([job.id], "user", "jobs_panel");
+      expect(end).toMatchObject({
+        outcome: "unknown", cleanup: "unconfirmed",
+        intent: { kind: "cancel", by: "user", cause: "jobs_panel" },
+        error: expect.stringContaining("Stop unconfirmed"),
+      });
+      expect(send).toHaveBeenCalledOnce();
+      const receipt = send.mock.calls[0]![1];
+      expect(receipt.text).toContain(`<shell_result job_id="${job.id}" state="unknown">`);
+      expect(receipt.text).toContain(`<command>exec sleep 30</command>`);
+      expect(receipt.text).toContain("Stop unconfirmed.");
+      expect(receipt.text).not.toContain('state="failed"');
+      expect(receipt.text).not.toContain("exit_code=");
+      expect(receipt.jobs).toMatchObject([{ outcome: "unknown", cleanup: "unconfirmed" }]);
+    } finally {
+      kill.mockRestore();
+      try { process.kill(-record.pid, "SIGKILL"); } catch { /* already exited */ }
+    }
+  });
+
   it.skipIf(process.platform !== "linux")("keeps escalation armed without procfs", async () => {
     // Intent: procfs is an optional zombie check, not a prerequisite for killing a TERM-resistant leader.
     const { details: { job } } = await startBackgroundShell({ ...options(), command: "trap '' TERM; touch ready; exec sleep 30" });
