@@ -35,6 +35,17 @@ it("publishes managed running jobs with counters, throttles, deduplicates and im
   vi.advanceTimersByTime(2000);
   expect(publish).toHaveBeenCalledTimes(count);
 });
+it("publishes only jobs whose results reach the root session", () => {
+  const publish = vi.fn();
+  const dispose = mountJobsStatus("rpc-root", publish);
+  jobRegistry.add(job("direct"));
+  jobRegistry.add({ ...job("nested", 2), ownerSessionId: "direct" });
+  expect(publish).toHaveBeenCalledTimes(1);
+  expect(JSON.parse(publish.mock.calls[0]![0]).jobs.map((item: { id: string }) => item.id)).toEqual(["direct"]);
+  jobRegistry.markEnded("direct", "completed");
+  expect(publish).toHaveBeenLastCalledWith(undefined);
+  dispose();
+});
 it("publishes live model and bounded tool activity, dropping activity before jobs on overflow", () => {
   vi.mocked(getLiveSubagentView).mockReturnValue({
     getModel: () => ({ provider: "local", modelId: "fixture" }),

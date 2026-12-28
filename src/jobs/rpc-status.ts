@@ -43,7 +43,9 @@ export function mountJobsStatus(root: string, publish: (text: string | undefined
   const render = () => {
     timer = undefined;
     if (stopped) return;
-    const text = jobsStatus(jobRegistry.forRoot(root));
+    // Nested results go to their subagent owner, never to the root stream. Publishing nested jobs
+    // would leave an RPC host waiting for endings it cannot observe.
+    const text = jobsStatus(jobRegistry.owned(root));
     if (text === previous) return;
     const remaining = lastPublished + 1000 - Date.now();
     if (text !== undefined && remaining > 0) {

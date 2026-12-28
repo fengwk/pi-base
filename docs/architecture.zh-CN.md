@@ -12,7 +12,7 @@
 {"v":1,"jobs":[{"id":"jb_example","kind":"subagent","status":"running","turns":3,"toolCalls":7,"activity":"read","model":"provider/model"}]}
 ```
 
-只包含当前会话委派树内仍在运行的受管任务，不包含 detach。`kind` 为 `shell` 或 `subagent`，计数、活动和模型字段可省略。活动沿用 widget 的实时工具名，单行且不超过 200 字符，不使用原始参数或监控器中可能过期的预览；shell 不提供活动字段。发布按内容去重、每秒最多一次。UTF-8 JSON 不超过 8 KiB，超限先移除活动，再从最新任务开始省略。全部结束时立即以 `undefined` 清除；会话关闭时清除状态、取消订阅并停止不阻止进程退出的定时器。TUI、print、json 及子 Agent 会话不发布此键。
+只包含根会话直接启动且仍在运行的受管任务。子代理启动的任务不发布：其结果只交给该子代理，宿主无法得知何时结束。detach 进程也不包含在内。`kind` 为 `shell` 或 `subagent`，计数、活动和模型字段可省略。活动沿用 widget 的实时工具名，单行且不超过 200 字符，不使用原始参数或监控器中可能过期的预览；shell 不提供活动字段。发布按内容去重、每秒最多一次。UTF-8 JSON 不超过 8 KiB，超限先移除活动，再从最新任务开始省略。全部结束时立即以 `undefined` 清除；会话关闭时清除状态、取消订阅并停止不阻止进程退出的定时器。TUI、print、json 及子 Agent 会话不发布此键。
 
 ## 扩展入口
 
