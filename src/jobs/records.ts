@@ -15,6 +15,7 @@ export interface TaskAction {
   sessionId: string;
   agentType: string;
   previousType?: string;
+  summary?: string;
 }
 /** Lost-job, compaction or request-only active job reminder (§10.7). */
 export const JOB_REMINDER_MESSAGE = "pi-base-job-reminder";
@@ -62,7 +63,7 @@ export interface JobResultSummary {
   cleanup?: "confirmed" | "unconfirmed" | "deferred_on_quit";
 }
 
-export type StopOrigin = StopCause | "model" | "branch_left" | Exclude<JobOutcome, "cancelled">;
+export type StopOrigin = StopCause | "model" | "branch_left" | Exclude<JobOutcome, "cancelled" | "unknown">;
 
 /** `details` of a receipt (`JOB_RESULT_MESSAGE`). `reason` and `cause` are absent for natural ends. */
 export interface JobResultDetails extends JobEndDetails {
@@ -105,6 +106,15 @@ export function readEndedJobIds(details: unknown): string[] {
   return details.endedJobIds.filter((id): id is string => typeof id === "string");
 }
 
+/** The steer summary update in a `task` tool result's `details`, if any. */
+function readSteerSummaryUpdate(details: unknown): { jobId: string; summary: string } | undefined {
+  if (!isRecord(details) || !isRecord(details.taskAction)) return undefined;
+  const { action, jobId, summary } = details.taskAction;
+  if (action !== "steer" || typeof jobId !== "string" || typeof summary !== "string") return undefined;
+  const normalized = shortJobLabel(summary);
+  return normalized ? { jobId, summary: normalized } : undefined;
+}
+
 /** Third-party tools and unrelated custom entries may use the same details keys. */
 export function readBranchJobRecords(branch: readonly SessionEntry[]) {
   const starts = new Map<string, JobStartRecord>();
@@ -120,7 +130,15 @@ export function readBranchJobRecords(branch: readonly SessionEntry[]) {
       details = entry.message.details;
       if (toolName !== "job_cancel" && toolName !== "jobs") {
         const start = readJobStart(details);
-        if (start && toolName === (start.kind === "subagent" ? "task" : "shell") && !starts.has(start.id)) starts.set(start.id, start);
+        if (start) {
+          if (toolName === (start.kind === "subagent" ? "task" : "shell") && !starts.has(start.id)) starts.set(start.id, start);
+        } else if (toolName === "task" && entry.message.isError !== true) {
+          const update = readSteerSummaryUpdate(details);
+          if (update && !ended.has(update.jobId)) {
+            const existing = starts.get(update.jobId);
+            if (existing?.kind === "subagent") starts.set(update.jobId, { ...existing, summary: update.summary });
+          }
+        }
         continue;
       }
       fallback = "cancelled";
@@ -141,7 +159,7 @@ export function readBranchJobRecords(branch: readonly SessionEntry[]) {
       if (outcome) outcomes.set(id, outcome);
       if (result?.cleanup) cleanup.set(id, result.cleanup);
       // Direct model cancellation records store only outcomes, not receipt summaries.
-      else if (outcome === "failed" && fallback === "cancelled") cleanup.set(id, "unconfirmed");
+      else if (outcome === "unknown" || (outcome === "failed" && fallback === "cancelled")) cleanup.set(id, "unconfirmed");
       if (fallback === "lost") {
         const value = isRecord(details) ? details.provenance : undefined;
         const provenance: LostProvenance = value === "fork" || value === "untracked" ? value : "unknown";
@@ -155,7 +173,7 @@ export function readBranchJobRecords(branch: readonly SessionEntry[]) {
   return { starts, ended, outcomes, cleanup, lost };
 }
 
-const OUTCOMES: ReadonlySet<string> = new Set(["completed", "failed", "timed_out", "cancelled"]);
+const OUTCOMES: ReadonlySet<string> = new Set(["completed", "failed", "timed_out", "cancelled", "unknown"]);
 
 /** The per-job summaries of a receipt, for one-line rendering; empty when absent or malformed. */
 export function readJobResults(details: unknown): JobResultSummary[] {
@@ -169,7 +187,7 @@ export function readJobResults(details: unknown): JobResultSummary[] {
     // Prefer explicit cleanup facts; fall back to legacy stop intent inference for older receipts.
     let cleanup: JobResultSummary["cleanup"];
     if (job.cleanup === "confirmed" || job.cleanup === "unconfirmed" || job.cleanup === "deferred_on_quit") cleanup = job.cleanup;
-    else if (outcome === "failed" && details.reason) cleanup = "unconfirmed";
+    else if ((outcome === "failed" || outcome === "unknown") && details.reason) cleanup = "unconfirmed";
     else if (outcome === "cancelled" && details.cause === "quit") cleanup = "deferred_on_quit";
     return [{ id, kind, outcome: outcome as JobOutcome, summary,
       ...(typeof durationMs === "number" && Number.isFinite(durationMs) && durationMs >= 0 ? { durationMs } : {}),

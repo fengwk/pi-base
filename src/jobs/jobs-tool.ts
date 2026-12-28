@@ -60,6 +60,7 @@ function endedLine(id: string, outcome?: JobOutcome | "lost", cleanup?: JobResul
   switch (outcome) {
     case "lost": return `- ${id}: untracked. No result will arrive here.`;
     case "cancelled": return `- ${id}: already cancelled. No result will follow.`;
+    case "unknown": return `- ${id}: outcome unknown. Its result is ${delivery}.`;
     case "timed_out": return `- ${id}: timed out before cancellation. Its result is ${delivery}.`;
     case "completed":
     case "failed": return `- ${id}: already ${outcome}. Its result is ${delivery}.`;

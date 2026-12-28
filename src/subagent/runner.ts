@@ -4,7 +4,7 @@ import { finishJob, finishJobAfter, startJob, stopOwnedJobs, type EndIntent, typ
 import { continueWithJobResults, hasPendingJobWake, setPendingInput, wakeSession } from "../jobs/delivery.js";
 import { newJobId, sessionRef } from "../jobs/ids.js";
 import { shortJobLabel, TURN_BUDGET_MESSAGE } from "../jobs/records.js";
-import { hasUnfinishedJobs, jobRegistry, type Reservation, type StopReason, type SubagentJob } from "../jobs/registry.js";
+import { hasUnfinishedJobs, jobRegistry, type JobOutcome, type Reservation, type StopReason, type SubagentJob } from "../jobs/registry.js";
 import { formatRunResult } from "./receipt.js";
 import { readRootSessionId } from "./depth.js";
 import { monitor } from "./monitor.js";
@@ -23,6 +23,7 @@ export interface RunResult {
   sessionId: string;
   block?: string;
   state: "completed" | "error" | "cancelled";
+  outcome?: JobOutcome;
   timedOut?: boolean;
   cleanup?: "confirmed" | "unconfirmed";
   report?: string;
@@ -273,10 +274,10 @@ async function execute(handle: SubagentSession, args: RunSubagentArgs, reservati
             },
             stop,
             // The stop may fail after the child already produced useful evidence.
-            cleanupFailureBlock: error => formatRunResult({
-              sessionId, state: "error", cleanup: "unconfirmed", partialReport: activity?.partial,
+            cleanupFailureBlock: (error, outcome) => formatRunResult({
+              sessionId, state: "error", outcome, cleanup: "unconfirmed", partialReport: activity?.partial,
               error: [failure ?? timeout, error].filter(Boolean).join("\n"),
-            }, args.prompt, { ...job, outcome: "failed" }, queue?.delivered),
+            }, args.prompt, { ...job, outcome }, queue?.delivered),
           }, reservation);
           started = true;
         });
@@ -421,6 +422,7 @@ async function execute(handle: SubagentSession, args: RunSubagentArgs, reservati
       : {
         sessionId,
         state: "error",
+        ...(end.outcome === "unknown" ? { outcome: "unknown" as const } : {}),
         timedOut: end.outcome === "timed_out",
         cleanup: end.cleanup === "unconfirmed" ? "unconfirmed" : "confirmed",
         error: combinedError,

@@ -74,8 +74,8 @@ describe("write behavior", () => {
   });
 
   it.each([
-    { label: "path", args: { path: "@@team/notes.txt" } },
-    { label: "workdir", args: { workdir: "@@team", path: "notes.txt" } },
+    { label: "path", args: { path: "@team/notes.txt" } },
+    { label: "workdir", args: { workdir: "@team", path: "notes.txt" } },
   ])("preserves a literal @ in the $label when writing", async ({ args }) => {
     const root = await createTempWorkspace();
     const target = await writeWorkspaceFile(root, "@team/notes.txt", "target\n");

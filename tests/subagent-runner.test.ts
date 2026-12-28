@@ -732,6 +732,45 @@ describe("runSubagent", () => {
     }
   });
 
+  it("emits subagent_result state=unknown for an unconfirmed user cancellation", async () => {
+    const sendMessage = vi.fn();
+    attachSession("parent", { sendMessage } as unknown as ExtensionAPI, "tui");
+    let releasePrompt!: () => void;
+    const child: SubagentSession = {
+      ...handle("child-user-unknown", {}),
+      prompt: async (_text, start) => { start(); await new Promise<void>(resolve => { releasePrompt = resolve; }); },
+      abort: vi.fn(() => releasePrompt?.()),
+      dispose: vi.fn(async () => { throw new Error("dispose could not confirm"); }),
+    };
+    const running = runSubagent(
+      fakeCtx(),
+      { agentType: "worker", prompt: "investigate", childDepth: 2, onStarted() {} },
+      { spawn: async () => child, resume: async () => child },
+    );
+    try {
+      await vi.waitFor(() => expect(jobRegistry.currentSubagentJob("child-user-unknown")).toBeDefined());
+      const job = jobRegistry.currentSubagentJob("child-user-unknown")!;
+      const [end] = await stopSelectedJobs([job.id], "user", "jobs_panel");
+      const result = await running;
+      expect(end).toMatchObject({ outcome: "unknown", cleanup: "unconfirmed", intent: { kind: "cancel", by: "user", cause: "jobs_panel" } });
+      expect(result.block).toContain('state="unknown"');
+      expect(result.block).not.toContain('state="failed"');
+      expect(sendMessage).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+        content: expect.stringContaining(`session_id="se_child-user-unknown" state="unknown">`),
+        details: expect.objectContaining({
+          reason: "user", cause: "jobs_panel",
+          jobs: [expect.objectContaining({ outcome: "unknown", cleanup: "unconfirmed" })],
+        }),
+      }), { triggerTurn: false });
+      expect(sendMessage.mock.calls[0]![0].content).toContain("Stop unconfirmed.");
+      expect(sendMessage.mock.calls[0]![0].content).toContain("dispose could not confirm");
+      expect(sendMessage.mock.calls[0]![0].content).not.toContain('state="failed"');
+    } finally {
+      releasePrompt?.();
+      detachSession("parent");
+    }
+  });
+
   it("keeps the task, partial report and original failure when child cleanup also fails", async () => {
     // Intent: the parent's actual receipt, not just the runner return value, must retain the evidence.
     const sendMessage = vi.fn();
@@ -904,7 +943,7 @@ describe("runSubagent", () => {
 
     const ok = await runCase(false);
     expect(ok.steer).toHaveBeenCalledTimes(1);
-    expect(ok.steer).toHaveBeenCalledWith(expect.stringContaining("delegated task turn budget"));
+    expect(ok.steer).toHaveBeenCalledWith(expect.stringContaining("turn budget for this task"));
     expect(ok.steer).toHaveBeenCalledWith(expect.stringContaining("phase report"));
     expect(ok.child.abort).toHaveBeenCalledTimes(0);
     expect(ok.result).toMatchObject({ sessionId: "child-turn-limit", state: "completed", report: "final answer" });
@@ -1006,7 +1045,7 @@ describe("runSubagent", () => {
     );
 
     expect(steer).toHaveBeenCalledTimes(2);
-    expect(steer).toHaveBeenNthCalledWith(1, expect.stringContaining("delegated task turn budget"));
+    expect(steer).toHaveBeenNthCalledWith(1, expect.stringContaining("turn budget for this task"));
     expect(steer).toHaveBeenNthCalledWith(2, expect.stringContaining("updated phase report"));
     expect(progress).toContain("turn budget reached (2/2); asking subagent for a phase report");
     expect(progress).toContain("turn budget still exceeded (7/2); asking subagent for an updated phase report");

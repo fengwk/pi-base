@@ -123,7 +123,7 @@ A 只接收 J1 和 J2 的回执。J3 的原始输出留在 B，B 负责把相关
 
 [`task` 参数](../src/subagent/schema.ts)中的 `prompt` 必填。新建时还需 `subagent_type`。传入 `session_id` 时可省略类型以沿用该会话的角色，或指定新的授权类型。`max_turns` 是正整数，控制本次工作的汇报提醒。
 
-可选的 `title` 只用于显示。长度不作为参数校验条件。生成展示摘要时去掉首尾空白、合并连续空白，超过 80 个 Unicode 码点时显示前 79 个码点和省略号。省略或留空时取 `prompt` 首行。派发和 resume 各生成新 Job 的摘要，steer 不改原摘要。`job_list` 输出、回执标题、任务树组件、`/jobs` 面板和保存的摘要使用同一标题，子会话和报告保留原始 `prompt`。
+可选的 `title` 用于展示与任务标识。长度不作为参数校验条件。生成展示摘要时去掉首尾空白、合并连续空白，超过 80 个 Unicode 码点时显示前 79 个码点和省略号。派发和 resume 各生成新 Job 的摘要（省略或留空时取 `prompt` 首行）；steer 仅在提交且传入非空 `title` 时更新当前 Job 的摘要，省略、留空或未提交则保持原摘要。`job_list` 输出、回执标题、任务树组件、`/jobs` 面板和保存的摘要使用同一标题，子会话和报告保留原始 `prompt`。
 
 | 调用时的事实 | 路由 | 成功返回点 |
 |---|---|---|
@@ -248,15 +248,15 @@ job_cancel({ ids: ["jb_…", "jb_…"] })
 
 有限模式除监听用户队列变化，还检查 agent-core 中实际排队的触发型自定义消息。静默写入和 `nextTurn` 不会自行触发请求。排队的 follow-up 由 Pi 处理，保留其 steer 优先级、批量模式和图片处理。如果结算边界同时写入静默消息，Pi 可能先处理这些消息，再消费 follow-up；扩展不重排队列。
 
-**根会话的自动唤醒可以暂停。** 活跃运行以中断结束时，`agent_settled.aborted` 使当前绑定暂停自动唤醒。已经排队和随后到达的有效回执仍各写入一次，既不主动要求 `continue`，也不触发新运行。子代理处理自己后代的结果不受影响。
+**根会话的自动唤醒可以暂停。** 以下事件暂停当前根绑定的自动唤醒：活跃运行以中断结束（`agent_settled.aborted`）；空闲时在主输入框按 Esc；空闲时由 RPC/SDK 直接调用 `session.abort()`；在 `/jobs` 确认 `X` 停止全部。Esc 关闭面板或对话框、取消自动补全、退出非空输入（含 bash 输入模式）或中止前台用户 bash 时不暂停。暂停不会停止后台 Job（停止全部除外），已经排队、处于待发混合批次和随后到达的有效回执仍各写入一次，既不主动要求 `continue`，也不触发新运行；确认停止全部在异步停止任务之前就立即生效，暂停本身只触发 `schedule` 而不在流式工具启动记录提交前调用 `reconcile`。子代理处理自己后代的结果不受影响。
 
 ```text
-正常唤醒 ── 活跃根运行被中断 ──▶ 暂停唤醒，继续写入结果
-   ▲                               │
-   └──── 实际送达的 user 消息 ─────┘
+正常唤醒 ── 活跃根运行被中断 / 空闲 Esc / 空闲 RPC abort / 面板停止全部 ──▶ 暂停唤醒，继续写入结果
+   ▲                                                                          │
+   └────── 暂停后新输入且实际送达的 user 消息（排除暂停时已排队的消息对象）──────┘
 ```
 
-恢复依据是 `message_end` 的 `role: "user"`，包括 TUI/RPC 提示、`sendUserMessage()` 和实际送达的 Pi steer、follow-up。下一次用户请求通过会话上下文读取已写入的结果，不重新发送。打开面板、展开回执、被拦截的输入、清空待发队列或普通自定义消息均不恢复唤醒。`input` 早于输入校验，`before_agent_start` 也能由自定义消息触发，两者都不能证明用户消息已送达。
+恢复依据是 `message_end` 的 `role: "user"`，且该消息对象不在各次暂停时累计记录的已排队消息对象集合中（快照全部 steering/follow-up 队列对象，不只取下一轮的 `peekQueuedMessages()`），包括暂停后提交的 TUI/RPC 提示、`sendUserMessage()` 和实际送达的新 Pi steer、follow-up。下一次用户请求通过会话上下文读取已写入的结果，不重新发送。打开或关闭面板、展开回执、被拦截的输入、清空待发队列、普通自定义消息、暂停前已排队用户输入的迟到投递以及压缩均不恢复唤醒。`input` 早于输入校验，`before_agent_start` 也能由自定义消息触发，两者都不能证明新用户消息已送达。
 
 ### 7.3 分支校验与写入确认
 
@@ -311,12 +311,16 @@ job_cancel({ ids: ["jb_…", "jb_…"] })
 
 例如 A 委派 B，B 委派 C。用户只停 C 时，回执交给 B，仍在运行的 B 可处理它；用户停 B 时，A 收到 B 的停止回执，B 留下 C 的连带停止记录供恢复后读取。两条记录都不会单独唤醒接收方。
 
+用户主动取消（`intent.by === "user"`）若清理未确认，`outcome` 记为 `unknown` 而非 `failed`，同时保留 `intent` / `details.reason: "user"`、`cause: "jobs_panel"`、`cleanup: "unconfirmed"` 和 `Stop unconfirmed` 文案，结果块 XML 的 `state` 同步为 `unknown` 且不附带误导性的 `exit_code`。根会话只写 Entry 不唤醒；直接上级为仍在运行的子代理 Job 时仍可唤醒该上级处理。`model` 自取消、`owner_stopped`、`session_closed`、超时等**非用户主动取消**的未确认清理仍记 `outcome: "failed"` + `cleanup: "unconfirmed"`。`unknown` 只属于 `JobOutcome` 与历史结果读取，不属于 `NaturalOutcome`、`StopOrigin` 或 `StopReason`，`job_cancel` 参数与 `finishJobAfter` 均不接受它。
+
 ### 8.3 会话事件
 
 | 事件 | 受管工作 | 根会话唤醒与记录 |
 |---|---|---|
 | 活跃时 Esc 或 RPC `abort` | 中断本次运行及前台调用，撤回未提交的启动和 steer；已派发的 Job 继续 | 暂停自动唤醒，有效回执仍写入 |
-| 空闲时 Esc 或 RPC `abort` | 不停止 Job | 保持原唤醒状态 |
+| 空闲时主输入框 Esc | 不停止 Job；关闭面板/对话框、取消补全、退出 bash 输入或中止前台 bash 的 Esc 保持原界面行为且不改变暂停状态 | 暂停自动唤醒，排队及迟到回执静默写入一次 |
+| 空闲时 RPC / SDK `abort` | 不停止 Job | 暂停自动唤醒，排队及迟到回执静默写入一次 |
+| `/jobs` 确认 `X` 停止全部 | 停止全部受管任务，不含 detach | 确认后立即暂停自动唤醒，停止回执及混合/迟到结果静默写入一次；未确认不暂停 |
 | 手动压缩 | 不停止已派发的 Job | 延后处理压缩期间的回执，保留压缩前的唤醒状态 |
 | `/new`、`/resume`、`/resume-all` | 实际切换时停止离开会话的任务 | 原会话静默记录，不写入目标会话 |
 | `/fork` | 停止原会话的受管任务 | 新会话可能复制了启动记录但没有关闭回执，按 fork 场景对账 |
@@ -326,7 +330,7 @@ job_cancel({ ids: ["jb_…", "jb_…"] })
 | SDK 直接调用 `AgentSession.dispose()` | 同步解除等待并请求停止受管任务，不等待在途运行结束，也不按 Pi 进程退出处理 | 等待边界直接静默提交已就绪回执；工具流式执行中经宿主静默队列延后，避免拆开工具调用与结果；解除绑定后不再向已释放会话投递或访问失效上下文 |
 | Pi 异常退出 | 子会话随进程结束；POSIX 守护进程尝试清理登记的进程组 | 重新打开时对账，不从会话记录重建活动任务 |
 
-`agent_settled.aborted` 不提供中断来源。运行时只用它控制唤醒，不用它推断 Job 停止原因。TUI/RPC 根会话在绑定实例上观察 `compact()`，因为 Pi 会在发出压缩事件前中止运行。若压缩发起中断，回执留在发件箱，压缩结束后再检查；若进入压缩前已暂停唤醒，压缩不能解除暂停。其他扩展直接中断活跃运行同样可能暂停唤醒。
+`agent_settled.aborted` 不提供中断来源。运行时只用它控制唤醒，不用它推断 Job 停止原因。TUI/RPC 根会话在绑定实例上观察 `compact()`，因为 Pi 会在发出压缩事件前中止运行。若压缩发起中断，回执留在发件箱，压缩结束后再检查；若进入压缩前已暂停唤醒，压缩不能解除暂停。`compact()` 同步进入的内部首次 `session.abort()` 会被标记，空闲压缩不会误触发 RPC 空闲 `abort` 的暂停逻辑。空闲 Esc 只在 `CustomEditor` 主编辑器实际处理 Esc、终端输入未被消费、编辑器聚焦、无补全弹窗且文本为空时计入；按键关联由该会话的 `ui.onTerminalInput` 提供，独占归属同 tick 最后一次 Esc 的会话，并在消费、下一终端输入或 tick 结束时清空（普通非 Esc 按键先行筛掉，不读取编辑器全文），不消费原始按键。其他扩展直接中断活跃运行同样可能暂停唤醒。
 
 关闭时先禁止唤醒、释放等待，再停止受管工作。根会话退出时若仍有运行，需协调其中止后再解绑。关闭补写前先核对当前分支已记录的回执，只静默提交尚未记录的有效结果，之后才关闭共享 LSP 客户端。切换、fork、reload 和释放子会话都要等待清理或报告失败；子会话的 `quit` 事件不代表整个 Pi 进程退出。以上事件均不停止已登记的 detach 服务。
 
@@ -397,7 +401,7 @@ SDK 需要等待在途运行中止、执行关闭流程并记录停止回执时�
 
 ### 10.6 回执
 
-每个结果块有 `job_id` 和 `state`。`state` 取 `completed`、`failed`、`timed_out` 或 `cancelled`。正常结束时只报告该 Job；同一批停止操作可为同一接收方合并多个块，导语说明停止来源或清理风险。
+每个结果块有 `job_id` 和 `state`。`state` 取 `completed`、`failed`、`timed_out`、`cancelled` 或 `unknown`（仅用户主动取消未确认清理）。正常结束时只报告该 Job；同一批停止操作可为同一接收方合并多个块，导语说明停止来源或清理风险。
 
 | 结果块 | 内容 |
 |---|---|
@@ -438,8 +442,8 @@ SDK 需要等待在途运行中止、执行关闭流程并记录停止回执时�
 | `↑` / `↓` | 移动选择 |
 | `Enter` | 打开命令详情或子代理会话视图 |
 | `x` | 停止选中的 Job 及其受管后代，或停止选中的 detach 进程 |
-| `X` | 确认后停止整棵树中选定的受管任务，不含 detach |
-| `Esc` | 关闭面板，恢复编辑器焦点和快捷键 |
+| `X` | 确认后立即暂停根会话自动唤醒并停止整棵树中的受管任务，不含 detach |
+| `Esc` | 关闭面板，恢复编辑器焦点和快捷键，不改变唤醒暂停状态 |
 
 ### 11.3 命令详情
 
@@ -488,14 +492,14 @@ SDK 需要等待在途运行中止、执行关闭流程并记录停止回执时�
 | `Binding` | 本次绑定的 Pi 会话、发件箱、等待回调和唤醒状态；解绑时释放 |
 | `JobEnd` | `intent` 记录最先确认的原因，连带停止另保留已知触发来源，`outcome` 记录对外结果，`cleanup` 记录清理证据，另含停止的后代 ID 和错误 |
 
-`cleanup` 可为 `not_required`、`confirmed`、`deferred_on_quit` 或 `unconfirmed`。例如，超时已锁定但无法确认进程组退出时，`intent.kind` 为 `timed_out`，`outcome` 为 `failed`，`cleanup` 为 `unconfirmed`。等待超时不是停止成功。
+`cleanup` 可为 `not_required`、`confirmed`、`deferred_on_quit` 或 `unconfirmed`。例如，超时已锁定但无法确认进程组退出时，`intent.kind` 为 `timed_out`，`outcome` 为 `failed`，`cleanup` 为 `unconfirmed`；用户主动取消但清理未确认时，`intent.kind` 为 `cancel`、`by` 为 `user`，`outcome` 为 `unknown`，`cleanup` 为 `unconfirmed`。等待超时不是停止成功，取消未确认也不证明任务已失败。
 
 ### 12.2 会话条目
 
 | 条目 | 关键字段 | 用途 |
 |---|---|---|
 | `shell` / `task` 的工具结果 | `details.job`：`id`、`kind`、`summary`，按类型附 `sessionId`、`agentType`、`outputPath`、`pid` | 记录启动，`kind` 为 `shell`、`subagent` 或 `detached` |
-| `task` 的操作确认 | `details.taskAction`：动作、Job ID、会话 ID、角色和可选的切换前角色 | 区分 `dispatch`、`resume`、`steer`；steer 不增加启动记录 |
+| `task` 的操作确认 | `details.taskAction`：动作、Job ID、会话 ID、角色、可选的切换前角色与可选的更新后摘要 `summary` | 区分 `dispatch`、`resume`、`steer`；steer 不增加启动记录，带 `summary` 时在回放中覆盖对应活动 Job 的摘要 |
 | `pi-base-job-result` 自定义消息 | `details.endedJobIds`、`details.jobs[]`，取消时可附 `reason`、`cause`，连带停止可附原始触发来源 `origin`；清理异常、退出移交或退出时已确认清理时附 `cleanup`（`unconfirmed`、`deferred_on_quit` 或退出时的 `confirmed`） | 确认回执，保存各项结果、摘要、时长和最终角色 |
 | `job_cancel`（及只读历史 `jobs` 取消）工具结果 | `details.endedJobIds`、`outcomes` | 记录本次取消取得的结束事实，结束 ID 可包含递归停止的后代 |
 | `pi-base-job-end` 内部条目 | `data.endedJobIds`、`reason: "model"`、`outcomes` | 持久化嵌套取消，不展示给模型 |

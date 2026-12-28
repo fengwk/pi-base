@@ -1240,6 +1240,40 @@ if (args.includes("--pcre2")) {
     expect(getText(result)).toBe("u32-\uFFFD.txt:2: needle");
   });
 
+  it("keeps byte filenames across split and repeated NUL-delimited writes", async () => {
+    const root = await createTempWorkspace();
+    // An absent candidate is reported by name, so no raw search can mask a parsing error.
+    fakeToolState.rgPath = join(root, "rg");
+    await writeFile(fakeToolState.rgPath, `#!/usr/bin/env node
+if (!process.argv.includes("--files-with-matches")) process.exit(1);
+process.stdout.write("./split-");
+setTimeout(() => {
+  process.stdout.write(Buffer.from([255, 0, 0]));
+  process.stdout.write("./second\\0");
+}, 30);
+`, { mode: 0o755 });
+    const result = await executeGrep("grep-split", { path: ".", pattern: "needle" }, undefined, undefined, { cwd: root });
+    expect(getText(result)).toContain("split-\uFFFD");
+    expect(getText(result)).toContain("second");
+  });
+
+  it("terminates oversized path streams and reports required and optional failures", async () => {
+    const root = await createTempWorkspace();
+    fakeToolState.rgPath = join(root, "rg");
+    await writeFile(fakeToolState.rgPath, `#!/usr/bin/env node
+if (process.argv.includes("--json")) process.exit(1);
+process.stdout.write(Buffer.alloc(256 * 1024, 97));
+setInterval(() => {}, 1000);
+`, { mode: 0o755 });
+    const search = (include?: string) => executeGrep("grep-long", { path: ".", pattern: "needle", include }, undefined, undefined, { cwd: root });
+    const required = await search("src/*.ts");
+    expect(required.isError).toBe(true);
+    expect(getText(required)).toContain("ripgrep path exceeds");
+    const optional = await search();
+    expect(getText(optional)).toContain("Search incomplete");
+    expect(getText(optional)).toContain("ripgrep path exceeds");
+  });
+
   it("reports Search incomplete instead of swallowing optional encoding pre-scan failures", async () => {
     // Intent: F2 — when the optional candidate pre-pass fails (non-PCRE2 exit 2), grep must not
     // silently claim complete results or bare "No matches found".

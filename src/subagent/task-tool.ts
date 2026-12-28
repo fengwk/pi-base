@@ -408,7 +408,7 @@ export function registerSubagentTaskTool(pi: Pick<ExtensionAPI, "registerTool">,
           catch (error) { return reply(`Not delivered: ${(error as Error).message}`, true); }
           const queue = getSteerQueue(existing.id);
           if (!queue) return reply(`Not delivered: job ${existing.id} has no active steer queue.`, true);
-          const steer = await queue.enqueue(prompt, agentType || undefined, requestedMaxTurns, signal, authorize);
+          const steer = await queue.enqueue(prompt, agentType || undefined, requestedMaxTurns, signal, authorize, displayString(params.title));
           if (!steer.delivered) return reply(steer.error ? `Not delivered: ${steer.error}` : refusal[steer.reason], true);
           const { action } = steer;
           return reply(`Steered job ${action.jobId}. Input delivered to session ${sessionRef(action.sessionId)}${action.previousType ? `, now as ${action.agentType}` : ""}.\n` +

@@ -302,6 +302,7 @@ function click(y: number, width = 100, height = 28): TuiMouseEvent {
 function harness(registeredHandler?: Parameters<ExtensionAPI["registerCommand"]>[1]["handler"]) {
   const stopJobs = vi.fn(async (_ids: string[]) => {});
   const stopDetached = vi.fn(async (_id: string) => {});
+  const pauseWake = vi.fn((_rootId: string) => {});
   const confirm = vi.fn<ExtensionCommandContext["ui"]["confirm"]>(async () => true);
   const setHidden = vi.fn();
   const requestRender = vi.fn();
@@ -309,7 +310,7 @@ function harness(registeredHandler?: Parameters<ExtensionAPI["registerCommand"]>
   registerJobsCommand({ registerCommand: (name, command) => {
     expect(name).toBe("jobs");
     handler = command.handler;
-  } }, { stopJobs, stopDetached });
+  } }, { stopJobs, stopDetached, pauseWake });
   const keybindings = { matches: (key: string, binding: string) => key === "\x1b" && binding === "tui.select.cancel" } as KeybindingsManager;
   const tui = { mode: "regular", terminal: { rows: 30 }, requestRender } as unknown as TUI;
   const theme = { fg: (_color: string, text: string) => text } as Theme;
@@ -322,9 +323,43 @@ function harness(registeredHandler?: Parameters<ExtensionAPI["registerCommand"]>
       options.onHandle({ setHidden });
     }) },
   } as unknown as ExtensionCommandContext);
-  return { finished, stopJobs, stopDetached, confirm, setHidden, requestRender, mouse: (event: TuiMouseEvent) => panel.handleMouse?.(event),
+  return { finished, stopJobs, stopDetached, pauseWake, confirm, setHidden, requestRender, mouse: (event: TuiMouseEvent) => panel.handleMouse?.(event),
     press: (key: string) => panel.handleInput?.(key), render: (width = 100) => panel.render(width).join("\n"), close: () => panel.dispose() };
 }
+
+it("pauses wake only for confirmed stop-all before awaiting stopJobs", async () => {
+  // Intent: stop-all pauses wake immediately on confirmation before async stop work; declines and x do not.
+  jobRegistry.add(agent());
+  jobRegistry.add(shell({ ownerSessionId: "child" }));
+  const order: string[] = [];
+  let releaseStop!: () => void;
+  let firstStopDone = false;
+  const ui = harness();
+  ui.stopJobs.mockImplementation(async () => {
+    order.push("stopJobs");
+    await new Promise<void>(resolve => { releaseStop = resolve; });
+    firstStopDone = true;
+  });
+  ui.pauseWake.mockImplementation(() => { order.push("pauseWake"); });
+  try {
+    ui.confirm.mockResolvedValueOnce(false);
+    ui.press("X");
+    await vi.waitFor(() => expect(ui.confirm).toHaveBeenCalledTimes(1));
+    expect(ui.pauseWake).not.toHaveBeenCalled();
+    await vi.waitFor(() => expect(ui.setHidden).toHaveBeenLastCalledWith(false));
+
+    ui.press("X");
+    await vi.waitFor(() => expect(ui.pauseWake).toHaveBeenCalledExactlyOnceWith(rootId));
+    expect(order).toEqual(["pauseWake", "stopJobs"]);
+    expect(ui.stopJobs).toHaveBeenCalledTimes(1);
+    releaseStop();
+    await vi.waitFor(() => expect(firstStopDone).toBe(true));
+
+    ui.press("x");
+    await vi.waitFor(() => expect(ui.stopJobs).toHaveBeenCalledTimes(2));
+    expect(ui.pauseWake).toHaveBeenCalledTimes(1);
+  } finally { ui.close(); }
+});
 
 it("distinguishes same-role jobs without displacing live status on resize", () => {
   // Intent: both surfaces fit safe, single-line labels around the existing identity and progress.
@@ -597,6 +632,31 @@ it("identifies the saved task and expands the original task and each steer in de
   expect(full).toMatch(/Task.*Check A & B.*Steer.*first input.*Steer.*second input.*Result/s);
   expect(full).toContain(report);
   expect(full).not.toMatch(/system_reminder|subagent_result|<steer>|to expand/);
+});
+
+it("renders an unknown unconfirmed stop receipt and command detail without reporting failure", () => {
+  // Intent: XML state=unknown and details.outcome=unknown agree; collapsed/expanded UI says stop unconfirmed.
+  const job = shell({ id: "jb_unknown-123456", summary: "test" });
+  const block = `<shell_result job_id="${job.id}" state="unknown">\n<command>npm test</command>\n<output>\npartial\n</output>\n<error>Stop unconfirmed. still alive</error>\n</shell_result>`;
+  const details = { reason: "user", cause: "jobs_panel", jobs: [{ ...job, outcome: "unknown", cleanup: "unconfirmed" }] };
+  expect(receiptView(block, details)).toBe("▸ Shell test  [stop unconfirmed · jb_…123456]");
+  const full = receiptView(block, details, true);
+  expect(full).toContain("stop unconfirmed");
+  expect(full).toContain("Stop unconfirmed. still alive");
+  expect(full).not.toContain("shell_result");
+  expect(full).not.toMatch(/\[failed/);
+});
+
+it("shows stop unconfirmed in the open command panel after unknown completion", () => {
+  vi.useFakeTimers();
+  const job = shell({ id: "jb_unknown_panel" });
+  jobRegistry.add(job);
+  const ui = harness();
+  try {
+    ui.press("\r");
+    jobRegistry.markEnded(job.id, "unknown");
+    expect(ui.render()).toContain("· stop unconfirmed ");
+  } finally { ui.close(); }
 });
 
 it("shows shell output, exit status and timeout information without opening the log", () => {

@@ -253,6 +253,16 @@ describe("read tool", () => {
     expect(getText(result)).toContain("visible.txt");
   });
 
+  it("reads @types without falling back to types", async () => {
+    const root = await createTempWorkspace();
+    await writeWorkspaceFile(root, "@types/global.d.ts", "literal");
+    await writeWorkspaceFile(root, "types/global.d.ts", "other");
+    const registry = createToolRegistry();
+    registerReadTool(registry.pi as any);
+    const result = await registry.getTool("read").execute("1", { path: "@types/global.d.ts" }, undefined, undefined, { cwd: root });
+    expect(getText(result)).toContain("1|literal");
+  });
+
   it("preserves non-ASCII spaces inside file names", async () => {
     const root = await createTempWorkspace();
     await writeWorkspaceFile(root, "src/hello　world.ts", "alpha\n");
@@ -288,7 +298,7 @@ describe("read tool", () => {
     });
     // Intent: image delegation should only happen when the active model
     // explicitly advertises image input support.
-    const result = await registry.getTool("read").execute("1", { workdir: ".", path: `@${imagePath}` }, undefined, undefined, { cwd: root, model: { input: ["text", "image"] } });
+    const result = await registry.getTool("read").execute("1", { workdir: ".", path: imagePath }, undefined, undefined, { cwd: root, model: { input: ["text", "image"] } });
     const text = getText(result);
     expect(text).not.toContain(`path: ${imagePath}`);
     expect(text.startsWith("kind: file\nmediaType: image\n")).toBe(true);

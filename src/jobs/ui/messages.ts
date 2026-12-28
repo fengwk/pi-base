@@ -14,7 +14,7 @@ export { JobReceipt };
 type CustomMessage = Extract<MessageEndEvent["message"], { role: "custom" }>;
 type Stop = Partial<JobResultDetails> | undefined;
 const jobMessageTypes: readonly string[] = [JOB_RESULT_MESSAGE, JOB_REMINDER_MESSAGE, JOB_STEER_MESSAGE];
-const resultLabels = { completed: "completed", failed: "failed", timed_out: "timed out", cancelled: "stopped" };
+const resultLabels = { completed: "completed", failed: "failed", timed_out: "timed out", cancelled: "stopped", unknown: "unknown" };
 const sections = {
   command: "Command", output: "Output", task: "Task", steer: "Steer", result: "Result",
   error: "Error", partial_result: "Partial result (incomplete)", detached: "Detached processes",

@@ -428,12 +428,26 @@ describe.skipIf(process.platform === "win32")("Pi CLI managed jobs", () => {
     await exit();
   }, timeout);
 
-  // Intent: idle Esc preserves automatic delivery after a natural settlement.
-  it.skipIf(process.platform !== "linux" || !existsSync("/usr/bin/script"))("TUI idle Esc", async () => {
+  // Intent: idle Esc keeps background work running but pauses automatic delivery until a real user prompt.
+  it.skipIf(process.platform !== "linux" || !existsSync("/usr/bin/script"))("TUI idle Esc pauses automatic wake until user input", async () => {
     launch("tui", "tui-idle");
     await ready("settled-2");
     child.stdin.write("\x1b");
     await wait("idle Esc", () => existsSync(file("escape")));
+    await finish("tui", 3, true);
+  }, timeout);
+
+  // Intent: Esc closing an overlay must reach the panel instead of pausing idle automatic delivery.
+  it.skipIf(process.platform !== "linux" || !existsSync("/usr/bin/script"))("TUI jobs-panel Esc close keeps automatic wake", async () => {
+    launch("tui", "tui-idle");
+    await ready("settled-2");
+    child.stdin.write("/jobs");
+    await wait("jobs command", () => output.includes("/jobs"));
+    child.stdin.write("\r");
+    await wait("jobs panel", () => output.includes("X stop all jobs"));
+    output = "";
+    child.stdin.write("\x1b");
+    await wait("editor restored after panel close", () => output.includes("~/project") && !output.includes("X stop all jobs"));
     await finish("tui", 3);
   }, timeout);
 
@@ -515,6 +529,32 @@ describe.skipIf(process.platform === "win32")("Pi CLI managed jobs", () => {
     await exit();
   }, timeout);
 
+  // Intent: confirmed panel Stop all pauses root wake immediately, stops jobs, and only writes quiet records.
+  it.skipIf(process.platform !== "linux" || !existsSync("/usr/bin/script"))("TUI /jobs stop all pauses automatic wake until user input", async () => {
+    launch("tui", "tui-idle");
+    await ready("settled-2");
+    child.stdin.write("/jobs");
+    await wait("jobs command", () => output.includes("/jobs"));
+    child.stdin.write("\r");
+    await wait("jobs panel", () => output.includes("X stop all jobs"));
+    child.stdin.write("X");
+    await wait("stop-all confirmation", () => output.includes("Stop all jobs?"));
+    child.stdin.write("\r");
+    await cancelled("user", "jobs_panel");
+    await delay(300);
+    expect(existsSync(file("request-3"))).toBe(false);
+    expect(records().assistants).toHaveLength(2);
+    output = "";
+    child.stdin.write("\x1b");
+    await wait("panel closed after stop-all", () => output.includes("~/project"));
+    await tuiPrompt("afterstop");
+    await wait("post-stop user turn", () => existsSync(file("settled-3")));
+    expect(readFileSync(file("request-3"), "utf8")).toContain("afterstop");
+    expect(records().results).toHaveLength(1);
+    child.stdin.write("\x04");
+    await exit();
+  }, timeout);
+
   // Intent: the compaction repaint keeps the snapshot; reopening shows why the same job ended.
   it.skipIf(process.platform !== "linux" || !existsSync("/usr/bin/script"))("TUI shows the compaction snapshot and shutdown receipt on reopen", async () => {
     launch("tui", "tui-idle");
@@ -569,12 +609,12 @@ describe.skipIf(process.platform === "win32")("Pi CLI managed jobs", () => {
     await exit();
   }, timeout);
 
-  // Intent: idle abort leaves normal automatic delivery armed.
-  it("idle RPC abort preserves wake", async () => {
+  // Intent: idle RPC abort pauses automatic delivery without stopping the background job.
+  it("idle RPC abort pauses wake until a new user prompt", async () => {
     launch("rpc", "idle");
     await ready("settled-2");
     await rpc("abort");
-    await finish("rpc", 3);
+    await finish("rpc", 3, true);
   }, timeout);
 
   // Intent: manual compact preserves wake even when Pi first aborts an active stream.

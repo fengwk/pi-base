@@ -1,12 +1,13 @@
 import { dirname, join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { getCurrentTools, getSystemMessageText } from "@earendil-works/pi-ai";
-import { createAgentSession, DefaultResourceLoader, ModelRuntime, SessionManager, SettingsManager, type ContextEvent } from "@earendil-works/pi-coding-agent";
+import { createAgentSession, CustomEditor, DefaultResourceLoader, ModelRuntime, SessionManager, SettingsManager, type ContextEvent } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
 import {
   observeAgentSettled,
   observePiSessions,
   onCompactionInterrupt,
+  onIdleEditorEscape,
   onSessionAbort,
   setRequestPromptProjection,
 } from "../src/pi-session.js";
@@ -741,6 +742,128 @@ describe("Pi boundary contract for background jobs", () => {
       expect(oldProjCalls).toBe(0);
     } finally {
       replacement.session.dispose();
+    }
+  });
+
+  it("onIdleEditorEscape gives exclusive same-tick ownership and restores CustomEditor", async () => {
+    const originalHandleInput = CustomEditor.prototype.handleInput;
+    const makeInput = () => {
+      let emit: (data: string) => unknown = () => {};
+      const ui = {
+        onTerminalInput: (handler: (data: string) => unknown) => {
+          emit = handler;
+          return () => {};
+        },
+      };
+      return { ui, emit: (data: string) => { void emit(data); } };
+    };
+    const makeEditor = () => {
+      const state = { focused: true, autocomplete: false, text: "", nativeEscapes: 0, textReads: 0 };
+      const editor = Object.create(CustomEditor.prototype, {
+        focused: { get: () => state.focused },
+        onExtensionShortcut: { value: undefined },
+        keybindings: { value: { matches: (data: string, id: string) => data === "\x1b" && id === "app.interrupt" } },
+        onEscape: { value: () => { state.nativeEscapes++; } },
+        actionHandlers: { value: new Map() },
+        isShowingAutocomplete: { value: () => state.autocomplete },
+        getText: { value: () => { state.textReads++; return state.text; } },
+      }) as CustomEditor;
+      return { editor, state };
+    };
+    const a = makeInput(), b = makeInput();
+    const ea = makeEditor(), eb = makeEditor();
+    const calls: string[] = [];
+    const offA = onIdleEditorEscape({ ui: a.ui } as never, () => calls.push("a"))!;
+    const offB = onIdleEditorEscape({ ui: b.ui } as never, () => calls.push("b"))!;
+    try {
+      // Same tick: A's Esc closes its panel (editor never sees it), then B gets and handles Esc.
+      // Latest Esc exclusively belongs to B; even a late editor call from A must not consume or notify.
+      a.emit("\x1b");
+      b.emit("\x1b");
+      eb.editor.handleInput("\x1b");
+      ea.editor.handleInput("\x1b");
+      expect(calls).toEqual(["b"]);
+
+      // One terminal Esc is consumed once; a second handleInput in the same tick cannot reuse it.
+      b.emit("\x1b");
+      eb.editor.handleInput("\x1b");
+      eb.editor.handleInput("\x1b");
+      expect(calls).toEqual(["b", "b"]);
+
+      // Any next input (including non-Esc) clears an unconsumed Esc before another editor handles it.
+      a.emit("\x1b");
+      b.emit("ordinary key");
+      eb.editor.handleInput("\x1b");
+      expect(calls).toEqual(["b", "b"]);
+
+      // Non-Esc keys skip getText() entirely; editor-filtered Esc cases also keep native behavior.
+      const readsBefore = ea.state.textReads;
+      const parentProto = Object.getPrototypeOf(CustomEditor.prototype) as { handleInput: (data: string) => void };
+      const parentHandle = parentProto.handleInput;
+      parentProto.handleInput = vi.fn();
+      try {
+        a.emit("ordinary key");
+        ea.editor.handleInput("ordinary key");
+      } finally {
+        parentProto.handleInput = parentHandle;
+      }
+      expect(ea.state.textReads).toBe(readsBefore);
+      ea.state.focused = false;
+      a.emit("\x1b");
+      ea.editor.handleInput("\x1b"); // unfocused editor never consumes its own pending token
+      ea.state.focused = true; ea.state.text = "!";
+      a.emit("\x1b");
+      ea.editor.handleInput("\x1b");
+      ea.state.text = ""; ea.state.autocomplete = true;
+      a.emit("\x1b");
+      ea.editor.handleInput("\x1b");
+      expect(calls).toEqual(["b", "b"]);
+
+      await Promise.resolve(); // end-of-tick expiry clears unconsumed tokens
+      eb.state.focused = true; eb.state.autocomplete = false;
+      eb.editor.handleInput("\x1b");
+      expect(calls).toEqual(["b", "b"]);
+    } finally {
+      offA();
+      expect(CustomEditor.prototype.handleInput).not.toBe(originalHandleInput);
+      offB();
+      expect(CustomEditor.prototype.handleInput).toBe(originalHandleInput);
+    }
+  });
+
+  it("marks only compact's internal initial abort as duringCompact and restores on sync throw", async () => {
+    let sessionCtx!: Parameters<typeof onSessionAbort>[0];
+    const h = await setup([], (pi) => {
+      pi.on("session_start", (_event, ctx) => { sessionCtx = { sessionManager: ctx.sessionManager }; });
+    });
+    const infos: boolean[] = [];
+    const offAbort = onSessionAbort(sessionCtx, info => infos.push(info.duringCompact))!;
+    try {
+      const offCompact = onCompactionInterrupt(sessionCtx, () => {})!;
+      try {
+        await h.session.compact().catch(() => undefined);
+      } finally {
+        offCompact();
+      }
+      await h.session.abort();
+      expect(infos).toEqual([true, false]);
+
+      const originalCompact = h.session.compact;
+      h.session.compact = function (this: typeof h.session) {
+        void this.abort();
+        throw new Error("sync compact failure");
+      } as typeof h.session.compact;
+      const offThrowingCompact = onCompactionInterrupt(sessionCtx, () => {})!;
+      try {
+        expect(() => h.session.compact()).toThrow("sync compact failure");
+      } finally {
+        offThrowingCompact();
+        h.session.compact = originalCompact;
+      }
+      await h.session.abort();
+      expect(infos.slice(2)).toEqual([true, false]);
+    } finally {
+      offAbort();
     }
   });
 });

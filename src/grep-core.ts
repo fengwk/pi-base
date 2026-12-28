@@ -295,6 +295,10 @@ interface RipgrepPathListResult {
   stoppedByCaller: boolean;
 }
 
+// Bound both an unterminated record and the retained map, even for very short names.
+const MAX_RG_PATH_BYTES = 128 * 1024;
+const MAX_RG_PATH_LIST_BYTES = 128 * 1024 * 1024;
+
 /** Collect NUL-delimited paths without losing non-UTF-8 filename bytes. */
 function listRipgrepPaths(
   rgPath: string, args: string[], options: GrepSearchOptions, signal?: AbortSignal, required = false,
@@ -312,12 +316,50 @@ function listRipgrepPaths(
     stdio: ["ignore", "pipe", "pipe"],
   });
   const terminator = createGracefulTerminator(child);
-  const chunks: Buffer[] = [];
+  const paths = new Map<string, Buffer>();
+  let remaining = MAX_RG_PATH_LIST_BYTES;
+  let pending: Buffer | undefined;
+  let pendingLength = 0;
+  let parseError: Error | undefined;
   let stderr = "";
   let settled = false;
   let stoppedByCaller = false;
-  child.stdout.on("data", (chunk: Buffer) => chunks.push(chunk));
-  child.stderr?.on("data", (chunk) => { stderr += chunk.toString(); });
+  child.stdout.on("data", (chunk: Buffer) => {
+    if (settled || parseError || stoppedByCaller || signal?.aborted) return;
+    try {
+      let start = 0;
+      while (start < chunk.length) {
+        const end = chunk.indexOf(0, start);
+        const part = chunk.subarray(start, end === -1 ? chunk.length : end);
+        if (pendingLength + part.length > MAX_RG_PATH_BYTES) throw new Error("ripgrep path exceeds 128 KiB");
+        if (end === -1 || pendingLength) {
+          pending ??= Buffer.allocUnsafe(MAX_RG_PATH_BYTES);
+          part.copy(pending, pendingLength);
+          pendingLength += part.length;
+          if (end === -1) break;
+        }
+        const entry = pendingLength ? pending!.subarray(0, pendingLength) : part;
+        pendingLength = 0;
+        start = end + 1;
+        if (!entry.length) continue;
+        const bytes = absolutePathBytes(entry, options);
+        const key = bytes.toString("latin1");
+        if (paths.has(key)) continue;
+        // Estimate storage for the key, bytes and per-entry Buffer/Map overhead.
+        remaining -= 2 * bytes.length + 192;
+        if (remaining < 0) throw new Error("ripgrep path list exceeds memory budget; narrow the search path");
+        // Absolute paths may still reference the reusable scratch buffer or a whole stdout chunk.
+        paths.set(key, bytes === entry ? Buffer.from(bytes) : bytes);
+      }
+    } catch (error) {
+      parseError = error instanceof Error ? error : new Error(String(error));
+      paths.clear();
+      terminator.terminate();
+    }
+  });
+  child.stderr?.on("data", (chunk) => {
+    if (stderr.length < 65536) stderr += chunk.toString();
+  });
   const onAbort = () => terminator.terminate();
   const stop = () => {
     stoppedByCaller = true;
@@ -329,16 +371,6 @@ function listRipgrepPaths(
   };
   if (signal?.aborted) onAbort();
   else signal?.addEventListener("abort", onAbort, { once: true });
-
-  const parsePaths = (): Map<string, Buffer> => {
-    const paths = new Map<string, Buffer>();
-    for (const entry of Buffer.concat(chunks).toString("latin1").split("\0")) {
-      if (!entry) continue;
-      const filePathBytes = absolutePathBytes(Buffer.from(entry, "latin1"), options);
-      paths.set(filePathBytes.toString("latin1"), filePathBytes);
-    }
-    return paths;
-  };
 
   const result = new Promise<RipgrepPathListResult>((resolve, reject) => {
     const settle = (fn: () => void) => {
@@ -362,7 +394,11 @@ function listRipgrepPaths(
           else resolve({ paths: new Map(), code, stderr, error: aborted, stoppedByCaller });
           return;
         }
-        const paths = parsePaths();
+        if (parseError) {
+          if (required) reject(parseError);
+          else resolve({ paths, code, stderr, error: parseError, stoppedByCaller });
+          return;
+        }
         if (code !== 0 && code !== 1) {
           const failure = new Error(
             stderr.trim() || (code !== null ? `ripgrep exited with code ${code}` : `ripgrep terminated by signal ${exitSignal ?? "unknown"}`),

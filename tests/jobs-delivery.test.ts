@@ -5,8 +5,8 @@ import { rm, writeFile } from "node:fs/promises";
 import { setImmediate as nextTask } from "node:timers/promises";
 import { AgentSessionRuntime, createAgentSession, createAgentSessionFromServices, createAgentSessionServices, runPrintMode, SessionManager, type AgentBeforeSettleEvent, type ExtensionAPI, type ExtensionContext, type TurnEndEvent } from "@earendil-works/pi-coding-agent";
 import piBaseExtension from "../index.js";
-import { beginJobShutdown, setPendingInput, continueWithJobResults, detachSession, hasPendingJobWake, isJobWakePaused, pendingJobOutcomes, registerJobDelivery, sendToSession, wakeSession } from "../src/jobs/delivery.js";
-import { finishJob, startJob, stopJobs, type JobControl } from "../src/jobs/control.js";
+import { beginJobShutdown, setPendingInput, continueWithJobResults, detachSession, hasPendingJobWake, isJobWakePaused, pauseJobWake, pendingJobOutcomes, registerJobDelivery, sendToSession, wakeSession } from "../src/jobs/delivery.js";
+import { finishJob, startJob, stopJobs, stopSelectedJobs, type JobControl } from "../src/jobs/control.js";
 import { newJobId } from "../src/jobs/ids.js";
 import { registerJobSupport } from "../src/jobs/index.js";
 import { JOB_RESULT_MESSAGE } from "../src/jobs/records.js";
@@ -85,6 +85,38 @@ describe("background job delivery with a real Pi session", () => {
     expect(customEntries(h.session, JOB_RESULT_MESSAGE)).toEqual([
       expect.objectContaining({ details: expect.objectContaining({ endedJobIds: [tool.job.id] }) }),
     ]);
+  });
+
+  it("does not reconcile away a receipt whose tool start Entry is still uncommitted on pause", async () => {
+    // Counterexample: finish inside a running tool (start toolResult not on branch yet), then pause
+    // mid-stream. pauseJobWake must not call reconcile(); the safe boundary later writes it once.
+    const entered = gate(), release = gate();
+    cleanups.push(release.open);
+    let tool!: ReturnType<typeof jobTool>;
+    const h = await setup(jobSteps.slice(0, 2), (pi) => {
+      registerDeliveryProbe(pi);
+      tool = jobTool(pi, async () => {
+        entered.open();
+        await release.wait;
+      });
+    }, "tui");
+    const id = sessionId(h);
+    const run = h.session.prompt("go");
+    await entered.wait;
+    expect(finishJob(tool.job.id, "completed", "EARLY RECEIPT SURVIVES PAUSE")).toBe(true);
+    pauseJobWake(id);
+    expect(isJobWakePaused(id)).toBe(true);
+    expect(pendingJobOutcomes(id).has(tool.job.id)).toBe(true);
+    expect(customEntries(h.session, JOB_RESULT_MESSAGE)).toHaveLength(0);
+
+    release.open();
+    await run;
+    expect(isJobWakePaused(id)).toBe(true);
+    expect(customEntries(h.session, JOB_RESULT_MESSAGE)).toEqual([
+      expect.objectContaining({ content: expect.stringContaining("EARLY RECEIPT SURVIVES PAUSE") }),
+    ]);
+    expect(h.requests).toHaveLength(2); // the normal post-tool turn saw the quiet receipt; no wake Run
+    expect(JSON.stringify(h.requests[1])).toContain("EARLY RECEIPT SURVIVES PAUSE");
   });
 
   it("persists a quiet receipt at final turn_end without another request", async () => {
@@ -166,8 +198,8 @@ describe("background job delivery with a real Pi session", () => {
     ]);
   });
 
-  it("releases the owner's hold when its last stop handler rejects", async () => {
-    // Intent: a rejected stop still ends the job and rechecks the hold with a quiet failure receipt.
+  it("releases the owner's hold when its last user stop handler rejects", async () => {
+    // Intent: a rejected user stop ends the job with unknown outcome and quiet unconfirmed receipt, releasing the hold.
     const failure = new Error("stop failed");
     let tool!: ReturnType<typeof jobTool>;
     const h = await setup(jobSteps, (pi) => {
@@ -178,11 +210,14 @@ describe("background job delivery with a real Pi session", () => {
     const run = h.session.prompt("go");
     await expect.poll(() => jobRegistry.isWaiting(id)).toBe(true);
     await expect(stopJobs([tool.job.id], "user", "jobs_panel")).rejects.toThrow("stop failed");
-    expect(tool.job).toMatchObject({ state: "ended", outcome: "failed" });
+    expect(tool.job).toMatchObject({ state: "ended", outcome: "unknown" });
     await expect.poll(() => jobRegistry.isWaiting(id)).toBe(false);
     await run;
     expect(h.requests).toHaveLength(2);
-    expect(customEntries(h.session, JOB_RESULT_MESSAGE)).toMatchObject([{ content: expect.stringContaining("stop failed") }]);
+    expect(customEntries(h.session, JOB_RESULT_MESSAGE)).toMatchObject([{
+      content: expect.stringContaining('state="unknown"'),
+      details: expect.objectContaining({ reason: "user", jobs: [expect.objectContaining({ outcome: "unknown", cleanup: "unconfirmed" })] }),
+    }]);
   });
 
   it("re-evaluates a waiting session on wakeSession and releases without a request when vetoed", async () => {
@@ -606,6 +641,106 @@ describe("background job delivery with a real Pi session", () => {
       ]);
     });
   }
+
+  it.each(["tui", "rpc"] as const)("pauses on idle %s root abort without stopping jobs or re-arming on custom turns", async mode => {
+    let tool!: ReturnType<typeof jobTool>;
+    const h = await setup(
+      [{ toolCall: "shell" }, { text: "waiting" }, { text: "custom reply" }, { text: "user reply" }],
+      (pi) => { registerDeliveryProbe(pi); tool = jobTool(pi); },
+      mode,
+    );
+    const id = sessionId(h);
+    await h.session.prompt("go");
+    expect(isJobWakePaused(id)).toBe(false);
+
+    await h.session.abort();
+    expect(isJobWakePaused(id)).toBe(true);
+    expect(tool.job.state).toBe("running");
+    expect(tool.stopReasons).toEqual([]);
+
+    await h.session.sendCustomMessage({ customType: "other", content: "custom ping", display: false }, { triggerTurn: true });
+    expect(isJobWakePaused(id)).toBe(true);
+
+    expect(finishJob(tool.job.id, "completed", "QUIET AFTER IDLE ABORT")).toBe(true);
+    await h.session.waitForIdle();
+    expect(h.requests).toHaveLength(3);
+    expect(customEntries(h.session, JOB_RESULT_MESSAGE)).toEqual([
+      expect.objectContaining({ content: expect.stringContaining("QUIET AFTER IDLE ABORT") }),
+    ]);
+
+    await h.session.prompt("resume");
+    expect(isJobWakePaused(id)).toBe(false);
+    expect(h.requests).toHaveLength(4);
+    expect(JSON.stringify(h.requests[3])).toContain("QUIET AFTER IDLE ABORT");
+  });
+
+  it("persists an unconfirmed user cancellation as unknown without waking the idle root", async () => {
+    let tool!: ReturnType<typeof jobTool>;
+    const h = await setup(
+      [{ toolCall: "shell" }, { text: "waiting" }, { text: "after user" }],
+      (pi) => {
+        registerDeliveryProbe(pi);
+        tool = jobTool(pi, () => {}, async () => ({ block: "unconfirmed stop", cleanup: "unconfirmed", error: "still running" }));
+      },
+      "tui",
+    );
+    const id = sessionId(h);
+    await h.session.prompt("go");
+    expect(h.requests).toHaveLength(2);
+
+    const [end] = await stopSelectedJobs([tool.job.id], "user", "jobs_panel");
+    await h.session.waitForIdle();
+    expect(end).toMatchObject({ outcome: "unknown", cleanup: "unconfirmed", intent: { kind: "cancel", by: "user", cause: "jobs_panel" } });
+    expect(h.requests).toHaveLength(2); // zero model turns from the unknown cancellation record
+    const entries = customEntries(h.session, JOB_RESULT_MESSAGE);
+    expect(entries).toHaveLength(1);
+    expect(entries[0]?.content).toContain('state="unknown"');
+    expect(entries[0]?.content).not.toContain('state="failed"');
+    expect(isJobWakePaused(id)).toBe(false);
+    expect(entries[0]?.details).toMatchObject({
+      endedJobIds: [tool.job.id], reason: "user", cause: "jobs_panel",
+      jobs: [expect.objectContaining({ outcome: "unknown", cleanup: "unconfirmed" })],
+    });
+
+    await h.session.prompt("inspect");
+    expect(h.requests).toHaveLength(3);
+    expect(JSON.stringify(h.requests[2])).toContain("Stop unconfirmed");
+  });
+
+
+  it("accumulates pre-pause queued user messages across repeated pauses until fresh input", async () => {
+    const h = await setup([
+      { block: true }, { text: "old reply 1" }, { text: "old reply 2" }, { text: "old reply 3" }, { text: "old reply 4" }, { text: "fresh answered" },
+    ], pi => {
+      registerDeliveryProbe(pi);
+    }, "tui");
+    const id = sessionId(h);
+    const run = h.session.prompt("go");
+    await expect.poll(() => h.requests.length).toBe(1);
+    await h.session.steer("QUEUED BEFORE PAUSE 1");
+    await h.session.followUp("QUEUED FOLLOWUP BEFORE PAUSE 1");
+    pauseJobWake(id);
+    expect(isJobWakePaused(id)).toBe(true);
+
+    await h.session.steer("QUEUED BEFORE PAUSE 2");
+    pauseJobWake(id); // already paused: merge the new queue without losing the first snapshot
+    expect(isJobWakePaused(id)).toBe(true);
+    await Promise.all([h.session.abort(), run]);
+    expect(isJobWakePaused(id)).toBe(true);
+
+    // An unrelated run drains all pre-pause steering/follow-ups; none may unlock automatic wake.
+    await h.session.sendCustomMessage({ customType: "other", content: "CUSTOM RUN", display: false }, { triggerTurn: true });
+    expect(h.session.agent.hasQueuedMessages()).toBe(false);
+    expect(isJobWakePaused(id)).toBe(true);
+    const drained = JSON.stringify(h.requests.slice(1));
+    expect(drained).toContain("QUEUED BEFORE PAUSE 1");
+    expect(drained).toContain("QUEUED BEFORE PAUSE 2");
+    expect(drained).toContain("QUEUED FOLLOWUP BEFORE PAUSE 1");
+
+    await h.session.prompt("fresh user");
+    expect(isJobWakePaused(id)).toBe(false);
+    expect(JSON.stringify(h.requests.at(-1))).toContain("fresh user");
+  });
 
   it("releases a before-settle hold on synchronous SDK disposal and reports late stop failures", async () => {
     // Intent: raw dispose skips session.abort() and session_shutdown. A late

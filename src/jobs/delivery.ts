@@ -3,11 +3,13 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import {
   commitCustomMessageDrafts,
+  getAllQueuedMessages,
   getDeliverySession,
   guardQuietCustomAppends,
   isSessionDisposed,
   observeAgentSettled,
   onCompactionInterrupt,
+  onIdleEditorEscape,
   onQueuedCustomMessage,
   onSessionAbort,
   registerDeferredWakeGate,
@@ -54,6 +56,8 @@ interface Binding {
   idleWait?: boolean;
   closing?: boolean;
   wakePaused?: boolean;
+  /** User messages already queued when pause began do not count as fresh input on later delivery. */
+  pausedQueued?: WeakSet<object>;
   runAborted?: boolean;
   offRunAbort?: () => void;
   interruptingCompact?: Promise<unknown>;
@@ -192,10 +196,34 @@ export function isJobWakePaused(id: string): boolean {
   return sessions.get(id)?.wakePaused === true;
 }
 
-function resumeJobWake(id: string): void {
+function markWakePaused(b: Binding): void {
+  const queued = b.ctx ? getAllQueuedMessages(b.ctx) : undefined;
+  if (queued?.length) {
+    b.pausedQueued ??= new WeakSet();
+    for (const message of queued) b.pausedQueued.add(message);
+  }
+  if (b.wakePaused) return;
+  b.wakePaused = true;
+  jobRegistry.changed();
+}
+
+/** Pause automatic root continuation (idle Esc/RPC abort or panel stop-all) and flush queued wakes quietly. */
+export function pauseJobWake(id: string): void {
+  const b = sessions.get(id);
+  if (!b || b.closing || child(b)) return;
+  markWakePaused(b);
+  b.recheck?.("recheck");
+  // schedule() already gates on streaming/idle and flushes quietly while paused. Never reconcile
+  // here: an active tool's start Entry is not on the branch yet and reconcile would drop its receipt.
+  schedule(b);
+}
+
+function resumeJobWake(id: string, message?: object): void {
   const b = sessions.get(id);
   if (!b?.wakePaused) return;
+  if (message && b.pausedQueued?.has(message)) return;
   b.wakePaused = false;
+  b.pausedQueued = undefined;
   jobRegistry.changed();
 }
 
@@ -635,6 +663,14 @@ export function registerJobDelivery(pi: ExtensionAPI, stop?: () => Promise<unkno
       };
       void operation.then(done, done);
     }, () => !!b.runAborted) : undefined;
+    const offIdleAbort = isRootSession(ctx) ? onSessionAbort(ctx, ({ duringCompact }) => {
+      if (sessions.get(id) !== b || b.closing || child(b) || duringCompact || b.interruptingCompact || b.sdk?.isCompacting) return;
+      if (!b.sdk?.isStreaming) pauseJobWake(id);
+    }) : undefined;
+    const offIdleEscape = isRootSession(ctx) && ctx.mode === "tui" ? onIdleEditorEscape(ctx, () => {
+      if (sessions.get(id) !== b || b.closing || child(b) || b.interruptingCompact || b.sdk?.isCompacting || b.sdk?.isBashRunning) return;
+      if (b.ctx?.isIdle()) pauseJobWake(id);
+    }) : undefined;
     const unsubscribe = b.sdk?.subscribe(event => {
       if (sessions.get(id) !== b) return;
       if (event.type === "queue_update") b.recheck?.("recheck");
@@ -676,6 +712,8 @@ export function registerJobDelivery(pi: ExtensionAPI, stop?: () => Promise<unkno
       unsubscribe?.();
       offQueuedCustom();
       offCompact?.();
+      offIdleAbort?.();
+      offIdleEscape?.();
       offBeforeRequest();
       b.settlement?.dispose();
       b.settlement = undefined;
@@ -690,7 +728,7 @@ export function registerJobDelivery(pi: ExtensionAPI, stop?: () => Promise<unkno
     // Unlike input or before_agent_start, this excludes handled prompts and includes delivered steers.
     if (event.message.role !== "user") return;
     const b = current(ctx);
-    if (b) resumeJobWake(b.id);
+    if (b) resumeJobWake(b.id, event.message);
   });
   pi.on("before_agent_start", (_event, ctx) => {
     const b = current(ctx);
@@ -715,8 +753,7 @@ export function registerJobDelivery(pi: ExtensionAPI, stop?: () => Promise<unkno
     clearRunAbort(b);
     // Interrupt the root Run, not its jobs. A later custom Run must not silently re-arm delivery.
     if (event.aborted && !b.closing && !b.interruptingCompact && !child(b)) {
-      b.wakePaused = true;
-      jobRegistry.changed();
+      markWakePaused(b);
     }
     reconcile(b);
     b.phase = "settling";

@@ -1356,7 +1356,7 @@ describe("permission guard", () => {
   });
 
   it("produces identical decisions across input spellings for the same real target and allows nested new files inside root", async () => {
-    // Intent: spelling variants (@, ./, .., backslashes, workdir, absolute path, file:// URL)
+    // Intent: spelling variants (./, .., backslashes, workdir, absolute path, file:// URL)
     // must collapse to the same canonical target and yield identical allow/deny decisions.
     const root = await createTempWorkspace();
     const realRoot = await realpath(root);
@@ -1374,9 +1374,15 @@ describe("permission guard", () => {
     piBaseExtension(registry.pi as any);
     await registry.emit("session_start", { reason: "startup" }, { cwd: root });
 
+    // The allow rule for src must not apply to its @src sibling.
+    for (const input of [{ path: "@src/app.ts" }, { workdir: "@src", path: "app.ts" }]) {
+      await expect(registry.emit("tool_call", {
+        type: "tool_call", toolName: "read", toolCallId: "literal-at", input,
+      }, { cwd: root, hasUI: false })).resolves.toMatchObject({ block: true });
+    }
+
     const spellings: Array<{ toolName: string; input: Record<string, unknown> }> = [
       { toolName: "read", input: { path: "src/app.ts" } },
-      { toolName: "read", input: { path: "@src/app.ts" } },
       { toolName: "read", input: { path: "./src/./app.ts" } },
       { toolName: "read", input: { path: "src\\app.ts" } },
       { toolName: "read", input: { path: "src/sub/../app.ts" } },

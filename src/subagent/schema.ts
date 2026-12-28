@@ -13,7 +13,7 @@ export const taskSchema = Type.Object({
     description: "Self-contained instructions for a new session, or new input for the session identified by session_id.",
   }),
   title: Type.Optional(Type.String({
-    description: "Short, one-line job label for dispatch or resume. Long titles are shortened for display. Defaults to the first line of prompt. Ignored when steering.",
+    description: "Short, clear one-line title for the task. Provide one on dispatch or resume; when steering, update it if the task changes, or omit to keep the current title.",
   })),
   max_turns: Type.Optional(Type.Integer({
     minimum: 1,

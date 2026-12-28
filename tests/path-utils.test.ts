@@ -10,15 +10,18 @@ import {
   resolveToCwd,
   resolveToolPath,
   resolveToolWorkdir,
-  stripAtPrefix,
+  describeToolWorkdirForDisplay,
 } from "../src/path-utils.js";
 
 const home = homedir();
 
 describe("path utilities", () => {
-  it("strips agent @ path prefixes without changing ordinary paths", () => {
-    expect(stripAtPrefix("@src/index.ts")).toBe("src/index.ts");
-    expect(stripAtPrefix("src/index.ts")).toBe("src/index.ts");
+  it.each(["@", "@types/global.d.ts", "@@team/file"])('keeps %s literal in tools, LSP and display', (input) => {
+    const cwd = resolve("project");
+    const target = { rawPath: input, absolutePath: resolve(cwd, input) };
+    expect(resolveToolPath(input, cwd)).toEqual(target);
+    expect(resolveLspToolPath(input, cwd)).toEqual(target);
+    expect(describeToolWorkdirForDisplay(input)).toEqual({ rawWorkdir: input, usedDefault: false });
   });
 
   it("normalizes Windows-style separators for matching", () => {
@@ -44,11 +47,11 @@ describe("path utilities", () => {
     expect(isHomeShortcutPath("$JAVA_HOME/bin")).toBe(false);
   });
 
-  it("resolves paths against cwd after separator, @, and HOME normalization", () => {
+  it("resolves paths against cwd after separator and HOME normalization", () => {
     // Intent: permission matching already treats backslashes as separators; the
     // actual tool target and workdir must resolve to the same filesystem path.
     const cwd = resolve("/tmp", "pi-base-path-utils");
-    expect(resolveToCwd("@src/index.ts", cwd)).toBe(resolve(cwd, "src/index.ts"));
+    expect(resolveToCwd("@src/index.ts", cwd)).toBe(resolve(cwd, "@src/index.ts"));
     expect(resolveToCwd("src\\nested\\file.ts", cwd)).toBe(resolve(cwd, "src/nested/file.ts"));
     expect(resolveToCwd("${HOME}/src/index.ts", cwd)).toBe(join(home, "src", "index.ts"));
     expect(resolveToCwd("~\\src\\index.ts", cwd)).toBe(join(home, "src", "index.ts"));
@@ -57,8 +60,8 @@ describe("path utilities", () => {
     expect(resolveToCwd(`${cwd}/nested/../file.txt`, "/unused")).toBe(resolve(cwd, "file.txt"));
 
     const relative = resolveToolWorkdir("@packages\\app", cwd);
-    expect(relative.rawWorkdir).toBe("packages\\app");
-    expect(relative.cwd).toBe(resolve(cwd, "packages/app"));
+    expect(relative.rawWorkdir).toBe("@packages\\app");
+    expect(relative.cwd).toBe(resolve(cwd, "@packages/app"));
 
     const absolute = resolveToolWorkdir(home, cwd);
     expect(absolute.rawWorkdir).toBe(home);

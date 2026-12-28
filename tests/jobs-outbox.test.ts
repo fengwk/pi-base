@@ -2,7 +2,7 @@ import { expect, it, vi } from "vitest";
 import { Type } from "typebox";
 import { VERSION, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { finishJob, finishJobAfter, startJob, stopJobs } from "../src/jobs/control.js";
-import { continueWithJobResults, detachSession, hasPendingJobWake, isJobWakePaused, pendingJobOutcomes, sendToSession } from "../src/jobs/delivery.js";
+import { continueWithJobResults, detachSession, hasPendingJobWake, isJobWakePaused, pauseJobWake, pendingJobOutcomes, sendToSession } from "../src/jobs/delivery.js";
 import { newJobId } from "../src/jobs/ids.js";
 import { jobRegistry } from "../src/jobs/registry.js";
 import { registerJobSupport } from "../src/jobs/index.js";
@@ -77,6 +77,50 @@ it.each(["success", "abort", "failure", "prompt"])("delivers across manual compa
   }
   expect(JSON.stringify(h.requests.at(-1))).toContain("DURING COMPACT");
   expect(h.requests.filter(r => JSON.stringify(r).includes("DURING COMPACT"))).toHaveLength(1);
+  expect(isJobWakePaused(h.owner)).toBe(false);
+});
+
+it("pauses immediately on stop-all and records mixed natural, cancelled and late batches once without waking", async () => {
+  // Intent: unlike single x or Esc on a panel, X pauses root wake synchronously; an in-flight non-job
+  // turn may finish normally, while queued/mixed/late receipts never start a wake Run before fresh input.
+  const blocker = gate();
+  cleanups.push(blocker.open);
+  const h = await fixture([
+    { toolCall: "shell" }, { text: "two" },
+    { wait: blocker.wait, text: "blocking X done" }, { text: "manual reply" },
+  ]);
+  await h.session.prompt("second");
+  expect(h.ids).toHaveLength(2);
+  expect(h.requests).toHaveLength(4);
+
+  const xRun = h.session.sendCustomMessage({ customType: "other-ext", content: "BLOCKING X", display: false }, { triggerTurn: true });
+  await expect.poll(() => h.requests.length).toBe(5);
+  expect(finishJob(h.ids[0], "completed", "MIXED NATURAL A")).toBe(true);
+  pauseJobWake(h.owner);
+  await stopJobs([h.ids[1]], "user", "jobs_panel");
+  sendToSession(h.owner, { customType: JOB_RESULT_MESSAGE, text: "MIXED LATE B", endedJobIds: [] }, { wake: true });
+
+  expect(isJobWakePaused(h.owner)).toBe(true);
+  expect(hasPendingJobWake(h.owner)).toBe(false);
+  expect(h.requests).toHaveLength(5);
+  blocker.open();
+  await Promise.all([xRun, h.session.waitForIdle()]);
+
+  expect(h.requests).toHaveLength(5);
+  const endedIds = h.results().flatMap((entry) =>
+    ((entry.details as { endedJobIds?: string[] })?.endedJobIds ?? []));
+  expect(endedIds.sort()).toEqual([h.ids[0], h.ids[1]].sort());
+  expect(h.results().filter(entry => JSON.stringify(entry).includes("MIXED LATE B"))).toHaveLength(1);
+  expect(pendingJobOutcomes(h.owner).size).toBe(0);
+
+  await h.session.prompt("manual");
+  expect(isJobWakePaused(h.owner)).toBe(false);
+  expect(h.requests).toHaveLength(6);
+  const request = JSON.stringify(h.requests[5]);
+  expect(request).toContain("manual");
+  expect(request).toContain("MIXED NATURAL A");
+  expect(request).toContain("MIXED LATE B");
+  expect(request.match(/MIXED LATE B/g)).toHaveLength(1);
 });
 
 it.each(["queued", "settling"])("defers a %s wake across the interrupt at the start of manual compact", async phase => {

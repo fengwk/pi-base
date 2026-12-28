@@ -225,9 +225,10 @@ describe("task tool injection", () => {
     const child = await sections();
     expect(parent.subagents).toContain("<name>worker</name>");
     expect(child.subagents).toBe(parent.subagents);
-    expect(parent.rules ?? "").not.toContain("only text the delegating agent receives");
-    expect(child.rules).toContain("only text the delegating agent receives");
-    expect(child.subagents).not.toContain("only text the delegating agent receives");
+    expect(child.preamble).toBe(parent.preamble);
+    expect(parent.rules ?? "").not.toContain("only your final message is delivered as the task report");
+    expect(child.rules).toContain("only your final message is delivered as the task report");
+    expect(child.subagents).not.toContain("only your final message is delivered as the task report");
 
     registry.pi.appendEntry(DEPTH_ENTRY, { depth: 3 });
     const depthLimited = await sections();
@@ -238,7 +239,7 @@ describe("task tool injection", () => {
     // final-message delivery contract in <rules> while running as a subagent.
     for (const subagent of [depthLimited, leaf]) {
       expect(subagent.subagents).toBeUndefined();
-      expect(subagent.rules).toContain("only text the delegating agent receives");
+      expect(subagent.rules).toContain("only your final message is delivered as the task report");
     }
   });
 

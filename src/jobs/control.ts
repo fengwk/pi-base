@@ -6,7 +6,7 @@ import { jobRegistry, type Job, type JobOutcome, type Reservation, type StopCaus
 export type JobCleanup = "not_required" | "confirmed" | "deferred_on_quit" | "unconfirmed";
 export type StopOutcome = string | { block: string; cleanup?: JobCleanup; error?: string };
 
-type NaturalOutcome = Exclude<JobOutcome, "cancelled">;
+type NaturalOutcome = Exclude<JobOutcome, "cancelled" | "unknown">;
 export type CancelIntent = { kind: "cancel"; by: StopReason; cause?: StopCause; origin?: StopOrigin };
 export type EndIntent = { kind: NaturalOutcome } | CancelIntent;
 
@@ -16,7 +16,7 @@ export interface JobControl {
   stop(reason: StopReason, cause?: StopCause): Promise<StopOutcome>;
   /** Claim a leader exit that Node has already observed, before a later cancellation. */
   checkExit?(): void;
-  cleanupFailureBlock?(error: string): string;
+  cleanupFailureBlock?(error: string, outcome: JobOutcome): string;
 }
 
 export function isQuitIntent(intent: EndIntent): boolean {
@@ -230,17 +230,19 @@ async function clean(claim: Claim, intent: EndIntent, complete?: () => Promise<S
     return { job, result, block: normalized.block };
   } catch (error) {
     result.cleanup = "unconfirmed";
-    result.outcome = "failed";
+    // A user cancellation requests a stop, not task failure. If shutdown cannot be confirmed,
+    // the task's final outcome remains unknown; real timeout/failure/lifecycle cleanup stays failed.
+    result.outcome = intent.kind === "cancel" && intent.by === "user" ? "unknown" : "failed";
     const timeout = intent.kind === "timed_out" ? "Timed out. " : "";
     const process = job.kind === "shell" ? ` Last known PID: ${job.pid}. Log: ${job.outputPath}. It may still be running.` : "";
     result.error = `${timeout}Stop unconfirmed.${process} ${error instanceof Error ? error.message : String(error)}`;
     if (job.control?.cleanupFailureBlock && sendsReceipt(intent)) {
-      try { return { job, result, block: job.control.cleanupFailureBlock(result.error) }; }
+      try { return { job, result, block: job.control.cleanupFailureBlock(result.error, result.outcome) }; }
       catch { /* A formatter failure must not strand the stop claim. */ }
     }
     const tag = `${job.kind}_result`;
     const session = job.kind === "subagent" ? ` session_id="se_${escapeJobText(job.sessionId)}"` : "";
-    const block = `<${tag} job_id="${escapeJobText(job.id)}"${session} state="failed">\n<error>${escapeJobXmlText(result.error)}</error>\n</${tag}>`;
+    const block = `<${tag} job_id="${escapeJobText(job.id)}"${session} state="${result.outcome}">\n<error>${escapeJobXmlText(result.error)}</error>\n</${tag}>`;
     return { job, result, block };
   }
 }

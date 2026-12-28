@@ -70,7 +70,7 @@ function summaryOf(command: string): string {
 }
 
 function shellResult(job: ShellJob, state: JobOutcome, code?: number, error?: string, cleanup?: JobCleanup): string {
-  const attributes = [`job_id="${job.id}"`, `state="${state}"`, ...(code !== undefined ? [`exit_code="${code}"`] : [])];
+  const attributes = [`job_id="${job.id}"`, `state="${state}"`, ...(code !== undefined && state !== "unknown" ? [`exit_code="${code}"`] : [])];
   const lines = [`<shell_result ${attributes.join(" ")}>`, `<command>${escapeJobXmlText(job.command)}</command>`,
     `<output>\n${escapeJobXmlText(readOutput(job.outputPath))}\n</output>`];
   const intent = job.ending?.intent;
@@ -208,7 +208,7 @@ export function startBackgroundShell(options: ShellJobOptions) {
     try {
       startJob(job, {
         checkExit,
-        cleanupFailureBlock: error => shellResult(job, "failed", exited(child) ? exitCode(child) : undefined, error),
+        cleanupFailureBlock: (error, state) => shellResult(job, state, exited(child) ? exitCode(child) : undefined, error),
         async stop(reason, cause) {
           cleanup();
           const stopIntent = job.ending?.intent ?? { kind: "cancel", by: reason, cause };

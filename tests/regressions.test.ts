@@ -32,14 +32,15 @@ describe("find: path is required", () => {
     expect(getText(result)).toMatch(/find requires an explicit `path`/);
   });
 
-  it("rejects a bare @ marker rather than searching the working directory", async () => {
-    // Intent: the optional path marker alone does not specify a search root.
+  it("searches a directory named @ rather than the working directory", async () => {
     const root = await createTempWorkspace();
+    await mkdir(join(root, "@"));
+    await writeFile(join(root, "@", "inside.ts"), "");
+    await writeFile(join(root, "outside.ts"), "");
     const registry = createToolRegistry();
     piBaseExtension(registry.pi as never);
-    const result = await registry.getTool("find").execute("marker", { pattern: "*", path: "@" }, undefined, undefined, { cwd: root });
-    expect(result.isError).toBe(true);
-    expect(getText(result)).toContain("find requires an explicit `path`");
+    const result = await registry.getTool("find").execute("literal", { pattern: "*.ts", path: "@" }, undefined, undefined, { cwd: root });
+    expect(getText(result)).toBe("inside.ts");
   });
 
   it("preserves spaces around a nonblank search root", async () => {

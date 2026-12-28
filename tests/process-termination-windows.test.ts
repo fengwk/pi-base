@@ -183,8 +183,10 @@ describe("managed job termination on Windows", () => {
             spawnCommand: () => { queueMicrotask(() => postClaimChild.emit("spawn")); return postClaimChild as any; },
           });
           const [postClaimEnd] = await stopSelectedJobs([postClaimJob.id], "user", "jobs_panel");
-          expect(postClaimEnd).toMatchObject({ id: postClaimJob.id, intent: { kind: "cancel", by: "user", cause: "jobs_panel" }, outcome: "failed", cleanup: "unconfirmed" });
+          expect(postClaimEnd).toMatchObject({ id: postClaimJob.id, intent: { kind: "cancel", by: "user", cause: "jobs_panel" }, outcome: "unknown", cleanup: "unconfirmed" });
           const receipt = send.mock.calls.at(-1)?.[1];
+          expect(receipt?.text).toContain('state="unknown"');
+          expect(receipt?.text).not.toContain('state="failed"');
           expect(receipt?.text).toContain("taskkill failed for PID 5002 (exit 128)");
           expect(receipt?.text).not.toContain('exit_code="128"');
         } finally {
