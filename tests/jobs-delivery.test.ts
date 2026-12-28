@@ -87,6 +87,38 @@ describe("background job delivery with a real Pi session", () => {
     ]);
   });
 
+  it("does not reconcile away a receipt whose tool start Entry is still uncommitted on pause", async () => {
+    // Counterexample: finish inside a running tool (start toolResult not on branch yet), then pause
+    // mid-stream. pauseJobWake must not call reconcile(); the safe boundary later writes it once.
+    const entered = gate(), release = gate();
+    cleanups.push(release.open);
+    let tool!: ReturnType<typeof jobTool>;
+    const h = await setup(jobSteps.slice(0, 2), (pi) => {
+      registerDeliveryProbe(pi);
+      tool = jobTool(pi, async () => {
+        entered.open();
+        await release.wait;
+      });
+    }, "tui");
+    const id = sessionId(h);
+    const run = h.session.prompt("go");
+    await entered.wait;
+    expect(finishJob(tool.job.id, "completed", "EARLY RECEIPT SURVIVES PAUSE")).toBe(true);
+    pauseJobWake(id);
+    expect(isJobWakePaused(id)).toBe(true);
+    expect(pendingJobOutcomes(id).has(tool.job.id)).toBe(true);
+    expect(customEntries(h.session, JOB_RESULT_MESSAGE)).toHaveLength(0);
+
+    release.open();
+    await run;
+    expect(isJobWakePaused(id)).toBe(true);
+    expect(customEntries(h.session, JOB_RESULT_MESSAGE)).toEqual([
+      expect.objectContaining({ content: expect.stringContaining("EARLY RECEIPT SURVIVES PAUSE") }),
+    ]);
+    expect(h.requests).toHaveLength(2); // the normal post-tool turn saw the quiet receipt; no wake Run
+    expect(JSON.stringify(h.requests[1])).toContain("EARLY RECEIPT SURVIVES PAUSE");
+  });
+
   it("persists a quiet receipt at final turn_end without another request", async () => {
     // Intent: a non-wake receipt is committed at turn_end without extending a finished run.
     const h = await setup([{ text: "done" }], (pi) => {
@@ -639,28 +671,38 @@ describe("background job delivery with a real Pi session", () => {
     expect(JSON.stringify(h.requests[3])).toContain("QUIET AFTER IDLE ABORT");
   });
 
-  it("does not treat a user message queued before pause as fresh input when delivered later", async () => {
-    const h = await setup([{ block: true }, { text: "custom answered" }, { text: "fresh answered" }], pi => {
+  it("accumulates pre-pause queued user messages across repeated pauses until fresh input", async () => {
+    const h = await setup([
+      { block: true }, { text: "old reply 1" }, { text: "old reply 2" }, { text: "old reply 3" }, { text: "old reply 4" }, { text: "fresh answered" },
+    ], pi => {
       registerDeliveryProbe(pi);
     }, "tui");
     const id = sessionId(h);
     const run = h.session.prompt("go");
     await expect.poll(() => h.requests.length).toBe(1);
-    await h.session.steer("QUEUED BEFORE PAUSE");
-    expect(h.session.agent.hasQueuedMessages()).toBe(true);
-
+    await h.session.steer("QUEUED BEFORE PAUSE 1");
+    await h.session.followUp("QUEUED FOLLOWUP BEFORE PAUSE 1");
     pauseJobWake(id);
+    expect(isJobWakePaused(id)).toBe(true);
+
+    await h.session.steer("QUEUED BEFORE PAUSE 2");
+    pauseJobWake(id); // already paused: merge the new queue without losing the first snapshot
     expect(isJobWakePaused(id)).toBe(true);
     await Promise.all([h.session.abort(), run]);
     expect(isJobWakePaused(id)).toBe(true);
 
-    // An unrelated run drains the pre-pause steering queue; its old user message must not unlock wake.
+    // An unrelated run drains all pre-pause steering/follow-ups; none may unlock automatic wake.
     await h.session.sendCustomMessage({ customType: "other", content: "CUSTOM RUN", display: false }, { triggerTurn: true });
     expect(h.session.agent.hasQueuedMessages()).toBe(false);
     expect(isJobWakePaused(id)).toBe(true);
+    const drained = JSON.stringify(h.requests.slice(1));
+    expect(drained).toContain("QUEUED BEFORE PAUSE 1");
+    expect(drained).toContain("QUEUED BEFORE PAUSE 2");
+    expect(drained).toContain("QUEUED FOLLOWUP BEFORE PAUSE 1");
 
     await h.session.prompt("fresh user");
     expect(isJobWakePaused(id)).toBe(false);
+    expect(JSON.stringify(h.requests.at(-1))).toContain("fresh user");
   });
 
   it("releases a before-settle hold on synchronous SDK disposal and reports late stop failures", async () => {

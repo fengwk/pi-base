@@ -3,6 +3,7 @@ import type {
 } from "@earendil-works/pi-coding-agent";
 import {
   commitCustomMessageDrafts,
+  getAllQueuedMessages,
   getDeliverySession,
   guardQuietCustomAppends,
   isSessionDisposed,
@@ -196,9 +197,13 @@ export function isJobWakePaused(id: string): boolean {
 }
 
 function markWakePaused(b: Binding): void {
+  const queued = b.ctx ? getAllQueuedMessages(b.ctx) : undefined;
+  if (queued?.length) {
+    b.pausedQueued ??= new WeakSet();
+    for (const message of queued) b.pausedQueued.add(message);
+  }
   if (b.wakePaused) return;
   b.wakePaused = true;
-  b.pausedQueued = b.sdk ? new WeakSet(b.sdk.agent.peekQueuedMessages()) : undefined;
   jobRegistry.changed();
 }
 
@@ -208,7 +213,8 @@ export function pauseJobWake(id: string): void {
   if (!b || b.closing || child(b)) return;
   markWakePaused(b);
   b.recheck?.("recheck");
-  reconcile(b);
+  // schedule() already gates on streaming/idle and flushes quietly while paused. Never reconcile
+  // here: an active tool's start Entry is not on the branch yet and reconcile would drop its receipt.
   schedule(b);
 }
 

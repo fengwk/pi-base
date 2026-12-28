@@ -265,8 +265,21 @@ export function getStartSelectedTools(ctx: SessionContext): StartSelectedTools |
 /** Only public SDK operations missing from ExtensionContext, scoped to its bound session. */
 export function getDeliverySession(ctx: SessionContext): Pick<AgentSession,
   "isStreaming" | "isCompacting" | "isBashRunning" | "waitForIdle" | "subscribe" | "sendCustomMessage" | "abort">
-  & { agent: Pick<AgentSession["agent"], "hasQueuedMessages" | "peekQueuedMessages"> } | undefined {
+  & { agent: Pick<AgentSession["agent"], "hasQueuedMessages"> } | undefined {
   return getBinding(ctx)?.session;
+}
+
+/** Snapshot every queued steering/follow-up object; peekQueuedMessages() only returns the next turn. */
+export function getAllQueuedMessages(ctx: SessionContext): object[] {
+  const session = getBinding(ctx)?.session;
+  if (!session) return [];
+  const agent = session.agent as unknown as {
+    steeringQueue?: { messages?: object[] };
+    followUpQueue?: { messages?: object[] };
+  };
+  const steering = agent.steeringQueue?.messages, followUp = agent.followUpQueue?.messages;
+  if (steering && followUp) return [...steering, ...followUp];
+  return session.agent.peekQueuedMessages();
 }
 
 const manualCompactDepth = new WeakMap<AgentSession, number>();
@@ -277,19 +290,25 @@ export interface SessionAbortInfo {
 }
 
 interface IdleEscapeEntry {
-  pending: boolean;
   listener: () => void;
+}
+
+interface IdleEditorEscapeState {
+  listeners: Map<symbol, IdleEscapeEntry>;
+  pending?: { entry: IdleEscapeEntry };
+  restore: () => void;
 }
 
 const IDLE_EDITOR_ESCAPE = Symbol.for("pi-base.idle-editor-escape");
 type EditorPrototype = CustomEditor & {
-  [IDLE_EDITOR_ESCAPE]?: { listeners: Map<symbol, IdleEscapeEntry>; restore: () => void };
+  [IDLE_EDITOR_ESCAPE]?: IdleEditorEscapeState;
 };
 
 /**
  * Notify only when an Esc handled by Pi's main editor interrupt binding is delivered, after the
  * editor and focused component have had a chance to decline it (overlays/dialogs never focus it).
- * Raw terminal input correlation keeps separate TUI sessions from receiving each other's keys.
+ * Raw terminal input correlation keeps one exclusive owner—the latest Esc's session—and clears
+ * that ownership on consumption, on the next terminal input, or at the end of the tick.
  */
 export function onIdleEditorEscape(ctx: Pick<ExtensionContext, "ui">, listener: () => void): (() => void) | undefined {
   if (typeof ctx.ui?.onTerminalInput !== "function") return undefined;
@@ -298,43 +317,50 @@ export function onIdleEditorEscape(ctx: Pick<ExtensionContext, "ui">, listener: 
   if (!state) {
     const original = proto.handleInput;
     const listeners = new Map<symbol, IdleEscapeEntry>();
-    const wrapped: typeof proto.handleInput = function (this: CustomEditor, data) {
-      const keybindings = (this as unknown as { keybindings: { matches(data: string, id: string): boolean } }).keybindings;
-      const candidate = this.focused === true
-        && Object.getPrototypeOf(this) === CustomEditor.prototype
-        && !this.isShowingAutocomplete()
-        && !this.getText().trim()
-        && matchesKey(data, "escape")
-        && keybindings.matches(data, "app.interrupt");
-      original.call(this, data);
-      if (candidate) {
-        for (const entry of listeners.values()) {
-          if (entry.pending) entry.listener();
-        }
-      }
-    };
-    proto.handleInput = wrapped;
-    state = {
+    const shared: IdleEditorEscapeState = {
       listeners,
       restore: () => {
         if (proto.handleInput === wrapped) proto.handleInput = original;
       },
     };
+    const wrapped: typeof proto.handleInput = function (this: CustomEditor, data) {
+      // Filter the raw key before getText() so ordinary keys never copy/scan the editor buffer.
+      const isEscape = data.charCodeAt(0) === 27 && matchesKey(data, "escape");
+      const candidate = isEscape
+        && (this as unknown as { keybindings: { matches(data: string, id: string): boolean } }).keybindings.matches(data, "app.interrupt")
+        && this.focused === true
+        && Object.getPrototypeOf(this) === CustomEditor.prototype
+        && !this.isShowingAutocomplete()
+        && !this.getText().trim();
+      original.call(this, data);
+      if (candidate && shared.pending) {
+        const { entry } = shared.pending;
+        shared.pending = undefined;
+        entry.listener();
+      }
+    };
+    proto.handleInput = wrapped;
+    state = shared;
     Object.defineProperty(proto, IDLE_EDITOR_ESCAPE, { configurable: true, value: state });
   }
   const shared = state;
   const key = Symbol();
-  const entry: IdleEscapeEntry = { pending: false, listener };
+  const entry: IdleEscapeEntry = { listener };
   shared.listeners.set(key, entry);
   const offTerminal = ctx.ui.onTerminalInput((data) => {
-    if (!matchesKey(data, "escape")) return undefined;
-    entry.pending = true;
-    queueMicrotask(() => { entry.pending = false; });
+    shared.pending = undefined; // Any next terminal input supersedes an unconsumed Esc token.
+    if (data.charCodeAt(0) !== 27 || !matchesKey(data, "escape")) return undefined;
+    const pending = { entry };
+    shared.pending = pending;
+    queueMicrotask(() => {
+      if (shared.pending === pending) shared.pending = undefined;
+    });
     return undefined;
   });
   return () => {
     offTerminal();
     shared.listeners.delete(key);
+    if (shared.pending?.entry === entry) shared.pending = undefined;
     if (!shared.listeners.size) {
       shared.restore();
       if (proto[IDLE_EDITOR_ESCAPE] === shared) delete proto[IDLE_EDITOR_ESCAPE];
@@ -359,16 +385,17 @@ export function onCompactionInterrupt(
     // An earlier Esc/RPC/before-settle abort may still be unwinding. Compact did not initiate it.
     const interruptsRun = session.isStreaming && !session.agent.signal?.aborted && !wasAlreadyAborted?.();
     // compact() calls session.abort() synchronously before its first await; mark only that entry so
-    // an idle manual compact's internal abort is not mistaken for an idle RPC/user abort.
-    manualCompactDepth.set(session, (manualCompactDepth.get(session) ?? 0) + 1);
+    // an idle manual compact's internal abort is not mistaken for an idle RPC/user abort. Restore
+    // the exact prior value even on sync throw or nested compact calls.
+    const previous = manualCompactDepth.get(session);
+    manualCompactDepth.set(session, (previous ?? 0) + 1);
     let operation: ReturnType<typeof original>;
     try {
       operation = original.apply(this, args);
-    } catch (error) {
-      manualCompactDepth.set(session, Math.max(0, (manualCompactDepth.get(session) ?? 1) - 1));
-      throw error;
+    } finally {
+      if (previous === undefined) manualCompactDepth.delete(session);
+      else manualCompactDepth.set(session, previous);
     }
-    manualCompactDepth.set(session, Math.max(0, (manualCompactDepth.get(session) ?? 1) - 1));
     if (interruptsRun) listener(operation);
     return operation;
   };
