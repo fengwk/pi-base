@@ -24,7 +24,7 @@ const jobTools = ["job_list", "job_cancel"] as const;
 const owner = (h: Harness) => h.session.sessionManager.getSessionId();
 const transcript = (h: Harness, index: number) => JSON.stringify(h.requests[index]!.messages);
 const shell = (label: string) => ({ name: "shell", args: { label } });
-const finish = (id: string, marker: string, outcome: Exclude<JobOutcome, "cancelled"> = "completed") => {
+const finish = (id: string, marker: string, outcome: Exclude<JobOutcome, "cancelled" | "unknown"> = "completed") => {
   expect(finishJob(id, outcome, `<shell_result job_id="${id}" state="${outcome}"><output>${marker}</output></shell_result>`)).toBe(true);
 };
 

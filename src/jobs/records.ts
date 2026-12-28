@@ -63,7 +63,7 @@ export interface JobResultSummary {
   cleanup?: "confirmed" | "unconfirmed" | "deferred_on_quit";
 }
 
-export type StopOrigin = StopCause | "model" | "branch_left" | Exclude<JobOutcome, "cancelled">;
+export type StopOrigin = StopCause | "model" | "branch_left" | Exclude<JobOutcome, "cancelled" | "unknown">;
 
 /** `details` of a receipt (`JOB_RESULT_MESSAGE`). `reason` and `cause` are absent for natural ends. */
 export interface JobResultDetails extends JobEndDetails {
@@ -159,7 +159,7 @@ export function readBranchJobRecords(branch: readonly SessionEntry[]) {
       if (outcome) outcomes.set(id, outcome);
       if (result?.cleanup) cleanup.set(id, result.cleanup);
       // Direct model cancellation records store only outcomes, not receipt summaries.
-      else if (outcome === "failed" && fallback === "cancelled") cleanup.set(id, "unconfirmed");
+      else if (outcome === "unknown" || (outcome === "failed" && fallback === "cancelled")) cleanup.set(id, "unconfirmed");
       if (fallback === "lost") {
         const value = isRecord(details) ? details.provenance : undefined;
         const provenance: LostProvenance = value === "fork" || value === "untracked" ? value : "unknown";
@@ -173,7 +173,7 @@ export function readBranchJobRecords(branch: readonly SessionEntry[]) {
   return { starts, ended, outcomes, cleanup, lost };
 }
 
-const OUTCOMES: ReadonlySet<string> = new Set(["completed", "failed", "timed_out", "cancelled"]);
+const OUTCOMES: ReadonlySet<string> = new Set(["completed", "failed", "timed_out", "cancelled", "unknown"]);
 
 /** The per-job summaries of a receipt, for one-line rendering; empty when absent or malformed. */
 export function readJobResults(details: unknown): JobResultSummary[] {
@@ -187,7 +187,7 @@ export function readJobResults(details: unknown): JobResultSummary[] {
     // Prefer explicit cleanup facts; fall back to legacy stop intent inference for older receipts.
     let cleanup: JobResultSummary["cleanup"];
     if (job.cleanup === "confirmed" || job.cleanup === "unconfirmed" || job.cleanup === "deferred_on_quit") cleanup = job.cleanup;
-    else if (outcome === "failed" && details.reason) cleanup = "unconfirmed";
+    else if ((outcome === "failed" || outcome === "unknown") && details.reason) cleanup = "unconfirmed";
     else if (outcome === "cancelled" && details.cause === "quit") cleanup = "deferred_on_quit";
     return [{ id, kind, outcome: outcome as JobOutcome, summary,
       ...(typeof durationMs === "number" && Number.isFinite(durationMs) && durationMs >= 0 ? { durationMs } : {}),

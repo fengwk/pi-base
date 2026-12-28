@@ -29,7 +29,7 @@ export function createCommandPanel(
         endedAt = Date.now();
         tail = readLogTail(job.outputPath, 12);
       }
-      const state = job.kind === "shell" ? job.outcome ?? job.state : endedAt === undefined ? detachedState(job) : "exited";
+      const state = job.kind === "shell" ? (job.outcome === "unknown" ? "stop unconfirmed" : job.outcome ?? job.state) : endedAt === undefined ? detachedState(job) : "exited";
       const title = `jb_${shortId(job.id)} · ${job.kind ?? "detached"} · ${state} ${duration(job.startedAt, endedAt ?? Date.now())}`;
       const metadata = [
         `$ ${job.command}`,

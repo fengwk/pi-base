@@ -282,7 +282,7 @@ describe("job stop control", () => {
     expect(abort).toHaveBeenCalledOnce();
   });
 
-  it("reports a cleanup failure without suppressing successful siblings", async () => {
+  it("reports user cancellation with unconfirmed cleanup as unknown alongside confirmed siblings", async () => {
     // Intent: a rejected handler cannot be recorded as confirmed cancellation.
     const f = fixture();
     const sendMessage = f.owner(f.root);
@@ -293,12 +293,12 @@ describe("job stop control", () => {
     startJob(sibling, { stop: async () => "sibling stopped" });
 
     await expect(stopJobs([failed.id, sibling.id], "user", "jobs_panel")).rejects.toThrow("stop failed");
-    expect(failed).toMatchObject({ state: "ended", outcome: "failed" });
+    expect(failed).toMatchObject({ state: "ended", outcome: "unknown" });
     expect(sibling).toMatchObject({ state: "ended", outcome: "cancelled" });
     expect(sendMessage).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
-      content: expect.stringMatching(/The user requested a stop.*\n.*state="failed">\n<error>Stop unconfirmed.*stop failed&lt;\/error&gt; &amp;[\s\S]*sibling stopped/),
-      details: expect.objectContaining({ endedJobIds: [failed.id, sibling.id], jobs: [
-        expect.objectContaining({ outcome: "failed", cleanup: "unconfirmed" }),
+      content: expect.stringMatching(/The user requested a stop.*\n.*state="unknown">\n<error>Stop unconfirmed.*stop failed&lt;\/error&gt; &amp;[\s\S]*sibling stopped/),
+      details: expect.objectContaining({ reason: "user", cause: "jobs_panel", endedJobIds: [failed.id, sibling.id], jobs: [
+        expect.objectContaining({ outcome: "unknown", cleanup: "unconfirmed" }),
         expect.objectContaining({ outcome: "cancelled" }),
       ] }),
     }), { triggerTurn: false });

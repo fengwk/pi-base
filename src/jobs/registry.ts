@@ -2,7 +2,7 @@ import { EventEmitter } from "node:events";
 import type { JobControl, JobEnd, EndIntent } from "./control.js";
 
 export type JobState = "running" | "stopping" | "ended";
-export type JobOutcome = "completed" | "failed" | "timed_out" | "cancelled";
+export type JobOutcome = "completed" | "failed" | "timed_out" | "cancelled" | "unknown";
 export type StopReason = "model" | "user" | "owner_stopped" | "session_closed" | "branch_left";
 export type StopCause = "jobs_panel" | "quit" | "switch" | "fork" | "reload" | "dispose";
 
